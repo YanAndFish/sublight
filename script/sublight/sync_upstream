@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#
+# Sync the Sublight fork with upstream warpdotdev/warp.
+#
+# Branch model (see docs/fork/README.md):
+#   upstream-mirror  tracks upstream master exactly and never carries fork patches.
+#   main             upstream-mirror plus the Sublight patch set.
+#
+# This script:
+#   1. fetches upstream master,
+#   2. fast-forwards upstream-mirror to it (or to --ref),
+#   3. merges upstream-mirror into main on a new sync branch, and
+#   4. warns about upstream workflows that would run automatically in the fork.
+#
+# It never pushes. Review the merge, run CI on the sync branch, then open a PR into main.
+#
+# Usage: ./script/sublight/sync_upstream [--ref <upstream-commit-or-tag>] [--no-merge]
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+UPSTREAM_REMOTE="${UPSTREAM_REMOTE:-upstream}"
+UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-master}"
+TARGET_REF=""
+DO_MERGE=1
+
+while (( "$#" )); do
+  case "$1" in
+    --ref)
+      TARGET_REF="$2"
+      shift 2
+      ;;
+    --no-merge)
+      DO_MERGE=0
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,18p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument '$1'" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! git remote get-url "${UPSTREAM_REMOTE}" >/dev/null 2>&1; then
+  echo "Adding '${UPSTREAM_REMOTE}' remote -> https://github.com/warpdotdev/warp.git"
+  git remote add "${UPSTREAM_REMOTE}" https://github.com/warpdotdev/warp.git
+fi
+
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "error: working tree has uncommitted changes; commit or stash them first." >&2
+  exit 1
+fi
+
+echo "Fetching ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}..."
+git fetch "${UPSTREAM_REMOTE}" "${UPSTREAM_BRANCH}"
+TARGET="${TARGET_REF:-${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}}"
+TARGET_SHA="$(git rev-parse --verify "${TARGET}^{commit}")"
+
+# Fast-forward upstream-mirror without checking it out.
+if git show-ref --verify --quiet refs/heads/upstream-mirror; then
+  if ! git merge-base --is-ancestor upstream-mirror "${TARGET_SHA}"; then
+    echo "error: upstream-mirror is not an ancestor of ${TARGET_SHA}; refusing to rewrite it." >&2
+    exit 1
+  fi
+fi
+git branch -f upstream-mirror "${TARGET_SHA}"
+echo "upstream-mirror -> $(git log -1 --format='%h %cs %s' upstream-mirror)"
+
+# Warn about upstream workflows that trigger automatically and are not
+# restricted to the warpdotdev organization: in the fork they would either fail
+# or try to reach Warp infrastructure. Disable them with
+# `gh workflow disable <file>` (see docs/fork/README.md).
+echo
+echo "Checking upstream workflows that could auto-run in the fork..."
+for wf in $(git ls-tree --name-only upstream-mirror .github/workflows/ | grep -E '\.ya?ml$'); do
+  name="$(basename "${wf}")"
+  [[ "${name}" == sublight-* ]] && continue
+  content="$(git show "upstream-mirror:${wf}")"
+  if grep -qE '^\s+(push|pull_request|pull_request_target|schedule|issues|issue_comment|release|workflow_run):' <<<"${content}" \
+    && ! grep -q "warpdotdev'" <<<"${content}"; then
+    if ! grep -qx "${name}" script/sublight/disabled_upstream_workflows.txt 2>/dev/null; then
+      echo "  WARNING: ${name} auto-triggers without an owner guard and is not listed in"
+      echo "           script/sublight/disabled_upstream_workflows.txt"
+    fi
+  fi
+done
+
+if [[ "${DO_MERGE}" -eq 0 ]]; then
+  exit 0
+fi
+
+SYNC_BRANCH="sync/upstream-$(git log -1 --format=%cs upstream-mirror)-$(git rev-parse --short upstream-mirror)"
+echo
+echo "Creating ${SYNC_BRANCH} from main and merging upstream-mirror..."
+git switch -c "${SYNC_BRANCH}" main
+if git merge --no-ff --no-edit -m "Merge upstream warpdotdev/warp $(git rev-parse --short upstream-mirror) into main" upstream-mirror; then
+  echo
+  echo "Merge succeeded. Next steps:"
+else
+  echo
+  echo "Merge has conflicts. Resolve them, keeping fork patches thin, then 'git commit'."
+  echo "Then:"
+fi
+cat <<EOF
+  ./script/sublight/check_branding
+  cargo build --bin sublight
+  git push origin ${SYNC_BRANCH}   # open a PR into main and wait for Sublight CI
+  git push origin upstream-mirror
+EOF

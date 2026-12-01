@@ -1,0 +1,119 @@
+# CI for the Sublight fork.
+#
+# Upstream's own workflows (ci.yml and friends) are guarded to run only in the
+# warpdotdev organization or need Warp's infrastructure, so this file is the
+# fork's CI. Keep it self-contained: it runs only on GitHub-hosted runners and
+# uses no secrets.
+name: Sublight CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Only as much debug info as backtraces need; keeps artifacts small enough
+  # for GitHub-hosted runners.
+  RUSTFLAGS: -C debuginfo=line-tables-only --cfg=web_sys_unstable_apis
+
+jobs:
+  checks:
+    name: Formatting and lints
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install toolchain components
+        run: rustup toolchain install
+
+      - name: Check Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Rust formatting
+        run: ./script/format --check
+
+      - name: No inline test modules
+        run: ./script/check_no_inline_test_modules
+
+      - name: ShellCheck
+        run: ./script/lint_shellcheck --ci
+
+      - name: clang-format
+        run: ./script/run-clang-format.py -r --extensions 'c,h,cpp,m' ./crates/warpui/src/ ./app/src/
+
+  licenses:
+    name: Dependency licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: License allow-lists in sync (deny.toml / about.toml)
+        run: ./script/check_license_config_sync
+
+      - name: cargo deny (licenses, bans, sources)
+        run: cargo deny --all-features -L error check licenses bans sources
+
+      # Upstream does not gate on advisories and the baseline already carries
+      # known ones; report them without failing the build.
+      - name: cargo deny (advisories, informational)
+        continue-on-error: true
+        run: cargo deny check advisories
+
+  build-macos:
+    name: Build, clippy and tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26'
+
+      - name: Install build dependencies
+        run: |
+          rustup toolchain install
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
+          xcodebuild -downloadComponent MetalToolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Clippy (default GUI configuration)
+        run: cargo clippy -p warp --all-targets --tests -- -D warnings
+
+      - name: Build the OSS app binary
+        run: cargo build --locked --bin warp-oss
+
+      - name: Unit tests
+        # The `integration` package drives real windows and shells; it is not
+        # run here yet (see docs/fork/README.md).
+        run: cargo nextest run --workspace --locked --no-fail-fast -E "not package(integration)"
+        env:
+          WARP_SHELL_PATH: /bin/zsh
+
+      - name: Doc tests
+        run: cargo test --workspace --locked --doc

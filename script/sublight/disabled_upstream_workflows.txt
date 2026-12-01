@@ -1,0 +1,5 @@
+# Upstream workflows that auto-trigger without a warpdotdev owner guard.
+# They are disabled in the fork's Actions settings (gh workflow disable <file>).
+# script/sublight/sync_upstream warns about any new ones not listed here.
+notify-docs-settings-changed.yml
+publish-agent-dev-image.yml
