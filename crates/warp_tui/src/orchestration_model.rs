@@ -528,7 +528,12 @@ impl TuiOrchestrationModel {
                 self.fail_child_request(
                     &request,
                     format!(
-                        "Local {harness_type} child agents aren't supported in Warp Agent CLI yet."
+                        concat!(
+                            "Local {} child agents aren't supported in ",
+                            warp_core::product_name!(),
+                            " CLI yet."
+                        ),
+                        harness_type
                     ),
                     ctx,
                 );

@@ -271,7 +271,11 @@ fn the_host_cap_applies_to_the_whole_chain_across_bindings() {
         assert!(
             diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.message.contains("the most Warp allows (8)")),
+                .any(|diagnostic| diagnostic.message.contains(concat!(
+                    "the most ",
+                    warp_core::product_name!(),
+                    " allows (8)"
+                ))),
             "{diagnostics:?}"
         );
         assert_eq!(

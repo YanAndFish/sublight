@@ -561,7 +561,7 @@ pub mod text {
     pub fn run_started<W: Write>(run_id: &str, w: &mut W) -> io::Result<()> {
         let run_url = super::run_url(run_id);
         writeln!(w, "Run ID: {run_id}")?;
-        writeln!(w, "Open in Oz: {run_url}\n")
+        writeln!(w, "Open in web app: {run_url}\n")
     }
 
     /// Report that a shared session has been established.

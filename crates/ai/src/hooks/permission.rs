@@ -169,7 +169,7 @@ impl HookPermissionPolicy {
         // is set.
         debug_assert!(
             decision.strictness() >= warp_alone.strictness(),
-            "a hook verdict loosened Warp's decision (floors: {floors:?})"
+            "a hook verdict loosened the built-in decision (floors: {floors:?})"
         );
         decision
     }

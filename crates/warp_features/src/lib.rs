@@ -1204,11 +1204,9 @@ impl FeatureFlag {
             BlocklistMarkdownImages => {
                 Some("Enables rendering markdown images inline in AI block list responses.")
             }
-            CloudEnvironments => {
-                Some("Enables creating and managing Warp Environments via the CLI.")
-            }
+            CloudEnvironments => Some("Enables creating and managing environments via the CLI."),
             CreateEnvironmentSlashCommand => Some(
-                "Enables the /create environment slash command for setting up Warp Environments with custom configurations.",
+                "Enables the /create environment slash command for setting up environments with custom configurations.",
             ),
             GlobalSearch => Some("Enables global search in the left panel"),
             BlocklistMarkdownTableRendering => {
@@ -1218,7 +1216,7 @@ impl FeatureFlag {
                 Some("Enables rendering and interaction support for markdown tables in notebooks.")
             }
             SettingsFile => Some(
-                "Enables configuring Warp via a user-editable `settings.toml` file, with hot reload and error reporting for invalid values.",
+                "Enables configuring the app via a user-editable `settings.toml` file, with hot reload and error reporting for invalid values.",
             ),
             GitOperationsInCodeReview => Some(
                 "Enables commit, push, and create-PR actions directly from the code review panel.",

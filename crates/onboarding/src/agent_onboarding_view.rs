@@ -521,8 +521,12 @@ impl AgentOnboardingView {
             appearance,
             FeatureOptOutDialog {
                 title: "Are you sure you don't want AI?",
-                body: "Without AI, you'll still get Warp's terminal experience, but you'll miss \
-                       our agentic features like automatic fixes for terminal errors.",
+                body: concat!(
+                    "Without AI, you'll still get ",
+                    warp_core::product_name!(),
+                    "'s terminal experience, but you'll miss \
+                     our agentic features like automatic fixes for terminal errors."
+                ),
                 features: &[],
                 close_button,
                 cancel_button,

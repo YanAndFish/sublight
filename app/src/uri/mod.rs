@@ -1239,7 +1239,12 @@ impl Action {
             | Self::AutoHandoffToCloud { .. } => W::default(),
             Self::NewTab => W::ShowPrimaryWindow(WindowActivationFallbackBehavior::Notify {
                 title: "New tab created".to_owned(),
-                description: "Go to Warp to see your new tab.".to_owned(),
+                description: concat!(
+                    "Go to ",
+                    warp_core::product_name!(),
+                    " to see your new tab."
+                )
+                .to_owned(),
             }),
             Self::NewWindow => W::Nothing,
         }

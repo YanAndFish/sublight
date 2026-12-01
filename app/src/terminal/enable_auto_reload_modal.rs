@@ -233,10 +233,7 @@ impl EnableAutoReloadModalBody {
             FormattedTextFragment::plain_text(
                 " will automatically purchase your selected package when you run out. ",
             ),
-            FormattedTextFragment::hyperlink(
-                "Learn more",
-                "https://docs.warp.dev/support-and-community/plans-and-billing/add-on-credits#id-2.-enable-auto-reload",
-            ),
+            FormattedTextFragment::hyperlink("Learn more", warp_core::brand::DOCS_URL),
         ];
         let explanation_text = warpui::elements::FormattedTextElement::new(
             FormattedText::new([FormattedTextLine::Line(explanation_fragments)]),

@@ -74,7 +74,11 @@ fn parse_turns_file_warnings_into_diagnostics_on_the_source() {
         assert_eq!(warning.severity, DiagnosticSeverity::Warning);
     }
     assert!(config.warnings.iter().any(|warning| warning.message
-        == "workspaceOpen[0]: Warp has no workspaceOpen moment; this hook will never run"));
+        == concat!(
+            "workspaceOpen[0]: ",
+            warp_core::product_name!(),
+            " has no workspaceOpen moment; this hook will never run"
+        )));
     assert_eq!(config.document, json(FULL_CONFIG));
 }
 

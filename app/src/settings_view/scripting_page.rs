@@ -121,7 +121,8 @@ impl ScriptingSettingsPageView {
                     Ok(()) => {
                         let command_name = ChannelState::channel().warpctrl_command_name();
                         let message = format!(
-                            "Successfully installed the Warp Control CLI! You can now run '{command_name}' from the command line."
+                            "Successfully installed the {} Control CLI! You can now run '{command_name}' from the command line.",
+                            warp_core::brand::PRODUCT_NAME
                         );
                         ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
                             toast_stack.add_ephemeral_toast(
@@ -132,7 +133,7 @@ impl ScriptingSettingsPageView {
                         });
                     }
                     Err(error) => {
-                        let message = format!("Failed to install Warp Control command: {error}");
+                        let message = format!("Failed to install {} Control command: {error}", warp_core::brand::PRODUCT_NAME);
                         log::warn!("{message}");
                         ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
                             toast_stack.add_persistent_toast(
@@ -259,13 +260,17 @@ impl SettingsWidget for WarpControlCliInstallWidget {
         };
 
         render_body_item::<ScriptingSettingsPageAction>(
-            "Warp Control CLI command".into(),
+            concat!(warp_core::product_name!(), " Control CLI command").into(),
             None,
             LocalOnlyIconState::Hidden,
             ToggleState::Enabled,
             appearance,
             button,
-            Some("Install the warpctrl command for scripting Warp from your terminal.".to_owned()),
+            Some(format!(
+                "Install the {} command for scripting {} from your terminal.",
+                ChannelState::channel().warpctrl_command_name(),
+                warp_core::brand::PRODUCT_NAME
+            )),
         )
     }
 }
@@ -296,7 +301,11 @@ impl SettingsWidget for LocalControlModeWidget {
             ToggleState::Enabled,
             appearance,
             ChildView::new(&view.local_control_mode_dropdown).finish(),
-            Some("warpctrl allows for scripting Warp's UI. Use with care.".to_owned()),
+            Some(format!(
+                "{} allows for scripting {}'s UI. Use with care.",
+                ChannelState::channel().warpctrl_command_name(),
+                warp_core::brand::PRODUCT_NAME
+            )),
         )
     }
 }

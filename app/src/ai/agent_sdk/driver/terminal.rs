@@ -68,16 +68,22 @@ impl std::fmt::Display for BootstrapError {
             BootstrapError::PtySpawnFailed { reason: Some(r) } => {
                 write!(
                     f,
-                    "Shell spawn failed: {r}. Check the Warp logs for details."
+                    "Shell spawn failed: {r}. Check the {} logs for details.",
+                    warp_core::brand::PRODUCT_NAME
                 )
             }
             BootstrapError::PtySpawnFailed { reason: None } => {
-                write!(f, "Shell spawn failed. Check the Warp logs for details.")
+                write!(
+                    f,
+                    "Shell spawn failed. Check the {} logs for details.",
+                    warp_core::brand::PRODUCT_NAME
+                )
             }
             BootstrapError::TimedOut => write!(
                 f,
                 "Terminal session did not start within the expected time. \
-                 Check the Warp logs for details."
+                 Check the {} logs for details.",
+                warp_core::brand::PRODUCT_NAME
             ),
             BootstrapError::InternalError => {
                 write!(f, "An unexpected internal error occurred during bootstrap.")

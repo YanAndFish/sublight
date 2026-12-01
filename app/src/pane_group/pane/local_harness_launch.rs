@@ -84,7 +84,10 @@ pub(super) fn validate_local_harness_shell(shell_type: Option<ShellType>) -> Res
     }
 }
 
-const LOCAL_CLAUDE_CHILD_ORCHESTRATION_INSTRUCTIONS: &str = r#"You are a local Claude Code child agent launched by a lead agent in Warp.
+const LOCAL_CLAUDE_CHILD_ORCHESTRATION_INSTRUCTIONS: &str = concat!(
+    "You are a local Claude Code child agent launched by a lead agent in ",
+    warp_core::product_name!(),
+    r#".
 
 Coordinate with the lead agent through the Oz CLI messaging environment:
 - Your run id is in OZ_RUN_ID.
@@ -109,7 +112,8 @@ If recent messages from "$OZ_PARENT_RUN_ID" are present and you have not handled
 
 If a surfaced message requires acknowledgement, mark it delivered:
 "$OZ_CLI" run message mark-delivered "$MESSAGE_ID"
-"#;
+"#
+);
 
 pub(super) fn local_claude_child_prompt(task_prompt: &str) -> String {
     format!(

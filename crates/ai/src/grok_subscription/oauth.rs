@@ -563,15 +563,25 @@ async fn post_token_request<T: serde::Serialize + ?Sized>(
         .context("failed to parse the Grok token response")
 }
 
-const SUCCESS_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-<title>Warp — Grok connected</title></head>\
+const SUCCESS_HTML: &str = concat!(
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>",
+    warp_core::product_name!(),
+    " — Grok connected</title></head>\
 <body style=\"font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:3rem\">\
-<h1>Grok connected</h1><p>You can close this window and return to Warp.</p></body></html>";
+<h1>Grok connected</h1><p>You can close this window and return to ",
+    warp_core::product_name!(),
+    ".</p></body></html>"
+);
 
-const FAILURE_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-<title>Warp — Grok authorization failed</title></head>\
+const FAILURE_HTML: &str = concat!(
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>",
+    warp_core::product_name!(),
+    " — Grok authorization failed</title></head>\
 <body style=\"font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:3rem\">\
-<h1>Authorization failed</h1><p>Something went wrong. Return to Warp and try again.</p></body></html>";
+<h1>Authorization failed</h1><p>Something went wrong. Return to ",
+    warp_core::product_name!(),
+    " and try again.</p></body></html>"
+);
 
 #[cfg(test)]
 #[path = "oauth_tests.rs"]

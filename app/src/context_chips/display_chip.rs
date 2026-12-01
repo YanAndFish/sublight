@@ -717,7 +717,11 @@ impl GitBranch {
 
         if branch.is_linked_worktree {
             return PromptChipShellCommand::Echo {
-                message: "The branch is already checked out in another worktree, but Warp couldn't find its path.",
+                message: concat!(
+                    "The branch is already checked out in another worktree, but ",
+                    warp_core::product_name!(),
+                    " couldn't find its path."
+                ),
             };
         }
 

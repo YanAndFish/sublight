@@ -54,7 +54,11 @@ impl SettingsWidget for AboutPageWidget {
     type View = AboutPageView;
 
     fn search_terms(&self) -> &str {
-        "about warp version"
+        concat!(
+            "about ",
+            warp_core::product_id!(),
+            " version license source"
+        )
     }
 
     fn render(
@@ -118,10 +122,33 @@ impl SettingsWidget for AboutPageWidget {
                 .with_child(version_row.finish())
                 .with_child(
                     ui_builder
-                        .span("Copyright 2026 Warp")
+                        .span(warp_core::brand::COPYRIGHT_NOTICE)
                         .build()
                         .with_margin_top(16.)
                         .finish(),
+                )
+                .with_child(
+                    ui_builder
+                        .span(format!(
+                            "Licensed under the GNU AGPL v3. Source code: {}",
+                            warp_core::brand::REPOSITORY_URL
+                        ))
+                        .with_soft_wrap()
+                        .build()
+                        .with_margin_top(16.)
+                        .finish(),
+                )
+                .with_child(
+                    ConstrainedBox::new(
+                        ui_builder
+                            .span(warp_core::brand::NON_AFFILIATION_NOTICE)
+                            .with_soft_wrap()
+                            .build()
+                            .with_margin_top(16.)
+                            .finish(),
+                    )
+                    .with_max_width(480.)
+                    .finish(),
                 )
                 .finish(),
         )

@@ -27,7 +27,7 @@ pub const CONTROL_MODE_FLAG: &str = "--warpctrl";
 #[command(
     name = "warpctrl",
     display_name = "warpctrl",
-    about = "Control a running local Warp app instance"
+    about = concat!("Control a running local ", warp_core::product_name!(), " app instance")
 )]
 pub struct ControlArgs {
     /// Set the output format.

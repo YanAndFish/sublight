@@ -363,9 +363,14 @@ pub fn open_file_path_with_line_and_col(
     ctx.open_file_path(full_path);
 }
 
+/// Whether `bundle_id` belongs to this product's family of bundles (any
+/// channel), as opposed to an unrelated app.
 fn is_warp_bundle(bundle_id: &str) -> bool {
     AppId::parse(bundle_id)
-        .map(|id| id.qualifier() == "dev" && id.organization() == "warp")
+        .map(|id| {
+            id.qualifier() == warp_core::brand::APP_ID_QUALIFIER
+                && id.organization() == warp_core::brand::APP_ID_ORGANIZATION
+        })
         .unwrap_or(false)
 }
 

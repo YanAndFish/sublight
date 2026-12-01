@@ -128,7 +128,8 @@ pub enum PrepareEnvironmentError {
         second_owner: String,
     },
     #[error(
-        "Repository {repo_name} has a code forge this client build doesn't support; update Warp to a version that does"
+        "Repository {repo_name} has a code forge this client build doesn't support; update {product} to a version that does",
+        product = warp_core::brand::PRODUCT_NAME
     )]
     UnsupportedRepositoryForge { repo_name: String },
     #[error("Environment checkout helper failed: {reason}")]
@@ -1308,7 +1309,11 @@ async fn execute_checkout_helper(
     let _tracing_handoff = crate::tracing::create_child_process_handoff(&requests_file);
     let executable =
         std::env::current_exe().map_err(|_| PrepareEnvironmentError::CheckoutHelper {
-            reason: "could not resolve the running Warp/Oz executable",
+            reason: concat!(
+                "could not resolve the running ",
+                warp_core::product_name!(),
+                " executable"
+            ),
         })?;
     let command = build_checkout_helper_command(
         &executable,

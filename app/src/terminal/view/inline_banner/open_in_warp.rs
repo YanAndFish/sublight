@@ -47,9 +47,12 @@ impl OpenInWarpBannerState {
 /// Given an openable file, format a file-specific title for the Open in Warp banner.
 fn file_title_text(openable_path: &OpenablePath) -> String {
     match openable_path.file_type {
-        OpenableFileType::Markdown => {
-            "Did you know that Warp can directly display Markdown files?".to_string()
-        }
+        OpenableFileType::Markdown => concat!(
+            "Did you know that ",
+            warp_core::product_name!(),
+            " can directly display Markdown files?"
+        )
+        .to_string(),
         OpenableFileType::Code | OpenableFileType::Text => {
             cfg_if::cfg_if! {
                 if #[cfg(not(target_family = "wasm"))] {
@@ -59,13 +62,16 @@ fn file_title_text(openable_path: &OpenablePath) -> String {
 
                     match language.as_ref().map(|language| language.display_name()) {
                         Some(display_name) => {
-                            format!("Did you know that Warp can directly edit {display_name} files?")
+                            format!(
+                                "Did you know that {} can directly edit {display_name} files?",
+                                warp_core::brand::PRODUCT_NAME
+                            )
                         }
-                        None => "Did you know that Warp can directly edit code?".to_string(),
+                        None => concat!("Did you know that ", warp_core::product_name!(), " can directly edit code?").to_string(),
                     }
                 } else {
                     // The `languages` crate is not available on WASM, so use a fallback message.
-                    "Did you know that Warp can directly edit code?".to_string()
+                    concat!("Did you know that ", warp_core::product_name!(), " can directly edit code?").to_string()
                 }
             }
         }
@@ -78,8 +84,10 @@ pub fn render_open_in_warp_banner(
     appearance: &Appearance,
 ) -> Box<dyn Element> {
     let button_text = match state.target.file_type {
-        OpenableFileType::Markdown => "View in Warp",
-        OpenableFileType::Code | OpenableFileType::Text => "Edit in Warp",
+        OpenableFileType::Markdown => concat!("View in ", warp_core::product_name!()),
+        OpenableFileType::Code | OpenableFileType::Text => {
+            concat!("Edit in ", warp_core::product_name!())
+        }
     };
 
     let open_button = InlineBannerTextButton {

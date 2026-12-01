@@ -524,7 +524,8 @@ impl Input {
                 };
                 if needs_session_attachment {
                     show_error_toast(
-                        "Reopen the Oz session link in a new pane to send a query.".to_string(),
+                        "Reopen the cloud agent session link in a new pane to send a query."
+                            .to_string(),
                         ctx,
                     );
                     return true;
@@ -1165,7 +1166,8 @@ impl Input {
 
                 if !conversation_is_cloud_oz_for_slash_command(conversation_id, ctx) {
                     show_error_toast(
-                        "/continue-locally is only available for cloud Oz conversations".to_owned(),
+                        "/continue-locally is only available for cloud agent conversations"
+                            .to_owned(),
                         ctx,
                     );
                     return true;

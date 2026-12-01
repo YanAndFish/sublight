@@ -115,7 +115,11 @@ impl AiAccessSlide {
             .finish();
 
         let subtitle = FormattedTextElement::from_str(
-            "Save with a recurring plan, or explore Warp's AI before committing.",
+            concat!(
+                "Save with a recurring plan, or explore ",
+                warp_core::product_name!(),
+                "'s AI before committing."
+            ),
             appearance.ui_font_family(),
             16.,
         )
@@ -309,8 +313,12 @@ impl AiAccessSlide {
             .finish();
 
         let description = FormattedTextElement::from_str(
-            "Explore Warp's built-in AI features before committing to a plan, or bring your own \
-             inference.",
+            concat!(
+                "Explore ",
+                warp_core::product_name!(),
+                "'s built-in AI features before committing to a plan, or bring your own \
+                 inference."
+            ),
             appearance.ui_font_family(),
             14.,
         )

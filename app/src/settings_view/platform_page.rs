@@ -41,7 +41,7 @@ use crate::workspaces::user_workspaces::{TeamScope, UserWorkspaces};
 
 const MODAL_WIDTH: f32 = 460.;
 const MODAL_HEIGHT: f32 = 320.;
-const API_KEY_DOCS_URL: &str = "https://docs.warp.dev/reference/cli/api-keys";
+const API_KEY_DOCS_URL: &str = warp_core::brand::DOCS_URL;
 const API_KEY_NAME_COLUMN_DEFAULT_WIDTH: f32 = 220.;
 const API_KEY_NAME_COLUMN_MIN_WIDTH: f32 = 120.;
 const API_KEY_KEY_COLUMN_WIDTH: f32 = 120.;
@@ -499,7 +499,7 @@ impl PlatformPageWidget {
     ) -> Box<dyn Element> {
         let text = vec![
             FormattedTextFragment::plain_text(
-                "Create and manage API keys to allow cloud agents to access your Warp account.\nFor more information, visit the ",
+                "Create and manage API keys to allow cloud agents to access your account.\nFor more information, visit the ",
             ),
             FormattedTextFragment::hyperlink("Documentation.", API_KEY_DOCS_URL),
         ];
@@ -882,7 +882,7 @@ impl PlatformPageWidget {
                     .with_child(
                         Container::new(
                             Text::new(
-                                "Create a key to manage external access to Warp",
+                                "Create a key to manage external access to your account",
                                 appearance.ui_font_family(),
                                 CONTENT_FONT_SIZE,
                             )

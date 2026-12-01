@@ -1,0 +1,16 @@
+# Branding allowlist for app/src/ai/**, app/src/ai_assistant/**, crates/ai/**.
+# Format: <path glob><TAB><python regex>  # reason
+app/src/ai/agent_management/cloud_setup_guide_view.rs	https://oz\.warp\.dev  # M2: upstream cloud agents web app endpoint
+app/src/ai/cloud_environments/mod.rs	https://oz\.warp\.dev/environments  # M2: upstream cloud agents web app endpoint
+app/src/ai/agent_sdk/ambient.rs	https://docs\.warp\.dev/errors/operation_not_supported  # M2: RFC 7807 problem type URI returned by the upstream API (wire identifier)
+app/src/ai/agent_sdk/driver/git_credentials.rs	^Warp$  # M2: default git author name for commits made by upstream-hosted cloud agents
+app/src/ai/agent_sdk/driver/git_credentials.rs	agent@warp\.dev  # M2: default git author email for commits made by upstream-hosted cloud agents
+app/src/ai/agent_sdk/environment.rs	(All|No) Warp dev images  # M2: upstream-published cloud environment base images (warpdotdev dev images)
+app/src/ai/blocklist/prompt/prompt_alert.rs	mailto:support@warp\.dev  # M2: upstream billing support contact for team request limits
+app/src/ai/blocklist/telemetry_banner.rs	https://warp\.dev/privacy  # M2: upstream privacy policy for telemetry sent to upstream servers
+app/src/ai/blocklist/view_util.rs	Continued with Warp credits  # M2: upstream hosted-model credits
+app/src/ai/mcp/builtin.rs	Warp's hosted (Factory|preview URLs) MCP server  # M2: MCP servers hosted by upstream
+crates/ai/src/geap_credentials.rs	failed to mint a Warp identity token  # M2: identity token minted by the upstream server
+crates/ai/src/geap_credentials.rs	Google rejected Warp's identity token  # M2: upstream OIDC identity used for Gemini Enterprise federation
+crates/ai/src/geap_credentials.rs	the provider trusts Warp's OIDC issuer  # M2: upstream OIDC issuer admins must trust
+crates/ai/src/geap_credentials.rs	confirm the Warp \\$  # M2: upstream workload identity admins must grant access to

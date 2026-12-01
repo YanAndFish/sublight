@@ -70,7 +70,10 @@ fn generates_a_settings_schema() {
     let schema = settings_schema_json(|_| false).unwrap();
     let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
 
-    assert_eq!(schema["title"], "Warp Settings");
+    assert_eq!(
+        schema["title"],
+        format!("{} Settings", warp_core::brand::PRODUCT_NAME)
+    );
     assert_eq!(schema["type"], "object");
     assert!(schema["properties"].is_object());
 }

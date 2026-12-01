@@ -126,14 +126,16 @@ impl TipsView {
         let tip_items = vec![
             TipItem::new(
                 "Command Palette".to_string(),
-                "Easily discover everything you can do in Warp without your hands leaving the keyboard.".to_string(),
+                format!(
+                    "Easily discover everything you can do in {} without your hands leaving the keyboard.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 TipAction::CommandPalette,
                 ctx,
             ),
             TipItem::new(
                 "Split Pane".to_string(),
-                "Split tabs into multiple panes to make your ideal layout."
-                    .to_string(),
+                "Split tabs into multiple panes to make your ideal layout.".to_string(),
                 TipAction::SplitPane,
                 ctx,
             ),
@@ -151,7 +153,10 @@ impl TipsView {
             ),
             TipItem::new(
                 "Theme Picker".to_string(),
-                "Make Warp your own by choosing a built-in theme. Or create your own.".to_string(),
+                format!(
+                    "Make {} your own by choosing a built-in theme. Or create your own.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 TipAction::ThemePicker,
                 ctx,
             ),

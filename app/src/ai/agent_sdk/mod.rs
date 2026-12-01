@@ -2495,7 +2495,7 @@ fn authenticate_and_execute(
 /// within a Warp terminal session).
 pub fn is_running_in_warp() -> bool {
     std::env::var("TERM_PROGRAM")
-        .map(|v| v == "WarpTerminal")
+        .map(|v| v == warp_core::brand::TERM_PROGRAM)
         .unwrap_or(false)
 }
 
@@ -2513,7 +2513,8 @@ fn report_fatal_error(err: anyhow::Error, ctx: &mut AppContext) {
         if let Ok(path) = log_file_path() {
             let _ = write!(
                 message,
-                "\n\nFor more information, check Warp logs at {}",
+                "\n\nFor more information, check {} logs at {}",
+                warp_core::brand::PRODUCT_NAME,
                 path.display()
             );
         }

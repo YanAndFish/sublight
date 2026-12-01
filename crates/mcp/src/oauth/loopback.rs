@@ -125,11 +125,22 @@ impl LoopbackOAuthReceiver {
         };
 
         let (status, message) = if result.is_ok() {
-            ("200 OK", "Authentication complete. You can return to Warp.")
+            (
+                "200 OK",
+                concat!(
+                    "Authentication complete. You can return to ",
+                    warp_core::product_name!(),
+                    "."
+                ),
+            )
         } else {
             (
                 "400 Bad Request",
-                "Authentication failed. Return to Warp for details.",
+                concat!(
+                    "Authentication failed. Return to ",
+                    warp_core::product_name!(),
+                    " for details."
+                ),
             )
         };
         let response = format!(

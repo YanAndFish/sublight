@@ -1,6 +1,6 @@
 [package]
 authors = ["Warp Team <dev@warp.dev>"]
-default-run = "warp-oss"
+default-run = "sublight"
 description = "The cloud-backed terminal for individuals and teams"
 edition = "2024"
 autobins = false
@@ -17,8 +17,9 @@ path = "src/lib.rs"
 # bundle with its own icon, app name, and channel-specific configuration (such as
 # flag overrides). Otherwise these binaries are exactly identical to our main binary.
 
+# Sublight: the OSS channel binary, renamed (see docs/fork/branding.md).
 [[bin]]
-name = "warp-oss"
+name = "sublight"
 path = "src/bin/oss.rs"
 test = false
 
@@ -1052,14 +1053,14 @@ stored_screenshots = []
 cloud_agent_shell_respawn = []
 acp_harness = []
 
-[package.metadata.bundle.bin.warp-oss]
+[package.metadata.bundle.bin.sublight]
 category = "public.app-category.developer-tools"
-copyright = "© 2025, Denver Technologies, Inc"
-identifier = "dev.warp.WarpOss"
-name = "WarpOss"
+copyright = "© 2020-2026 Denver Technologies, Inc.; © 2026 Sublight contributors"
+identifier = "io.github.yanandfish.Sublight"
+name = "Sublight"
 resources = ["assets/onboarding"]
 icon = ["channels/oss/icon/no-padding/512x512.png", "channels/oss/icon/no-padding/icon.ico"]
-short_description = "The open-source, cloud-backed terminal for individuals and teams."
+short_description = "A local-first terminal with an agent panel, based on the open-source Warp client."
 
 [package.metadata.bundle.bin.stable]
 category = "public.app-category.developer-tools"

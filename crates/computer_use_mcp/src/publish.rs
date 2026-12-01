@@ -121,7 +121,7 @@ async fn upload_artifact(
     let output = tokio::time::timeout_at(deadline, command.output())
         .await
         .map_err(|_| "Timed out uploading the recording.".to_owned())?
-        .map_err(|error| format!("Failed to run the Warp CLI to upload the recording: {error}"))?;
+        .map_err(|error| format!("Failed to run the CLI to upload the recording: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "Uploading the recording failed ({}): {}",
@@ -144,9 +144,7 @@ pub(crate) fn parse_artifact_uid(stdout: &[u8]) -> Result<String, String> {
         .rev()
         .find_map(|line| serde_json::from_str::<UploadOutput>(line.trim()).ok())
         .map(|output| output.artifact_uid)
-        .ok_or_else(|| {
-            "The Warp CLI didn't report the uploaded recording's artifact ID.".to_owned()
-        })
+        .ok_or_else(|| "The CLI didn't report the uploaded recording's artifact ID.".to_owned())
 }
 
 async fn move_into(video: &Path, directory: &Path) -> Result<PathBuf, String> {

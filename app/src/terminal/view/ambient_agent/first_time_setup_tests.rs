@@ -8,7 +8,7 @@ fn trial_banner_shows_dollars_when_grants_carry_a_dollar_value() {
     };
     assert_eq!(
         credits.banner_text(),
-        "You have $1.80 of free usage for Oz cloud agents."
+        "You have $1.80 of free usage for cloud agents."
     );
 }
 
@@ -20,7 +20,7 @@ fn trial_banner_falls_back_to_credits() {
     };
     assert_eq!(
         credits.banner_text(),
-        "You have 100 free credits to use on Oz cloud agents."
+        "You have 100 free credits to use on cloud agents."
     );
     let one_credit = TrialCredits {
         credits: 1,
@@ -28,6 +28,6 @@ fn trial_banner_falls_back_to_credits() {
     };
     assert_eq!(
         one_credit.banner_text(),
-        "You have 1 free credit to use on Oz cloud agents."
+        "You have 1 free credit to use on cloud agents."
     );
 }

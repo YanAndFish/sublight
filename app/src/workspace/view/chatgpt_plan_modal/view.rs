@@ -179,8 +179,11 @@ impl ChatGPTPlanModal {
 
     fn render_description(appearance: &Appearance) -> Box<dyn Element> {
         Text::new(
-            "Eligible requests in Warp will use your ChatGPT plan. You can manage usage for Warp \
-             in your ChatGPT settings.",
+            concat!(
+                "Eligible requests in ",
+                warp_core::product_name!(),
+                " will use your ChatGPT plan. You can manage usage in your ChatGPT settings."
+            ),
             appearance.ui_font_family(),
             14.,
         )

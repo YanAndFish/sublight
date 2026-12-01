@@ -1,0 +1,77 @@
+# Sublight 分叉维护说明
+
+Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户端的修改版。本目录只存放分叉自身的文档，上游文档保持原样。
+
+- 落地计划：[landing-plan.md](landing-plan.md)
+- 合规红线（C1–C7）：[compliance.md](compliance.md)
+- 依赖许可证核对：[dependency-licenses.md](dependency-licenses.md)
+- 品牌与改名：[branding.md](branding.md)
+
+## 仓库与分支
+
+| 远端 | 地址 |
+|---|---|
+| `origin` | `git@github.com:YanAndFish/sublight.git`（GitHub 上的 fork） |
+| `upstream` | `https://github.com/warpdotdev/warp.git` |
+
+| 分支 | 作用 |
+|---|---|
+| `upstream-mirror` | 只跟随上游 `master`，从不提交分叉补丁 |
+| `main` | `upstream-mirror` 加上 Sublight 的补丁，所有发布都从这里出 |
+
+上游基线：`686a64a2`（2026-12-01，`fix(deps): patch CVE-2026-123609 …`）。
+
+### 与上游同步（每 1–2 周一次）
+
+```bash
+./script/sublight/sync_upstream            # 跟到上游最新 master
+./script/sublight/sync_upstream --ref <sha> # 跟到指定提交
+```
+
+脚本会快进 `upstream-mirror`，从 `main` 拉出 `sync/upstream-<日期>-<sha>` 分支并合并，但**不会推送**。解决冲突、本地构建通过后，推送该分支并向 `main` 开 PR，等 Sublight CI 通过再合并，最后推送 `upstream-mirror`。
+
+保持补丁薄的约定：
+
+- 优先在运行时禁用，而不是删代码。
+- 新逻辑放新文件（`script/sublight/`、`docs/fork/`、`crates/warp_core/src/brand.rs` 等）。
+- 内部标识符（crate 名、模块名、类型名、`WARP_*` 环境变量）不改名。
+- 用户可见的产品名一律引用 `warp_core::brand`，不要再写字面量。
+
+## 构建与运行（macOS）
+
+前置：Xcode（含 Metal Toolchain）、Rust（版本由 `rust-toolchain.toml` 固定）、`git-lfs`、`protobuf`。
+
+```bash
+brew install git-lfs protobuf
+git lfs install --local && git lfs pull
+xcodebuild -downloadComponent MetalToolchain
+cargo run --bin sublight
+```
+
+上游的 `./script/bootstrap` 还会安装 Docker、gcloud、sentry-cli 等分叉用不到的工具，并会用 sudo 切换 Xcode，不是必需的。
+
+注意事项：
+
+- 首次 debug 构建 `target/` 约占 20–40 GB，请预留磁盘空间。
+- 若编辑器里开着 rust-analyzer，它的 `cargo check` 会和命令行构建抢同一把锁，首次构建会明显变慢。
+
+## CI
+
+`.github/workflows/sublight-ci.yml` 是分叉自己的 CI，只用 GitHub 托管的 runner，不依赖任何密钥：
+
+| 任务 | 内容 |
+|---|---|
+| Formatting and lints | `Cargo.lock` 一致性、rustfmt、内联测试模块检查、ShellCheck、clang-format、品牌字符串检查 |
+| Dependency licenses | `deny.toml` / `about.toml` 白名单一致性；`cargo deny` 的 licenses、bans、sources（阻断）；advisories（仅报告） |
+| Build, clippy and tests (macOS) | `cargo clippy -p warp`、构建 `sublight`、除 `integration` 包外的单元测试、文档测试 |
+
+与上游 `./script/presubmit` 的差异：未运行 `integration` 包（需要真实窗口与多种 shell）、wgslfmt、PSScriptAnalyzer。后续可按需补上。
+
+上游的工作流文件原样保留以减少合并冲突。它们大多带有 `github.repository_owner == 'warpdotdev'` 守卫，在分叉里不会运行；少数没有守卫且会自动触发的，列在 `script/sublight/disabled_upstream_workflows.txt`，已在仓库的 Actions 设置里禁用：
+
+```bash
+gh workflow disable notify-docs-settings-changed.yml -R YanAndFish/sublight
+gh workflow disable publish-agent-dev-image.yml -R YanAndFish/sublight
+```
+
+`sync_upstream` 会在上游新增此类工作流时给出警告。

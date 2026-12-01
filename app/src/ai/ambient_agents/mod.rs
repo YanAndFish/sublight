@@ -17,9 +17,9 @@ pub use task::{
     cancel_task_with_toast,
 };
 pub const OUT_OF_CREDITS_TASK_FAILURE_MESSAGE: &str =
-    "Out of credits. Upgrade your Warp plan to continue running cloud agents.";
+    "Out of credits. Upgrade your plan to continue running cloud agents.";
 pub const SERVER_OVERLOADED_TASK_FAILURE_MESSAGE: &str =
-    "Warp is temporarily overloaded. Please try again shortly.";
+    "The server is temporarily overloaded. Please try again shortly.";
 
 pub use ai_types::AmbientAgentTaskId;
 

@@ -1,0 +1,40 @@
+Sublight
+========
+
+Sublight is a modified version of the open-source Warp terminal client.
+
+  Upstream project:      https://github.com/warpdotdev/warp
+  Upstream base commit:  686a64a2663d9d9b19414cb287b03f0f15cbdffd (2026-12-01)
+  Modifications began:   2026-12-01
+  Sublight source code:  https://github.com/YanAndFish/sublight
+
+Copyright (C) 2020-2026 Denver Technologies, Inc.
+Copyright (C) 2026 Sublight contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 (see LICENSE-AGPL). The `warpui` and
+`warpui_core` crates remain available under the MIT License (see LICENSE-MIT).
+
+The files in this repository have been modified by the Sublight contributors
+since the date above. The full history of changes is available in the git
+history of the Sublight repository; fork-specific documentation lives in
+docs/fork/.
+
+Non-affiliation
+---------------
+
+Sublight is an independent project. It is not affiliated with, endorsed by,
+or sponsored by Warp or Denver Technologies, Inc., nor by the OpenCode
+project or its maintainers. "Warp" and "OpenCode" are names of their
+respective owners and are used here only to describe the origin of this
+software and its compatibility. Sublight does not use their names or logos
+as its product identity.
+
+Third-party software
+--------------------
+
+Sublight includes third-party software under their own licenses. A list of
+Rust dependencies and their licenses is generated with cargo-about from
+about.toml and about.hbs, and is bundled with release builds as
+THIRD_PARTY_LICENSES.txt.

@@ -1,0 +1,26 @@
+# Core identity, platform layers, packaging scripts. See ../branding_allowlist.txt for the format.
+
+# --- Upstream server endpoints (removed with the backend in M2) ---
+crates/warp_core/src/channel/config.rs	warp\.dev  # M2: production server/oz endpoints, replaced by an offline config in M2
+crates/warp_core/src/channel/state.rs	staging\.warp\.dev  # M2: staging endpoint for internal channels
+
+# --- Upstream internal channels (local/dev/preview/stable/integration); Sublight only builds the OSS channel ---
+crates/warp_core/src/paths.rs	^Warp(-Terminal-?)?$  # Linux directory names for upstream channels; OSS uses brand::app_id()
+app/src/bin/local.rs  # upstream internal channel binary, not built or shipped by Sublight
+app/src/bin/integration.rs  # integration-test channel binary, not shipped
+app/src/autoupdate/mac.rs	^"?(Warp|WarpPreview|WarpDev)"?,?$  # app names of upstream channels; OSS arm uses brand::PRODUCT_ID
+app/src/autoupdate/windows.rs	^"?(Warp|WarpPreview|WarpDev)"?,?$  # app names of upstream channels; OSS arm uses brand::PRODUCT_ID
+
+# --- Upstream autoupdate (OSS has autoupdate_config = None and the autoupdate feature off) ---
+app/src/autoupdate/*	Warp|warp\.dev|warpdotdev  # M2: upstream release/update plumbing, never active in the OSS channel; M5 ships without autoupdate
+
+# --- Internal identifiers inside MIT platform crates (cannot depend on warp_core) ---
+crates/warpui_core/src/core/app.rs	dev\.warp\.warpui-debug  # window instance ID of the internal view-tree debugger
+crates/warpui_extras/src/secure_storage/linux.rs	releases\.warp\.dev  # seed bytes for a fallback encryption key, not a URL that is requested
+crates/warpui_extras/src/user_preferences/registry_backed.rs	Warp  # Windows registry key path/error for upstream preferences; Windows packaging not yet in scope (plan section 8.2)
+
+# --- Packaging scripts: upstream channel branches and maintainer comments; OSS branches use Sublight identity ---
+script/macos/bundle	Warp|warp\.dev  # non-OSS channel branches and upstream maintainer comments
+script/linux/bundle	Warp|dev\.warp  # non-OSS channel branches and upstream maintainer comments
+# Windows installers are rebranded when Windows becomes a release platform (plan section 8.2).
+script/windows/*.iss  # Windows packaging not yet in scope (plan section 8.2)

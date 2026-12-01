@@ -468,17 +468,16 @@ impl HoaOnboardingFlow {
             text: "Learn more".into(),
             styles: FormattedTextStyles {
                 underline: true,
-                hyperlink: Some(Hyperlink::Url(
-                    "https://docs.warp.dev/agents/capabilities/agent-notifications".into(),
-                )),
+                hyperlink: Some(Hyperlink::Url(warp_core::brand::DOCS_URL.into())),
                 ..Default::default()
             },
         };
 
         let formatted = FormattedText::new([FormattedTextLine::Line(vec![
-            FormattedTextFragment::plain_text(
-                "Warp pipes through notifications from any CLI coding agent into a unified notification center that works across all coding agents and harnesses. ",
-            ),
+            FormattedTextFragment::plain_text(concat!(
+                warp_core::product_name!(),
+                " pipes through notifications from any CLI coding agent into a unified notification center that works across all coding agents and harnesses. "
+            )),
             learn_more_fragment,
         ])]);
 

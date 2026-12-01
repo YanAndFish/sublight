@@ -4,20 +4,21 @@ Version=1.0
 
 Type=Application
 
-Name=WarpOss
+Name=Sublight
 GenericName=TerminalEmulator
+Comment=A local-first terminal with an agent panel
 
-Exec=warp-terminal-oss %U
-StartupWMClass=dev.warp.WarpOss
+Exec=sublight %U
+StartupWMClass=io.github.yanandfish.Sublight
 
 Keywords=shell;prompt;command;commandline;cmd;
 
-Icon=dev.warp.WarpOss
+Icon=io.github.yanandfish.Sublight
 
 Categories=System;TerminalEmulator;
 
 # Don't run this application within a terminal.
 Terminal=false
 
-# Register ourselves as the handler for warposs:// URLs.
-MimeType=x-scheme-handler/warposs;
+# Register ourselves as the handler for sublight:// URLs.
+MimeType=x-scheme-handler/sublight;

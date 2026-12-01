@@ -1232,7 +1232,7 @@ fn tui_cli_shell_command_uses_channel_entry_points() {
     );
     assert_eq!(
         super::tui_cli_shell_command(Channel::Oss, "--version"),
-        "warp-oss --version"
+        format!("{} --version", warp_core::brand::CLI_COMMAND_NAME)
     );
     assert_eq!(
         super::tui_cli_shell_command(Channel::Integration, "--version"),
@@ -3394,7 +3394,7 @@ fn zero_state_position_stays_stable_across_shell_bootstrap() {
         let title_row = |lines: &[String]| {
             lines
                 .iter()
-                .position(|line| line.contains("Warp Agent CLI"))
+                .position(|line| line.contains(concat!(warp_core::product_name!(), " CLI")))
                 .unwrap_or_else(|| panic!("zero-state title should render:\n{}", lines.join("\n")))
         };
         assert_eq!(
@@ -3694,7 +3694,9 @@ fn zero_state_running_command_hint_shows_attachment() {
 
         let lines = render_session(&mut app, &view, 80, 40);
         assert!(
-            lines.iter().any(|line| line.contains("Warp Agent CLI")),
+            lines
+                .iter()
+                .any(|line| line.contains(concat!(warp_core::product_name!(), " CLI"))),
             "zero state should remain visible:\n{}",
             lines.join("\n")
         );
@@ -4256,7 +4258,7 @@ fn zero_state_renders_with_only_zero_height_bootstrap_blocks() {
         let lines = frame.buffer.to_lines();
         let title_row = lines
             .iter()
-            .position(|line| line.contains("Warp Agent CLI"))
+            .position(|line| line.contains(concat!(warp_core::product_name!(), " CLI")))
             .expect("zero state should render the Warp Agent CLI title");
         assert!(
             title_row < 28,
@@ -4308,12 +4310,15 @@ fn first_zero_state_stays_hidden_while_markers_load_and_reconciles_without_repla
             );
         });
         let lines = render_session(&mut app, &view, 100, 24);
-        assert!(lines.iter().any(|line| line.contains("Warp Agent CLI")));
         assert!(
             lines
                 .iter()
-                .all(|line| !line.contains("What’s different about Warp"))
+                .any(|line| line.contains(concat!(warp_core::product_name!(), " CLI")))
         );
+        assert!(lines.iter().all(|line| !line.contains(concat!(
+            "What’s different about ",
+            warp_core::product_name!()
+        ))));
         assert!(lines.iter().all(|line| !line.contains("████")));
 
         app.update(|ctx| {
@@ -4428,12 +4433,15 @@ fn background_session_does_not_receive_first_run_onboarding() {
             );
         });
         let lines = render_session(&mut app, &onboarding_view, 100, 24);
-        assert!(lines.iter().any(|line| line.contains("Welcome to Warp")));
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("What’s different about Warp"))
+                .any(|line| line.contains(concat!("Welcome to ", warp_core::product_name!())))
         );
+        assert!(lines.iter().any(|line| line.contains(concat!(
+            "What’s different about ",
+            warp_core::product_name!()
+        ))));
     });
 }
 

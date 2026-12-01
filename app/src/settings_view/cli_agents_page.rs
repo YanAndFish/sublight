@@ -515,7 +515,12 @@ impl SettingsWidget for CLIAgentAutoToggleRichInputWidget {
                 on_click_action: None,
                 secondary_text: None,
                 tooltip_override_text: Some(
-                    "Requires the Warp plugin for your coding agent".to_owned(),
+                    concat!(
+                        "Requires the ",
+                        warp_core::product_name!(),
+                        " plugin for your coding agent"
+                    )
+                    .to_owned(),
                 ),
             }),
             LocalOnlyIconState::for_setting(

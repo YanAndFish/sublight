@@ -155,9 +155,10 @@ if ("$CHANNEL" -eq 'local') {
     $BINARY_NAME = 'warp.exe'
     $APP_NAME = 'Warp'
 } elseif ("$CHANNEL" -eq 'oss') {
-    $WARP_BIN = 'warp-oss'
-    $BINARY_NAME = 'warp-oss.exe'
-    $APP_NAME = 'WarpOss'
+    # Sublight identity; keep in sync with crates/warp_core/src/brand.rs.
+    $WARP_BIN = 'sublight'
+    $BINARY_NAME = 'sublight.exe'
+    $APP_NAME = 'Sublight'
     # The OSS channel does not ship Sentry, so drop the crash_reporting feature
     # (which would otherwise pull in the Sentry SDK as a dependency).
     $FEATURES = 'release_bundle,gui'

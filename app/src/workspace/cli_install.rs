@@ -72,7 +72,8 @@ fn create_symlink_with_admin(source: &Path, target: &Path) -> Result<()> {
 
     // Use osascript to run the ln command with admin privileges, with a custom prompt
     let script = format!(
-        "do shell script \"ln -sf {escaped_source} {escaped_target}\" with prompt \"Warp needs administrator privileges to install the command in /usr/local/bin.\" with administrator privileges"
+        "do shell script \"ln -sf {escaped_source} {escaped_target}\" with prompt \"{product_name} needs administrator privileges to install the command in /usr/local/bin.\" with administrator privileges",
+        product_name = warp_core::brand::PRODUCT_NAME
     );
 
     log::debug!("Creating symlink with admin privileges");
@@ -108,7 +109,8 @@ fn remove_file_with_admin(target: &Path) -> Result<()> {
     let escaped_target = ShellFamily::Posix.shell_escape(target_str);
 
     let script = format!(
-        "do shell script \"rm {escaped_target}\" with prompt \"Warp needs administrator privileges to uninstall the command from /usr/local/bin.\" with administrator privileges"
+        "do shell script \"rm {escaped_target}\" with prompt \"{product_name} needs administrator privileges to uninstall the command from /usr/local/bin.\" with administrator privileges",
+        product_name = warp_core::brand::PRODUCT_NAME
     );
 
     log::debug!("Removing file with admin privileges");
@@ -205,12 +207,19 @@ pub fn install_oz() -> Result<()> {
     let oz_path = oz_install_target_path();
     let current_binary =
         std::env::current_exe().context("Failed to get current executable path")?;
-    install_symlink(&current_binary, &oz_path, "Oz CLI")
+    install_symlink(
+        &current_binary,
+        &oz_path,
+        concat!(warp_core::product_name!(), " CLI"),
+    )
 }
 
 /// Uninstall the Oz CLI by removing the symlink from /usr/local/bin
 pub fn uninstall_oz() -> Result<()> {
-    uninstall_symlink(&oz_install_target_path(), "Oz command")
+    uninstall_symlink(
+        &oz_install_target_path(),
+        concat!(warp_core::product_name!(), " command"),
+    )
 }
 
 /// Install Warp Control by symlinking its bundled wrapper into /usr/local/bin.
@@ -225,17 +234,25 @@ pub fn install_warpctrl() -> Result<()> {
 
     if !warpctrl_source.exists() {
         return Err(anyhow!(
-            "Cannot install Warp Control CLI: bundled wrapper not found at {}",
+            "Cannot install {} Control CLI: bundled wrapper not found at {}",
+            warp_core::brand::PRODUCT_NAME,
             warpctrl_source.display()
         ));
     }
 
-    install_symlink(&warpctrl_source, &warpctrl_path, "Warp Control CLI")
+    install_symlink(
+        &warpctrl_source,
+        &warpctrl_path,
+        concat!(warp_core::product_name!(), " Control CLI"),
+    )
 }
 
 /// Uninstall the Warp Control CLI by removing the symlink from /usr/local/bin
 pub fn uninstall_warpctrl() -> Result<()> {
-    uninstall_symlink(&warpctrl_install_target_path(), "Warp Control command")
+    uninstall_symlink(
+        &warpctrl_install_target_path(),
+        concat!(warp_core::product_name!(), " Control command"),
+    )
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSF15FunctionKey, NSF16FunctionKey, NSF17FunctionKey, NSF18FunctionKey, NSF19FunctionKey,
     NSF20FunctionKey, NSHomeFunctionKey, NSInsertFunctionKey, NSLeftArrowFunctionKey, NSMenu,
     NSMenuItem, NSPageDownFunctionKey, NSPageUpFunctionKey, NSRightArrowFunctionKey,
-    NSUpArrowFunctionKey,
+    NSRunningApplication, NSUpArrowFunctionKey,
 };
 use objc2_foundation::{NSInteger, NSString, ns_string};
 use warpui_core::actions::StandardAction;
@@ -186,6 +186,19 @@ impl KeyEquivalent {
     }
 }
 
+/// Returns the title for standard actions whose macOS title includes the app
+/// name ("Quit <App>", "Hide <App>"). The name comes from the running app's
+/// bundle so that this crate stays free of product branding.
+fn app_named_title(action: StandardAction) -> Option<Retained<NSString>> {
+    let verb = match action {
+        StandardAction::Quit => "Quit",
+        StandardAction::Hide => "Hide",
+        _ => return None,
+    };
+    let name = NSRunningApplication::currentApplication().localizedName()?;
+    Some(NSString::from_str(&format!("{verb} {name}")))
+}
+
 // Get properties from a standard action.
 fn resolve_standard_action(action: StandardAction) -> StandardMenuItemProperties {
     let cmd = NSEventModifierFlags::Command;
@@ -214,13 +227,9 @@ fn resolve_standard_action(action: StandardAction) -> StandardMenuItemProperties
             none,
             ns_string!(""),
         ),
-        StandardAction::Quit => make(
-            ns_string!("Quit Warp"),
-            sel!(terminate:),
-            cmd,
-            ns_string!("q"),
-        ),
-        StandardAction::Hide => make(ns_string!("Hide Warp"), sel!(hide:), cmd, ns_string!("h")),
+        // The app name is filled in by `app_named_title` once the item exists.
+        StandardAction::Quit => make(ns_string!("Quit"), sel!(terminate:), cmd, ns_string!("q")),
+        StandardAction::Hide => make(ns_string!("Hide"), sel!(hide:), cmd, ns_string!("h")),
         StandardAction::HideOtherApps => make(
             ns_string!("Hide Others"),
             sel!(hideOtherApplications:),
@@ -362,6 +371,9 @@ unsafe fn make_menu_item(menu_item: MenuItem) -> id {
                 );
                 nsmenu_item.setKeyEquivalentModifierMask(properties.modifiers);
                 nsmenu_item.setTag(standard_action as NSInteger);
+                if let Some(title) = app_named_title(standard_action) {
+                    nsmenu_item.setTitle(&title);
+                }
                 Retained::autorelease_ptr(nsmenu_item) as id
             }
             MenuItem::Separator => Retained::autorelease_ptr(NSMenuItem::separatorItem(

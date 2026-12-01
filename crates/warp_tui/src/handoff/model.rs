@@ -308,7 +308,7 @@ impl TuiHandoffModel {
             HandoffPrepareError::MissingServerConversationToken => {
                 "This conversation hasn't synced yet. Send another message, then try again."
             }
-            HandoffPrepareError::InvalidModel => "The selected model can't run in Oz cloud.",
+            HandoffPrepareError::InvalidModel => "The selected model can't run on cloud agents.",
             HandoffPrepareError::SourceConversationChanged
             | HandoffPrepareError::SourceNotInProgress
             | HandoffPrepareError::HandoffDisabled
@@ -328,7 +328,7 @@ impl TuiHandoffModel {
                 "The selected environment is no longer available."
             }
             HandoffPrepareError::InvalidModel => {
-                "The selected model cannot run in Oz cloud. Choose a compatible model."
+                "The selected model cannot run on cloud agents. Choose a compatible model."
             }
             HandoffPrepareError::HandoffDisabled => "Cloud handoff is no longer available.",
             HandoffPrepareError::SourceConversationChanged

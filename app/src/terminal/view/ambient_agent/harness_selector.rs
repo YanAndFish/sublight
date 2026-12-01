@@ -223,7 +223,7 @@ impl HarnessSelector {
             button.set_disabled(is_locked_to_oz, ctx);
             button.set_tooltip(
                 Some(if is_locked_to_oz {
-                    "This conversation is with the Warp Agent, so the cloud handoff will also use Warp"
+                    "This conversation is with the built-in Agent, so the cloud handoff will also use it"
                 } else {
                     BUTTON_TOOLTIP
                 }),

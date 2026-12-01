@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Fail if upstream branding leaks into user-visible strings or assets.
+
+Compliance rule C3 (docs/fork/compliance.md): the fork must not use Warp's
+name, logo or domains as product identity. This check scans
+
+  * string literals in Rust sources under app/src and crates/ (comments, doc
+    comments, log-macro arguments and test-only files are skipped), and
+  * user-visible text assets (bundled resources, channel files, installer
+    scripts),
+
+for upstream brand patterns. Known, justified exceptions live in
+script/sublight/branding_allowlist.txt.
+
+Usage:
+  ./script/sublight/check_branding            # check, exit 1 on violations
+  ./script/sublight/check_branding --list     # print every hit, allowlisted or not
+  ./script/sublight/check_branding --stats    # per-directory counts of violations
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(
+    subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+)
+ALLOWLIST_FILE = REPO_ROOT / "script/sublight/branding_allowlist.txt"
+ALLOWLIST_DIR = REPO_ROOT / "script/sublight/branding_allowlist.d"
+
+# Upstream brand patterns. Internal identifiers (crate names, WARP_* env vars,
+# type names) never appear inside string literals in a way users see, so the
+# patterns target the product name, product-specific feature names and domains.
+PATTERNS = [
+    ("product name", re.compile(r"\bWarp\b")),
+    ("product name", re.compile(r"\bWARP\b")),
+    ("feature name", re.compile(r"\bWarp(?:ify|ified|ifying|ification)\b", re.I)),
+    ("app identity", re.compile(r"\bWarp(?:Oss|Terminal|Preview|Dev|Tui)\b")),
+    ("app identity", re.compile(r"\bwarp-oss\b|\bwarposs\b|\bdev\.warp\.")),
+    ("domain", re.compile(r"\bwarp\.dev\b", re.I)),
+    ("feature name", re.compile(r"\bOz\b")),
+]
+
+RUST_ROOTS = ["app/src", "crates"]
+
+# Rust files that are test-only or never shipped.
+RUST_SKIP_GLOBS = [
+    "*_tests.rs",
+    "*_test.rs",
+    "*/tests/*",
+    "*/test/*",
+    "*/testing/*",
+    "*/test_util/*",
+    "*/test_utils/*",
+    "*/benches/*",
+    "*/examples/*",
+    "*/build.rs",
+    "crates/integration/*",
+    "app/src/integration_testing/*",
+]
+
+# Text assets that users can see.
+ASSET_GLOBS = [
+    "app/assets/bundled/**/*.svg",
+    "app/assets/bundled/**/*.json",
+    "app/assets/bundled/**/*.yaml",
+    "app/assets/bundled/**/*.yml",
+    "app/assets/bundled/**/*.md",
+    "app/assets/bundled/**/*.txt",
+    "app/assets/bundled/**/*.html",
+    "app/channels/oss/**/*",
+    "script/windows/*.iss",
+    "script/linux/bundle",
+    "script/macos/bundle",
+    "resources/**/*.desktop",
+]
+
+LOG_MACROS = re.compile(
+    r"(?:^|[^\w])(?:log::)?(?:trace|debug|info|warn|error|safe_trace|safe_debug|safe_info|safe_warn|safe_error|log)!\s*\(\s*$"
+)
+
+
+@dataclass(frozen=True)
+class Hit:
+    path: str
+    line: int
+    kind: str
+    text: str
+
+
+def git_files() -> list[str]:
+    out = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT)
+    return [p for p in out.decode().split("\0") if p]
+
+
+def matches_any(path: str, globs: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def rust_string_literals(src: str):
+    """Yields (line, literal_body, preceding_code) for each string literal.
+
+    A small lexer: handles line/block (nested) comments, char literals vs
+    lifetimes, escapes, and raw strings (r"..", r#".."#, br"..").
+    """
+    i, n, line = 0, len(src), 1
+    code_since_stmt_start = []
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            code_since_stmt_start.append(c)
+            i += 1
+            continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    if src[i] == "\n":
+                        line += 1
+                    i += 1
+            continue
+        raw = re.match(r'b?r(#*)"', src[i : i + 260])
+        if raw and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            hashes = raw.group(1)
+            start = i + raw.end()
+            end = src.find('"' + hashes, start)
+            end = n if end == -1 else end
+            body = src[start:end]
+            yield line, body, "".join(code_since_stmt_start[-200:])
+            line += body.count("\n")
+            i = end + 1 + len(hashes)
+            continue
+        if c == '"' or (c == "b" and i + 1 < n and src[i + 1] == '"'
+                        and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+            start = i + (2 if c == "b" else 1)
+            j = start
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            body = src[start:j]
+            yield line, body, "".join(code_since_stmt_start[-200:])
+            line += body.count("\n")
+            code_since_stmt_start.append('""')
+            i = j + 1
+            continue
+        if c == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                j = src.find("'", i + 3)
+                i = n if j == -1 else j + 1
+                continue
+            if i + 2 < n and src[i + 2] == "'":
+                i += 3
+                continue
+            i += 1  # lifetime
+            continue
+        code_since_stmt_start.append(c)
+        if c in ";{}":
+            code_since_stmt_start = []
+        i += 1
+
+
+def in_log_macro(preceding: str) -> bool:
+    # The literal is the first argument of a log macro if the code right before
+    # it ends with `info!(` and friends.
+    return bool(LOG_MACROS.search(preceding.rstrip()))
+
+
+def scan_text(path: str, text: str, line_offset: int = 1):
+    for lineno, line_text in enumerate(text.splitlines(), start=line_offset):
+        for kind, pattern in PATTERNS:
+            if pattern.search(line_text):
+                yield Hit(path, lineno, kind, line_text.strip())
+                break
+
+
+def scan() -> list[Hit]:
+    hits: list[Hit] = []
+    files = git_files()
+    for path in files:
+        full = REPO_ROOT / path
+        if not full.is_file():
+            continue
+        if path.endswith(".rs") and any(path.startswith(r + "/") for r in RUST_ROOTS):
+            if matches_any(path, RUST_SKIP_GLOBS):
+                continue
+            src = full.read_text(encoding="utf-8", errors="replace")
+            for line, body, preceding in rust_string_literals(src):
+                if in_log_macro(preceding):
+                    continue
+                hits.extend(scan_text(path, body, line))
+        elif matches_any(path, ASSET_GLOBS):
+            try:
+                text = full.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            hits.extend(scan_text(path, text))
+    return hits
+
+
+def load_allowlist() -> list[tuple[str, re.Pattern | None, str]]:
+    entries = []
+    files = [ALLOWLIST_FILE] if ALLOWLIST_FILE.exists() else []
+    if ALLOWLIST_DIR.is_dir():
+        files += sorted(ALLOWLIST_DIR.glob("*.txt"))
+    lines = []
+    for f in files:
+        lines += f.read_text(encoding="utf-8").splitlines()
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        reason = ""
+        if "  #" in line:
+            line, reason = line.split("  #", 1)
+            line = line.rstrip()
+        parts = line.split("\t")
+        glob = parts[0].strip()
+        pattern = re.compile(parts[1].strip()) if len(parts) > 1 and parts[1].strip() else None
+        entries.append((glob, pattern, reason.strip()))
+    return entries
+
+
+def is_allowed(hit: Hit, allowlist) -> bool:
+    for glob, pattern, _ in allowlist:
+        if fnmatch.fnmatch(hit.path, glob) and (pattern is None or pattern.search(hit.text)):
+            return True
+    return False
+
+
+def main() -> int:
+    args = set(sys.argv[1:])
+    hits = scan()
+    allowlist = load_allowlist()
+    violations = [h for h in hits if not is_allowed(h, allowlist)]
+
+    if "--list" in args:
+        for h in hits:
+            flag = " " if is_allowed(h, allowlist) else "!"
+            print(f"{flag} {h.path}:{h.line}: [{h.kind}] {h.text[:160]}")
+        return 0
+
+    if "--stats" in args:
+        counts = Counter("/".join(h.path.split("/")[:3]) for h in violations)
+        for k, v in counts.most_common():
+            print(f"{v:5d} {k}")
+        print(f"{len(violations):5d} total")
+        return 0
+
+    if violations:
+        for h in violations:
+            print(f"{h.path}:{h.line}: [{h.kind}] {h.text[:200]}")
+        print(
+            f"\n{len(violations)} upstream branding hit(s). Use warp_core::brand "
+            "(PRODUCT_NAME, product_name!(), DOCS_URL, ...) instead, or add a "
+            "justified entry to script/sublight/branding_allowlist.txt.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Branding check passed ({len(hits)} allowlisted hit(s)).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -982,7 +982,11 @@ fn run_computer_use_mcp(args: &warp_cli::computer_use_mcp::ComputerUseMcpArgs) -
         None
     } else if let Some(run_id) = &args.run_id {
         Some(RecordingDestination::OzRun {
-            cli: std::env::current_exe().context("Failed to locate the Warp CLI")?,
+            cli: std::env::current_exe().context(concat!(
+                "Failed to locate the ",
+                warp_core::product_name!(),
+                " CLI"
+            ))?,
             run_id: run_id.clone(),
         })
     } else {
@@ -1055,9 +1059,11 @@ pub fn run_tui_worker_if_requested() -> Option<Result<()>> {
     features::init_feature_flags();
     let args = warp_cli::Args::from_env();
     let Some(warp_cli::Command::Worker(worker)) = args.command() else {
-        return Some(Err(anyhow!(
-            "Recognized a Warp worker invocation, but failed to parse its worker command"
-        )));
+        return Some(Err(anyhow!(concat!(
+            "Recognized a ",
+            warp_core::product_name!(),
+            " worker invocation, but failed to parse its worker command"
+        ))));
     };
     Some(run_worker_command(worker))
 }

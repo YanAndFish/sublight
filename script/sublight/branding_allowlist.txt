@@ -1,0 +1,9 @@
+# Branding check allowlist (script/sublight/check_branding).
+#
+# Format, one entry per line:
+#   <path glob><TAB><python regex matched against the hit's line text>  # reason
+# The regex is optional (omit it and the tab to allow every hit in the file).
+# Every entry needs a reason. Tag entries that go away with the backend
+# removal in milestone M2 with "M2:".
+#
+# Per-area entries live in branding_allowlist.d/*.txt with the same format.

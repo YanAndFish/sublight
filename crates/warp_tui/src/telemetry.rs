@@ -87,7 +87,11 @@ impl TelemetryEvent for TuiStartupTelemetryEvent {
     }
 
     fn description(&self) -> &'static str {
-        "The headless Warp TUI is launched"
+        concat!(
+            "The headless ",
+            warp_core::product_name!(),
+            " TUI is launched"
+        )
     }
 
     fn enablement_state(&self) -> EnablementState {
@@ -112,7 +116,11 @@ impl TelemetryEventDesc for TuiStartupTelemetryEvent {
     }
 
     fn description(&self) -> &'static str {
-        "The headless Warp TUI is launched"
+        concat!(
+            "The headless ",
+            warp_core::product_name!(),
+            " TUI is launched"
+        )
     }
 
     fn enablement_state(&self) -> EnablementState {
@@ -165,8 +173,16 @@ impl TelemetryEventDesc for TuiConversationMenuTelemetryEventDiscriminants {
 
     fn description(&self) -> &'static str {
         match self {
-            Self::Opened => "The conversation menu opened in the headless Warp TUI",
-            Self::ItemSelected => "A conversation-menu item was selected in the headless Warp TUI",
+            Self::Opened => concat!(
+                "The conversation menu opened in the headless ",
+                warp_core::product_name!(),
+                " TUI"
+            ),
+            Self::ItemSelected => concat!(
+                "A conversation-menu item was selected in the headless ",
+                warp_core::product_name!(),
+                " TUI"
+            ),
         }
     }
 
@@ -230,7 +246,11 @@ impl TelemetryEvent for TuiConversationRestoreTelemetryEvent {
     }
 
     fn description(&self) -> &'static str {
-        "A conversation-list restore changed lifecycle state in the headless Warp TUI"
+        concat!(
+            "A conversation-list restore changed lifecycle state in the headless ",
+            warp_core::product_name!(),
+            " TUI"
+        )
     }
 
     fn enablement_state(&self) -> EnablementState {
@@ -255,7 +275,11 @@ impl TelemetryEventDesc for TuiConversationRestoreTelemetryEvent {
     }
 
     fn description(&self) -> &'static str {
-        "A conversation-list restore changed lifecycle state in the headless Warp TUI"
+        concat!(
+            "A conversation-list restore changed lifecycle state in the headless ",
+            warp_core::product_name!(),
+            " TUI"
+        )
     }
 
     fn enablement_state(&self) -> EnablementState {

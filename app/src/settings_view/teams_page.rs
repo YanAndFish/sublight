@@ -1277,7 +1277,10 @@ impl TeamsPageView {
                 ctx.open_url(upgrade_link);
             }
             UserWorkspacesEvent::GenerateUpgradeLinkRejected(err) => self.show_error(
-                "Failed to generate upgrade link. Please contact us at feedback@warp.dev",
+                format!(
+                    "Failed to generate upgrade link. Please report the issue at {}",
+                    warp_core::brand::ISSUES_URL
+                ),
                 Some(err),
                 ctx,
             ),
@@ -1285,7 +1288,10 @@ impl TeamsPageView {
                 ctx.open_url(billing_session_link);
             }
             UserWorkspacesEvent::GenerateStripeBillingPortalLinkRejected(err) => self.show_error(
-                "Failed to generate billing link. Please contact us at feedback@warp.dev",
+                format!(
+                    "Failed to generate billing link. Please report the issue at {}",
+                    warp_core::brand::ISSUES_URL
+                ),
                 Some(err),
                 ctx,
             ),
@@ -2833,9 +2839,9 @@ impl TeamsWidget {
         has_admin_permissions: bool,
     ) -> Box<dyn Element> {
         let prorated_message = if has_admin_permissions {
-            "You'll be charged for a portion of the team member's usage of Warp."
+            "You'll be charged for a portion of the team member's usage."
         } else {
-            "Your admin will be charged for a portion of the team member's usage of Warp."
+            "Your admin will be charged for a portion of the team member's usage."
         };
 
         let additional_members_cost_money_msg = if team_metadata.billing_metadata.is_on_scale_plan()
@@ -4133,7 +4139,7 @@ impl TeamsWidget {
 
         let domain = current_user_email.split('@').nth(1).unwrap_or("");
         let team_discoverability_instructions =
-            format!("Allow Warp users with an @{domain} email to find and join the team.");
+            format!("Allow users with an @{domain} email to find and join the team.");
         let subtext = self.render_sub_text(
             team_discoverability_instructions,
             appearance,
@@ -5252,9 +5258,9 @@ impl TeamsWidget {
             .with_margin_left(-4.)
             .finish();
             let checkbox_row_text = if let Some(domain) = view.auth_state.user_email_domain() {
-                format!("Allow Warp users with an @{domain} email to find and join the team.")
+                format!("Allow users with an @{domain} email to find and join the team.")
             } else {
-                "Allow Warp users with the same email domain as you to find and join the team."
+                "Allow users with the same email domain as you to find and join the team."
                     .to_string()
             };
             let checkbox_row = Container::new(

@@ -25,8 +25,11 @@ use crate::input_suggestions_mode::{
 use crate::tui_builder::TuiUiBuilder;
 
 const MAX_VISIBLE_ROWS: usize = result_row_capacity(MAX_INLINE_MENU_ROWS, true, false);
-const FALLBACK_DESCRIPTION: &str = "in the event of an error, requests may be routed to use Warp \
-credits. Warp will prioritize using your API keys over Warp credits.";
+const FALLBACK_DESCRIPTION: &str = concat!(
+    "in the event of an error, requests may be routed to use credits. ",
+    warp_core::product_name!(),
+    " will prioritize using your API keys over credits."
+);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TuiApiKeysRowKind {
     Provider(LLMProvider),
@@ -649,7 +652,7 @@ impl TuiApiKeysMenuModel {
         match result {
             Ok(_) => self.refresh_rows(ctx),
             Err(_) => self.set_browsing_error(
-                "Could not save the Warp credit fallback setting.".to_owned(),
+                "Could not save the credit fallback setting.".to_owned(),
                 ctx,
             ),
         }
@@ -794,7 +797,7 @@ fn all_rows(ctx: &AppContext) -> Vec<TuiApiKeysRow> {
     }
     rows.push(TuiApiKeysRow {
         kind: TuiApiKeysRowKind::WarpCreditFallbackSetting,
-        title: "Warp credit fallback".to_owned(),
+        title: "Credit fallback".to_owned(),
         is_selectable: true,
     });
     rows

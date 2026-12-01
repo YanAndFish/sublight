@@ -91,8 +91,10 @@ impl AgentSource {
             AgentSource::Slack => "Slack",
             AgentSource::Cli => "CLI",
             AgentSource::ScheduledAgent => "Scheduled",
-            AgentSource::Interactive | AgentSource::CloudMode => "Warp App",
-            AgentSource::WebApp => "Oz Web",
+            AgentSource::Interactive | AgentSource::CloudMode => {
+                concat!(warp_core::product_name!(), " App")
+            }
+            AgentSource::WebApp => "Web App",
             AgentSource::GitHubAction => "GitHub Action",
             AgentSource::GitHubWebhook => "GitHub",
             AgentSource::Orchestration => "Orchestration",

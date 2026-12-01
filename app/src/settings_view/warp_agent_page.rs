@@ -128,8 +128,7 @@ const SHARED_BLOCK_TITLE_GENERATION_DESCRIPTION: &str =
 const GIT_OPERATIONS_AUTOGEN_DESCRIPTION: &str =
     "Let AI generate commit messages and pull request titles and descriptions.";
 const WISPR_FLOW_URL: &str = "https://wisprflow.ai/";
-const CUSTOM_INFERENCE_LEARN_MORE_URL: &str =
-    "https://docs.warp.dev/agents/inference/custom-inference-endpoint/";
+const CUSTOM_INFERENCE_LEARN_MORE_URL: &str = warp_core::brand::DOCS_URL;
 const CUSTOM_INFERENCE_INFO_TOOLTIP_MAX_WIDTH: f32 = 320.;
 const CUSTOM_ENDPOINT_MODAL_MAX_HEIGHT_PERCENTAGE: f32 = 0.8;
 
@@ -286,8 +285,8 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
         vec![
             ToggleSettingActionPair::custom(
                 SettingActionPairDescriptions::new(
-                    "Show Warp Agent changelog in new agent conversation view",
-                    "Hide Warp Agent changelog in new agent conversation view",
+                    "Show Agent changelog in new agent conversation view",
+                    "Hide Agent changelog in new agent conversation view",
                 ),
                 builder(SettingsAction::WarpAgent(
                     WarpAgentPageAction::ToggleShowOzUpdatesInZeroState,
@@ -564,7 +563,7 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     ToggleSettingActionPair::add_toggle_setting_action_pairs_as_bindings(
         vec![
             ToggleSettingActionPair::new(
-                "Warp credit fallback",
+                "AI credit fallback",
                 builder(SettingsAction::WarpAgent(
                     WarpAgentPageAction::ToggleCanUseWarpCreditsForFallback,
                 )),
@@ -1437,7 +1436,7 @@ impl WarpAgentPageView {
         let current_default = Self::active_base_model_display_name(ctx);
         let description = format!(
             "You added your own {provider_name} API key, but your default model is currently set \
-             to {current_default}, which won't work without Warp credits. Would you like to change \
+             to {current_default}, which won't work without AI credits. Would you like to change \
              your default model?"
         );
         self.show_set_default_model_modal(description, choices, ctx);
@@ -1482,7 +1481,7 @@ impl WarpAgentPageView {
         let current_default = Self::active_base_model_display_name(ctx);
         let description = format!(
             "You added the \"{}\" custom endpoint, but your default model is currently set to \
-             {current_default}, which won't work without Warp credits. Would you like to change \
+             {current_default}, which won't work without AI credits. Would you like to change \
              your default model?",
             endpoint.name
         );
@@ -1989,7 +1988,7 @@ impl WarpAgentPageView {
                     ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
                         let toast = DismissibleToast::default(
                             "Opening your browser to connect your ChatGPT subscription. You may \
-                             be asked to sign in to Warp first…"
+                             be asked to sign in first…"
                                 .to_string(),
                         )
                         .with_object_id(CHATGPT_OAUTH_CONNECT_TOAST_OBJECT_ID.to_string())
@@ -2097,7 +2096,7 @@ impl WarpAgentPageView {
         let message = match failure {
             ChatGPTConnectFailure::AlreadyLinked => {
                 "Couldn't connect your ChatGPT subscription. That ChatGPT account is already \
-                 connected to a different Warp account, or this Warp account already has a \
+                 connected to a different account, or this account already has a \
                  ChatGPT account connected. Disconnect it first, then try again."
             }
             ChatGPTConnectFailure::EmailUnverified => {
@@ -2105,12 +2104,15 @@ impl WarpAgentPageView {
                  account with OpenAI, then try again."
             }
             ChatGPTConnectFailure::Denied => {
-                "ChatGPT subscription not connected. Warp needs your permission in the browser \
-                 to use your plan."
+                concat!(
+                    "ChatGPT subscription not connected. ",
+                    warp_core::product_name!(),
+                    " needs your permission in the browser to use your plan."
+                )
             }
             ChatGPTConnectFailure::AccountMismatch => {
                 "Couldn't connect your ChatGPT subscription. Your browser is signed in to a \
-                 different Warp account than this one. Sign in to this account in the browser, \
+                 different account than this one. Sign in to this account in the browser, \
                  then try again."
             }
             ChatGPTConnectFailure::Unknown => {
@@ -2428,16 +2430,16 @@ impl WarpAgentPageView {
         let global_ai_sign_up_button = MouseStateHandle::default();
         PageType::new_categorized(
             categories,
-            Some(PageTitle::new("Warp Agent").with_trailing_element(
-                move |_view, appearance, app| {
+            Some(
+                PageTitle::new("Agent").with_trailing_element(move |_view, appearance, app| {
                     render_global_ai_toggle(
                         &global_ai_switch_state,
                         &global_ai_sign_up_button,
                         appearance,
                         app,
                     )
-                },
-            )),
+                }),
+            ),
         )
     }
 
@@ -4127,9 +4129,11 @@ impl VoiceWidget {
         ));
 
         let voice_input_description_text_fragments = vec![
-            FormattedTextFragment::plain_text(
-                "Voice input allows you to control Warp by speaking directly to your terminal (powered by ",
-            ),
+            FormattedTextFragment::plain_text(concat!(
+                "Voice input allows you to control ",
+                warp_core::product_name!(),
+                " by speaking directly to your terminal (powered by "
+            )),
             FormattedTextFragment::hyperlink("Wispr Flow", WISPR_FLOW_URL),
             FormattedTextFragment::plain_text(")."),
         ];
@@ -4331,7 +4335,7 @@ impl SettingsWidget for ShowOzUpdatesInZeroStateWidget {
         let ai_settings = AISettings::as_ref(app);
         let is_toggleable = ai_settings.is_any_ai_enabled(app);
         render_ai_setting_toggle::<ShouldShowOzUpdatesInZeroState>(
-            "Show Warp Agent changelog in new conversation view",
+            "Show Agent changelog in new conversation view",
             WarpAgentPageAction::ToggleShowOzUpdatesInZeroState,
             *ai_settings.should_show_oz_updates_in_zero_state,
             is_toggleable,
@@ -4668,7 +4672,7 @@ impl SettingsWidget for AgentAttributionWidget {
         Flex::column()
             .with_child(toggle_row)
             .with_child(render_ai_setting_description(
-                "Warp Agent can add attribution to commit messages and pull requests it creates",
+                "The Agent can add attribution to commit messages and pull requests it creates",
                 !state.is_disabled,
                 app,
             ))
@@ -4766,7 +4770,11 @@ impl SettingsWidget for CloudAgentComputerUseWidget {
         Flex::column()
             .with_child(toggle_row)
             .with_child(render_ai_setting_description(
-                "Enable computer use in cloud agent conversations started from the Warp app.",
+                concat!(
+                    "Enable computer use in cloud agent conversations started from the ",
+                    warp_core::product_name!(),
+                    " app."
+                ),
                 !is_disabled,
                 app,
             ))
@@ -4917,7 +4925,7 @@ impl SettingsWidget for AutoHandoffOnSleepWidget {
         Flex::column()
             .with_child(auto_handoff_on_sleep_row)
             .with_child(render_ai_setting_description(
-                "When macOS is about to sleep, automatically moves the most recently focused running local Warp Agent conversation to Cloud Mode so it can keep working.",
+                "When macOS is about to sleep, automatically moves the most recently focused running local Agent conversation to Cloud Mode so it can keep working.",
                 true,
                 app,
             ))
@@ -5465,7 +5473,7 @@ impl ApiKeysWidget {
 
         if show_provider_keys {
             add_paragraph(vec![FormattedTextFragment::plain_text(
-                "Use your own API keys from model providers for Warp Agent. API keys are used to make requests to your chosen model provider. Using auto models or models you do not have available API keys for will consume Warp credits.",
+                "Use your own API keys from model providers for the Agent. API keys are used to make requests to your chosen model provider. Using auto models or models you do not have available API keys for will consume AI credits.",
             )]);
         }
 
@@ -5477,7 +5485,7 @@ impl ApiKeysWidget {
 
         if show_provider_keys || show_custom_endpoints {
             add_paragraph(vec![FormattedTextFragment::plain_text(
-                "API keys added here are stored only on this device, not on Warp's servers.",
+                "API keys added here are stored only on this device, not on any server.",
             )]);
             add_paragraph(vec![FormattedTextFragment::hyperlink(
                 "Learn more",
@@ -5621,7 +5629,7 @@ impl ApiKeysWidget {
 
         let description = Container::new(
             Text::new(
-                "Connect your SuperGrok plan to use Grok models in the Warp Agent through your xAI account.",
+                "Connect your SuperGrok plan to use Grok models in the Agent through your xAI account.",
                 appearance.ui_font_family(),
                 CONTENT_FONT_SIZE,
             )
@@ -5733,7 +5741,7 @@ impl ApiKeysWidget {
 
         let description = Container::new(
             Text::new(
-                "Connect your ChatGPT plan to use OpenAI models in the Warp Agent through your OpenAI account.",
+                "Connect your ChatGPT plan to use OpenAI models in the Agent through your OpenAI account.",
                 appearance.ui_font_family(),
                 CONTENT_FONT_SIZE,
             )
@@ -5839,7 +5847,7 @@ impl ApiKeysWidget {
         let ai_settings = AISettings::as_ref(app);
 
         let toggle = render_ai_setting_toggle::<CanUseWarpCreditsForFallback>(
-            "Warp credit fallback",
+            "AI credit fallback",
             WarpAgentPageAction::ToggleCanUseWarpCreditsForFallback,
             *ai_settings.can_use_warp_credits_for_fallback,
             ai_settings.is_any_ai_enabled(app),
@@ -5849,7 +5857,7 @@ impl ApiKeysWidget {
         );
 
         let description = render_ai_setting_description(
-            "When enabled, agent requests may be routed to one of Warp's provided models in the event of an error. Warp will prioritize using your API keys over your Warp credits.",
+            "When enabled, agent requests may be routed to one of the provided models in the event of an error. Your API keys will be prioritized over your AI credits.",
             ai_settings.is_any_ai_enabled(app),
             app,
         );
@@ -6063,7 +6071,10 @@ impl SettingsWidget for ApiKeysWidget {
             {
                 if team.billing_metadata.customer_type == CustomerType::Enterprise {
                     vec![
-                        FormattedTextFragment::hyperlink("Contact sales", "mailto:sales@warp.dev"),
+                        FormattedTextFragment::hyperlink(
+                            "Contact sales",
+                            warp_core::brand::REPOSITORY_URL,
+                        ),
                         FormattedTextFragment::plain_text(
                             " to enable bringing your own API keys on your Enterprise plan.",
                         ),
@@ -6360,10 +6371,15 @@ impl AwsBedrockWidget {
             user_workspaces.is_aws_bedrock_credentials_enabled(&scope, app);
         let is_usage_enabled = is_section_enabled && are_credentials_enabled;
         let toggle_description = if is_admin_enforced {
-            "Warp loads and sends local AWS CLI credentials for Bedrock-supported models. This setting is managed by your organization.".to_string()
+            format!(
+                "{} loads and sends local AWS CLI credentials for Bedrock-supported models. This setting is managed by your organization.",
+                warp_core::brand::PRODUCT_NAME
+            )
         } else {
-            "Warp loads and sends local AWS CLI credentials for Bedrock-supported models."
-                .to_string()
+            format!(
+                "{} loads and sends local AWS CLI credentials for Bedrock-supported models.",
+                warp_core::brand::PRODUCT_NAME
+            )
         };
 
         let mut column = Flex::column().with_spacing(16.).with_child(
@@ -6669,11 +6685,11 @@ impl GeminiEnterpriseWidget {
         let are_credentials_enabled =
             user_workspaces.is_gemini_enterprise_credentials_enabled(&scope, app);
         let toggle_description = if is_admin_enforced {
-            "Warp routes eligible requests through your workspace's Gemini Enterprise Google Cloud \
+            "Eligible requests are routed through your workspace's Gemini Enterprise Google Cloud \
              project. This setting is managed by your organization."
                 .to_string()
         } else {
-            "Warp routes eligible requests through your workspace's Gemini Enterprise Google Cloud \
+            "Eligible requests are routed through your workspace's Gemini Enterprise Google Cloud \
              project."
                 .to_string()
         };

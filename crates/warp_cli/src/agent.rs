@@ -302,9 +302,11 @@ impl ValueEnum for Harness {
 
     fn to_possible_value(&self) -> Option<PossibleValue> {
         let mut pv = match self {
-            Harness::Oz => {
-                PossibleValue::new("oz").help("Use Warp's built-in MAA infrastructure (default)")
-            }
+            Harness::Oz => PossibleValue::new("oz").help(concat!(
+                "Use ",
+                warp_core::product_name!(),
+                "'s built-in MAA infrastructure (default)"
+            )),
             Harness::Claude => PossibleValue::new("claude")
                 .alias("claude-code")
                 .help("Delegate to the `claude` CLI"),
@@ -357,7 +359,7 @@ impl Harness {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Oz => "Warp Agent",
+            Self::Oz => "Agent",
             Self::Claude => "Claude Code",
             Self::OpenCode => "OpenCode",
             Self::Gemini => "Gemini CLI",

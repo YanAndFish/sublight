@@ -231,11 +231,18 @@ pub fn run() -> Result<()> {
                         return;
                     };
                     let login_hint = if args.api_key.is_some() {
-                        "Git access requires browser login and does not support \
-                         API-key authentication. Unset WARP_API_KEY, restart Warp \
-                         Agent CLI without --api-key, and sign in again using your browser."
+                        concat!(
+                            "Git access requires browser login and does not support \
+                             API-key authentication. Unset WARP_API_KEY, restart ",
+                            warp_core::product_name!(),
+                            " CLI without --api-key, and sign in again using your browser."
+                        )
                     } else {
-                        "Please open Warp Agent CLI to log in again."
+                        concat!(
+                            "Please open ",
+                            warp_core::product_name!(),
+                            " CLI to log in again."
+                        )
                     };
                     if let Err(error) =
                         authenticate_then_execute(None, login_hint, ctx, move |ctx| {

@@ -163,10 +163,12 @@ impl LoadGeapCredentialsError {
     pub fn user_facing(&self) -> (String, String, GeapRecoveryAction) {
         match self {
             Self::MintIdentityToken { .. } => (
-                "Couldn't authenticate with Warp".to_string(),
-                "Warp couldn't create Gemini Enterprise credentials. Check your network \
-                 connection and that you're signed in to Warp, then try again."
-                    .to_string(),
+                "Couldn't authenticate with the server".to_string(),
+                format!(
+                    "{} couldn't create Gemini Enterprise credentials. Check your network \
+                     connection and that you're signed in, then try again.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 GeapRecoveryAction::Retry,
             ),
             Self::ExchangeToken { status, .. } if is_admin_config_status(*status) => (
@@ -187,11 +189,13 @@ impl LoadGeapCredentialsError {
             ),
             Self::ImpersonateServiceAccount { status, .. } if is_admin_config_status(*status) => (
                 "Gemini Enterprise service account access is misconfigured".to_string(),
-                "Warp couldn't obtain credentials for the service account configured by your \
-                 team admin. Ask them to verify the service account email, confirm the Warp \
-                 workload identity has the Workload Identity User role on that service account, \
-                 and ensure the IAM Service Account Credentials API is enabled."
-                    .to_string(),
+                format!(
+                    "{} couldn't obtain credentials for the service account configured by your \
+                     team admin. Ask them to verify the service account email, confirm the Warp \
+                     workload identity has the Workload Identity User role on that service account, \
+                     and ensure the IAM Service Account Credentials API is enabled.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 GeapRecoveryAction::ContactAdmin,
             ),
             Self::ImpersonateServiceAccount { .. } => (
@@ -243,35 +247,46 @@ impl GeapCredentialsState {
         match self {
             Self::Missing => (
                 "Gemini Enterprise credentials not loaded".to_string(),
-                "Warp hasn't loaded your Gemini Enterprise credentials yet.".to_string(),
+                format!(
+                    "{} hasn't loaded your Gemini Enterprise credentials yet.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 Icon::Key,
             ),
             Self::Disabled => (
                 "Gemini Enterprise disabled".to_string(),
-                "Warp will not load Gemini Enterprise credentials until it's enabled by you or \
-                 your team admin."
-                    .to_string(),
+                format!(
+                    "{} will not load Gemini Enterprise credentials until it's enabled by you or \
+                     your team admin.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 Icon::Key,
             ),
             Self::Unconfigured => (
                 "Gemini Enterprise setup incomplete".to_string(),
-                "Your team admin needs to configure the Workload Identity Federation audience \
-                before Warp can load credentials."
-                    .to_string(),
+                format!(
+                    "Your team admin needs to configure the Workload Identity Federation audience \
+                     before {} can load credentials.",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 Icon::AlertTriangle,
             ),
             Self::ConflictingAcrossTeams { team_names } => (
                 "Gemini Enterprise setup conflicts across teams".to_string(),
                 format!(
                     "{} have Gemini Enterprise set up with different Google Cloud projects, so \
-                     Warp can't tell which one to use. Ask an admin to align the configuration.",
-                    join_team_names(team_names)
+                     {} can't tell which one to use. Ask an admin to align the configuration.",
+                    join_team_names(team_names),
+                    warp_core::brand::PRODUCT_NAME
                 ),
                 Icon::AlertTriangle,
             ),
             Self::Refreshing { .. } => (
                 "Refreshing credentials...".to_string(),
-                "Loading your Gemini Enterprise credentials into Warp".to_string(),
+                format!(
+                    "Loading your Gemini Enterprise credentials into {}",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 Icon::RefreshCw04,
             ),
             Self::Loaded {

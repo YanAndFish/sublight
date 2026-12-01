@@ -252,11 +252,22 @@ impl PromptRenderHelper {
                 RemoteServerSetupState::Checking => "Starting shell...".to_string(),
                 RemoteServerSetupState::Installing {
                     progress_percent: Some(p),
-                } => format!("Installing Warp SSH Extension... ({p}%)"),
+                } => format!(
+                    "Installing {} SSH Extension... ({p}%)",
+                    warp_core::brand::PRODUCT_NAME
+                ),
                 RemoteServerSetupState::Installing {
                     progress_percent: None,
-                } => "Installing Warp SSH Extension...".to_string(),
-                RemoteServerSetupState::Updating => "Updating Warp SSH Extension...".to_string(),
+                } => concat!(
+                    "Installing ",
+                    warp_core::product_name!(),
+                    " SSH Extension..."
+                )
+                .to_string(),
+                RemoteServerSetupState::Updating => {
+                    concat!("Updating ", warp_core::product_name!(), " SSH Extension...")
+                        .to_string()
+                }
                 RemoteServerSetupState::Initializing => "Initializing...".to_string(),
                 RemoteServerSetupState::Ready => "Starting shell...".to_string(),
                 // Failed and Unsupported both fall back to the wrapper-only SSH

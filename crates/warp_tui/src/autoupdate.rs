@@ -285,10 +285,13 @@ impl VersionLease {
         InstallLayout::detect()
             .map(|layout| {
                 Self::acquire(&layout)
-                    .context(
-                        "failed to protect this managed Warp Agent CLI version; retry the \
-                         command, or reinstall Warp Agent CLI if the problem persists",
-                    )
+                    .context(concat!(
+                        "failed to protect this managed ",
+                        warp_core::product_name!(),
+                        " CLI version; retry the command, or reinstall ",
+                        warp_core::product_name!(),
+                        " CLI if the problem persists"
+                    ))
                     .map(Some)
             })
             .unwrap_or(Ok(None))
@@ -307,8 +310,14 @@ impl VersionLease {
 
         if !is_complete_version_dir(layout, &layout.running_version_dir) {
             bail!(
-                "the managed Warp Agent CLI version at {:?} was retired while this process was \
-                 starting; retry the command, or reinstall Warp Agent CLI if the problem persists",
+                concat!(
+                    "the managed ",
+                    warp_core::product_name!(),
+                    " CLI version at {:?} was retired while this process was starting; retry the \
+                     command, or reinstall ",
+                    warp_core::product_name!(),
+                    " CLI if the problem persists"
+                ),
                 layout.running_version_dir
             );
         }
@@ -672,8 +681,13 @@ async fn check_for_update(layout: InstallLayout) -> Result<CheckDecision> {
         }
         VersionDirState::Invalid => {
             bail!(
-                "refusing to replace incomplete or invalid installed TUI version at \
-                 {version_dir:?}; remove that directory or reinstall Warp Agent CLI, then retry"
+                concat!(
+                    "refusing to replace incomplete or invalid installed TUI version at {:?}; \
+                     remove that directory or reinstall ",
+                    warp_core::product_name!(),
+                    " CLI, then retry"
+                ),
+                version_dir
             );
         }
         VersionDirState::Complete | VersionDirState::Missing => {}
@@ -758,8 +772,13 @@ async fn install_update(layout: InstallLayout, latest_version: String) -> Result
         }
         VersionDirState::Invalid => {
             bail!(
-                "refusing to replace incomplete or invalid installed TUI version at \
-                 {version_dir:?}; remove that directory or reinstall Warp Agent CLI, then retry"
+                concat!(
+                    "refusing to replace incomplete or invalid installed TUI version at {:?}; \
+                     remove that directory or reinstall ",
+                    warp_core::product_name!(),
+                    " CLI, then retry"
+                ),
+                version_dir
             );
         }
     };
@@ -779,8 +798,13 @@ async fn install_update(layout: InstallLayout, latest_version: String) -> Result
             }
             VersionDirState::Invalid => {
                 bail!(
-                    "refusing to replace incomplete or invalid installed TUI version at \
-                     {version_dir:?}; remove that directory or reinstall Warp Agent CLI, then retry"
+                    concat!(
+                        "refusing to replace incomplete or invalid installed TUI version at {:?}; \
+                         remove that directory or reinstall ",
+                        warp_core::product_name!(),
+                        " CLI, then retry"
+                    ),
+                    version_dir
                 );
             }
         }
@@ -832,10 +856,17 @@ async fn install_update(layout: InstallLayout, latest_version: String) -> Result
         ])
         .output()
         .await
-        .context("failed to launch the Warp Agent CLI installer")?;
+        .context(concat!(
+            "failed to launch the ",
+            warp_core::product_name!(),
+            " CLI installer"
+        ))?;
     if !output.status.success() {
         bail!(
-            "Warp Agent CLI installer exited with {}: {}",
+            concat!(
+                warp_core::product_name!(),
+                " CLI installer exited with {}: {}"
+            ),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -844,10 +875,22 @@ async fn install_update(layout: InstallLayout, latest_version: String) -> Result
     blocking::unblock(move || {
         let version_dir = layout.versions_dir.join(&latest_version);
         if version_dir_state(&layout, &version_dir)? != VersionDirState::Complete {
-            bail!("Warp Agent CLI installer did not create a complete version at {version_dir:?}");
+            bail!(
+                concat!(
+                    warp_core::product_name!(),
+                    " CLI installer did not create a complete version at {:?}"
+                ),
+                version_dir
+            );
         }
         if !current_points_at(&layout, &latest_version) {
-            bail!("Warp Agent CLI installer did not activate expected version {latest_version:?}");
+            bail!(
+                concat!(
+                    warp_core::product_name!(),
+                    " CLI installer did not activate expected version {:?}"
+                ),
+                latest_version
+            );
         }
         prune_old_versions(&layout, &latest_version);
         Ok(UpdateOutcome::Installed {
@@ -920,7 +963,9 @@ async fn fetch_latest_version(client: &http_client::Client) -> Result<String> {
         Err(error) => {
             let releases_base_url = ChannelState::releases_base_url();
             if releases_base_url.is_empty() {
-                return Err(error.context("failed to fetch channel versions from the Warp server"));
+                return Err(
+                    error.context("failed to fetch channel versions from the update server")
+                );
             }
             log::warn!(
                 "Failed to fetch channel versions from the Warp server ({error:#}); \
@@ -1046,17 +1091,28 @@ async fn download_windows_installer(
             }
         }
     }
-    let (path, mut file) =
-        installer.context("failed to allocate a unique Warp Agent CLI installer path")?;
+    let (path, mut file) = installer.context(concat!(
+        "failed to allocate a unique ",
+        warp_core::product_name!(),
+        " CLI installer path"
+    ))?;
     let installer = DownloadedInstaller { path };
     let response = client
         .get(download_url(version)?.as_str())
         .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await
-        .context("failed to download the Warp Agent CLI installer")?
+        .context(concat!(
+            "failed to download the ",
+            warp_core::product_name!(),
+            " CLI installer"
+        ))?
         .error_for_status()
-        .context("failed to download the Warp Agent CLI installer")?;
+        .context(concat!(
+            "failed to download the ",
+            warp_core::product_name!(),
+            " CLI installer"
+        ))?;
     futures_lite::io::copy(
         response
             .bytes_stream()
@@ -1065,7 +1121,11 @@ async fn download_windows_installer(
         &mut file,
     )
     .await
-    .context("failed to download the Warp Agent CLI installer")?;
+    .context(concat!(
+        "failed to download the ",
+        warp_core::product_name!(),
+        " CLI installer"
+    ))?;
     file.sync_data().await?;
     drop(file);
     Ok(installer)

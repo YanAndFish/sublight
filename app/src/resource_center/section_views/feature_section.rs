@@ -38,7 +38,7 @@ impl FeatureSection {
         match self {
             FeatureSection::WhatsNew => "What's New?",
             FeatureSection::GettingStarted => "Getting Started",
-            FeatureSection::MaximizeWarp => "Maximize Warp",
+            FeatureSection::MaximizeWarp => concat!("Maximize ", warp_core::product_name!()),
             FeatureSection::AdvancedSetup => "Advanced Setup",
         }
     }

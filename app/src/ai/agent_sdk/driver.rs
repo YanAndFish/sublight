@@ -1315,10 +1315,13 @@ pub enum AgentDriverError {
         details: Vec<String>,
     },
     #[error(
-        "This run has agent hooks, which only the Oz harness runs, but its harness is {harness}"
+        "This run has agent hooks, which only the built-in Agent harness runs, but its harness is {harness}"
     )]
     HooksRequireOzHarness { harness: String },
-    #[error("This run has agent hooks, but this build of Warp cannot run them")]
+    #[error(
+        "This run has agent hooks, but this build of {} cannot run them",
+        warp_core::brand::PRODUCT_NAME
+    )]
     HooksUnsupportedByThisBuild,
     #[error("Failed to start MCP servers: {}", .details.join("; "))]
     MCPStartupFailed {
@@ -1356,7 +1359,7 @@ pub enum AgentDriverError {
         #[source]
         error: terminal::ShareSessionError,
     },
-    #[error("Error syncing Warp Drive")]
+    #[error("Error syncing Drive")]
     WarpDriveSyncFailed,
     #[error("Requested environment not found: {0}")]
     EnvironmentNotFound(String),
@@ -5041,7 +5044,8 @@ impl AgentDriver {
                     "slow bootstrap"
                 );
                 eprintln!(
-                    "Warning: Terminal session is slow to bootstrap. See https://docs.warp.dev/support-and-community/troubleshooting-and-support/known-issues#shells to troubleshoot."
+                    "Warning: Terminal session is slow to bootstrap. See {} to troubleshoot.",
+                    warp_core::brand::DOCS_URL
                 );
             }
             TerminalDriverEvent::EstablishedSharedSession {

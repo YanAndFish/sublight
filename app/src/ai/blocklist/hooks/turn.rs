@@ -497,7 +497,7 @@ pub(crate) fn finish_ended_turn_stop(
 /// hang on a stop that never starts.
 #[cfg_attr(
     target_family = "wasm",
-    allow(dead_code, reason = "Oz runs are unavailable in WASM builds")
+    allow(dead_code, reason = "cloud runs are unavailable in WASM builds")
 )]
 pub(crate) fn ended_turn_stops_settled(
     conversation_id: AIConversationId,
@@ -731,8 +731,9 @@ fn refused_by(
 ) -> Option<String> {
     if chain.total >= HOOK_FOLLOW_UP_CAP {
         return Some(format!(
-            "this turn already had {} follow-ups, the most Warp allows ({HOOK_FOLLOW_UP_CAP})",
-            chain.total
+            "this turn already had {} follow-ups, the most {} allows ({HOOK_FOLLOW_UP_CAP})",
+            chain.total,
+            warp_core::brand::PRODUCT_NAME
         ));
     }
     let own_limit = request

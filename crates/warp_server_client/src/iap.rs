@@ -635,7 +635,7 @@ async fn resolve_wif_identity_token(
         minter
             .mint_identity_token(federation_audience.to_string(), WIF_IDENTITY_TOKEN_DURATION)
             .await
-            .map_err(|err| anyhow::anyhow!("failed to mint Warp identity token: {err:#}"))
+            .map_err(|err| anyhow::anyhow!("failed to mint identity token: {err:#}"))
     }
 }
 

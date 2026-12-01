@@ -241,7 +241,7 @@ impl OrchestrationEventStreamer {
                 );
                 anyhow::ensure!(
                     metadata.harness == AIAgentHarness::Oz,
-                    "transcript harness is not Oz"
+                    "transcript harness is not the built-in Agent harness"
                 );
                 let mut hydrated = convert_conversation_data_to_ai_conversation(
                     conversation_id,

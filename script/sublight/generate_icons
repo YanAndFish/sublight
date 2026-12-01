@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# Render the Sublight app icon (app/channels/oss/icon/sublight.svg) into the
+# raster formats the bundling scripts expect:
+#   app/channels/oss/icon/no-padding/{16,32,48,64,128,256,512}x*.png
+#   app/channels/oss/icon/no-padding/icon.ico
+# and the macOS DMG background (app/assets/resources/mac/sublight_install_image.png).
+#
+# Requires rsvg-convert (brew install librsvg) and python3.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+ICON_DIR="${REPO_ROOT}/app/channels/oss/icon"
+SRC="${ICON_DIR}/sublight.svg"
+OUT="${ICON_DIR}/no-padding"
+
+if ! command -v rsvg-convert >/dev/null 2>&1; then
+  echo "error: rsvg-convert not found (brew install librsvg)" >&2
+  exit 1
+fi
+
+mkdir -p "${OUT}"
+for size in 16 32 48 64 128 256 512; do
+  rsvg-convert -w "${size}" -h "${size}" "${SRC}" -o "${OUT}/${size}x${size}.png"
+done
+
+# Pack 16..256 PNGs into a Windows .ico (PNG-compressed entries are valid
+# since Windows Vista).
+python3 - "${OUT}" <<'EOF'
+import struct
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+sizes = [16, 32, 48, 64, 128, 256]
+images = [(s, (out / f"{s}x{s}.png").read_bytes()) for s in sizes]
+header = struct.pack("<HHH", 0, 1, len(images))
+offset = 6 + 16 * len(images)
+entries, blobs = b"", b""
+for size, data in images:
+    dim = 0 if size >= 256 else size
+    entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+    blobs += data
+    offset += len(data)
+(out / "icon.ico").write_bytes(header + entries + blobs)
+EOF
+
+# macOS DMG background.
+MAC_RES="${REPO_ROOT}/app/assets/resources/mac"
+rsvg-convert -w 700 -h 500 "${MAC_RES}/sublight_install_image.svg" -o "${MAC_RES}/sublight_install_image.png"
+
+echo "Icons written to ${OUT}; DMG background written to ${MAC_RES}"

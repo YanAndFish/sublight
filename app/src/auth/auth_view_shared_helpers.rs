@@ -54,7 +54,11 @@ where
         ..Default::default()
     };
 
-    let text = "You are currently offline. An internet connection is required to use Warp for the first time.";
+    let text = concat!(
+        "You are currently offline. An internet connection is required to use ",
+        warp_core::product_name!(),
+        " for the first time."
+    );
 
     let (button_color, button_variant) = action_button_color_and_variant(appearance);
     let button_styles = UiComponentStyles {
@@ -168,9 +172,21 @@ where
         ..Default::default()
     };
 
-    let paragraph_1 = "All of Warp’s non-cloud features work offline.";
-    let paragraph_2 = "However, we require users to be online when using Warp for the first time in order to enable Warp's AI and cloud features.";
-    let paragraph_3 = "We offer cloud features to all users, and so we need an internet connection to meter AI usage, prevent abuse, and associate cloud objects with users. If you opt to use Warp logged-out, a unique ID will be attached to an anonymous user account in order to support these features.";
+    let paragraph_1 = concat!(
+        "All of ",
+        warp_core::product_name!(),
+        "’s non-cloud features work offline."
+    );
+    let paragraph_2 = concat!(
+        "However, we require users to be online when using ",
+        warp_core::product_name!(),
+        " for the first time in order to enable AI and cloud features."
+    );
+    let paragraph_3 = concat!(
+        "We offer cloud features to all users, and so we need an internet connection to meter AI usage, prevent abuse, and associate cloud objects with users. If you opt to use ",
+        warp_core::product_name!(),
+        " logged-out, a unique ID will be attached to an anonymous user account in order to support these features."
+    );
 
     Container::new(
         Flex::column()
@@ -184,7 +200,7 @@ where
                 Container::new(
                     appearance
                         .ui_builder()
-                        .span("Using Warp Offline")
+                        .span(concat!("Using ", warp_core::product_name!(), " Offline"))
                         .with_style(header_styles)
                         .build()
                         .finish(),
@@ -449,7 +465,11 @@ pub fn render_privacy_settings_toggles<A: Action + Clone + 'static>(
         .with_child(
             Shrinkable::new(
                 1.,
-                render_privacy_settings_section_header("Help improve Warp", appearance).finish(),
+                render_privacy_settings_section_header(
+                    concat!("Help improve ", warp_core::product_name!()),
+                    appearance,
+                )
+                .finish(),
             )
             .finish(),
         )

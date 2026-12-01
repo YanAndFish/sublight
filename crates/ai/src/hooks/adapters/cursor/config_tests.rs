@@ -99,16 +99,52 @@ fn the_full_config_parses_every_event_with_its_options() {
     assert_eq!(
         parsed.warnings,
         vec![
-            "sessionEnd[0]: Warp does not fire sessionEnd yet; this hook will never run",
-            "subagentStop[0]: Warp does not fire subagentStop yet; this hook will never run",
+            concat!(
+                "sessionEnd[0]: ",
+                warp_core::product_name!(),
+                " does not fire sessionEnd yet; this hook will never run"
+            ),
+            concat!(
+                "subagentStop[0]: ",
+                warp_core::product_name!(),
+                " does not fire subagentStop yet; this hook will never run"
+            ),
             "beforeShellExecution[1]: prompt hooks are not supported yet; it was skipped",
-            "beforeReadFile[0]: Warp does not fire beforeReadFile yet; this hook will never run",
-            "afterFileEdit[0]: Warp does not fire afterFileEdit yet; this hook will never run",
-            "preCompact[0]: Warp does not fire preCompact yet; this hook will never run",
-            "stop[0]: loop_limit null asks for no limit; Warp caps follow-ups at 8",
-            "beforeTabFileRead[0]: Warp has no beforeTabFileRead moment; this hook will never run",
-            "afterTabFileEdit[0]: Warp has no afterTabFileEdit moment; this hook will never run",
-            "workspaceOpen[0]: Warp has no workspaceOpen moment; this hook will never run",
+            concat!(
+                "beforeReadFile[0]: ",
+                warp_core::product_name!(),
+                " does not fire beforeReadFile yet; this hook will never run"
+            ),
+            concat!(
+                "afterFileEdit[0]: ",
+                warp_core::product_name!(),
+                " does not fire afterFileEdit yet; this hook will never run"
+            ),
+            concat!(
+                "preCompact[0]: ",
+                warp_core::product_name!(),
+                " does not fire preCompact yet; this hook will never run"
+            ),
+            concat!(
+                "stop[0]: loop_limit null asks for no limit; ",
+                warp_core::product_name!(),
+                " caps follow-ups at 8"
+            ),
+            concat!(
+                "beforeTabFileRead[0]: ",
+                warp_core::product_name!(),
+                " has no beforeTabFileRead moment; this hook will never run"
+            ),
+            concat!(
+                "afterTabFileEdit[0]: ",
+                warp_core::product_name!(),
+                " has no afterTabFileEdit moment; this hook will never run"
+            ),
+            concat!(
+                "workspaceOpen[0]: ",
+                warp_core::product_name!(),
+                " has no workspaceOpen moment; this hook will never run"
+            ),
         ]
     );
 }
@@ -300,14 +336,22 @@ fn loop_limit_is_read_for_stop_hooks_and_capped() {
     assert_eq!(parsed.definitions[0].loop_limit, Some(LOOP_LIMIT_HOST_CAP));
     assert_eq!(
         parsed.warnings,
-        vec!["stop[0]: loop_limit 20 is above Warp's cap; 8 is used"]
+        vec![concat!(
+            "stop[0]: loop_limit 20 is above ",
+            warp_core::product_name!(),
+            "'s cap; 8 is used"
+        )]
     );
 
     let parsed = parse(&stop_file(r#"{ "command": "x", "loop_limit": null }"#)).expect("parses");
     assert_eq!(parsed.definitions[0].loop_limit, Some(LOOP_LIMIT_HOST_CAP));
     assert_eq!(
         parsed.warnings,
-        vec!["stop[0]: loop_limit null asks for no limit; Warp caps follow-ups at 8"]
+        vec![concat!(
+            "stop[0]: loop_limit null asks for no limit; ",
+            warp_core::product_name!(),
+            " caps follow-ups at 8"
+        )]
     );
 
     for bad in ["-1", "1.5", "\"3\""] {
@@ -352,12 +396,24 @@ fn events_warp_does_not_fire_are_parsed_with_a_warning_each() {
     assert_eq!(
         parsed.warnings.iter().collect::<BTreeSet<_>>(),
         BTreeSet::from([
-            &"afterFileEdit[0]: Warp does not fire afterFileEdit yet; this hook will never run"
-                .to_owned(),
-            &"afterFileEdit[1]: Warp does not fire afterFileEdit yet; this hook will never run"
-                .to_owned(),
-            &"workspaceOpen[0]: Warp has no workspaceOpen moment; this hook will never run"
-                .to_owned(),
+            &concat!(
+                "afterFileEdit[0]: ",
+                warp_core::product_name!(),
+                " does not fire afterFileEdit yet; this hook will never run"
+            )
+            .to_owned(),
+            &concat!(
+                "afterFileEdit[1]: ",
+                warp_core::product_name!(),
+                " does not fire afterFileEdit yet; this hook will never run"
+            )
+            .to_owned(),
+            &concat!(
+                "workspaceOpen[0]: ",
+                warp_core::product_name!(),
+                " has no workspaceOpen moment; this hook will never run"
+            )
+            .to_owned(),
         ])
     );
 }

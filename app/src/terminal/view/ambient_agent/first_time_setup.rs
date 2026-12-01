@@ -47,14 +47,14 @@ impl TrialCredits {
     fn banner_text(self) -> String {
         match self.usage_cents {
             Some(cents) => format!(
-                "You have {} of free usage for Oz cloud agents.",
+                "You have {} of free usage for cloud agents.",
                 format_dollars(cents as f32)
             ),
             None if self.credits == 1 => {
-                "You have 1 free credit to use on Oz cloud agents.".to_string()
+                "You have 1 free credit to use on cloud agents.".to_string()
             }
             None => format!(
-                "You have {} free credits to use on Oz cloud agents.",
+                "You have {} free credits to use on cloud agents.",
                 self.credits
             ),
         }
@@ -179,22 +179,18 @@ impl FirstTimeCloudAgentSetupView {
 
         // Title - 20px medium weight
         column.add_child(
-            Text::new(
-                "Start a new Oz cloud agent",
-                appearance.ui_font_family(),
-                20.,
-            )
-            .with_style(Properties::default().weight(Weight::Medium))
-            .with_color(theme.foreground().into())
-            .finish(),
+            Text::new("Start a new cloud agent", appearance.ui_font_family(), 20.)
+                .with_style(Properties::default().weight(Weight::Medium))
+                .with_color(theme.foreground().into())
+                .finish(),
         );
 
         // Description with "Visit docs" link
         let description_fragments = vec![
             FormattedTextFragment::plain_text(
-                "Use Oz cloud agents to run parallel agents, build agents that run autonomously, and check in on your agents from anywhere. ",
+                "Use cloud agents to run parallel agents, build agents that run autonomously, and check in on your agents from anywhere. ",
             ),
-            FormattedTextFragment::hyperlink("Visit docs", "https://docs.warp.dev/platform/"),
+            FormattedTextFragment::hyperlink("Visit docs", warp_core::brand::DOCS_URL),
         ];
         column.add_child(
             FormattedTextElement::new(

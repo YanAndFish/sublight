@@ -535,7 +535,14 @@ fn local_harness_children_fail_cleanly() {
                 model_id: None,
             },
         );
-        assert_error_containing(outcome, "aren't supported in Warp Agent CLI yet");
+        assert_error_containing(
+            outcome,
+            concat!(
+                "aren't supported in ",
+                warp_core::product_name!(),
+                " CLI yet"
+            ),
+        );
         assert_failed_launch_cleaned_up(&app, &fixture, parent_conversation_id, 1);
     });
 }
@@ -1050,7 +1057,14 @@ fn failed_launch_cleanup_preserves_other_sessions() {
                 model_id: None,
             },
         );
-        assert_error_containing(outcome, "aren't supported in Warp Agent CLI yet");
+        assert_error_containing(
+            outcome,
+            concat!(
+                "aren't supported in ",
+                warp_core::product_name!(),
+                " CLI yet"
+            ),
+        );
         assert_failed_launch_cleaned_up(&app, &fixture, parent_conversation_id, 2);
     });
 }

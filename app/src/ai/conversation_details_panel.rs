@@ -737,8 +737,8 @@ impl ConversationDetailsPanel {
                 })
         });
         let open_in_oz_button = ctx.add_typed_action_view(|_| {
-            ActionButton::new("View in Oz", SecondaryTheme)
-                .with_tooltip("View this run in the Oz web app")
+            ActionButton::new("View in web app", SecondaryTheme)
+                .with_tooltip("View this run in the web app")
                 .with_size(ButtonSize::Small)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(ConversationDetailsPanelAction::OpenInOz);
@@ -1458,7 +1458,7 @@ impl ConversationDetailsPanel {
                 let mut stack = Stack::new().with_child(status_badge);
                 if state.is_hovered() {
                     let tooltip = ui_builder
-                        .tool_tip("View run in Oz web".to_string())
+                        .tool_tip("View run in web app".to_string())
                         .build()
                         .finish();
                     stack.add_positioned_overlay_child(
@@ -1592,7 +1592,7 @@ impl ConversationDetailsPanel {
         let oz_link = appearance
             .ui_builder()
             .link(
-                "Open in Oz".to_string(),
+                "Open in web app".to_string(),
                 Some(skill_url),
                 None,
                 self.mouse_states.skill_link.clone(),

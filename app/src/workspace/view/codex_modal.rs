@@ -110,7 +110,7 @@ impl CodexModal {
 
         // Title
         let title = FormattedTextElement::from_str(
-            "Use Codex models in Warp",
+            concat!("Use Codex models in ", warp_core::product_name!()),
             appearance.ui_font_family(),
             24.,
         )
@@ -135,7 +135,7 @@ impl CodexModal {
 
         // Description - second paragraph
         let description_2 = FormattedTextElement::from_str(
-            "Use Codex directly in Oz and leverage \
+            "Use Codex directly in the agent and leverage \
             features like in-app code review, agent session sharing and file editing.",
             appearance.ui_font_family(),
             14.,

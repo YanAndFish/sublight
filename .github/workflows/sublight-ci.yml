@@ -28,7 +28,7 @@ env:
 
 jobs:
   checks:
-    name: Formatting and lints
+    name: Formatting, lints and branding
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -51,6 +51,9 @@ jobs:
 
       - name: clang-format
         run: ./script/run-clang-format.py -r --extensions 'c,h,cpp,m' ./crates/warpui/src/ ./app/src/
+
+      - name: Branding check
+        run: ./script/sublight/check_branding
 
   licenses:
     name: Dependency licenses
@@ -105,8 +108,8 @@ jobs:
       - name: Clippy (default GUI configuration)
         run: cargo clippy -p warp --all-targets --tests -- -D warnings
 
-      - name: Build the OSS app binary
-        run: cargo build --locked --bin warp-oss
+      - name: Build the Sublight app binary
+        run: cargo build --locked --bin sublight
 
       - name: Unit tests
         # The `integration` package drives real windows and shells; it is not

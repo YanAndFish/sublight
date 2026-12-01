@@ -248,7 +248,12 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     // Add command palette entry for toggling between Warp and Classic input modes
     app.register_fixed_bindings(vec![
         FixedBinding::empty(
-            "Toggle Input Mode (Warp/Classic)".to_string(),
+            concat!(
+                "Toggle Input Mode (",
+                warp_core::product_name!(),
+                "/Classic)"
+            )
+            .to_string(),
             builder(SettingsAction::AppearancePageToggle(
                 AppearancePageAction::ToggleInputMode,
             )),
@@ -1655,7 +1660,9 @@ impl AppearanceSettingsPageView {
 
     fn input_mode_dropdown_item_label(val: InputMode) -> &'static str {
         match val {
-            InputMode::PinnedToBottom => "Pin to the bottom (Warp mode)",
+            InputMode::PinnedToBottom => {
+                concat!("Pin to the bottom (", warp_core::product_name!(), " mode)")
+            }
             InputMode::PinnedToTop => "Pin to the top (Reverse mode)",
             InputMode::Waterfall => "Start at the top (Classic mode)",
         }
@@ -1679,7 +1686,7 @@ impl AppearanceSettingsPageView {
             AppIcon::Original => "Original",
             AppIcon::Starburst => "Starburst",
             AppIcon::Sticker => "Sticker",
-            AppIcon::WarpOne => "Warp 1",
+            AppIcon::WarpOne => "Solid Blue",
         }
     }
 
@@ -2831,7 +2838,7 @@ impl SettingsWidget for CreateCustomThemeWidget {
                 .ui_builder()
                 .link(
                     "Create your own custom theme".to_string(),
-                    Some("https://docs.warp.dev/terminal/appearance/custom-themes".to_string()),
+                    Some(warp_core::brand::DOCS_URL.to_string()),
                     None,
                     self.mouse_state.clone(),
                 )
@@ -3076,7 +3083,7 @@ impl SettingsWidget for CustomAppIconWidget {
         );
 
         let show_dock_icon_toggle = render_body_item::<AppearancePageAction>(
-            "Show Warp in Dock".into(),
+            concat!("Show ", warp_core::product_name!(), " in Dock").into(),
             None,
             LocalOnlyIconState::for_setting(
                 ShowDockIconState::storage_key(),
@@ -3101,6 +3108,18 @@ impl SettingsWidget for CustomAppIconWidget {
             .show_dock_icon
             .is_supported_on_current_platform();
 
+        // Sublight: the alternate app icons are upstream artwork, so the OSS
+        // channel only offers the dock icon toggle.
+        if ChannelState::channel() == Channel::Oss {
+            let column = Flex::column();
+            let column = if show_dock_icon_is_supported {
+                column.with_child(show_dock_icon_toggle)
+            } else {
+                column
+            };
+            return column.finish();
+        }
+
         #[cfg(target_os = "macos")]
         {
             use crate::appearance::AppearanceManager;
@@ -3116,13 +3135,15 @@ impl SettingsWidget for CustomAppIconWidget {
                     appearance
                         .ui_builder()
                         .wrappable_text(
-                            "You may need to restart Warp for MacOS to apply the preferred icon style.",
+                            concat!(
+                                "You may need to restart ",
+                                warp_core::product_name!(),
+                                " for MacOS to apply the preferred icon style."
+                            ),
                             true,
                         )
                         .with_style(UiComponentStyles {
-                            font_color: Some(
-                                theme.sub_text_color(theme.background()).into_solid(),
-                            ),
+                            font_color: Some(theme.sub_text_color(theme.background()).into_solid()),
                             margin: Some(Coords::default().bottom(8.)),
                             ..Default::default()
                         })
@@ -3421,7 +3442,7 @@ impl SettingsWidget for WindowBlurWidget {
         let label_info = AdditionalInfo {
             mouse_state: self.info_button.clone(),
             on_click_action: Some(AppearancePageAction::OpenUrl(
-                "https://docs.warp.dev/terminal/appearance/size-opacity-blurring".into(),
+                warp_core::brand::DOCS_URL.into(),
             )),
             secondary_text: None,
             tooltip_override_text: None,
@@ -3705,7 +3726,7 @@ impl SettingsWidget for ToolsPanelWarpDriveWidget {
         app: &AppContext,
     ) -> Box<dyn Element> {
         render_body_item::<AppearancePageAction>(
-            "Warp Drive".to_string(),
+            "Drive".to_string(),
             None,
             LocalOnlyIconState::Hidden,
             ToggleState::Enabled,
@@ -3719,7 +3740,7 @@ impl SettingsWidget for ToolsPanelWarpDriveWidget {
                     evt_ctx.dispatch_typed_action(AppearancePageAction::ToggleToolsPanelWarpDrive);
                 })
                 .finish(),
-            Some("Show the Warp Drive tab in the tools panel.".to_string()),
+            Some("Show the Drive tab in the tools panel.".to_string()),
         )
     }
 }
@@ -3755,7 +3776,7 @@ impl SettingsWidget for InputTypeWidget {
             .radio_buttons(
                 self.radio_buttons_states.clone(),
                 vec![
-                    RadioButtonItem::text("Warp"),
+                    RadioButtonItem::text(warp_core::brand::PRODUCT_NAME),
                     RadioButtonItem::text("Shell (PS1)"),
                 ],
                 view.input_type_radio_state.clone(),
@@ -5118,7 +5139,7 @@ impl SettingsWidget for UseLatestUserPromptAsConversationTitleInTabNamesWidget {
                 })
                 .finish(),
             Some(
-                "Show the latest user prompt instead of the generated conversation title for Oz and third-party agent sessions in vertical tabs."
+                "Show the latest user prompt instead of the generated conversation title for cloud agent and third-party agent sessions in vertical tabs."
                     .to_string(),
             ),
         )
@@ -5439,7 +5460,7 @@ impl SettingsWidget for AltScreenPaddingWidget {
             Some(AdditionalInfo {
                 mouse_state: self.additional_info_mouse_state.clone(),
                 on_click_action: Some(AppearancePageAction::OpenUrl(
-                    "https://docs.warp.dev/terminal/more-features/full-screen-apps#padding".into(),
+                    warp_core::brand::DOCS_URL.into(),
                 )),
                 secondary_text: None,
                 tooltip_override_text: None,

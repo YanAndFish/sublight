@@ -689,9 +689,11 @@ impl CustomRouterEditorView {
                     .finish(),
             );
             let rules_copy = FormattedText::new([
-                FormattedTextLine::Line(vec![FormattedTextFragment::plain_text(
-                    "Rules are custom prompts that describe when to use a specific model. Warp intelligently matches your tasks against these rules.",
-                )]),
+                FormattedTextLine::Line(vec![FormattedTextFragment::plain_text(concat!(
+                    "Rules are custom prompts that describe when to use a specific model. ",
+                    warp_core::product_name!(),
+                    " intelligently matches your tasks against these rules."
+                ))]),
                 FormattedTextLine::Line(vec![FormattedTextFragment::plain_text(
                     "Rules are matched top to bottom — rules higher in the list take precedence over those below.",
                 )]),
@@ -752,9 +754,11 @@ impl CustomRouterEditorView {
         let routing_type_copy = FormattedText::new([
             FormattedTextLine::Line(vec![
                 FormattedTextFragment::bold("Complexity-based"),
-                FormattedTextFragment::plain_text(
-                    " routing chooses a model based on Warp's classification of the task's difficulty.",
-                ),
+                FormattedTextFragment::plain_text(concat!(
+                    " routing chooses a model based on ",
+                    warp_core::product_name!(),
+                    "'s classification of the task's difficulty."
+                )),
             ]),
             FormattedTextLine::Line(vec![
                 FormattedTextFragment::bold("Rule-based"),

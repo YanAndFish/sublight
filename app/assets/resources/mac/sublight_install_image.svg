@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="500" viewBox="0 0 700 500">
+  <!-- Sublight DMG background. Original artwork, (C) 2026 Sublight contributors, AGPL-3.0.
+       Rendered to sublight_install_image.png by script/sublight/generate_icons. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#151b26"/>
+      <stop offset="1" stop-color="#07090d"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffcf8a" stop-opacity="0"/>
+      <stop offset="0.7" stop-color="#ffcf8a" stop-opacity="0.7"/>
+      <stop offset="1" stop-color="#fff6e8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffb35c" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#ffb35c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="700" height="500" fill="url(#bg)"/>
+  <ellipse cx="350" cy="250" rx="300" ry="160" fill="url(#glow)"/>
+  <!-- Beam from the app icon (left) to the Applications link (right). -->
+  <rect x="230" y="247" width="230" height="6" rx="3" fill="url(#beam)"/>
+  <path d="M452 232 L472 250 L452 268" fill="none" stroke="#fff6e8" stroke-width="6"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -25,14 +25,26 @@ impl AppId {
         }
     }
 
-    /// Parses an three-component app identifier string (e.g.: com.example.App)
-    /// into an [`AppId`].
+    /// Parses an app identifier string (e.g.: com.example.App) into an
+    /// [`AppId`].
+    ///
+    /// The last two components are the organization and the application name;
+    /// everything before them is the qualifier, which may itself contain dots
+    /// (e.g.: io.github.example.App has the qualifier `io.github`).
     pub fn parse(app_id: &str) -> anyhow::Result<Self> {
-        let &[qualifier, organization, application_name] =
-            app_id.splitn(4, '.').collect_vec().as_slice()
+        let &[application_name, organization, qualifier] =
+            app_id.rsplitn(3, '.').collect_vec().as_slice()
         else {
-            anyhow::bail!("App ID does not contain three components, separated by periods.");
+            anyhow::bail!(
+                "App ID does not contain at least three components, separated by periods."
+            );
         };
+        if [qualifier, organization, application_name]
+            .iter()
+            .any(|part| part.is_empty() || part.starts_with('.'))
+        {
+            anyhow::bail!("App ID contains an empty component.");
+        }
         Ok(Self {
             qualifier: Cow::Owned(qualifier.to_owned()),
             organization: Cow::Owned(organization.to_owned()),

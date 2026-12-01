@@ -1,0 +1,24 @@
+# 合规红线
+
+整个项目周期内必须始终成立。提交 PR 前请对照检查；能自动化的部分已放进 CI。
+
+| 编号 | 约束 | 落实方式 |
+|---|---|---|
+| C1 | 以 AGPL-3.0 发布；随二进制提供对应源码；显著标注"已修改"及日期；保留原版权声明 | `LICENSE-AGPL` 原样保留；[`NOTICE`](../../NOTICE) 写明修改起始日期、上游基线与源码地址；`warp_core::brand::COPYRIGHT_NOTICE` 保留 Denver Technologies 版权行并追加分叉版权行；"关于"页提供源码链接（`brand::REPOSITORY_URL`） |
+| C2 | `warpui`、`warpui_core` 保持 MIT，保留许可证文件 | `LICENSE-MIT` 原样保留；不向这两个 crate 引入 AGPL 代码。品牌相关改动只用中性文案或运行时读取的应用名 |
+| C3 | 不使用 Warp 的名称、图标、logo 作为产品标识 | 品牌常量集中在 `warp_core::brand`；图标与 logo 为自行设计；CI 运行 `script/sublight/check_branding` |
+| C4 | 发布版不向任何 `*.warp.dev` 主机发起请求，不内置 Warp 的 Firebase key | M2 完成（服务器配置清空 + 出口测试）。在此之前，`warp.dev` 服务地址在品牌检查白名单里以 `M2:` 标注 |
+| C5 | 不读取、存储、转发 OpenCode 或任何模型服务商的凭据 | M3 实现时遵守；登录由用户在终端里运行 `opencode auth login` |
+| C6 | 不修改 OpenCode 二进制；产品名和功能名不含"OpenCode" | M3 实现时遵守；只在说明文字中写"支持 OpenCode" |
+| C7 | README 与"关于"页写明与 Warp（Denver Technologies, Inc.）及 OpenCode 无隶属或背书关系 | `NOTICE`、`README.md`、"关于"页（`brand::NON_AFFILIATION_NOTICE`） |
+
+## 商标与定名（计划 3.1，人工事项）
+
+以下事项无法由代码完成，需要人工办理，完成后在此记录结果：
+
+- [ ] 正式商标检索：USPTO、WIPO Global Brand Database、中国商标网，第 9 类和第 42 类。
+- [ ] 确认 Sublight Labs（Windows 字幕工具发行方）是否持有 "Sublight" 注册商标及其覆盖范围。
+- [ ] 注册域名（候选 `sublight.sh`、`sublight.run`、`getsublight.com`）。注册后把 `brand.rs` 中的 Bundle ID 前缀从 `io.github.yanandfish` 改为该域名的反向形式。
+- [ ] 视需要创建 GitHub 组织并迁移仓库（`sublight` 用户名已被占用，需用变体）。
+
+如果检索发现障碍，按 [branding.md](branding.md) 修改 `brand.rs` 与图标即可完成更名。

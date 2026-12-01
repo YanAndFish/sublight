@@ -7,15 +7,14 @@
 //! attribute and embeds no `Info.plist`.
 
 use anyhow::Result;
-use warp_core::AppId;
 use warp_core::channel::{Channel, ChannelConfig, ChannelState, OzConfig, WarpServerConfig};
 
 fn main() -> Result<()> {
     let mut state = ChannelState::new(
         Channel::Oss,
         ChannelConfig {
-            app_id: AppId::new("dev", "warp", "WarpTui"),
-            logfile_name: "warp-tui.log".into(),
+            app_id: warp_core::brand::tui_app_id(),
+            logfile_name: concat!(warp_core::product_id!(), "-tui.log").into(),
             server_config: WarpServerConfig::production(),
             oz_config: OzConfig::production(),
             telemetry_config: None,

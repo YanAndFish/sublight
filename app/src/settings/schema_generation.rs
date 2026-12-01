@@ -85,13 +85,15 @@ fn settings_schema_json(is_flag_enabled: impl Fn(FeatureFlag) -> bool) -> Result
     );
     root.insert(
         "title".to_string(),
-        Value::String("Warp Settings".to_string()),
+        Value::String(format!("{} Settings", warp_core::brand::PRODUCT_NAME)),
     );
     root.insert(
         "description".to_string(),
         Value::String(format!(
-            "JSON Schema for Warp settings ({} channel, {entry_count} settings)",
-            ChannelState::channel()
+            "JSON Schema for {} settings ({} channel, {} settings)",
+            warp_core::brand::PRODUCT_NAME,
+            ChannelState::channel(),
+            entry_count
         )),
     );
     root.insert("type".to_string(), Value::String("object".to_string()));

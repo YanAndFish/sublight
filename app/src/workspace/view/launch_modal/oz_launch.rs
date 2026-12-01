@@ -23,7 +23,7 @@ pub enum OzLaunchSlide {
 
 impl Slide for OzLaunchSlide {
     fn modal_title(&self) -> String {
-        "Introducing Oz".to_string()
+        "Introducing Cloud Agents".to_string()
     }
 
     fn modal_subtext_paragraphs(&self) -> Vec<FormattedTextLine> {
@@ -82,7 +82,7 @@ impl Slide for OzLaunchSlide {
             }
             OzLaunchSlide::AgentManagement => "Track local and cloud agents seamlessly",
             OzLaunchSlide::LaunchCredits => {
-                "1,000 free cloud agent credits when you upgrade to Warp Build"
+                "1,000 free cloud agent credits when you upgrade to the Build plan"
             }
         }
     }
@@ -97,13 +97,17 @@ impl Slide for OzLaunchSlide {
                 "Use cloud agents to run many agents in parallel, keep agents working when you close your laptop, or start agents programmatically. Plus, you can check on their work through the web."
             }
             OzLaunchSlide::AgentAutomations => {
-                "Oz agents can be defined using the standard Skills format. You can use the built in scheduler to setup agents to run autonomously at set intervals, or use the Oz SDK or API to programmatically start and manage Oz agents."
+                "Cloud agents can be defined using the standard Skills format. You can use the built in scheduler to setup agents to run autonomously at set intervals, or use the SDK or API to programmatically start and manage cloud agents."
             }
             OzLaunchSlide::AgentManagement => {
-                "View all of your agents across local and cloud sessions in the Warp app or at [oz.warp.dev](https://oz.warp.dev). Join live agent sessions, continue tasks locally, and steer agents with one click."
+                concat!(
+                    "View all of your agents across local and cloud sessions in ",
+                    warp_core::product_name!(),
+                    ". Join live agent sessions, continue tasks locally, and steer agents with one click."
+                )
             }
             OzLaunchSlide::LaunchCredits => {
-                "Upgrade to Build this month and receive 1,000 extra credits to try using Oz. Credits are only eligible for Oz runs in Warp-hosted cloud environments."
+                "Upgrade to Build this month and receive 1,000 extra credits to try using cloud agents. Credits are only eligible for cloud agent runs in hosted cloud environments."
             }
         }
     }

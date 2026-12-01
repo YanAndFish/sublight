@@ -26,7 +26,10 @@ pub(super) fn ensure_feature_enabled() -> Result<(), ControlError> {
     }
     Err(ControlError::new(
         ErrorCode::LocalControlDisabled,
-        "Warp control CLI is disabled by feature flag",
+        concat!(
+            warp_core::product_name!(),
+            " control CLI is disabled by feature flag"
+        ),
     ))
 }
 

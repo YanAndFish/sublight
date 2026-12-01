@@ -236,13 +236,20 @@ impl ConversationEndedTombstoneView {
             } else {
                 conversation_id.map(|conv_id| {
                     ctx.add_typed_action_view(move |_| {
-                        ActionButton::new("Open in Warp", PrimaryTheme)
-                            .with_tooltip("Open this conversation in the Warp desktop app")
-                            .on_click(move |ctx| {
-                                ctx.dispatch_typed_action(
-                                    ConversationEndedTombstoneAction::OpenInWarp(conv_id),
-                                );
-                            })
+                        ActionButton::new(
+                            concat!("Open in ", warp_core::product_name!()),
+                            PrimaryTheme,
+                        )
+                        .with_tooltip(concat!(
+                            "Open this conversation in the ",
+                            warp_core::product_name!(),
+                            " desktop app"
+                        ))
+                        .on_click(move |ctx| {
+                            ctx.dispatch_typed_action(
+                                ConversationEndedTombstoneAction::OpenInWarp(conv_id),
+                            );
+                        })
                     })
                 })
             };

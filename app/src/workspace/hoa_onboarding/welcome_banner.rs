@@ -43,7 +43,11 @@ const FEATURE_ITEMS: &[FeatureItem] = &[
     FeatureItem {
         icon: Icon::MessageCheckSquare,
         title: "Native code review",
-        description: "Send inline comments from Warp's code review directly to Claude Code, Codex, or OpenCode",
+        description: concat!(
+            "Send inline comments from ",
+            warp_core::product_name!(),
+            "'s code review directly to Claude Code, Codex, or OpenCode"
+        ),
     },
 ];
 
@@ -105,7 +109,10 @@ pub fn render_welcome_banner(
 
     // Title
     let title = Text::new(
-        "Introducing universal agent support: level up any coding agent with Warp",
+        concat!(
+            "Introducing universal agent support: level up any coding agent with ",
+            warp_core::product_name!()
+        ),
         appearance.ui_font_family(),
         20.,
     )

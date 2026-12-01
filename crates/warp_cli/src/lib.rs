@@ -129,15 +129,15 @@ pub struct GlobalOptions {
 #[derive(Debug, Default, Parser, Clone)]
 #[command(
     name = "oz",
-    display_name = "Oz",
+    display_name = "Cloud Agents",
     about = r#"The orchestration platform for cloud agents
 
-The Oz CLI is a tool for running, managing, and orchestrating coding agents at scale.
+The Cloud Agents CLI is a tool for running, managing, and orchestrating coding agents at scale.
 Use the CLI to:
 * Launch and inspect cloud agents
 * Schedule cloud agents to run in the future
 * Manage the environments that cloud agents run in
-* Upload secrets to Oz's secure storage"#
+* Upload secrets to the cloud agents' secure storage"#
 )]
 #[clap(subcommand_precedence_over_arg = true)]
 pub struct Args {
@@ -429,6 +429,7 @@ impl Args {
         // Substitute the actual binary name into help output. Ideally clap would do this for us.
         let bin_name =
             binary_name().unwrap_or_else(|| ChannelState::channel().cli_command_name().to_string());
+        let docs_url = warp_core::brand::DOCS_URL;
         command = command.after_help(color_print::cformat!(
             r#"<bold><underline>Examples:</underline></bold>
 
@@ -438,7 +439,7 @@ impl Args {
 
 <bold><underline>Learn more:</underline></bold>
 * Use <bold>{bin_name} help</bold> to learn more about each command
-* Read the documentation at https://docs.warp.dev/reference/cli
+* Read the documentation at {docs_url}
 "#
         ));
 

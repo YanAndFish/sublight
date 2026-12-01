@@ -24,7 +24,7 @@ use crate::workflows::workflow::Workflow;
 
 lazy_static! {
     pub static ref LAUNCH_CONFIG_COMMENT: String = format!(
-        "# Warp Launch Configuration
+        "# {} Launch Configuration
 #
 #
 # Use this to start a certain configuration of windows, tabs, and panes.
@@ -32,7 +32,7 @@ lazy_static! {
 #
 # This file defines your launch configuration.
 # More on how to do so here:
-# https://docs.warp.dev/terminal/sessions/launch-configurations
+# {}
 #
 # All launch configurations are stored under {}.
 # Edit them anytime!
@@ -47,6 +47,8 @@ lazy_static! {
 #          commands:
 #            - exec: code .
 ",
+        warp_core::brand::PRODUCT_NAME,
+        warp_core::brand::DOCS_URL,
         warp_core::paths::home_relative_path(&crate::user_config::launch_configs_dir())
     );
 }

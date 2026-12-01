@@ -544,7 +544,7 @@ impl AccountWidget {
                             .ui_builder()
                             .link(
                                 "Contact support".into(),
-                                Some("mailto:support@warp.dev".into()),
+                                Some(warp_core::brand::ISSUES_URL.into()),
                                 None,
                                 self.ui_state_handles.enterprise_contact_us_link.clone(),
                             )
@@ -734,9 +734,7 @@ impl SettingsWidget for SettingsSyncWidget {
 
         let label_info = AdditionalInfo {
             mouse_state: self.tooltip_state.clone(),
-            on_click_action: Some(MainPageAction::OpenUrl(
-                "https://docs.warp.dev/terminal/more-features/settings-sync".into(),
-            )),
+            on_click_action: Some(MainPageAction::OpenUrl(warp_core::brand::DOCS_URL.into())),
             secondary_text: None,
             tooltip_override_text: None,
         };
@@ -904,7 +902,7 @@ impl VersionInfoWidget {
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Relaunch Warp",
+                            text: concat!("Relaunch ", warp_core::product_name!()),
                             action: MainPageAction::Relaunch,
                         }),
                     ),
@@ -921,28 +919,36 @@ impl VersionInfoWidget {
                             color: faded_text_color,
                         }),
                         Some(CallToActionContent {
-                            text: "Relaunch Warp",
+                            text: concat!("Relaunch ", warp_core::product_name!()),
                             action: MainPageAction::Relaunch,
                         }),
                     ),
                     AutoupdateStage::UnableToUpdateToNewVersion { .. } => (
                         Some(StatusContent {
-                            text: "A new version of Warp is available but can't be installed",
+                            text: concat!(
+                                "A new version of ",
+                                warp_core::product_name!(),
+                                " is available but can't be installed"
+                            ),
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Update Warp manually",
+                            text: concat!("Update ", warp_core::product_name!(), " manually"),
                             // note: the handler for this action is a no-op
                             action: MainPageAction::DownloadUpdate,
                         }),
                     ),
                     AutoupdateStage::UnableToLaunchNewVersion { .. } => (
                         Some(StatusContent {
-                            text: "A new version of Warp is installed but can't be launched.",
+                            text: concat!(
+                                "A new version of ",
+                                warp_core::product_name!(),
+                                " is installed but can't be launched."
+                            ),
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Update Warp manually",
+                            text: concat!("Update ", warp_core::product_name!(), " manually"),
                             // note: the handler for this action is a no-op
                             action: MainPageAction::DownloadUpdate,
                         }),

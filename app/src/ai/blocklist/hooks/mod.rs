@@ -63,7 +63,7 @@ pub(crate) enum RunSurface {
     /// A run the server dispatched: an Oz cloud run, or a task resumed with `--task-id`.
     #[cfg_attr(
         target_family = "wasm",
-        expect(dead_code, reason = "Oz runs are unavailable in WASM builds")
+        expect(dead_code, reason = "cloud runs are unavailable in WASM builds")
     )]
     Oz,
     /// A `warp agent run` started from a command line.
@@ -112,7 +112,7 @@ pub enum HookRuntimeEvent {
         target_family = "wasm",
         expect(
             dead_code,
-            reason = "the Oz driver that consumes this event is unavailable in WASM builds"
+            reason = "the cloud run driver that consumes this event is unavailable in WASM builds"
         )
     )]
     ApprovalUnavailable {
@@ -423,7 +423,7 @@ impl HookRuntime {
     /// its surface.
     #[cfg_attr(
         target_family = "wasm",
-        expect(dead_code, reason = "Oz runs are unavailable in WASM builds")
+        expect(dead_code, reason = "cloud runs are unavailable in WASM builds")
     )]
     pub(crate) fn set_run(&mut self, run: Option<RunIdentity>) {
         self.run = run;
@@ -434,7 +434,7 @@ impl HookRuntime {
         target_family = "wasm",
         expect(
             dead_code,
-            reason = "the Oz output messenger is unavailable in WASM builds"
+            reason = "the cloud run output messenger is unavailable in WASM builds"
         )
     )]
     pub fn set_messenger(&mut self, messenger: Arc<dyn HookMessenger>) {
