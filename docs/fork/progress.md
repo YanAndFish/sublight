@@ -26,7 +26,7 @@
 | 分支策略 `upstream-mirror` / `main` | 完成 | 两个分支都已推送；同步脚本 `script/sublight/sync_upstream` |
 | 未修改的 OSS 构建能启动并执行命令 | 完成（本机） | 2026-12-01 在 macOS（arm64）上构建 `warp-oss`，不登录进入工作区，zsh 中执行 `echo`/`uname` 正常 |
 | CI：格式、lint、许可证 | 完成 | `sublight-ci.yml` 的 "Formatting, lints and branding" 与 "Dependency licenses" 任务通过 |
-| CI：macOS 构建、clippy、单元测试 | **未验证** | 三次运行都因 GitHub 没有空闲的 macOS arm64 runner 被取消（"not acquired… capacity constraints"），代码从未在 CI 上编译过 |
+| CI：macOS 构建、clippy、单元测试 | 部分验证 | M0 时三次运行都因没有空闲的 macOS arm64 runner 被取消。2026-12-01 在 M2 PR（`7a716fca`）上首次跑完：构建、clippy 通过，单元测试 14,033 个只失败 1 个（上游依赖时序的 `debug_window_controller_finish_of_unknown_turn_is_a_no_op`，本机重跑通过）。本机基线清单里的失败在 CI 上都通过。之后单元测试步骤加了 `--retries 2`，加重试后尚未跑通一次 |
 | 外部 git 依赖许可证核对 | 完成 | [dependency-licenses.md](dependency-licenses.md)；`warp-completion-metadata` 为 MIT |
 
 ## M1 改名与品牌剥离
@@ -79,7 +79,7 @@
 - 全量单元测试 14,026 个：9 个失败，其中 8 个在基线清单内（`declarations_writer_*` ×5、`remote_*` ×2、`standby_command_bootstrap_subprocess`）。另 1 个是 MCP User-Agent 测试仍断言旧字符串，已修正，单独重跑通过。新增的离线相关测试全部通过。
 - debug 二进制中找不到 Firebase key 和 `https://app.warp.dev`（`strings` 检查）；release 包未检查。
 - 第一次跑出口测试时发现一处漏网：上游为上报"安装方式"遥测而执行 `brew list`，在空 HOME 下 brew 会联网下载索引（`lsof` 没抓到，是从 brew 缓存目录发现的）。已改为没有遥测配置时不执行（`app/src/download_method.rs`），重跑确认 brew 不再运行。
-- CI（macOS runner）未跑。
+- CI（macOS runner）在 `7a716fca` 上跑完：构建、clippy 通过；单元测试只有 1 个上游的时序测试偶发失败，见 M0 中的 CI 一行。
 
 PR 评审修正（2026-12-01）：
 
@@ -114,6 +114,7 @@ PR 评审修正（2026-12-01）：
 - `ai::agent_sdk::driver::snapshot::tests::declarations_writer_*`（5 个）：依赖主目录下的临时路径判定
 - `remote_server::server_model::tests::file_operations::remote_*`（每次失败的子集不同，不稳定）：读取了本机 `~/.codex/skills`
 - `ai::agent_sdk::driver::standby_bootstrap_tests::standby_command_bootstrap_subprocess`：等待云端 harness 超时（501）
+- `ai::agent_sdk::driver::tests::debug_window_controller_finish_of_unknown_turn_is_a_no_op`：依赖 30ms 定时器配合 80ms sleep 的时序，CI runner 负载高时偶发失败，本机单独运行通过。CI 的单元测试步骤因此加了 `--retries 2`
 - `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）
 
 已知上游问题：单独构建某些包（如 `cargo test -p warp_tui`）时 `warpui` 因特性组合缺少 `get_cursor_shape` 而编译失败；按工作区构建（`--workspace`）正常。
