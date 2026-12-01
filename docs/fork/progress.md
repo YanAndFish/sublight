@@ -51,9 +51,15 @@
 | `crates/warp_cli` 由 `///` 生成的 `--help` 文本仍含 Warp/Oz（约 100 行，多为云端子命令） | M2 |
 | 引导页截图（`async/png/onboarding/...`）展示上游界面 | M2/M3 重做引导时 |
 | 白名单中标注 `M2:` 的服务端地址、账号/条款/隐私文案 | M2 |
-| Linux D-Bus 名、Windows 管道和互斥量名仍与上游 Warp 相同，同时运行时单实例检测可能交给错误的应用 | 确定 Linux/Windows 首发后 |
-| Windows 安装器（`script/windows/*.iss`、`installer-images/`） | 确定首发平台后（计划 8.2） |
+| Windows 管道和互斥量名仍与上游 Warp 相同，同时运行时单实例检测可能交给错误的应用（Linux D-Bus 名同理，但不做 Linux 目标，不处理） | 若决定支持 Windows |
+| Windows 安装器（`script/windows/*.iss`、`installer-images/`） | 若决定支持 Windows（计划 8.2） |
 | 第三方 MCP 请求的 User-Agent 仍是 Warp | M2 |
+
+## 平台范围
+
+- **macOS**：首发与唯一确定的目标平台。
+- **Linux**：不做（2026-12-01 决定）。M1 中对 Linux 打包文件（`script/linux/bundle`、`flake.nix`、`app/channels/oss/*.desktop`、`crates/warp_core/src/paths.rs` 的 Linux 目录）做的改名保留，但今后不维护、不测试；与上游同步时这些文件若冲突，直接取上游版本再按需补品牌检查白名单即可。CI 里的 Ubuntu 任务只做格式、lint、许可证检查，不构建 Linux 版本。
+- **Windows**：待定（计划 8.2）。
 
 ## 测试基线
 
@@ -70,12 +76,12 @@
 
 | 事项 | 来源 |
 |---|---|
-| 首发平台：仅 macOS，还是同时支持 Linux、Windows | 计划 8.2 |
+| 是否支持 Windows（macOS 为首发平台，Linux 已决定不做） | 计划 8.2 |
 | 是否保留 `crates/warp_tui` | 计划 8.4 |
 | 发布主体（个人或组织），影响签名证书与版权行 | 计划 8.5；版权行暂用 "Sublight contributors" |
 | macOS CI 换用其他 runner 标签（如 `macos-15`）或改为手动触发 | 本文件 M0 |
 
-已决定：产品名 Sublight；不注册域名、不建站，Bundle ID 前缀固定为 `io.github.yanandfish`，文档与反馈链接指向 GitHub 仓库；`TERM_PROGRAM` 改为 `Sublight`；fork 放在个人账号下。（计划 3.1 第 3 项"注册域名和 GitHub 组织"据此调整。）
+已决定：产品名 Sublight；不注册域名、不建站，Bundle ID 前缀固定为 `io.github.yanandfish`，文档与反馈链接指向 GitHub 仓库；`TERM_PROGRAM` 改为 `Sublight`；fork 放在个人账号下；不做 Linux 目标（2026-12-01）。（计划 3.1 第 3 项"注册域名和 GitHub 组织"据此调整。）
 
 ## 上游同步记录
 

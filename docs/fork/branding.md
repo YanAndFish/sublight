@@ -63,7 +63,7 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 
 - `crates/warp_cli` 中由 `///` 文档注释生成的 `--help` 文本（约 100 行）仍含 Warp/Oz 字样，主要属于云端 Agent、会话共享等 M2 要关闭的子命令；检查脚本不扫描文档注释。
 - 引导页里的产品截图（`async/png/onboarding/...`）展示的是上游界面，随 M2/M3 重做引导流程时替换。
-- Windows 安装器（`script/windows/*.iss` 与 `installer-images/`）待首发平台确定后再改。
+- Windows 安装器（`script/windows/*.iss` 与 `installer-images/`）待决定是否支持 Windows 后再改。项目不做 Linux 目标，Linux 打包文件不再维护。
 
 ## 静态资源
 
@@ -72,7 +72,7 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 | 应用图标（源文件） | `app/channels/oss/icon/sublight.svg` |
 | 应用图标（各尺寸 PNG 与 `icon.ico`；`.icns` 由 cargo-bundle 打包时生成） | `app/channels/oss/icon/no-padding/`，由 `script/sublight/generate_icons` 生成 |
 | DMG 背景 | `app/assets/resources/mac/sublight_install_image.{svg,png}`，同上 |
-| Linux `.desktop` | `app/channels/oss/io.github.yanandfish.Sublight.desktop` |
+| Linux `.desktop`（不做 Linux 目标，仅保留不维护） | `app/channels/oss/io.github.yanandfish.Sublight.desktop` |
 | 界面内 logo | `app/assets/bundled/svg/warp*.svg`：保留上游文件名以减少冲突，内容换成 Sublight 图形，由 `script/sublight/generate_logo_svgs` 生成 |
 
 图标为自行设计：深色圆角方块上，一个终端提示符 `>` 跟着一道水平光束，寓意"亚光速"，不沿用任何上游图形元素。OSS 通道不打包上游的 Dock 插件，也隐藏了可选替代图标（均为上游作品）。
