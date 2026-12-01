@@ -103,7 +103,7 @@ mod knowledge_page;
 mod main_page;
 pub mod mcp_servers;
 pub mod mcp_servers_page;
-mod nav;
+pub(crate) mod nav;
 pub mod pane_manager;
 mod platform;
 mod platform_page;
@@ -1460,12 +1460,14 @@ impl SettingsView {
             );
         }
 
-        let initial_page = match page {
+        offline_ui::retain_visible_nav_items(&mut nav_items);
+
+        let initial_page = offline_ui::visible_settings_section(match page {
             Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
                 SettingsSection::Account
             }
-            other => offline_ui::visible_settings_section(other.unwrap_or_default()),
-        };
+            other => other.unwrap_or_default(),
+        });
 
         // Auto-expand the umbrella if the initial page is one of its subpages.
         for item in &mut nav_items {

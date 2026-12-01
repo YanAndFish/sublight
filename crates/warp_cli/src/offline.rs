@@ -29,16 +29,63 @@ pub const SERVER_SUBCOMMANDS: &[&str] = &[
     "runner",
 ];
 
-/// Exits like clap does for an unknown subcommand when `args` invokes a server subcommand.
-pub fn reject_server_subcommand(args: &[String]) {
-    let Some(subcommand) = args.get(1) else {
-        return;
-    };
-    if SERVER_SUBCOMMANDS.contains(&subcommand.as_str()) {
+/// Exits like clap does for an unknown subcommand when `args` invokes a server subcommand, either
+/// directly or through `help <subcommand>`.
+pub fn reject_server_subcommand(command: &clap::Command, args: &[String]) {
+    if let Some(subcommand) = find_server_subcommand(command, args) {
         eprintln!("error: unrecognized subcommand '{subcommand}'\n");
         eprintln!("For more information, try '--help'");
         std::process::exit(2);
     }
+}
+
+fn find_server_subcommand<'a>(command: &'a clap::Command, args: &'a [String]) -> Option<&'a str> {
+    let mut positionals = positional_tokens(command, args);
+    let first = positionals.next()?;
+    let candidate = if first == "help" {
+        positionals.next()?
+    } else {
+        first
+    };
+    SERVER_SUBCOMMANDS.contains(&candidate).then_some(candidate)
+}
+
+/// Yields the tokens of `args` (after the binary name) that are not options or option values,
+/// using `command`'s argument definitions to tell which options consume the next token.
+fn positional_tokens<'a>(
+    command: &'a clap::Command,
+    args: &'a [String],
+) -> impl Iterator<Item = &'a str> + 'a {
+    let mut tokens = args.iter().skip(1).map(String::as_str);
+    std::iter::from_fn(move || {
+        while let Some(token) = tokens.next() {
+            if token == "--" {
+                return tokens.next();
+            }
+            if let Some(long) = token.strip_prefix("--") {
+                if !long.contains('=') && takes_value(command, |arg| arg.get_long() == Some(long)) {
+                    tokens.next();
+                }
+                continue;
+            }
+            if let Some(shorts) = token.strip_prefix('-').filter(|shorts| !shorts.is_empty()) {
+                let mut chars = shorts.chars();
+                let first = chars.next();
+                if chars.next().is_none() && takes_value(command, |arg| arg.get_short() == first) {
+                    tokens.next();
+                }
+                continue;
+            }
+            return Some(token);
+        }
+        None
+    })
+}
+
+fn takes_value(command: &clap::Command, is_match: impl Fn(&clap::Arg) -> bool) -> bool {
+    command
+        .get_arguments()
+        .any(|arg| is_match(arg) && arg.get_action().takes_values())
 }
 
 pub fn customize_command(mut command: clap::Command) -> clap::Command {
@@ -60,6 +107,7 @@ pub fn customize_command(mut command: clap::Command) -> clap::Command {
             brand::PRODUCT_NAME
         ))
         .mut_arg("api_key", |arg| arg.hide(true))
+        .mut_arg("output_format", |arg| arg.hide(true))
         .after_help(after_help())
 }
 

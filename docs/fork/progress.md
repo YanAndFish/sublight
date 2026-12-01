@@ -81,6 +81,14 @@
 - 第一次跑出口测试时发现一处漏网：上游为上报"安装方式"遥测而执行 `brew list`，在空 HOME 下 brew 会联网下载索引（`lsof` 没抓到，是从 brew 缓存目录发现的）。已改为没有遥测配置时不执行（`app/src/download_method.rs`），重跑确认 brew 不再运行。
 - CI（macOS runner）未跑。
 
+PR 评审修正（2026-12-01）：
+
+- `ShellWidgetHandoff`（本地 fzf/atuin 历史搜索）和 `RemoteCodeReview`（SSH 远端会话的代码审查）不依赖服务端，已从 `DISABLED_FEATURES` 移出。
+- 隐藏的设置页改为直接从侧栏条目中剔除（`offline_ui::retain_visible_nav_items`），键盘上下切换、搜索自动选中、分组展开都不会再落到隐藏页上；`Scripting` 初始页的回退也经过可见性检查。
+- 命令行改用 clap 的参数定义跳过全局选项及其取值后再识别子命令，并拦截 `help <子命令>`；`--output-format` 也已隐藏。
+- 测试不再永久修改进程级全局状态：离线模式改用线程内、离开作用域自动恢复的测试覆盖（`warp_core::offline::override_offline`）；离线分支、`set_editable_binding_filter`、侧栏过滤都补了单元测试。
+- 另隐藏 5 个 Drive / Agent 会话绑定；用户菜单清理首尾和连续的分隔符；`check_egress` 修正了相对路径、`--duration` 校验、`localhost` 匹配和通过后清理临时目录；TUI 离线时不再检查更新。
+
 已知遗留：
 
 - 隐私页"Secret redaction"的说明文字和 MCP 页的介绍文字仍提到 Drive、云端 Agent、团队服务器（上游文案，未改）。
@@ -106,7 +114,7 @@
 - `ai::agent_sdk::driver::snapshot::tests::declarations_writer_*`（5 个）：依赖主目录下的临时路径判定
 - `remote_server::server_model::tests::file_operations::remote_*`（每次失败的子集不同，不稳定）：读取了本机 `~/.codex/skills`
 - `ai::agent_sdk::driver::standby_bootstrap_tests::standby_command_bootstrap_subprocess`：等待云端 harness 超时（501）
-- `pane_group::tests::local_child_restoration::restored_local_child_closed_surface_retains_failure_diagnostic_without_reattachment`：偶发
+- `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）
 
 已知上游问题：单独构建某些包（如 `cargo test -p warp_tui`）时 `warpui` 因特性组合缺少 `get_cursor_shape` 而编译失败；按工作区构建（`--workspace`）正常。
 

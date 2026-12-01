@@ -216,10 +216,6 @@ impl Args {
             } else {
                 use clap::FromArgMatches as _;
 
-                if warp_core::offline::is_offline() {
-                    offline::reject_server_subcommand(&env::args().collect::<Vec<_>>());
-                }
-
                 // Check for disabled commands before parsing to prevent help from showing (e.g.
                 // `warp environment` should not return help text)
                 if !FeatureFlag::CloudEnvironments.is_enabled() {
@@ -304,6 +300,9 @@ impl Args {
                 }
 
                 let command = Self::clap_command();
+                if warp_core::offline::is_offline() {
+                    offline::reject_server_subcommand(&command, &env::args().collect::<Vec<_>>());
+                }
 
                 command.try_get_matches()
                     .and_then(|matches| Self::from_arg_matches(&matches))

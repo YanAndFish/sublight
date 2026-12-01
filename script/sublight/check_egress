@@ -19,15 +19,20 @@
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "${REPO_ROOT}"
 
 DURATION=60
-BINARY="target/debug/sublight"
+BINARY="${REPO_ROOT}/target/debug/sublight"
 POLL_INTERVAL=0.2
 
+# Arguments are parsed before any directory change so relative binary paths resolve against the
+# caller's working directory.
 while (( "$#" )); do
   case "$1" in
     --duration)
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "error: --duration needs a whole number of seconds" >&2
+        exit 2
+      fi
       DURATION="$2"
       shift 2
       ;;
@@ -46,6 +51,9 @@ if [[ ! -x "${BINARY}" ]]; then
   echo "error: ${BINARY} is not an executable; build it with 'cargo build --bin sublight'" >&2
   exit 2
 fi
+BINARY="$(cd "$(dirname "${BINARY}")" && pwd)/$(basename "${BINARY}")"
+
+cd "${REPO_ROOT}"
 
 WORK_DIR="$(mktemp -d -t sublight-egress)"
 HITS_FILE="${WORK_DIR}/hits"
@@ -76,7 +84,7 @@ trap cleanup EXIT
 
 is_loopback_peer() {
   case "$1" in
-    127.*|\[::1\]*|localhost*) return 0 ;;
+    127.*|\[::1\]:*|localhost:*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -106,6 +114,10 @@ sort -u "${PROCESSES_FILE}" | sed 's/^/  /'
 if [[ -s "${HITS_FILE}" ]]; then
   echo "FAIL: non-loopback connections observed:"
   sort -u "${HITS_FILE}" | sed 's/^/  /'
+  echo "Logs and the temporary HOME are kept in ${WORK_DIR}"
   exit 1
 fi
 echo "PASS: no non-loopback connections observed in ${DURATION}s"
+cleanup
+trap - EXIT
+rm -rf "${WORK_DIR}"

@@ -30,10 +30,22 @@ fn offline_oz_config_targets_only_loopback() {
 }
 
 #[test]
-fn enable_turns_on_offline_mode_and_forces_flags_off() {
-    enable();
-    assert!(is_offline());
-    for flag in DISABLED_FEATURES {
-        assert!(!flag.is_enabled(), "{flag:?} should be forced off");
+fn override_is_scoped_to_its_guard() {
+    assert!(!is_offline());
+    {
+        let _offline = override_offline(true);
+        assert!(is_offline());
+        {
+            let _online = override_offline(false);
+            assert!(!is_offline());
+        }
+        assert!(is_offline());
     }
+    assert!(!is_offline());
+}
+
+#[test]
+fn disabled_features_have_no_duplicates() {
+    let unique: std::collections::HashSet<_> = DISABLED_FEATURES.iter().collect();
+    assert_eq!(unique.len(), DISABLED_FEATURES.len());
 }

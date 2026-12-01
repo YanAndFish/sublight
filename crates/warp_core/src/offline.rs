@@ -76,7 +76,6 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::HandoffCloudCloud,
     FeatureFlag::HandoffLocalCloud,
     FeatureFlag::PeriodicHandoffCheckpoints,
-    FeatureFlag::ShellWidgetHandoff,
     FeatureFlag::AgentManagementView,
     FeatureFlag::AgentManagementDetailsView,
     FeatureFlag::ConversationApi,
@@ -91,7 +90,6 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::ProviderCommand,
     FeatureFlag::IntegrationCommand,
     FeatureFlag::ArtifactCommand,
-    FeatureFlag::RemoteCodeReview,
     FeatureFlag::OzLaunchModal,
     FeatureFlag::OpenWarpLaunchModal,
     FeatureFlag::OrchestrationLaunchModal,
@@ -120,7 +118,48 @@ pub fn enable() {
 
 /// Whether this build runs without any Warp-operated service.
 pub fn is_offline() -> bool {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(overridden) = test_override::get() {
+        return overridden;
+    }
     OFFLINE.load(Ordering::Relaxed)
+}
+
+/// Overrides [`is_offline`] on the current thread until the returned guard is dropped. Like
+/// [`FeatureFlag::override_enabled`], it does not reach other threads.
+#[cfg(any(test, feature = "test-util"))]
+pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
+    test_override::set(offline)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<bool> {
+        OVERRIDE.get()
+    }
+
+    pub(super) fn set(offline: bool) -> OfflineOverrideGuard {
+        let previous = OVERRIDE.replace(Some(offline));
+        OfflineOverrideGuard { previous }
+    }
+
+    /// Restores the previous override when dropped.
+    #[must_use]
+    pub struct OfflineOverrideGuard {
+        previous: Option<bool>,
+    }
+
+    impl Drop for OfflineOverrideGuard {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.previous);
+        }
+    }
 }
 
 impl WarpServerConfig {

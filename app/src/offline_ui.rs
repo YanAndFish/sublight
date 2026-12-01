@@ -5,6 +5,7 @@ use warp_core::offline::is_offline;
 
 use crate::menu::MenuItem;
 use crate::settings_view::SettingsSection;
+use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::workspace::WorkspaceAction;
 
 const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
@@ -79,6 +80,9 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "workspace:update_and_relaunch",
     "workspace:view_changelog",
     // Drive.
+    "workspace:search_drive",
+    "workspace:toggle_warp_drive",
+    "workspace:left_panel_warp_drive",
     "workspace:create_team_notebook",
     "workspace:create_personal_notebook",
     "workspace:create_team_workflow",
@@ -113,6 +117,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "workspace:open_agent_cli_launch_modal",
     "workspace:reset_agent_cli_launch_modal_state",
     // AI, until the local agent backend lands.
+    "workspace:toggle_conversation_list_view",
+    "workspace:left_panel_agent_conversations",
     "workspace:toggle_ai_assistant",
     "workspace:show_hoa_onboarding_flow",
     "workspace:open_ai_fact_collection",
@@ -132,6 +138,26 @@ const HIDDEN_BINDINGS: &[&str] = &[
 
 pub fn hides_settings_section(section: SettingsSection) -> bool {
     is_offline() && HIDDEN_SETTINGS_SECTIONS.contains(&section)
+}
+
+/// Removes hidden sections, and umbrellas left without subpages, from the settings sidebar.
+/// Navigation, search and keyboard cycling all walk the sidebar items, so filtering them once
+/// keeps hidden pages unreachable from every path.
+pub fn retain_visible_nav_items(nav_items: &mut Vec<SettingsNavItem>) {
+    nav_items.retain_mut(|item| match item {
+        SettingsNavItem::Page(section) => !hides_settings_section(*section),
+        SettingsNavItem::Umbrella(umbrella) => {
+            let visible_subpages: Vec<_> = umbrella
+                .subpages
+                .iter()
+                .copied()
+                .filter(|section| !hides_settings_section(*section))
+                .collect();
+            // Rebuild so the per-subpage mouse states stay aligned with `subpages`.
+            *umbrella = SettingsUmbrella::new(umbrella.label, visible_subpages);
+            !umbrella.subpages.is_empty()
+        }
+    });
 }
 
 /// Returns `section`, or a visible fallback when `section` is hidden.
@@ -165,7 +191,17 @@ pub fn strip_hidden_user_menu_items(items: &mut Vec<MenuItem<WorkspaceAction>>) 
         !matches!(item, MenuItem::Item(fields)
             if fields.on_select_action().is_some_and(is_hidden_user_menu_action))
     });
-    while matches!(items.last(), Some(MenuItem::Separator)) {
+    // Drop separators left leading, doubled or trailing by the removals.
+    let mut previous_was_separator = true;
+    items.retain(|item| {
+        let is_separator = matches!(item, MenuItem::Separator);
+        let keep = !(is_separator && previous_was_separator);
+        if keep {
+            previous_was_separator = is_separator;
+        }
+        keep
+    });
+    if matches!(items.last(), Some(MenuItem::Separator)) {
         items.pop();
     }
 }
