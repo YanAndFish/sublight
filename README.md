@@ -11,12 +11,12 @@
 
 ## Status
 
-Early development. The roadmap lives in [docs/fork/landing-plan.md](docs/fork/landing-plan.md) (in Chinese):
+Early development. The roadmap lives in [docs/fork/landing-plan.md](docs/fork/landing-plan.md) and detailed progress, open items and known issues in [docs/fork/progress.md](docs/fork/progress.md) (both in Chinese):
 
 | Milestone | Scope | State |
 |---|---|---|
-| M0 | Fork, build baseline, CI, license checks | done |
-| M1 | Rename and rebrand | done (trademark search and domain still pending, see [compliance](docs/fork/compliance.md)) |
+| M0 | Fork, build baseline, CI, license checks | done locally; macOS CI job not yet run (runner capacity) |
+| M1 | Rename and rebrand | code done; formal trademark search pending, see [compliance](docs/fork/compliance.md) |
 | M2 | Disconnect the closed-source backend: no sign-in, no requests to Warp's servers | planned |
 | M3 | Drive the native agent panel with a locally installed OpenCode over ACP | planned |
 | M4 | Local models through OpenCode's provider configuration | planned |

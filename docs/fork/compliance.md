@@ -18,7 +18,7 @@
 
 - [ ] 正式商标检索：USPTO、WIPO Global Brand Database、中国商标网，第 9 类和第 42 类。
 - [ ] 确认 Sublight Labs（Windows 字幕工具发行方）是否持有 "Sublight" 注册商标及其覆盖范围。
-- [ ] 注册域名（候选 `sublight.sh`、`sublight.run`、`getsublight.com`）。注册后把 `brand.rs` 中的 Bundle ID 前缀从 `io.github.yanandfish` 改为该域名的反向形式。
+- ~~注册域名~~：2026-12-01 决定不注册域名、不建站。Bundle ID 前缀固定为 `io.github.yanandfish`（GitHub Pages 约定的反向域名），文档与反馈链接指向 GitHub 仓库。
 - [ ] 视需要创建 GitHub 组织并迁移仓库（`sublight` 用户名已被占用，需用变体）。
 
 如果检索发现障碍，按 [branding.md](branding.md) 修改 `brand.rs` 与图标即可完成更名。

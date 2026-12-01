@@ -3,6 +3,7 @@
 Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户端的修改版。本目录只存放分叉自身的文档，上游文档保持原样。
 
 - 落地计划：[landing-plan.md](landing-plan.md)
+- **当前进度、未验证项与待办：[progress.md](progress.md)**（每次推进或同步上游后更新）
 - 合规红线（C1–C7）：[compliance.md](compliance.md)
 - 依赖许可证核对：[dependency-licenses.md](dependency-licenses.md)
 - 品牌与改名：[branding.md](branding.md)
@@ -28,7 +29,23 @@ Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户�
 ./script/sublight/sync_upstream --ref <sha> # 跟到指定提交
 ```
 
-脚本会快进 `upstream-mirror`，从 `main` 拉出 `sync/upstream-<日期>-<sha>` 分支并合并，但**不会推送**。解决冲突、本地构建通过后，推送该分支并向 `main` 开 PR，等 Sublight CI 通过再合并，最后推送 `upstream-mirror`。
+脚本会快进 `upstream-mirror`，从 `main` 拉出 `sync/upstream-<日期>-<sha>` 分支并合并，但**不会推送**。解决冲突、本地构建通过后，推送该分支并向 `main` 开 PR，等 Sublight CI 通过再合并，最后推送 `upstream-mirror`。合入后在 [progress.md](progress.md) 的"上游同步记录"追加一行，并更新基线提交。
+
+建议开启 git rerere，同样的冲突解决过一次后会自动套用（每个克隆执行一次）：
+
+```bash
+git config rerere.enabled true
+```
+
+常见冲突的处理：
+
+| 位置 | 处理 |
+|---|---|
+| M1 改过文案的源码 | 保留上游的逻辑改动，文案继续引用 `warp_core::brand` |
+| 上游新增含 "Warp" 的文案 | 不会冲突，但 `check_branding` 会报错：按 [branding.md](branding.md) 改写或加白名单（注明理由） |
+| `README.md` | 用分叉版本：`git checkout --ours README.md` |
+| `app/assets/bundled/svg/warp*.svg` | 用分叉版本，或重新运行 `./script/sublight/generate_logo_svgs` |
+| `app/Cargo.toml` 的 bin 名与 bundle 配置 | 保留 `sublight` |
 
 保持补丁薄的约定：
 

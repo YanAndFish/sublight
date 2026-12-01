@@ -19,7 +19,7 @@
 | `REPOSITORY_URL`、`ISSUES_URL`、`DOCS_URL` | GitHub 上的分叉仓库 | 源码、反馈、文档链接 |
 | `COPYRIGHT_NOTICE`、`NON_AFFILIATION_NOTICE` | — | 关于页、Bundle、C7 免责声明 |
 
-Bundle ID 的前缀 `io.github.yanandfish` 是在没有自有域名时的临时选择；注册域名后只需改 `brand.rs` 里的 `bundle_id!()` 和 `APP_ID_*` 三个常量，以及 `.desktop` 文件名。
+Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名、不建站）。Bundle ID 一旦随发布版分发就不宜再改，因为它决定了用户数据目录和系统权限记录；确需修改时，改 `brand.rs` 里的 `bundle_id!()` 和 `APP_ID_*` 三个常量，以及 `.desktop` 文件名。
 
 ## 写文案的规则
 
