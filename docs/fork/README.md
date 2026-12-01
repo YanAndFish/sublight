@@ -7,6 +7,7 @@ Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户�
 - 合规红线（C1–C7）：[compliance.md](compliance.md)
 - 依赖许可证核对：[dependency-licenses.md](dependency-licenses.md)
 - 品牌与改名：[branding.md](branding.md)
+- 给 AI 代理的规则：仓库根目录的 [CLAUDE.md](../../CLAUDE.md)（引入上游 `AGENTS.md` 并覆盖其中不适用的部分）；`AGENTS.md` 顶部有一行指向它
 
 ## 仓库与分支
 
@@ -44,6 +45,7 @@ git config rerere.enabled true
 | M1 改过文案的源码 | 保留上游的逻辑改动，文案继续引用 `warp_core::brand` |
 | 上游新增含 "Warp" 的文案 | 不会冲突，但 `check_branding` 会报错：按 [branding.md](branding.md) 改写或加白名单（注明理由） |
 | `README.md` | 用分叉版本：`git checkout --ours README.md` |
+| `AGENTS.md` | 取上游版本，再把顶部那行指向 `CLAUDE.md` 的说明加回去 |
 | `app/assets/bundled/svg/warp*.svg` | 用分叉版本，或重新运行 `./script/sublight/generate_logo_svgs` |
 | `app/Cargo.toml` 的 bin 名与 bundle 配置 | 保留 `sublight` |
 

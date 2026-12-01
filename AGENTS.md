@@ -1,5 +1,7 @@
 # AGENTS.md
 
+> **Sublight fork:** read [CLAUDE.md](CLAUDE.md) first. Its fork-specific rules (branding, thin patches, macOS-only scope, compliance, progress tracking) take precedence over this file.
+
 This file provides guidance when working with code in this repository.
 
 ## Development Commands
