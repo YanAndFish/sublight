@@ -95,7 +95,11 @@ class Hit:
 
 
 def git_files() -> list[str]:
-    out = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT)
+    # Include untracked (but not ignored) files so new files are checked before
+    # they are committed.
+    out = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=REPO_ROOT
+    )
     return [p for p in out.decode().split("\0") if p]
 
 

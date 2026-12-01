@@ -24,3 +24,6 @@ script/macos/bundle	Warp|warp\.dev  # non-OSS channel branches and upstream main
 script/linux/bundle	Warp|dev\.warp  # non-OSS channel branches and upstream maintainer comments
 # Windows installers are rebranded when Windows becomes a release platform (plan section 8.2).
 script/windows/*.iss  # Windows packaging not yet in scope (plan section 8.2)
+
+# --- Compliance text that must name upstream ---
+crates/warp_core/src/brand.rs	open-source Warp client|sponsored by Warp \(Denver Technologies  # C7 non-affiliation notice
