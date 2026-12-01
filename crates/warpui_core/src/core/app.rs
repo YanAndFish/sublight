@@ -1820,6 +1820,11 @@ impl AppContext {
         self.keystroke_matcher.register_editable_bindings(actions);
     }
 
+    /// Drops editable bindings whose name fails `filter` from every later registration.
+    pub fn set_editable_binding_filter(&mut self, filter: fn(&str) -> bool) {
+        self.keystroke_matcher.set_editable_binding_filter(filter);
+    }
+
     /// Set a custom trigger for a given editable binding name
     ///
     /// This will override the default trigger for that action

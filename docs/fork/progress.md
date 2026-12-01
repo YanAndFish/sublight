@@ -11,7 +11,7 @@
 |---|---|---|
 | M0 仓库与构建基线 | 本地完成，CI 部分验证 | 见下文"M0" |
 | M1 改名与品牌剥离 | 代码完成，CI 部分验证；人工事项未办 | 见下文"M1" |
-| M2 切断闭源后端 | 未开始 | |
+| M2 切断闭源后端 | 代码完成，部分验证 | 见下文"M2" |
 | M3 OpenCode 接入 Agent 面板 | 未开始 | |
 | M4 本地模型 | 未开始 | |
 | M5 发布 | 未开始 | |
@@ -48,12 +48,45 @@
 
 | 事项 | 归属 |
 |---|---|
-| `crates/warp_cli` 由 `///` 生成的 `--help` 文本仍含 Warp/Oz（约 100 行，多为云端子命令） | M2 |
+| `crates/warp_cli` 由 `///` 生成的 `--help` 文本仍含 Warp/Oz（约 100 行，多为云端子命令） | M2 已处理：离线时隐藏云端子命令，并在运行时改写可见的帮助文本 |
 | 引导页截图（`async/png/onboarding/...`）展示上游界面 | M2/M3 重做引导时 |
-| 白名单中标注 `M2:` 的服务端地址、账号/条款/隐私文案 | M2 |
+| 白名单中标注 `M2:` 的服务端地址、账号/条款/隐私文案 | M2 已处理：入口在运行时隐藏，条目改标 `hidden:` |
 | Windows 管道和互斥量名仍与上游 Warp 相同，同时运行时单实例检测可能交给错误的应用（Linux D-Bus 名同理，但不做 Linux 目标，不处理） | 若决定支持 Windows |
 | Windows 安装器（`script/windows/*.iss`、`installer-images/`） | 若决定支持 Windows（计划 8.2） |
-| 第三方 MCP 请求的 User-Agent 仍是 Warp | M2 |
+| 第三方 MCP 请求的 User-Agent 仍是 Warp | M2 已处理 |
+
+## M2 切断闭源后端
+
+做法：新增离线模式 `crates/warp_core/src/offline.rs`。`app/src/bin/oss.rs` 和 `crates/warp_tui/src/bin/oss.rs` 调用 `warp_core::offline::enable()`，并改用 `WarpServerConfig::offline()` / `OzConfig::offline()`。离线时服务地址指向 `127.0.0.1:9`（回环地址的丢弃端口），漏网的请求会被立即拒绝，流量不出本机。`DISABLED_FEATURES` 中的功能开关通过新增的 `FeatureFlag::force_disable` 强制关闭，`RELEASE_FLAGS`、服务端实验和团队策略都无法再打开它们。界面侧要隐藏的设置页、命令面板命令和用户菜单项集中列在 `app/src/offline_ui.rs`；命令面板通过 `warpui_core` 新增的 `set_editable_binding_filter` 按名称过滤。
+
+| 验收项 / 任务 | 状态 | 依据 |
+|---|---|---|
+| 服务器配置清空（无 `warp.dev` 地址、无 Firebase key） | 完成 | `offline.rs` 及其单元测试；Sublight 代码中已无 `production()` 引用 |
+| 依赖服务端的功能开关强制关闭 | 完成 | `DISABLED_FEATURES`，包括更新、更新日志、崩溃上报、引导与账号、会话共享、Drive、计费、云端 Agent、代码库索引、托管 MCP、SSH 远端辅助程序 |
+| 登录、Firebase 换 token、实验、设置同步、遥测、公共模型列表在离线时不发请求 | 完成 | `auth_state.rs`、`session.rs`、`server_api.rs`、`lib.rs`、`cloud_preferences_syncer.rs`、`telemetry/mod.rs`、`llms.rs` |
+| 第三方请求不再带 `X-Warp-*` 头；MCP、LSP 的 User-Agent 改为 Sublight | 完成 | `http_client/src/lib.rs`、`mcp/src/runtime.rs`、`lsp/src/install.rs` |
+| 首次启动直接进终端，不显示引导和登录页 | 代码完成，**未验证** | 关闭 `AgentOnboarding`、`AccountFirstOnboarding` 等开关，配合默认开启的 `SkipFirebaseAnonymousUser`；未实际启动确认 |
+| 隐藏登录、Drive、团队、计费、AI 入口（设置页、用户菜单、macOS 菜单栏、命令面板、区块菜单、左侧面板） | 代码完成，**未验证** | `offline_ui.rs` 等；没有逐页人工走查（需要屏幕访问授权） |
+| 命令行拒绝并隐藏依赖服务端的子命令，帮助文本中性化 | 完成 | `crates/warp_cli/src/offline.rs` 及其测试；`agent_sdk::run` 离线时报错 |
+| 出口测试 | 本机通过（仅启动与空闲阶段） | `script/sublight/check_egress` 跑 debug 版 45 秒：没有非回环连接，日志里也没有请求打到 `127.0.0.1:9`。脚本用 `lsof` 轮询，抓不到极短连接，也看不到经 mDNSResponder 的 DNS 查询 |
+| 发布前系统级抓包人工复核 | **待人工办理** | 用 tcpdump 或 Little Snitch 走一遍主要流程 |
+| 断网时终端、分屏、补全、主题、本地 MCP 可用 | **未验证** | 需要人工操作 |
+| 白名单 `M2:` 条目改标 `hidden:` | 完成 | 已无法到达的上游字样保留并注明理由；MCP User-Agent 条目已删除 |
+
+校验结果（2026-12-01，本机 macOS arm64）：
+
+- clippy（`warp`、`warp_core`、`warp_features`、`warp_cli`、`mcp`、`lsp`、`http_client`、`warp_server_client`、`warp_server_auth`、`warp_tui`，`-D warnings`）通过；`cargo build --bin sublight`、`check_branding`、`format --check`、`check_no_inline_test_modules` 通过。
+- 全量单元测试 14,026 个：9 个失败，其中 8 个在基线清单内（`declarations_writer_*` ×5、`remote_*` ×2、`standby_command_bootstrap_subprocess`）。另 1 个是 MCP User-Agent 测试仍断言旧字符串，已修正，单独重跑通过。新增的离线相关测试全部通过。
+- debug 二进制中找不到 Firebase key 和 `https://app.warp.dev`（`strings` 检查）；release 包未检查。
+- 第一次跑出口测试时发现一处漏网：上游为上报"安装方式"遥测而执行 `brew list`，在空 HOME 下 brew 会联网下载索引（`lsof` 没抓到，是从 brew 缓存目录发现的）。已改为没有遥测配置时不执行（`app/src/download_method.rs`），重跑确认 brew 不再运行。
+- CI（macOS runner）未跑。
+
+已知遗留：
+
+- 文件菜单的 "New Agent Tab" 在 AI 不可用时显示为禁用状态，没有隐藏。M3 接入 OpenCode 后会重新启用。
+- AI 相关的设置页与命令在 M2 隐藏，M3 要按 OpenCode 的需要从 `offline_ui.rs` 中移出。
+- `ContextFlag::CreateSharedSession` 没有单独关闭（它的禁用函数是私有的）。会话共享已由 `CreatingSharedSessions`、`ViewingSharedSessions` 等功能开关强制关闭，并且 `session_sharing_server_url` 为 `None`。
+- debug 菜单里的 "Create anonymous user" 仍在（只有 debug 构建会显示），请求会发往 `127.0.0.1:9` 并失败。
 
 ## 平台范围
 
@@ -84,6 +117,8 @@
 | 是否保留 `crates/warp_tui` | 计划 8.4 |
 | 发布主体（个人或组织），影响签名证书与版权行 | 计划 8.5；版权行暂用 "Sublight contributors" |
 | macOS CI 换用其他 runner 标签（如 `macos-15`）或改为手动触发 | 本文件 M0 |
+
+已决定（M2，2026-12-01）：离线模式下首次启动直接进终端，引导流程到 M3 重做；AI 入口在 M2 一律隐藏，M3 再按 OpenCode 的需要打开；出口验证采用单元测试加 `lsof` 监视脚本，发布前人工用 tcpdump 或 Little Snitch 复核，不做拦截代理式的集成测试；关闭 SSH 远端辅助程序（`SshRemoteServer`），因为它从 Warp 服务器下载。
 
 已决定：产品名 Sublight；不注册域名、不建站，Bundle ID 前缀固定为 `io.github.yanandfish`，文档与反馈链接指向 GitHub 仓库；`TERM_PROGRAM` 改为 `Sublight`；fork 放在个人账号下；不做 Linux 目标；只在本仓库分发，不上 Homebrew 等渠道（均为 2026-12-01）。（计划 3.1 第 3 项"注册域名和 GitHub 组织"据此调整。）
 

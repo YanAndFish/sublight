@@ -650,6 +650,11 @@ impl OneTimeModalModel {
             }
         });
 
+        // The remaining modals announce or sell server-backed features.
+        if warp_core::offline::is_offline() {
+            return;
+        }
+
         // The ChatGPT plan modal may already have opened from a connection-status event;
         // either way, don't stack launch modals on top of it. They keep their unseen
         // markers and show on a later startup.

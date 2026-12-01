@@ -313,7 +313,9 @@ impl Client {
 
     #[cfg(not(target_family = "wasm"))]
     fn include_warp_http_headers<U: IntoUrl + Clone>(_url: U) -> bool {
-        true
+        // Offline builds have no Warp server to identify themselves to, and these headers would
+        // otherwise reach every third-party host.
+        !warp_core::offline::is_offline()
     }
 
     fn add_warp_http_headers(mut builder: RequestBuilder) -> RequestBuilder {

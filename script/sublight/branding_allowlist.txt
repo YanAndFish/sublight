@@ -3,7 +3,8 @@
 # Format, one entry per line:
 #   <path glob><TAB><python regex matched against the hit's line text>  # reason
 # The regex is optional (omit it and the tab to allow every hit in the file).
-# Every entry needs a reason. Tag entries that go away with the backend
-# removal in milestone M2 with "M2:".
+# Every entry needs a reason. Tag "hidden:" on entries whose code path the
+# offline mode (warp_core::offline, since M2) disables or hides at runtime;
+# the upstream code stays in place to keep merges cheap.
 #
 # Per-area entries live in branding_allowlist.d/*.txt with the same format.

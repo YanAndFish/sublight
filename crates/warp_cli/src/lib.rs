@@ -35,6 +35,7 @@ pub mod local_control;
 pub mod mcp;
 pub mod memory_store;
 pub mod model;
+mod offline;
 pub mod provider;
 pub mod runner;
 pub mod schedule;
@@ -214,6 +215,10 @@ impl Args {
                 Args::default()
             } else {
                 use clap::FromArgMatches as _;
+
+                if warp_core::offline::is_offline() {
+                    offline::reject_server_subcommand(&env::args().collect::<Vec<_>>());
+                }
 
                 // Check for disabled commands before parsing to prevent help from showing (e.g.
                 // `warp environment` should not return help text)
@@ -442,6 +447,10 @@ impl Args {
 * Read the documentation at {docs_url}
 "#
         ));
+
+        if warp_core::offline::is_offline() {
+            command = offline::customize_command(command);
+        }
 
         command
     }

@@ -37,7 +37,7 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
    | Warp AI、Warp Agent | AI、Agent |
    | Warp Environments | environments |
 3. **文档链接**：`docs.warp.dev` 一律改为 `warp_core::brand::DOCS_URL`；指向某个具体页面时也先指向 `DOCS_URL`，日后补上对应文档再细化。营销页（定价、下载、博客等）改为 `REPOSITORY_URL` 或删除该链接。
-4. **服务器地址**（`app.warp.dev`、`rtc.app.warp.dev`、`oz.warp.dev` 等）属于 M2 的工作，M1 不改，由白名单标注 `M2`。
+4. **服务器地址**（`app.warp.dev`、`rtc.app.warp.dev`、`oz.warp.dev` 等）：Sublight 的入口使用 `WarpServerConfig::offline()`（M2），上游的 `production()` 留在原处不用；相关字符串在白名单里标注 `hidden`。
 5. **确实指代上游的地方**可以保留，但必须进白名单并写明理由。例如：检测本机是否装了 Warp、从 Warp 导入设置、许可证与致谢文本。
 
 ## 保留不改的内容
@@ -57,11 +57,11 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 
 扫描范围：`app/src` 与 `crates/` 下 Rust 源码中的字符串字面量（跳过注释、文档注释、日志宏参数和测试文件），以及打包进应用的文本资源、`app/channels/oss/`、安装脚本。命中模式：`Warp`、`WARP`、`Warpify`、`WarpOss`/`WarpTerminal` 等、`warp-oss`、`warp.dev`、`Oz`。
 
-例外写在 `script/sublight/branding_allowlist.txt` 与 `script/sublight/branding_allowlist.d/*.txt`，每条必须带理由。标注 `M2` 的条目会随服务端功能的移除一起消失。
+例外写在 `script/sublight/branding_allowlist.txt` 与 `script/sublight/branding_allowlist.d/*.txt`，每条必须带理由。标注 `hidden` 的条目所在代码路径已被离线模式（`warp_core::offline`）在运行时关闭或隐藏，为减少合并冲突保留上游代码。
 
 已知未覆盖、留给后续里程碑的部分：
 
-- `crates/warp_cli` 中由 `///` 文档注释生成的 `--help` 文本（约 100 行）仍含 Warp/Oz 字样，主要属于云端 Agent、会话共享等 M2 要关闭的子命令；检查脚本不扫描文档注释。
+- `crates/warp_cli` 中由 `///` 文档注释生成的 `--help` 文本仍含 Warp/Oz 字样。M2 起离线模式会拒绝并隐藏所有依赖服务端的子命令，仍可见的子命令（`completions` 等）和顶层说明由 `crates/warp_cli/src/offline.rs` 在运行时改写；文档注释本身未改，检查脚本也不扫描文档注释。
 - 引导页里的产品截图（`async/png/onboarding/...`）展示的是上游界面，随 M2/M3 重做引导流程时替换。
 - Windows 安装器（`script/windows/*.iss` 与 `installer-images/`）待决定是否支持 Windows 后再改。项目不做 Linux 目标，Linux 打包文件不再维护。
 

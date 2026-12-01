@@ -3640,6 +3640,10 @@ impl SettingsWidget for ToolsPanelConversationHistoryWidget {
         "tools panel tabs conversation history agent conversations left panel visibility"
     }
 
+    fn should_render(&self, _app: &AppContext) -> bool {
+        !warp_core::offline::is_offline()
+    }
+
     fn render(
         &self,
         _view: &Self::View,
@@ -3717,6 +3721,10 @@ impl SettingsWidget for ToolsPanelWarpDriveWidget {
 
     fn search_terms(&self) -> &str {
         "tools panel tabs warp drive left panel visibility"
+    }
+
+    fn should_render(&self, _app: &AppContext) -> bool {
+        !warp_core::offline::is_offline()
     }
 
     fn render(

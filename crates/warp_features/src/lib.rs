@@ -1036,6 +1036,12 @@ static FLAG_STATES: [AtomicBool; cardinality::<FeatureFlag>()] =
 static USER_PREFERENCE_MAP: [AtomicTriState; cardinality::<FeatureFlag>()] =
     [const { AtomicTriState::new() }; { cardinality::<FeatureFlag>() }];
 
+/// Flags that a build has switched off permanently. These take precedence over user preferences
+/// and the global state, so that neither release defaults nor server-driven updates can turn them
+/// back on.
+static FORCED_OFF: [AtomicBool; cardinality::<FeatureFlag>()] =
+    [const { AtomicBool::new(false) }; { cardinality::<FeatureFlag>() }];
+
 /// Flag for whether or not feature flags have been globally initialized. Outside
 /// of tests, this ensures that feature flags are only used after they're set
 /// up by the app's `run_internal` function.
@@ -1149,6 +1155,11 @@ impl FeatureFlag {
         }
 
         overrides::get_override(*self)
+            .or_else(|| {
+                FORCED_OFF[*self as usize]
+                    .load(Ordering::Relaxed)
+                    .then_some(false)
+            })
             .or(USER_PREFERENCE_MAP[*self as usize].get())
             .or(Some(FLAG_STATES[*self as usize].load(Ordering::Relaxed)))
             .unwrap_or(false)
@@ -1171,6 +1182,14 @@ impl FeatureFlag {
     /// and explicit opt-out behavior.
     pub fn set_user_preference(self, enabled: bool) {
         USER_PREFERENCE_MAP[self as usize].set(enabled);
+    }
+
+    /// Permanently disables the given flags for the lifetime of the process. Only test overrides
+    /// can still enable them.
+    pub fn force_disable(flags: &[FeatureFlag]) {
+        for flag in flags {
+            FORCED_OFF[*flag as usize].store(true, Ordering::Relaxed);
+        }
     }
 
     /// Sets a thread-local test override for this flag. The override lasts

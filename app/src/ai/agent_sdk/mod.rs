@@ -222,6 +222,13 @@ pub fn run(
     command: CliCommand,
     global_options: GlobalOptions,
 ) -> anyhow::Result<()> {
+    // Every CLI command talks to Warp's servers.
+    if warp_core::offline::is_offline() {
+        return Err(anyhow::anyhow!(
+            "{} does not support this command",
+            warp_core::brand::PRODUCT_NAME
+        ));
+    }
     let event = command_to_telemetry_event(&command);
     send_telemetry_sync_from_app_ctx!(event, ctx);
 

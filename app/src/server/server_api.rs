@@ -1522,6 +1522,9 @@ impl ServerApiProvider {
         experiments: Vec<ServerExperiment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if warp_core::offline::is_offline() {
+            return;
+        }
         ServerExperiments::handle(ctx).update(ctx, |state, ctx| {
             state.apply_latest_state(experiments, ctx);
         });
