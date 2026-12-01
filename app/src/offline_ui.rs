@@ -22,6 +22,32 @@ const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::WarpCloudAgentAPIKeys,
 ];
 
+/// Suffixes of the "Enable …"/"Disable …" command palette toggles that have no effect without a
+/// Warp account, telemetry or the hosted AI backend.
+const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
+    "settings sync",
+    "app analytics",
+    "crash reporting",
+    "cloud AI conversation storage",
+    "shared block title generation",
+    "Drive as agent context",
+    "AI",
+    "Active AI",
+    "AI credit fallback",
+    "Next Command",
+    "Rules",
+    "Suggested Rules",
+    "'#' trigger for AI command search",
+    "voice input",
+    "prompt suggestions",
+    "codebase index",
+    "auto-indexing",
+    "model picker in prompt",
+    "conversation history in tools panel",
+    "commit and pull request generation",
+    "latest user prompt as conversation title in tab names",
+];
+
 /// Shown instead of a hidden settings section.
 const FALLBACK_SETTINGS_SECTION: SettingsSection = SettingsSection::Appearance;
 
@@ -142,6 +168,14 @@ pub fn strip_hidden_user_menu_items(items: &mut Vec<MenuItem<WorkspaceAction>>) 
     while matches!(items.last(), Some(MenuItem::Separator)) {
         items.pop();
     }
+}
+
+/// Whether the command palette toggle whose enable description is `enable_description` is hidden.
+pub fn hides_toggle_setting(enable_description: &str) -> bool {
+    is_offline()
+        && enable_description
+            .strip_prefix("Enable ")
+            .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix))
 }
 
 /// Filter for editable bindings; see [`warpui::AppContext::set_editable_binding_filter`].

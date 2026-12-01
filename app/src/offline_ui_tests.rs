@@ -8,6 +8,7 @@ fn nothing_is_hidden_when_online() {
         SettingsSection::Account
     );
     assert!(is_binding_allowed("workspace:log_out"));
+    assert!(!hides_toggle_setting("Enable settings sync"));
 }
 
 #[test]

@@ -918,7 +918,9 @@ impl<T: Action + Clone> ToggleSettingActionPair<T> {
                         enabled_predicate,
                     } = action_pair;
 
-                    if !supported_on_current_platform {
+                    if !supported_on_current_platform
+                        || offline_ui::hides_toggle_setting(&descriptions.enable)
+                    {
                         None
                     } else {
                         match custom_action {
