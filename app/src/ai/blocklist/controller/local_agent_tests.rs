@@ -291,6 +291,7 @@ impl Pane {
         wait_until(app, "the link records the session's last update", |ctx| {
             self.link(ctx, id).is_some_and(|link| {
                 link.updated_at.is_some()
+                    && !link.turn_open
                     && link.updated_at == sessions.updated_at(&link.session_id)
             })
         })
@@ -1367,6 +1368,41 @@ fn a_session_updated_outside_the_app_is_resumed_with_a_note() {
             let noted = position(&transcript, |line| line == note);
             let resumed = position(&transcript, |line| line.starts_with("agent: Resumed"));
             assert!(follow_up < noted && noted < resumed, "{transcript:#?}");
+        });
+    });
+}
+
+#[test]
+fn a_session_left_mid_turn_is_resumed_without_a_note() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(
+            &mut app,
+            &["--sessions", &sessions.flag(), "--delay-ms", "100"],
+        );
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+        pane.prompt(&mut app, id, "a long one");
+        wait_until(&app, "the agent works on the second turn", |ctx| {
+            transcript(ctx, id)
+                .iter()
+                .any(|line| line == "agent: Working on: a long one")
+        })
+        .await;
+
+        // The pane moves on mid-turn: the turn is cancelled, which updates the session.
+        pane.serve_another_conversation(&mut app, id).await;
+        assert_ne!(sessions.updated_at(&link.session_id), link.updated_at);
+        pane.follow_up(&mut app, id, "and then").await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&format!("agent: Resumed {}", link.session_id)),
+                "{transcript:#?}"
+            );
+            assert_eq!(notes(ctx, id), Vec::<String>::new());
         });
     });
 }

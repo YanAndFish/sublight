@@ -44,6 +44,11 @@ pub(in crate::ai) struct SessionLink {
     /// When the agent last updated the session, as it listed it after the conversation's latest
     /// turn here. `None` when the agent does not list its sessions, or before a turn has ended.
     pub updated_at: Option<String>,
+    /// Whether a turn of this app started in the session and no listing followed it. That turn
+    /// may have changed the session after `updated_at` was read, so a different time no longer
+    /// means something else did.
+    #[serde(default)]
+    pub turn_open: bool,
 }
 
 /// What became of a conversation's link when an agent process took the conversation on.
@@ -190,6 +195,7 @@ pub(in crate::ai) fn reopen_outcome(
                 updated_at: Some(now),
             },
         ) => AttachOutcome::Resumed(match &link.updated_at {
+            Some(_) if link.turn_open => SessionChange::Unknown,
             Some(seen) if seen == now => SessionChange::Unchanged,
             Some(_) => SessionChange::ChangedOutside,
             None => SessionChange::Unknown,

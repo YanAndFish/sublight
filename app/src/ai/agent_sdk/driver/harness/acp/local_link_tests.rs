@@ -8,6 +8,15 @@ fn link(updated_at: Option<&str>) -> SessionLink {
         session_id: "ses_earlier".to_owned(),
         cwd: PathBuf::from("/work"),
         updated_at: updated_at.map(str::to_owned),
+        turn_open: false,
+    }
+}
+
+/// A link saved while a turn of this app was running in the session.
+fn link_with_open_turn(updated_at: Option<&str>) -> SessionLink {
+    SessionLink {
+        turn_open: true,
+        ..link(updated_at)
     }
 }
 
@@ -76,6 +85,21 @@ fn a_reopened_session_is_compared_with_its_last_update_only_when_both_are_known(
             SessionChange::Unknown,
         ),
         (link(Some("t1")), Listing::Absent, SessionChange::Unknown),
+        (
+            link_with_open_turn(Some("t1")),
+            listed(Some("t1")),
+            SessionChange::Unknown,
+        ),
+        (
+            link_with_open_turn(Some("t1")),
+            listed(Some("t2")),
+            SessionChange::Unknown,
+        ),
+        (
+            link_with_open_turn(None),
+            listed(Some("t2")),
+            SessionChange::Unknown,
+        ),
     ];
     for (link, listing, change) in cases {
         assert_eq!(

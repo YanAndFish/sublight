@@ -583,7 +583,7 @@ fn run_session(
 }
 
 /// Reports `link` again, with the session's latest update as the agent lists it, after each
-/// end of a turn noted on `turn_ends`.
+/// end of a turn noted on `turn_ends`, whether or not the update changed.
 async fn report_link_after_turns(
     connection: Arc<AcpConnection>,
     mut link: SessionLink,
@@ -598,15 +598,13 @@ async fn report_link_after_turns(
         else {
             continue;
         };
-        if link.updated_at.as_ref() != Some(&updated_at) {
-            link.updated_at = Some(updated_at);
-            if events
-                .send(LocalAgentEvent::Linked(link.clone()))
-                .await
-                .is_err()
-            {
-                return;
-            }
+        link.updated_at = Some(updated_at);
+        if events
+            .send(LocalAgentEvent::Linked(link.clone()))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -1118,6 +1116,7 @@ async fn handshake(
             session_id: session.session_id.clone(),
             cwd: launch.cwd.clone(),
             updated_at,
+            turn_open: false,
         },
         session_id: session.session_id,
         outcome,

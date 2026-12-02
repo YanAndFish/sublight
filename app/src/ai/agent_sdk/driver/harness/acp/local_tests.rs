@@ -586,6 +586,7 @@ fn link_to(session_id: &str) -> SessionLink {
         session_id: session_id.to_owned(),
         cwd: std::env::temp_dir(),
         updated_at: None,
+        turn_open: false,
     }
 }
 

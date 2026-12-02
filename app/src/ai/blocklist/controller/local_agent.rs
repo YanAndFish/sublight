@@ -10,7 +10,7 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use session_sharing_protocol::common::ParticipantId;
 use warp_multi_agent_api::{ResponseEvent, response_event};
-use warpui::{ModelContext, ModelHandle, SingletonEntity as _};
+use warpui::{AppContext, ModelContext, ModelHandle, SingletonEntity as _};
 
 use super::external_harness::ExternalHarnessPrompt;
 use super::response_stream::ResponseStreamId;
@@ -23,7 +23,7 @@ use crate::ai::agent::{
     ChatGPTSubscriptionErrorActionKind, RenderableAIError,
 };
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
-use crate::ai::agent_sdk::driver::harness::acp::local::link::SessionLinks;
+use crate::ai::agent_sdk::driver::harness::acp::local::link::{SessionLink, SessionLinks};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, OptionsState};
 use crate::ai::agent_sdk::driver::harness::acp::local::{
     ChoiceOutcome, LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch,
@@ -474,7 +474,7 @@ impl BlocklistAIController {
                     "The local agent (pid {pid:?}) opened session {} ({outcome:?})",
                     link.session_id
                 );
-                self.local_agent.links.save(conversation_id, &link);
+                self.save_local_agent_link(conversation_id, link, ctx);
                 if let Some(options) = options {
                     self.change_local_agent_options(ctx, |state| {
                         state.announce(conversation_id, options);
@@ -482,7 +482,7 @@ impl BlocklistAIController {
                 }
             }
             (LocalAgentEvent::Linked(link), Some(_)) => {
-                self.local_agent.links.save(conversation_id, &link);
+                self.save_local_agent_link(conversation_id, link, ctx);
             }
             (LocalAgentEvent::Failed(error), Some(binding)) => {
                 let stream_id = binding.last_stream.clone();
@@ -503,6 +503,33 @@ impl BlocklistAIController {
                 | LocalAgentEvent::Stopped,
                 None,
             ) => {}
+        }
+    }
+
+    /// Saves `link` for the conversation, marked with whether a turn of it is running.
+    fn save_local_agent_link(
+        &self,
+        conversation_id: AIConversationId,
+        mut link: SessionLink,
+        ctx: &AppContext,
+    ) {
+        link.turn_open = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_some_and(|conversation| is_turn_running(conversation.status()));
+        self.local_agent.links.save(conversation_id, &link);
+    }
+
+    /// Marks the conversation's link with a turn that started, until the agent's listing after
+    /// the turn clears it.
+    fn mark_local_agent_turn_open(&self, conversation_id: AIConversationId) {
+        if let Some(mut link) = self
+            .local_agent
+            .links
+            .load(conversation_id)
+            .filter(|link| !link.turn_open)
+        {
+            link.turn_open = true;
+            self.local_agent.links.save(conversation_id, &link);
         }
     }
 
@@ -528,6 +555,18 @@ impl BlocklistAIController {
             self.local_agent.links.forget(*conversation_id);
             let conversation_id = *conversation_id;
             self.change_local_agent_options(ctx, |options| options.forget(conversation_id));
+        }
+        if let BlocklistAIHistoryEvent::UpdatedConversationStatus {
+            conversation_id,
+            update: ConversationStatusUpdate::Changed { prev_status },
+            new_status,
+            ..
+        } = event
+            && self.bound_local_agent_conversation() == Some(*conversation_id)
+            && !is_turn_running(prev_status)
+            && is_turn_running(new_status)
+        {
+            self.mark_local_agent_turn_open(*conversation_id);
         }
         let Some(binding) = &mut self.local_agent.binding else {
             return;

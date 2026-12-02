@@ -32,7 +32,7 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | `session/cancel` 的应答 | 命令运行中或权限请求待答时发出，`session/prompt` 在 21–34 ms 内以 `stopReason: "cancelled"` 返回（5 次）；待答的工具调用收到 `failed` | 放手一个回合中的会话时等应答，上限 1 秒 |
 | 续接不存在的会话 | `session/resume` 回错误 `-32602`，`"Invalid params: session not found: <id>"`，`data: {sessionId}` | 任何 JSON-RPC 错误都回落到 `session/new`，覆盖这一形状 |
 | 续接成功 | 应答只有 `configOptions`，不带 `sessionId`；不改变会话的 `updatedAt` | 会话号沿用请求里的 |
-| `session/list` | 见下文"会话清单、重放与关闭" | 用 `updatedAt` 判断会话是否在应用外被续写 |
+| `session/list` | 见下文"会话清单、重放与关闭" | 用 `updatedAt` 判断会话是否在应用外被续写；应用开始的回合之后还没读到清单（回合中退出、回合中丢下会话）时不作判断，因为那个回合自己可能改了 `updatedAt` |
 | `session/close` | 应答 `{}`；会话仍在库里，仍可列出、可续接；不写空闲标记 | 不能代替 `session/cancel` |
 | 修改文件（edit 工具） | 差异内容只出现在权限请求和 `completed` 通知里，宣布和 in_progress 时没有 | 映射器要能处理迟到的差异 |
 | 新建文件（write 工具） | 全程没有差异内容，`rawInput` 为 `{path, content}`；在 `edit: ask` 下也没有发权限请求 | 按现状会渲染成通用工具调用，需要归一化成差异 |
