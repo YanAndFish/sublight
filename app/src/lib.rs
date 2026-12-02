@@ -225,6 +225,7 @@ use terminal::session_settings::SessionSettings;
 use url::Url;
 // Re-export the debounce function to simplify imports.
 pub use warp_core::r#async::debounce;
+use warp_core::brand;
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
 use warp_core::offline::is_offline;
 // Re-export the send_telemetry_from_ctx macro at the crate root level
@@ -834,6 +835,12 @@ pub fn run() -> Result<()> {
                 return warp_cli::completions::generate_to_stdout(*shell);
             }
             warp_cli::Command::CommandLine(cmd) => {
+                if is_offline() {
+                    return Err(anyhow!(
+                        "{} does not support this command",
+                        brand::PRODUCT_NAME
+                    ));
+                }
                 #[cfg(not(target_family = "wasm"))]
                 if let CliCommand::EnvironmentCheckout(args) = cmd.as_ref() {
                     let (mut tracing_initialization, parent_context) =
