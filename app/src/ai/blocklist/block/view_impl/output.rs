@@ -56,7 +56,9 @@ use super::{
 };
 use crate::ai::agent::api::ServerConversationToken;
 use crate::ai::agent::comment::ReviewComment;
-use crate::ai::agent::conversation::{AIConversation, RecordingSpanInfo, RecordingSpanStatus};
+use crate::ai::agent::conversation::{
+    AIConversation, ConversationDriver, RecordingSpanInfo, RecordingSpanStatus,
+};
 use crate::ai::agent::icons::{self, gray_stop_icon, yellow_stop_icon};
 use crate::ai::agent::request_metadata::TurnPanelData;
 use crate::ai::agent::task::TaskId;
@@ -3980,7 +3982,16 @@ pub fn action_icon<V: View>(
             }
         },
         None => {
-            if ai_block_model.status(app).is_streaming() {
+            // A harness reports what it ran in a later stream of the same turn.
+            if ai_block_model.status(app).is_streaming()
+                || ai_block_model
+                    .conversation(app)
+                    .is_some_and(|conversation| {
+                        conversation.driver() == ConversationDriver::ExternalHarness
+                            && (conversation.status().is_in_progress()
+                                || conversation.status().is_blocked())
+                    })
+            {
                 if ai_block_model.is_first_action_in_output(action_id, app) {
                     icons::yellow_running_icon(appearance)
                 } else {
