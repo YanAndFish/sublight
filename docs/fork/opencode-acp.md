@@ -25,6 +25,7 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | 修改文件的权限请求 | 请求体的 `content` 带完整差异（`oldText`、`newText`） | 确认框可以直接显示差异 |
 | 权限选项 | `once`（allow_once）、`always`（allow_always）、`reject`（reject_once） | 没有 reject_always |
 | 拒绝权限请求之后 | 该工具调用收到 `failed`（"The user declined this tool call"），随后 `session/prompt` 以 `stopReason: "cancelled"` 返回 | 拒绝即结束这一回合，对话显示为已取消；用户再发消息才继续 |
+| 回合怎样才算收尾 | 只有 `session/cancel` 和正常结束会在 OpenCode 的会话记录里写下空闲标记。选择 `reject`、回合中关闭 stdin、回合中杀进程都不会，会话停在"进行中" | 见下文"未收尾的回合会被后台服务接着执行" |
 | 修改文件（edit 工具） | 差异内容只出现在权限请求和 `completed` 通知里，宣布和 in_progress 时没有 | 映射器要能处理迟到的差异 |
 | 新建文件（write 工具） | 全程没有差异内容，`rawInput` 为 `{path, content}`；在 `edit: ask` 下也没有发权限请求 | 按现状会渲染成通用工具调用，需要归一化成差异 |
 | 读文件（read 工具） | `rawInput` 为 `{path}`（相对路径），`locations` 带绝对路径；结果是带行号的文本 | 扣到 in_progress 后宣布为读文件 |
@@ -139,6 +140,29 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 ```json
 {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":4005,"outputTokens":51,"totalTokens":38143,"thoughtTokens":295,"cachedReadTokens":33792},"_meta":{}}}
 ```
+
+## 未收尾的回合会被后台服务接着执行（2026-12-02 实测）
+
+OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命令行都会用它）启动时，会找出所有停在"进行中"的会话，插入一条 "The server restarted while you were working. Continue from where you left off" 然后接着执行。`opencode acp` 自带的 stdio 服务不做这件事，但它和后台服务共用同一个会话库。
+
+实测到的后果：探针里一次被拒绝的编辑，在约 3 分钟后后台服务重启时被执行了，没有任何人确认；另一个三小时前被杀掉的会话同时重跑了它的命令。
+
+各种结束方式之后会话记录的状态（`opencode session export <id>` 的 `info.time` 与最后一条消息）：
+
+| 结束方式 | 空闲标记 | 后台服务重启后 |
+|---|---|---|
+| 回合正常结束 | 有（`succeeded`） | 不动 |
+| 回合中发 `session/cancel`，等应答后关闭 stdin | 有（`interrupted`） | 不动 |
+| 权限请求到达时发 `session/cancel` 并应答 `cancelled` | 有（`interrupted`） | 不动 |
+| 权限请求选 `reject`（之后无论是否再发 `session/cancel`、是否正常关闭 stdin） | **无** | 接着执行，被拒绝的操作会被执行 |
+| 回合中关闭 stdin（进程以 0 退出） | **无** | 接着执行 |
+| 回合中杀进程 | **无** | 接着执行 |
+
+对实现的要求：
+
+- 用户选择拒绝时，不把 `reject` 发给 OpenCode，而是取消这一回合（`session/cancel`，待确认的请求应答 `cancelled`）。用户看到的结果相同：OpenCode 本来就在拒绝后结束回合。
+- 结束一个还在回合中的会话（关闭面板、切换对话、删除对话、退出应用）时，先发 `session/cancel` 并等回合返回，再关闭进程。
+- 应用崩溃或被强制结束时无法收尾，这种情况下回合可能在后台服务下次启动时继续。
 
 ## 重录
 
