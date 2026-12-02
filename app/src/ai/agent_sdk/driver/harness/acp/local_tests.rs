@@ -910,7 +910,7 @@ fn permission_requests_are_put_to_the_user_and_their_choice_is_sent_back() {
                 PermissionPrompt {
                     title: "notes.txt".to_owned(),
                     subject: PermissionSubject::Edits(vec![FileEdit {
-                        path: notes_path(),
+                        path: "notes.txt".to_owned(),
                         old_text: Some("line one\nline two\nline three\n".to_owned()),
                         new_text: "line one\nline 2\nline three\n".to_owned(),
                     }]),
@@ -1004,6 +1004,20 @@ fn a_rejection_cancels_the_turn_of_an_agent_that_cancels_on_reject() {
         wire.prompt_answered().map(|(_, reason)| reason).as_deref(),
         Some("cancelled")
     );
+}
+
+#[test]
+fn an_edited_file_is_named_relative_to_the_working_directory_only_when_inside_it() {
+    let cwd = Path::new("/work/project");
+    for (path, shown) in [
+        ("/work/project/notes.txt", Some("notes.txt")),
+        ("/work/project/src/main.rs", Some("src/main.rs")),
+        ("/work/project", None),
+        ("/work/project-other/notes.txt", None),
+        ("/etc/hosts", None),
+    ] {
+        assert_eq!(path_under(path, cwd).as_deref(), shown, "{path}");
+    }
 }
 
 #[test]

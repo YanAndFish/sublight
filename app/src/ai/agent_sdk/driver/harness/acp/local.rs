@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -176,6 +176,7 @@ pub(in crate::ai) enum PermissionSubject {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ai) struct FileEdit {
+    /// Relative to the session's working directory when the file is under it, else absolute.
     pub path: String,
     /// `None` when the edit creates the file.
     pub old_text: Option<String>,
@@ -430,6 +431,7 @@ fn run_session(
     let handler = permission_handler(
         conversation_id,
         permissions,
+        launch.cwd.clone(),
         launch.cancels_on_reject,
         interrupts,
     );
@@ -954,11 +956,12 @@ async fn handshake(
 }
 
 /// Answers the agent's requests: permission requests go to the user, and nothing else is
-/// offered. With `cancels_on_reject`, a request the user does not allow cancels the turn through
-/// `interrupts`.
+/// offered. `cwd` is the session's working directory. With `cancels_on_reject`, a request the
+/// user does not allow cancels the turn through `interrupts`.
 fn permission_handler(
     conversation_id: AIConversationId,
     permissions: Arc<dyn PermissionPrompter>,
+    cwd: PathBuf,
     cancels_on_reject: bool,
     interrupts: async_channel::Sender<ExternalHarnessCancel>,
 ) -> AgentRequestHandler {
@@ -970,7 +973,7 @@ fn permission_handler(
                 Ok(params) => params,
                 Err(error) => return future::ready(Err(RpcError::internal(error))).boxed(),
             };
-            let (chosen, options) = match permission_prompt(params) {
+            let (chosen, options) = match permission_prompt(params, &cwd) {
                 Some(prompt) => {
                     let options = prompt.options.clone();
                     (permissions.ask(conversation_id, prompt), options)
@@ -1034,8 +1037,9 @@ fn permission_reply(
     }
 }
 
-/// The prompt for a permission request, or `None` when it offers no option of a known kind.
-fn permission_prompt(params: RequestPermissionParams) -> Option<PermissionPrompt> {
+/// The prompt for a permission request in a session working in `cwd`, or `None` when it offers
+/// no option of a known kind.
+fn permission_prompt(params: RequestPermissionParams, cwd: &Path) -> Option<PermissionPrompt> {
     let options: Vec<PermissionChoice> = params
         .options
         .into_iter()
@@ -1068,7 +1072,7 @@ fn permission_prompt(params: RequestPermissionParams) -> Option<PermissionPrompt
                 old_text,
                 new_text,
             } => Some(FileEdit {
-                path,
+                path: path_under(&path, cwd).unwrap_or(path),
                 old_text,
                 new_text,
             }),
@@ -1089,6 +1093,12 @@ fn permission_prompt(params: RequestPermissionParams) -> Option<PermissionPrompt
         subject,
         options,
     })
+}
+
+/// `path` relative to `dir`, when it lies inside it.
+fn path_under(path: &str, dir: &Path) -> Option<String> {
+    let relative = Path::new(path).strip_prefix(dir).ok()?;
+    (!relative.as_os_str().is_empty()).then(|| relative.display().to_string())
 }
 
 /// The turn driver's view of the terminal's AI controller, reached on the foreground thread.
