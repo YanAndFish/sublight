@@ -3,18 +3,28 @@
 # Smoke-test that a Sublight build opens no network connections beyond loopback.
 #
 # Launches the app with a fresh, empty HOME, polls the sockets of the app and all of its
-# descendant processes with lsof, and fails if any socket has a non-loopback peer.
+# descendant processes with lsof, and fails if any socket has a non-loopback peer. Subtrees rooted
+# at the local agent program (default: opencode) talk to model providers by design: their peers are
+# listed as agent traffic and not checked. The app itself and every other descendant stay checked.
+# After the watch window, the app's logs are searched for the offline sink address 127.0.0.1:9; a
+# hit means some code path still tried to reach the closed backend, and fails the check.
 #
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
 #   - DNS lookups go through mDNSResponder on macOS and are not attributed to the app.
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
+#   - Anything the agent program runs (tools, MCP servers) is part of its subtree and not checked.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
-# Usage: ./script/sublight/check_egress [--duration <seconds>] [<path to sublight binary>]
+# Usage: ./script/sublight/check_egress [--duration <seconds>] [--home <dir>]
+#                                      [--agent-program <name>[,<name>...]] [<sublight binary>]
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
+#   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
+#   instead of a fresh one; that directory is never deleted.
+#   --agent-program names the executables whose subtrees are not checked; repeatable, and the
+#   first use replaces the default.
 
 set -euo pipefail
 
@@ -23,9 +33,16 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 DURATION=60
 BINARY="${REPO_ROOT}/target/debug/sublight"
 POLL_INTERVAL=0.2
+APP_HOME=""
+AGENT_PROGRAMS=(opencode)
+AGENT_PROGRAMS_SET=0
+# Address of the offline backend sink (warp_core::offline). A trailing digit would be another port.
+SINK_PATTERN='127\.0\.0\.1:9([^0-9]|$)'
+# warp_core::brand::LOG_FILE_NAME; the GUI writes it to $HOME/Library/Logs when stdout is not a tty.
+LOG_FILE_NAME="sublight.log"
 
-# Arguments are parsed before any directory change so relative binary paths resolve against the
-# caller's working directory.
+# Arguments are parsed before any directory change so relative paths resolve against the caller's
+# working directory.
 while (( "$#" )); do
   case "$1" in
     --duration)
@@ -36,8 +53,29 @@ while (( "$#" )); do
       DURATION="$2"
       shift 2
       ;;
+    --home)
+      if [[ $# -lt 2 || ! -d "$2" ]]; then
+        echo "error: --home needs an existing directory" >&2
+        exit 2
+      fi
+      APP_HOME="$(cd "$2" && pwd)"
+      shift 2
+      ;;
+    --agent-program)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --agent-program needs a program name" >&2
+        exit 2
+      fi
+      if (( ! AGENT_PROGRAMS_SET )); then
+        AGENT_PROGRAMS=()
+        AGENT_PROGRAMS_SET=1
+      fi
+      IFS=, read -r -a names <<<"$2"
+      AGENT_PROGRAMS+=("${names[@]}")
+      shift 2
+      ;;
     -h|--help)
-      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -57,28 +95,50 @@ cd "${REPO_ROOT}"
 
 WORK_DIR="$(mktemp -d -t sublight-egress)"
 HITS_FILE="${WORK_DIR}/hits"
+AGENT_HITS_FILE="${WORK_DIR}/agent-hits"
 PROCESSES_FILE="${WORK_DIR}/processes"
-touch "${HITS_FILE}" "${PROCESSES_FILE}"
-FRESH_HOME="${WORK_DIR}/home"
-mkdir -p "${FRESH_HOME}"
+touch "${HITS_FILE}" "${AGENT_HITS_FILE}" "${PROCESSES_FILE}"
+if [[ -z "${APP_HOME}" ]]; then
+  APP_HOME="${WORK_DIR}/home"
+  mkdir -p "${APP_HOME}"
+fi
 
-HOME="${FRESH_HOME}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+HOME="${APP_HOME}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
-descendants() {
-  local pid="$1"
-  echo "${pid}"
-  local child
-  for child in $(pgrep -P "${pid}" 2>/dev/null || true); do
-    descendants "${child}"
-  done
+# Prints "<strict|agent> <pid> <command>" for the app and each descendant. A process whose
+# executable name is an agent program, and everything below it, is "agent"; the app itself never is.
+classify_tree() {
+  ps -A -o pid=,ppid=,comm= | awk -v root="${APP_PID}" -v agents="$(IFS=,; echo "${AGENT_PROGRAMS[*]}")" '
+    BEGIN { n = split(agents, list, ","); for (i = 1; i <= n; i++) is_agent[list[i]] = 1 }
+    {
+      pid = $1; ppid = $2
+      comm = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", comm)
+      name = comm; sub(/.*\//, "", name)
+      command[pid] = comm; agent_root[pid] = (name in is_agent)
+      children[ppid] = children[ppid] " " pid
+    }
+    function walk(pid, kind,    k, i, kids) {
+      if (pid != root && agent_root[pid]) kind = "agent"
+      print kind, pid, command[pid]
+      k = split(children[pid], kids, " ")
+      for (i = 1; i <= k; i++) walk(kids[i], kind)
+    }
+    END { if (root in command) walk(root, "strict") }
+  '
+}
+
+all_pids() {
+  classify_tree | awk '{ print $2 }'
 }
 
 cleanup() {
   local pids
-  pids="$(descendants "${APP_PID}" | tr '\n' ' ')"
+  pids="$(all_pids | tr '\n' ' ')"
   # shellcheck disable=SC2086
-  kill ${pids} 2>/dev/null || true
+  kill ${APP_PID} ${pids} 2>/dev/null || true
+  # Reaping the job here keeps bash from printing a "Terminated" notice for it.
+  wait "${APP_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -89,34 +149,82 @@ is_loopback_peer() {
   esac
 }
 
-echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${FRESH_HOME}"
+# Appends "<peer> (<command>)" to $2 for every non-loopback socket of the comma-separated pids in $1.
+record_peers() {
+  local pids="$1" out="$2" field command=""
+  [[ -n "${pids}" ]] || return 0
+  # Process-set fields (c) precede the per-file fields; the NAME field (n) is "<local>-><peer>" for
+  # connected sockets, and listeners have no peer.
+  while read -r field; do
+    case "${field}" in
+      c*) command="${field#c}" ;;
+      n*)
+        local name="${field#n}" peer
+        peer="${name#*->}"
+        if [[ "${peer}" != "${name}" ]] && ! is_loopback_peer "${peer}"; then
+          echo "${peer} (${command})" >>"${out}"
+        fi
+        ;;
+    esac
+  done < <(lsof -nP -a -i -p "${pids}" -F cn 2>/dev/null)
+}
+
+# Lists log lines from this run that mention the offline sink. With a reused HOME, rotated logs of
+# earlier runs (*.old.*) are skipped.
+sink_hits() {
+  local file
+  for file in "${WORK_DIR}/stdout.log" "${WORK_DIR}/stderr.log" \
+      "${APP_HOME}/Library/Logs/${LOG_FILE_NAME}"*; do
+    [[ -f "${file}" && "${file}" != *.old.* ]] || continue
+    grep -En "${SINK_PATTERN}" "${file}" | head -n 20 | sed "s|^|  ${file}:|" || true
+  done
+}
+
+echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${APP_HOME}"
+echo "Agent programs (subtrees not checked): ${AGENT_PROGRAMS[*]}"
 END_TIME=$(( $(date +%s) + DURATION ))
 while (( $(date +%s) < END_TIME )); do
   if ! kill -0 "${APP_PID}" 2>/dev/null; then
     echo "error: the app exited early; see ${WORK_DIR}/stderr.log" >&2
     exit 2
   fi
-  PIDS="$(descendants "${APP_PID}" | paste -sd, -)"
-  ps -o comm= -p "${PIDS}" >>"${PROCESSES_FILE}" 2>/dev/null || true
-  # The NAME column is "<local>-><peer>" for connected sockets; listeners have no peer.
-  while read -r name; do
-    peer="${name#*->}"
-    if [[ "${peer}" != "${name}" ]] && ! is_loopback_peer "${peer}"; then
-      echo "${peer}" >>"${HITS_FILE}"
-    fi
-  done < <(lsof -nP -a -i -p "${PIDS}" -F n 2>/dev/null | sed -n 's/^n//p')
+  TREE="$(classify_tree)"
+  awk '{ kind = $1; sub(/^[a-z]+ [0-9]+ /, ""); print (kind == "agent" ? "(agent) " : "") $0 }' \
+    <<<"${TREE}" >>"${PROCESSES_FILE}"
+  record_peers "$(awk '$1 == "strict" { print $2 }' <<<"${TREE}" | paste -sd, -)" "${HITS_FILE}"
+  record_peers "$(awk '$1 == "agent" { print $2 }' <<<"${TREE}" | paste -sd, -)" "${AGENT_HITS_FILE}"
   sleep "${POLL_INTERVAL}"
 done
+SINK_HITS="$(sink_hits)"
 
 echo "Processes observed (review for network tools):"
 sort -u "${PROCESSES_FILE}" | sed 's/^/  /'
 
+if [[ -s "${AGENT_HITS_FILE}" ]]; then
+  echo "Agent traffic, not checked:"
+  sort -u "${AGENT_HITS_FILE}" | sed 's/^/  /'
+fi
+
+FAILED=0
 if [[ -s "${HITS_FILE}" ]]; then
   echo "FAIL: non-loopback connections observed:"
   sort -u "${HITS_FILE}" | sed 's/^/  /'
-  echo "Logs and the temporary HOME are kept in ${WORK_DIR}"
+  FAILED=1
+fi
+if [[ -n "${SINK_HITS}" ]]; then
+  echo "FAIL: the app logged attempts to reach the offline sink 127.0.0.1:9:"
+  echo "${SINK_HITS}"
+  FAILED=1
+fi
+if (( FAILED )); then
+  if [[ "${APP_HOME}" == "${WORK_DIR}/home" ]]; then
+    echo "Logs and the temporary HOME are kept in ${WORK_DIR}"
+  else
+    echo "Logs are kept in ${WORK_DIR} and ${APP_HOME}/Library/Logs"
+  fi
   exit 1
 fi
+echo "No offline-sink lines in the app's logs"
 echo "PASS: no non-loopback connections observed in ${DURATION}s"
 cleanup
 trap - EXIT
