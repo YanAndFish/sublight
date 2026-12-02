@@ -1,5 +1,5 @@
-//! Command-line surface of offline builds: subcommands that need Warp's servers are rejected and
-//! hidden, and the remaining help text avoids naming the upstream product.
+//! Command-line surface of offline builds: subcommands that need Warp's servers are removed and
+//! rejected, and the remaining help text avoids naming the upstream product.
 
 use warp_core::brand;
 
@@ -7,6 +7,7 @@ use warp_core::brand;
 pub const SERVER_SUBCOMMANDS: &[&str] = &[
     "agent",
     "environment",
+    "e",
     "environment-checkout",
     "mcp",
     "run",
@@ -20,6 +21,7 @@ pub const SERVER_SUBCOMMANDS: &[&str] = &[
     "whoami",
     "provider",
     "integration",
+    "i",
     "schedule",
     "secret",
     "federate",
@@ -41,26 +43,40 @@ pub fn reject_server_subcommand(command: &clap::Command, args: &[String]) {
 
 fn find_server_subcommand<'a>(command: &'a clap::Command, args: &'a [String]) -> Option<&'a str> {
     let mut positionals = positional_tokens(command, args);
-    let first = positionals.next()?;
-    let candidate = if first == "help" {
-        positionals.next()?
-    } else {
-        first
-    };
-    SERVER_SUBCOMMANDS.contains(&candidate).then_some(candidate)
+    while let Some(token) = positionals.next() {
+        if token == "help" {
+            return positionals
+                .next()
+                .filter(|candidate| SERVER_SUBCOMMANDS.contains(candidate));
+        }
+        if SERVER_SUBCOMMANDS.contains(&token) {
+            return Some(token);
+        }
+        // Once a non-server subcommand begins, subsequent tokens belong to that subcommand rather
+        // than top-level parsing.
+        if command.find_subcommand(token).is_some() {
+            return None;
+        }
+    }
+    None
 }
 
-/// Yields the tokens of `args` (after the binary name) that are not options or option values,
-/// using `command`'s argument definitions to tell which options consume the next token.
+/// Yields the tokens of `args` (after the binary name) before `--` that are not options or option
+/// values, using `command`'s argument definitions to tell which options consume the next token.
 fn positional_tokens<'a>(
     command: &'a clap::Command,
     args: &'a [String],
 ) -> impl Iterator<Item = &'a str> + 'a {
     let mut tokens = args.iter().skip(1).map(String::as_str);
+    let mut ended = false;
     std::iter::from_fn(move || {
+        if ended {
+            return None;
+        }
         while let Some(token) = tokens.next() {
             if token == "--" {
-                return tokens.next();
+                ended = true;
+                return None;
             }
             if let Some(long) = token.strip_prefix("--") {
                 if !long.contains('=') && takes_value(command, |arg| arg.get_long() == Some(long)) {
@@ -88,10 +104,8 @@ fn takes_value(command: &clap::Command, is_match: impl Fn(&clap::Arg) -> bool) -
         .any(|arg| is_match(arg) && arg.get_action().takes_values())
 }
 
-pub fn customize_command(mut command: clap::Command) -> clap::Command {
-    for subcommand in SERVER_SUBCOMMANDS {
-        command = mut_subcommand_if_present(command, subcommand, |c| c.hide(true));
-    }
+pub fn customize_command(command: clap::Command) -> clap::Command {
+    let mut command = strip_server_subcommands(command);
     command = mut_subcommand_if_present(command, "completions", |c| {
         c.about("Generate shell completions for your shell to stdout.")
             .long_about(completions_long_about())
@@ -100,15 +114,40 @@ pub fn customize_command(mut command: clap::Command) -> clap::Command {
         c.about("Print the JSON schema for this build's settings and exit.")
     });
     command
-        .name(brand::PRODUCT_ID)
+        .mut_arg("api_key", |arg| arg.hide(true))
+        .mut_arg("output_format", |arg| arg.hide(true))
+}
+
+fn strip_server_subcommands(command: clap::Command) -> clap::Command {
+    let mut stripped = clap::Command::new(brand::PRODUCT_ID)
         .display_name(brand::PRODUCT_NAME)
         .about(format!(
             "Command-line interface for {}",
             brand::PRODUCT_NAME
         ))
-        .mut_arg("api_key", |arg| arg.hide(true))
-        .mut_arg("output_format", |arg| arg.hide(true))
-        .after_help(after_help())
+        .subcommand_precedence_over_arg(command.is_subcommand_precedence_over_arg_set())
+        .after_help(after_help());
+
+    if command.get_version().is_some() {
+        stripped = stripped.version(crate::version_string());
+    }
+
+    stripped
+        .args(command.get_arguments().cloned())
+        .groups(command.get_groups().cloned())
+        .subcommands(
+            command
+                .get_subcommands()
+                .filter(|subcommand| !is_server_subcommand(subcommand))
+                .cloned(),
+        )
+}
+
+fn is_server_subcommand(subcommand: &clap::Command) -> bool {
+    SERVER_SUBCOMMANDS.contains(&subcommand.get_name())
+        || subcommand
+            .get_all_aliases()
+            .any(|alias| SERVER_SUBCOMMANDS.contains(&alias))
 }
 
 /// Applies `f` to the subcommand matching `name` (or one of its aliases), if any. Clap panics when
