@@ -33,6 +33,9 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 DURATION=60
 BINARY="${REPO_ROOT}/target/debug/sublight"
 POLL_INTERVAL=0.2
+CLEANUP_TIMEOUT_SECS=5
+CLEANUP_KILL_TIMEOUT_SECS=2
+CLEANUP_POLL_INTERVAL=0.1
 APP_HOME=""
 AGENT_PROGRAMS=(opencode)
 AGENT_PROGRAMS_SET=0
@@ -85,7 +88,7 @@ while (( "$#" )); do
   esac
 done
 
-if [[ ! -x "${BINARY}" ]]; then
+if [[ ! -f "${BINARY}" || ! -x "${BINARY}" ]]; then
   echo "error: ${BINARY} is not an executable; build it with 'cargo build --bin sublight'" >&2
   exit 2
 fi
@@ -128,15 +131,67 @@ classify_tree() {
   '
 }
 
-all_pids() {
-  classify_tree | awk '{ print $2 }'
+descendants() {
+  local pid="$1"
+  echo "${pid}"
+  local child
+  for child in $(pgrep -P "${pid}" 2>/dev/null || true); do
+    descendants "${child}"
+  done
+}
+
+# Sends $1 (TERM or KILL) to CLEANUP_PIDS and any descendants they spawn, polling until they exit or
+# $2 seconds elapse. Leaves any surviving PIDs in CLEANUP_PIDS.
+signal_and_wait() {
+  local sig="$1" timeout="$2"
+  local next=() alive=() pid deadline
+
+  (( ${#CLEANUP_PIDS[@]} > 0 )) || return 0
+  kill "-${sig}" "${CLEANUP_PIDS[@]}" 2>/dev/null || true
+
+  deadline=$(( $(date +%s) + timeout ))
+  while (( ${#CLEANUP_PIDS[@]} > 0 )); do
+    next=()
+    while IFS= read -r pid; do
+      [[ -n "${pid}" ]] && next+=("${pid}")
+    done < <(
+      for pid in "${CLEANUP_PIDS[@]}"; do
+        descendants "${pid}"
+      done | sort -u
+    )
+
+    alive=()
+    for pid in "${next[@]}"; do
+      if kill -0 "${pid}" 2>/dev/null; then
+        alive+=("${pid}")
+        if [[ " ${CLEANUP_PIDS[*]} " != *" ${pid} "* ]]; then
+          kill "-${sig}" "${pid}" 2>/dev/null || true
+        fi
+      fi
+    done
+
+    CLEANUP_PIDS=()
+    if (( ${#alive[@]} > 0 )); then
+      CLEANUP_PIDS=("${alive[@]}")
+    fi
+    if (( ${#CLEANUP_PIDS[@]} == 0 )) || (( $(date +%s) >= deadline )); then
+      break
+    fi
+    sleep "${CLEANUP_POLL_INTERVAL}"
+  done
 }
 
 cleanup() {
-  local pids
-  pids="$(all_pids | tr '\n' ' ')"
-  # shellcheck disable=SC2086
-  kill ${APP_PID} ${pids} 2>/dev/null || true
+  local pid
+  CLEANUP_PIDS=()
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] && CLEANUP_PIDS+=("${pid}")
+  done < <(descendants "${APP_PID}" | sort -u)
+
+  signal_and_wait TERM "${CLEANUP_TIMEOUT_SECS}"
+  if (( ${#CLEANUP_PIDS[@]} > 0 )); then
+    signal_and_wait KILL "${CLEANUP_KILL_TIMEOUT_SECS}"
+  fi
   # Reaping the job here keeps bash from printing a "Terminated" notice for it.
   wait "${APP_PID}" 2>/dev/null || true
 }

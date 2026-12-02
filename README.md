@@ -4,7 +4,7 @@
 
 <h1 align="center">Sublight</h1>
 
-<p align="center">A local-first terminal with a native agent panel.</p>
+<p align="center">A local-first, offline-by-default macOS terminal — no account, no telemetry, with a native agent panel supporting OpenCode and local models.</p>
 
 > [!IMPORTANT]
 > Sublight is an independent, modified version of the open-source [Warp](https://github.com/warpdotdev/warp) client. It is **not affiliated with, endorsed by, or sponsored by** Warp (Denver Technologies, Inc.) or OpenCode. See [NOTICE](NOTICE).
@@ -15,14 +15,14 @@ Early development. The roadmap lives in [docs/fork/landing-plan.md](docs/fork/la
 
 | Milestone | Scope | State |
 |---|---|---|
-| M0 | Fork, build baseline, CI, license checks | done locally; macOS CI job not yet run (runner capacity) |
-| M1 | Rename and rebrand | code done; formal trademark search pending, see [compliance](docs/fork/compliance.md) |
-| M2 | Disconnect the closed-source backend: no sign-in, no requests to Warp's servers | planned |
+| M0 | Fork, build baseline, CI, license checks | done locally; macOS CI build and clippy verified, full unit-test pass with retries pending |
+| M1 | Rename and rebrand | merged; formal trademark search and manual visual sign-off pending, see [compliance](docs/fork/compliance.md) |
+| M2 | Disconnect the closed-source backend: no sign-in, no requests to Warp's servers | merged (partially verified); manual packet capture and offline walkthrough pending |
 | M3 | Drive the native agent panel with a locally installed OpenCode over ACP | planned |
 | M4 | Local models through OpenCode's provider configuration | planned |
 | M5 | First release (macOS) | planned |
 
-Until M2 lands, the app still contains upstream's server-backed features and may contact upstream services.
+Sublight now opens directly into a local terminal with offline mode enabled by default: sign-in, telemetry, cloud sync, cloud AI, and server-backed CLI subcommands and `sublight://` URI routes are disabled. Pre-release system-level packet capture and full manual offline checks are still pending — see [docs/fork/progress.md](docs/fork/progress.md).
 
 ## Building from source (macOS)
 
@@ -41,9 +41,15 @@ More details, including how the fork tracks upstream, are in [docs/fork/README.m
 
 ## How Sublight differs from upstream
 
+**Implemented (M1–M2):**
+
 - New name, bundle ID (`io.github.yanandfish.Sublight`), URL scheme (`sublight://`), config directory (`~/.sublight`), log file (`sublight.log`), and `TERM_PROGRAM=Sublight`.
 - Original icon and logo artwork.
-- Planned: no account, no cloud features, agent panel powered by OpenCode, local models.
+- Offline-by-default runtime: opens directly into the terminal with no account, telemetry, cloud sync, or requests to upstream servers; server-backed UI entries, CLI subcommands, and `sublight://` URI routes are removed or gated; third-party MCP/LSP requests identify as Sublight without `X-Warp-*` headers.
+
+**Planned (M3–M5):**
+
+- Native agent panel driven by a locally installed OpenCode over ACP, local model support through OpenCode's provider configuration, and signed macOS releases.
 
 Internal identifiers (crate names such as `warp_core`, `WARP_*` environment variables) keep their upstream names to make merging upstream changes cheap.
 
