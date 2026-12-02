@@ -3,16 +3,19 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use warp_core::offline::override_offline;
+use warp_files::FileModel;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warp_util::path::resolve_executable;
 use warpui::r#async::Timer;
-use warpui::{App, AppContext, ModelHandle};
+use warpui::{App, AppContext, ModelHandle, ViewHandle};
 
 use super::*;
 use crate::ai::agent::{AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput};
 use crate::ai::blocklist::CancellationRoute;
 use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
+use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
+use crate::terminal::TerminalView;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 const FAKE_AGENT: &str = concat!(
@@ -49,6 +52,7 @@ enum Emitted {
 }
 
 struct Pane {
+    terminal: ViewHandle<TerminalView>,
     controller: ModelHandle<BlocklistAIController>,
     emitted: Rc<RefCell<Vec<Emitted>>>,
 }
@@ -57,9 +61,12 @@ impl Pane {
     /// A pane whose prompts go to the fake agent run with `flags`.
     fn new(app: &mut App, flags: &[&str]) -> Self {
         initialize_app_for_terminal_view(app);
+        // The diff of an edit the agent made is drawn from its payload by the code views.
+        app.add_singleton_model(FileModel::new);
         let terminal = add_window_with_terminal(app, None);
         let controller = terminal.read(app, |view, _| view.ai_controller().clone());
         let pane = Self {
+            terminal,
             controller,
             emitted: Rc::default(),
         };
@@ -139,6 +146,14 @@ impl Pane {
     fn emitted(&self) -> Vec<Emitted> {
         self.emitted.borrow().clone()
     }
+
+    /// Stops the running turn the way the status bar's Stop button and ctrl-c do.
+    fn press_stop(&self, app: &mut App) {
+        let status_bar = self.terminal.read(app, |terminal, ctx| {
+            terminal.input().as_ref(ctx).agent_status_bar().clone()
+        });
+        status_bar.update(app, |status_bar, ctx| status_bar.handle_ctrl_c(ctx));
+    }
 }
 
 /// Lets the app run until `done` holds, failing the test after about [`TIMEOUT`].
@@ -173,6 +188,17 @@ fn transcript(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
             Some(MessageKind::AgentOutput(output)) => Some(format!("agent: {}", output.text)),
             _ => None,
         })
+        .collect()
+}
+
+/// The prompt each of the conversation's blocks is headed by, in order. A block shows the first
+/// input of its exchange.
+fn block_prompts(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)
+        .unwrap()
+        .root_task_exchanges()
+        .filter_map(|exchange| exchange.input.first()?.user_query())
         .collect()
 }
 
@@ -321,7 +347,43 @@ fn a_follow_up_sent_mid_turn_joins_the_turn_instead_of_cancelling_it() {
             assert!(echo < reply, "{transcript:#?}");
             assert_eq!(count(&transcript, "agent: Done."), 1, "{transcript:#?}");
             assert_eq!(exchange_cancel_reasons(ctx, id), []);
+            assert_eq!(
+                block_prompts(ctx, id),
+                [PROMPT, "and sort them"],
+                "the follow-up heads a block of its own"
+            );
         });
+    });
+}
+
+#[test]
+fn edits_the_agent_made_show_as_view_only_diffs() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        let diffs = app.read(|ctx| {
+            ctx.views_of_type::<CodeDiffView>(pane.terminal.window_id(ctx))
+                .unwrap_or_default()
+        });
+        // The agent's edit to notes.txt and the file it created.
+        assert_eq!(diffs.len(), 2);
+        for diff in diffs {
+            diff.read(&app, |diff, _| {
+                // Only a diff waiting for the user offers Accept, Refine and Edit, and every
+                // way to accept or edit one is refused in view-only mode.
+                assert!(
+                    matches!(diff.state(), CodeDiffState::ViewOnly { .. }),
+                    "{:?}",
+                    diff.state()
+                );
+            });
+        }
     });
 }
 
@@ -398,6 +460,47 @@ fn stopping_a_turn_cancels_it_through_the_agent() {
             );
         });
         assert!(is_running(pid), "the session stays up for a follow-up");
+    });
+}
+
+#[test]
+fn the_status_bar_stop_ends_the_turn_through_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--delay-ms", "200"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the agent starts answering", |ctx| {
+            transcript(ctx, id)
+                .iter()
+                .any(|line| line.starts_with("agent: Working on:"))
+        })
+        .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+
+        pane.press_stop(&mut app);
+
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        app.read(|ctx| {
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
+            );
+        });
+        // The agent ended the stopped turn: a prompt sent now runs in the same session, and only
+        // its own turn finishes.
+        pane.prompt(&mut app, id, "and sort them");
+        wait_until(&app, "the next prompt is answered", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        assert_eq!(pane.agent_pid(&app), Some(pid));
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert_eq!(count(&transcript, "agent: Done."), 1, "{transcript:#?}");
+        });
     });
 }
 

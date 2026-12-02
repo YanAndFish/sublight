@@ -135,11 +135,14 @@ fn dead_slash_commands_are_hidden_offline() {
         commands::INVOKE_SKILL.name,
         commands::FORK.name,
         commands::USAGE.name,
+        commands::COMPACT_AND.name,
+        commands::PLAN.name,
     ];
     let working = [
         commands::AGENT.name,
         commands::CONVERSATIONS.name,
         commands::OPEN_MCP_SERVERS.name,
+        commands::COMPACT.name,
     ];
     {
         let _online = override_offline(false);

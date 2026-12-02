@@ -30,7 +30,7 @@ use warpui::{
 };
 
 use super::inline_action_icons::{self, icon_size};
-use crate::ai::agent::conversation::ConversationStatus;
+use crate::ai::agent::conversation::{ConversationDriver, ConversationStatus};
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType,
     AIAgentCitation, AIAgentOutputMessageType, CallMCPToolResult, RequestCommandOutputResult,
@@ -1287,6 +1287,18 @@ impl RequestedCommandView {
                     )
                     .into(),
                 };
+            }
+            // A harness runs the command itself, so the action model never tracks it.
+            None if !self.command_text.trim().is_empty()
+                && self
+                    .block_model
+                    .conversation(app)
+                    .is_some_and(|conversation| {
+                        conversation.driver() == ConversationDriver::ExternalHarness
+                    }) =>
+            {
+                title = self.get_header_title_text(app).into();
+                font_override = Some(appearance.monospace_font_family());
             }
             None => {
                 if self.block_model.status(app).is_streaming() {

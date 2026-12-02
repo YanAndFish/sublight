@@ -2763,7 +2763,10 @@ impl AIBlock {
         let autonomy_allowed = {
             let scope = self.controller.as_ref(ctx).team_context(ctx);
             is_agent_mode_autonomy_allowed(&scope, ctx)
-        };
+        } && self
+            .model
+            .conversation(ctx)
+            .is_some_and(|c| c.driver().executes_tool_calls_locally());
 
         for (requested_command_action_id, command, is_read_only, is_risky) in
             output.actions().filter_map(|action| {
@@ -3259,8 +3262,14 @@ impl AIBlock {
             .as_ref(ctx)
             .request_file_edits_executor(ctx);
 
-        // If the diff is being viewed in a shared session (read-only mode), populate diffs from the payload.
-        if self.action_model.as_ref(ctx).is_view_only() {
+        // If the diff is being viewed in a shared session (read-only mode), or the agent that made
+        // it applied it itself, populate diffs from the payload.
+        if self.action_model.as_ref(ctx).is_view_only()
+            || self
+                .model
+                .conversation(ctx)
+                .is_some_and(|c| !c.driver().executes_tool_calls_locally())
+        {
             let active_session = self.active_session.as_ref(ctx);
             let file_diffs = convert_file_edits_to_file_diffs(
                 file_edits,

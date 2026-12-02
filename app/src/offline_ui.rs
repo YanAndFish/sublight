@@ -150,8 +150,9 @@ const HIDDEN_BINDINGS: &[&str] = &[
 ];
 
 /// Agent-panel slash commands that need the hosted backend or Warp's own agent. Typed out in
-/// full, they reach the local agent as plain text.
-fn hidden_slash_commands() -> [&'static str; 15] {
+/// full, they reach the local agent as plain text. `/compact` stays: the local agent runs its own
+/// command of that name.
+fn hidden_slash_commands() -> [&'static str; 17] {
     [
         commands::INVOKE_SKILL.name,
         commands::ADD_PROMPT.name,
@@ -168,6 +169,10 @@ fn hidden_slash_commands() -> [&'static str; 15] {
         commands::USAGE.name,
         commands::COST.name,
         commands::COPY_DEBUGGING_ID.name,
+        // Summarizes the conversation on the server.
+        commands::COMPACT_AND.name,
+        // Plan mode is Warp's agent's; the local agent would be sent the literal text.
+        commands::PLAN.name,
     ]
 }
 
