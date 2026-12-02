@@ -26,6 +26,8 @@ pub struct Matcher {
     /// custom actions to key events during keybinding editing.
     default_keystroke_trigger_for_custom_action:
         Option<Box<dyn Fn(CustomTag) -> Option<Keystroke> + 'static>>,
+    /// Predicate on a binding's name deciding whether an editable binding is registered at all.
+    editable_binding_filter: Option<fn(&str) -> bool>,
 }
 
 #[derive(Default)]
@@ -60,6 +62,7 @@ impl Matcher {
             binding_validators: vec![],
             custom_trigger_to_keystroke_fn: None,
             default_keystroke_trigger_for_custom_action: None,
+            editable_binding_filter: None,
         }
     }
 
@@ -114,6 +117,10 @@ impl Matcher {
     ) {
         self.pending.clear();
 
+        let filter = self.editable_binding_filter;
+        let actions = actions
+            .into_iter()
+            .filter(move |binding| filter.is_none_or(|is_allowed| is_allowed(binding.name)));
         let actions = match &self.custom_trigger_to_keystroke_fn {
             None => Either::Left(actions),
             Some(custom_tag_to_keystroke) => {
@@ -208,6 +215,11 @@ impl Matcher {
         custom_to_keystroke: impl Fn(CustomTag) -> Option<Keystroke> + 'static,
     ) {
         self.custom_trigger_to_keystroke_fn = Some(Box::new(custom_to_keystroke));
+    }
+
+    /// Drops editable bindings whose name fails `filter` from every later registration.
+    pub(crate) fn set_editable_binding_filter(&mut self, filter: fn(&str) -> bool) {
+        self.editable_binding_filter = Some(filter);
     }
 
     /// Registers a lookup function that returns the default keystroke for a given custom action.

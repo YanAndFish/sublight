@@ -131,6 +131,11 @@ impl AuthState {
             return state;
         }
 
+        // Offline builds have no account, so stale credentials must not light up account UI.
+        if warp_core::offline::is_offline() {
+            return state;
+        }
+
         // Try WARP_USER_SECRET environment variable.
         if let Some(persisted) = option_env!("WARP_USER_SECRET")
             .and_then(|s| serde_json::from_str::<PersistedUser>(s).ok())

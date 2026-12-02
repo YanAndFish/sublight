@@ -322,3 +322,30 @@ fn workspace_scoped_binding_passes_tui_validation() {
     let mut matcher = matcher_with_reopen_binding(Some(id!("Workspace")));
     matcher.validate_bindings();
 }
+
+#[test]
+fn editable_binding_filter_drops_rejected_names_from_later_registrations() {
+    #[derive(Debug)]
+    struct FilterTestAction;
+
+    let mut matcher = Matcher::new(Keymap::default());
+    matcher.register_editable_bindings([EditableBinding::new(
+        "test:registered_before_filter",
+        "Registered before the filter",
+        FilterTestAction,
+    )]);
+
+    matcher.set_editable_binding_filter(|name| name != "test:rejected");
+    matcher.register_editable_bindings([
+        EditableBinding::new("test:rejected", "Rejected", FilterTestAction),
+        EditableBinding::new("test:allowed", "Allowed", FilterTestAction),
+    ]);
+
+    let names: Vec<_> = matcher
+        .editable_bindings()
+        .map(|binding| binding.name)
+        .collect();
+    assert!(names.contains(&"test:registered_before_filter"));
+    assert!(names.contains(&"test:allowed"));
+    assert!(!names.contains(&"test:rejected"));
+}

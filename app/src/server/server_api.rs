@@ -44,6 +44,7 @@ use team::TeamClient;
 use tui_onboarding::TuiOnboardingClient;
 use url::Url;
 use warp_core::context_flag::ContextFlag;
+use warp_core::offline::is_offline;
 use warp_core::telemetry::TelemetryEvent;
 use warp_errors::{AnyhowErrorExt, ErrorExt, register_error, report_error};
 use warp_server_client::HttpStatusError;
@@ -1522,6 +1523,9 @@ impl ServerApiProvider {
         experiments: Vec<ServerExperiment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if is_offline() {
+            return;
+        }
         ServerExperiments::handle(ctx).update(ctx, |state, ctx| {
             state.apply_latest_state(experiments, ctx);
         });

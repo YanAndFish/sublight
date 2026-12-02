@@ -7,11 +7,11 @@ app/src/settings/ssh.rs	^warpify\.ssh\.reuse_existing_control_master$  # TOML ke
 app/src/settings_view/mod.rs	^(Warp Drive|Warpify|Warp Agent|Oz|Oz Cloud API Keys)$  # Settings section slugs are persisted keys / CLI contract (see SettingsSection::slug docs); Display labels were renamed instead.
 
 # Upstream web app URL for creating cloud agents.
-app/src/settings_view/platform/create_api_key_modal.rs	^https://oz\.warp\.dev/agents\?new=true$  # M2: link into the hosted cloud agents web app (oz.warp.dev); goes away with the backend.
+app/src/settings_view/platform/create_api_key_modal.rs	^https://oz\.warp\.dev/agents\?new=true$  # hidden: link into the hosted cloud agents web app (oz.warp.dev); goes away with the backend.
 
 # Warp, Inc. referral program (rewards, terms, contact address) is a server-side upstream program.
-app/src/settings_view/referrals_page.rs	^(Invite a friend to Warp|Sign up to participate in Warp's referral program|Get exclusive Warp goodies when you refer someone\*|If you have any questions about the referral program, please contact referrals@warp\.dev\.)$  # M2: upstream Warp referral program; rewards and terms are Warp's, page goes away with the backend.
-app/src/settings_view/main_page.rs	^Earn rewards by sharing Warp with friends & colleagues$  # M2: CTA for the upstream Warp referral program; goes away with the backend.
+app/src/settings_view/referrals_page.rs	^(Invite a friend to Warp|Sign up to participate in Warp's referral program|Get exclusive Warp goodies when you refer someone\*|If you have any questions about the referral program, please contact referrals@warp\.dev\.)$  # hidden: upstream Warp referral program; rewards and terms are Warp's, page goes away with the backend.
+app/src/settings_view/main_page.rs	^Earn rewards by sharing Warp with friends & colleagues$  # hidden: CTA for the upstream Warp referral program; goes away with the backend.
 
 # Inline #[test] fixture data for email-domain validation.
 app/src/settings_view/teams_page.rs	^(@warp\.dev|warp\.dev>|warp\.dev\.|app\.warp\.dev|warp\.dev)$  # Test-only domain strings in test_valid_domains(); not shipped UI text.

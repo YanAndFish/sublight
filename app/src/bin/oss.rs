@@ -13,8 +13,8 @@ fn main() -> Result<()> {
         ChannelConfig {
             app_id: brand::app_id(),
             logfile_name: brand::LOG_FILE_NAME.into(),
-            server_config: WarpServerConfig::production(),
-            oz_config: OzConfig::production(),
+            server_config: WarpServerConfig::offline(),
+            oz_config: OzConfig::offline(),
             telemetry_config: None,
             crash_reporting_config: None,
             autoupdate_config: None,
@@ -24,6 +24,7 @@ fn main() -> Result<()> {
     if cfg!(debug_assertions) {
         state = state.with_additional_features(warp_core::features::DEBUG_FLAGS);
     }
+    warp_core::offline::enable();
     ChannelState::set(state);
 
     warp::run()

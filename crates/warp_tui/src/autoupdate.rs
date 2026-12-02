@@ -422,6 +422,11 @@ impl AutoupdateEligibility {
     /// The `general.autoupdate_enabled` setting is read once here, at startup;
     /// toggling it takes effect on the next launch.
     fn determine(ctx: &AppContext) -> Self {
+        if warp_core::offline::is_offline() {
+            return Self::Disabled {
+                reason: "offline builds have no update server",
+            };
+        }
         if std::env::var_os(DISABLE_ENV_VAR).is_some() {
             return Self::Disabled {
                 reason: "opted out via the WARP_TUI_DISABLE_AUTOUPDATE environment variable",

@@ -177,12 +177,17 @@ fn challenge_parameter_names(www_authenticate: &str) -> Vec<&str> {
     names
 }
 
-/// The `User-Agent` sent to remote MCP servers. Matches the one warp-server sends on managed MCP
-/// requests, so servers and WAF allowlists see one Warp MCP client identity.
+/// The `User-Agent` sent to remote MCP servers.
 ///
 /// reqwest sends no `User-Agent` by default, and some servers (e.g. Snowflake's managed MCP
 /// servers) reject such requests with a `400`.
-const MCP_USER_AGENT: &str = "Warp-MCP-Client/1.0 (+https://www.warp.dev)";
+fn mcp_user_agent() -> String {
+    format!(
+        "{}-MCP-Client/1.0 (+{})",
+        warp_core::brand::PRODUCT_NAME,
+        warp_core::brand::REPOSITORY_URL
+    )
+}
 
 /// Builds a reqwest client with custom headers for MCP HTTP/SSE connections.
 #[allow(clippy::result_large_err)]
@@ -193,7 +198,7 @@ pub fn build_client_with_headers(
 
     reqwest::Client::builder()
         // Set before the configured headers so a user-supplied `User-Agent` wins.
-        .user_agent(MCP_USER_AGENT)
+        .user_agent(mcp_user_agent())
         .default_headers(header_map)
         .build()
         .map_err(|e| {

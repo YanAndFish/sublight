@@ -35,6 +35,7 @@ pub mod local_control;
 pub mod mcp;
 pub mod memory_store;
 pub mod model;
+mod offline;
 pub mod provider;
 pub mod runner;
 pub mod schedule;
@@ -299,6 +300,9 @@ impl Args {
                 }
 
                 let command = Self::clap_command();
+                if warp_core::offline::is_offline() {
+                    offline::reject_server_subcommand(&command, &env::args().collect::<Vec<_>>());
+                }
 
                 command.try_get_matches()
                     .and_then(|matches| Self::from_arg_matches(&matches))
@@ -442,6 +446,10 @@ impl Args {
 * Read the documentation at {docs_url}
 "#
         ));
+
+        if warp_core::offline::is_offline() {
+            command = offline::customize_command(command);
+        }
 
         command
     }

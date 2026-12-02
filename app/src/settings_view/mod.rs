@@ -73,7 +73,7 @@ use crate::util::bindings::{BindingGroup, CustomAction, keybinding_name_to_displ
 use crate::view_components::ToastFlavor;
 use crate::workspace::WorkspaceAction;
 use crate::workspaces::workspace::{BillingMetadata, CustomerType};
-use crate::{GlobalResourceHandlesProvider, TelemetryEvent};
+use crate::{GlobalResourceHandlesProvider, TelemetryEvent, offline_ui};
 
 mod about_page;
 mod admin_actions;
@@ -103,7 +103,7 @@ mod knowledge_page;
 mod main_page;
 pub mod mcp_servers;
 pub mod mcp_servers_page;
-mod nav;
+pub(crate) mod nav;
 pub mod pane_manager;
 mod platform;
 mod platform_page;
@@ -918,7 +918,9 @@ impl<T: Action + Clone> ToggleSettingActionPair<T> {
                         enabled_predicate,
                     } = action_pair;
 
-                    if !supported_on_current_platform {
+                    if !supported_on_current_platform
+                        || offline_ui::hides_toggle_setting(&descriptions.enable)
+                    {
                         None
                     } else {
                         match custom_action {
@@ -1458,12 +1460,14 @@ impl SettingsView {
             );
         }
 
-        let initial_page = match page {
+        offline_ui::retain_visible_nav_items(&mut nav_items);
+
+        let initial_page = offline_ui::visible_settings_section(match page {
             Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
                 SettingsSection::Account
             }
             other => other.unwrap_or_default(),
-        };
+        });
 
         // Auto-expand the umbrella if the initial page is one of its subpages.
         for item in &mut nav_items {
@@ -2044,6 +2048,7 @@ impl SettingsView {
         allow_steal_focus: bool,
         ctx: &mut ViewContext<Self>,
     ) {
+        let section = offline_ui::visible_settings_section(section);
         // Every nav target owns its backing page. Check it exists.
         if self.settings_page(section).is_none() {
             return;
@@ -2113,6 +2118,9 @@ impl SettingsView {
     }
 
     fn should_render_page(&self, settings_page: &SettingsPage, app: &AppContext) -> bool {
+        if offline_ui::hides_settings_section(settings_page.section) {
+            return false;
+        }
         match &settings_page.view_handle {
             SettingsPageViewHandle::Main(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Teams(v) => v.as_ref(app).should_render(app),

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use ::settings::{Setting, SettingSection, ToggleableSetting};
 use enum_iterator::all;
+use warp_core::offline::is_offline;
 use warp_core::ui::theme::color::internal_colors;
 use warp_errors::{report_error, report_if_error};
 use warp_util::path::user_friendly_path;
@@ -3640,6 +3641,10 @@ impl SettingsWidget for ToolsPanelConversationHistoryWidget {
         "tools panel tabs conversation history agent conversations left panel visibility"
     }
 
+    fn should_render(&self, _app: &AppContext) -> bool {
+        !is_offline()
+    }
+
     fn render(
         &self,
         _view: &Self::View,
@@ -3717,6 +3722,10 @@ impl SettingsWidget for ToolsPanelWarpDriveWidget {
 
     fn search_terms(&self) -> &str {
         "tools panel tabs warp drive left panel visibility"
+    }
+
+    fn should_render(&self, _app: &AppContext) -> bool {
+        !is_offline()
     }
 
     fn render(

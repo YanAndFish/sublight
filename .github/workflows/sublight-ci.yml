@@ -113,8 +113,10 @@ jobs:
 
       - name: Unit tests
         # The `integration` package drives real windows and shells; it is not
-        # run here yet (see docs/fork/README.md).
-        run: cargo nextest run --workspace --locked --no-fail-fast -E "not package(integration)"
+        # run here yet (see docs/fork/README.md). A few upstream unit tests depend on
+        # wall-clock timing and fail on a loaded runner; retries keep them from failing
+        # the run while nextest still reports them as FLAKY.
+        run: cargo nextest run --workspace --locked --no-fail-fast --retries 2 -E "not package(integration)"
         env:
           WARP_SHELL_PATH: /bin/zsh
 

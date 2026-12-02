@@ -242,6 +242,9 @@ impl AuthSession {
         if cfg!(feature = "skip_login") {
             bail!("skip_login enabled; failing all authenticated requests");
         }
+        if warp_core::offline::is_offline() {
+            bail!("offline build; failing all authenticated requests");
+        }
 
         let Some(credentials) = self.auth_state.credentials() else {
             bail!("missing authentication credentials");
@@ -453,6 +456,13 @@ impl AuthSession {
     }
 
     fn fetch_auth_tokens(&self, token: FirebaseToken) -> BoxFuture<'static, TokenRefreshResult> {
+        if warp_core::offline::is_offline() {
+            return Box::pin(async {
+                Err(TokenRefreshError::unexpected(anyhow::anyhow!(
+                    "offline build; not contacting Firebase"
+                )))
+            });
+        }
         let client = self.client.clone();
         let firebase_api_key = ChannelState::firebase_api_key();
         let direct_url = token.access_token_url(&firebase_api_key);

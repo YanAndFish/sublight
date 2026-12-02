@@ -1,16 +1,15 @@
 # Allowlist for crates/ (excluding warp_core, warpui*, ai, integration, warp_terminal/src/local_tty).
 # Format: <path glob><TAB><regex>  # reason
 
-crates/*	^X-(Warp|Oz)-[A-Za-z]+(-[A-Za-z]+)*$  # M2: HTTP header names on the Warp server wire protocol
+crates/*	^X-(Warp|Oz)-[A-Za-z]+(-[A-Za-z]+)*$  # hidden: HTTP header names on the Warp server wire protocol
 crates/app-installation-detection/src/lib.rs	^(https://warp\.dev|\.warp\.dev)$  # CORS allowlist for upstream warp.dev pages that detect an installed Warp app
-crates/mcp/src/runtime.rs	^Warp-MCP-Client/1\.0 \(\+https://www\.warp\.dev\)$  # M2: User-Agent intentionally matches the one warp-server sends on managed MCP requests (WAF allowlists)
-crates/onboarding/src/slides/theme_picker_slide.rs	^https://www\.warp\.dev/terms-of-service$  # M2: upstream Warp's ToS governs use of Warp-hosted services
-crates/onboarding/src/slides/theme_picker_slide.rs	^By continuing, you agree to Warp's\s*$  # M2: refers to upstream Warp's ToS for Warp-hosted services
+crates/onboarding/src/slides/theme_picker_slide.rs	^https://www\.warp\.dev/terms-of-service$  # hidden: upstream Warp's ToS governs use of Warp-hosted services
+crates/onboarding/src/slides/theme_picker_slide.rs	^By continuing, you agree to Warp's\s*$  # hidden: refers to upstream Warp's ToS for Warp-hosted services
 crates/repo_metadata/src/standing_queries.rs	^WARP\.md$  # Upstream project-rule file name read from user repositories (compatibility), not product branding
-crates/secret_redaction/src/lib.rs	^Warp API Key$  # M2: names the redaction pattern for API keys issued by the upstream Warp server (wk-...)
-crates/warp_errors/src/reqwest.rs	^staging\.warp\.dev$  # M2: upstream staging server domain
+crates/secret_redaction/src/lib.rs	^Warp API Key$  # hidden: names the redaction pattern for API keys issued by the upstream Warp server (wk-...)
+crates/warp_errors/src/reqwest.rs	^staging\.warp\.dev$  # hidden: upstream staging server domain
 crates/warp_server_auth/src/user_uid.rs	^test_user@warp\.dev$  # Test fixture email, not user-visible
-crates/warp_server_client/src/public_api.rs	^https://docs\.warp\.dev/errors/$  # M2: error type URI prefix returned by the Warp public API (wire format)
+crates/warp_server_client/src/public_api.rs	^https://docs\.warp\.dev/errors/$  # hidden: error type URI prefix returned by the Warp public API (wire format)
 crates/warp_terminal/src/model/ansi/mod.rs	^(Received Warp OSC string for shell hook|Warp completions replacement span OSC marker payload was not a|Invalid Warp OSC marker parameter for completions match)  # Log text inside safe_debug!/safe_warn! (log macros the checker does not recognize)
 crates/warp_terminal/src/shell/mod.rs	^Warp-Run-GeneratorCommand-NativeCompletion \{hex_encoded_line\}$  # PowerShell function name defined by the bundled shell integration script (protocol identifier)
 crates/warp_terminal/src/shell/mod.rs	StartsWith\('Warp'\)  # Filters out Warp-* functions defined by the bundled PowerShell integration script (identifier prefix)

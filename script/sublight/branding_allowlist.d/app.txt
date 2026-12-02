@@ -10,32 +10,32 @@ app/src/app_services/windows/single_instance_manager.rs	^Local\\\\Warp\{:\?\}_Si
 
 # --- Files on disk / persisted formats ---
 app/src/code_review/code_review_view.rs	^Enables codebase indexing and WARP\.md$  # WARP.md is the project rules file name read from disk (file format identifier)
-app/src/pane_group/pane/local_harness_launch.rs	Oz CLI  # M2: agent prompt naming the `oz` messaging CLI exposed via OZ_CLI/OZ_RUN_ID env vars (tool interface identifier)
+app/src/pane_group/pane/local_harness_launch.rs	Oz CLI  # hidden: agent prompt naming the `oz` messaging CLI exposed via OZ_CLI/OZ_RUN_ID env vars (tool interface identifier)
 app/src/pane_group/pane/local_harness_launch.rs	^normalize_local_child_harness filters out Oz$  # unreachable!() panic message naming the Harness::Oz enum variant; not user-visible
 
-# --- Upstream Warp account, legal and data-processing notices (M2) ---
-app/src/auth/auth_view_body.rs	^https://www\.warp\.dev/terms-of-service$  # M2: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
-app/src/auth/auth_view_body.rs	^By continuing, you agree to Warp's$  # M2: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
-app/src/auth/login_slide.rs	^https://www\.warp\.dev/terms-of-service$  # M2: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
-app/src/auth/login_slide.rs	^By continuing, you agree to Warp's$  # M2: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
-app/src/auth/auth_view_shared_helpers.rs	^https://warp\.dev/privacy$  # M2: telemetry/account data goes to upstream Warp until removed, so its privacy policy applies
-app/src/util/links.rs	^https://www\.warp\.dev/privacy$  # M2: telemetry/account data goes to upstream Warp until removed, so its privacy policy applies
-app/src/auth/auth_view_shared_helpers.rs	^High-level feature usage data helps Warp's product team  # M2: accurately names the recipient of telemetry (upstream Warp) until telemetry is removed
-app/src/auth/auth_view_shared_helpers.rs	^Crash reporting helps Warp's engineering team  # M2: accurately names the recipient of crash reports (upstream Warp) until crash reporting is removed
-app/src/auth/auth_view_shared_helpers.rs	^Agent conversations can be shared with others .* Warp will not use it for analytics\.$  # M2: accurately names the cloud storage operator (upstream Warp) until cloud storage is removed
+# --- Upstream Warp account, legal and data-processing notices (hidden offline) ---
+app/src/auth/auth_view_body.rs	^https://www\.warp\.dev/terms-of-service$  # hidden: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
+app/src/auth/auth_view_body.rs	^By continuing, you agree to Warp's$  # hidden: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
+app/src/auth/login_slide.rs	^https://www\.warp\.dev/terms-of-service$  # hidden: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
+app/src/auth/login_slide.rs	^By continuing, you agree to Warp's$  # hidden: sign-in creates an account on upstream Warp's service, so its Terms of Service apply
+app/src/auth/auth_view_shared_helpers.rs	^https://warp\.dev/privacy$  # hidden: telemetry/account data goes to upstream Warp until removed, so its privacy policy applies
+app/src/util/links.rs	^https://www\.warp\.dev/privacy$  # hidden: telemetry/account data goes to upstream Warp until removed, so its privacy policy applies
+app/src/auth/auth_view_shared_helpers.rs	^High-level feature usage data helps Warp's product team  # hidden: accurately names the recipient of telemetry (upstream Warp) until telemetry is removed
+app/src/auth/auth_view_shared_helpers.rs	^Crash reporting helps Warp's engineering team  # hidden: accurately names the recipient of crash reports (upstream Warp) until crash reporting is removed
+app/src/auth/auth_view_shared_helpers.rs	^Agent conversations can be shared with others .* Warp will not use it for analytics\.$  # hidden: accurately names the cloud storage operator (upstream Warp) until cloud storage is removed
 
-# --- Upstream Warp billing (M2) ---
-app/src/billing/shared_objects_creation_denied_body.rs	Please contact support@warp\.dev to restore access\.$  # M2: upstream Warp billing support contact for Warp subscriptions
-app/src/drive/index.rs	^Please contact support@warp\.dev to restore access\.$  # M2: upstream Warp billing support contact for Warp subscriptions
-app/src/workspace/view/build_plan_migration_modal.rs	Warp (Build|Business)( Plan| is a primarily)?  # M2: upstream Warp subscription plan names in Warp's plan migration notice
-app/src/workspace/view/build_plan_migration_modal.rs	^https://www\.warp\.dev/pricing$  # M2: pricing page for upstream Warp subscription plans
-app/src/workspace/view/free_ai_removal_modal.rs	^Warp is no longer providing inference on the free plan\.$  # M2: upstream Warp is the inference provider being described
-app/src/workspaces/workspace.rs	^Warp Plan$  # M2: server-side tier name compared against workspace data (wire value)
+# --- Upstream Warp billing (hidden offline) ---
+app/src/billing/shared_objects_creation_denied_body.rs	Please contact support@warp\.dev to restore access\.$  # hidden: upstream Warp billing support contact for Warp subscriptions
+app/src/drive/index.rs	^Please contact support@warp\.dev to restore access\.$  # hidden: upstream Warp billing support contact for Warp subscriptions
+app/src/workspace/view/build_plan_migration_modal.rs	Warp (Build|Business)( Plan| is a primarily)?  # hidden: upstream Warp subscription plan names in Warp's plan migration notice
+app/src/workspace/view/build_plan_migration_modal.rs	^https://www\.warp\.dev/pricing$  # hidden: pricing page for upstream Warp subscription plans
+app/src/workspace/view/free_ai_removal_modal.rs	^Warp is no longer providing inference on the free plan\.$  # hidden: upstream Warp is the inference provider being described
+app/src/workspaces/workspace.rs	^Warp Plan$  # hidden: server-side tier name compared against workspace data (wire value)
 
-# --- Server wire formats (M2) ---
-app/src/server/server_api.rs	^X-Warp-Error-Code$  # M2: HTTP header name sent by the server
-app/src/server/server_api/harness_usage/wire.rs	^https://docs\.warp\.dev/errors/(feature_not_available|operation_not_supported)$  # M2: RFC 7807 problem type URIs returned by the server (serde wire values)
-app/src/server/telemetry/events.rs	Warp|warpify|Warpif  # M2: telemetry event names and descriptions (wire format; telemetry removed in M2)
+# --- Server wire formats (hidden offline) ---
+app/src/server/server_api.rs	^X-Warp-Error-Code$  # hidden: HTTP header name sent by the server
+app/src/server/server_api/harness_usage/wire.rs	^https://docs\.warp\.dev/errors/(feature_not_available|operation_not_supported)$  # hidden: RFC 7807 problem type URIs returned by the server (serde wire values)
+app/src/server/telemetry/events.rs	Warp|warpify|Warpif  # hidden: telemetry event names and descriptions (wire format; never sent offline)
 
 # --- Text that refers to upstream Warp ---
 app/src/workspace/view/openwarp_launch_modal/view.rs	Warp|^Oz$|oz\.warp\.dev  # upstream announcement modal about Warp itself going open source; refers to upstream Warp and its Oz platform (should be disabled in the fork)

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use warp_core::channel::ChannelState;
 use warpui::r#async::executor::Background;
 
 use crate::auth::auth_state::AuthState;
@@ -9,6 +10,10 @@ use crate::server::telemetry::{DownloadSource, TelemetryEvent};
 /// Determine the Warp download method (if possible) and send a telemetry event reporting that
 /// method
 pub fn determine_and_report(auth_state: Arc<AuthState>, executor: Arc<Background>) {
+    // The probe exists only to feed telemetry, and `brew` may refresh its index over the network.
+    if !ChannelState::is_telemetry_available() {
+        return;
+    }
     let telemetry_executor = executor.clone();
     executor
         .spawn(async move {

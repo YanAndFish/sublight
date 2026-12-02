@@ -1,0 +1,189 @@
+//! Sublight's offline mode: the build talks to no Warp-operated service.
+//!
+//! Server URLs point at the loopback discard port so that any request that slips past the
+//! runtime gates fails immediately without leaving the machine.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::channel::{OzConfig, WarpServerConfig};
+use crate::features::FeatureFlag;
+
+const OFFLINE_HTTP_URL: &str = "http://127.0.0.1:9";
+const OFFLINE_WS_URL: &str = "ws://127.0.0.1:9/graphql/v2";
+
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Features that require Warp's servers, are tied to a Warp account, or route model-provider
+/// credentials through the app.
+pub const DISABLED_FEATURES: &[FeatureFlag] = &[
+    // Updates, changelog and crash reporting are served by Warp.
+    FeatureFlag::Autoupdate,
+    FeatureFlag::AutoupdateUIRevamp,
+    FeatureFlag::Changelog,
+    FeatureFlag::OzChangelogUpdates,
+    FeatureFlag::CrashReporting,
+    FeatureFlag::CocoaSentry,
+    FeatureFlag::LogExpensiveFramesInSentry,
+    // Accounts and the onboarding flow built around them.
+    FeatureFlag::ForceLogin,
+    FeatureFlag::AccountFirstOnboarding,
+    FeatureFlag::AgentOnboarding,
+    FeatureFlag::HOAOnboardingFlow,
+    FeatureFlag::AIGeneratedOnboardingSuggestions,
+    // Session sharing.
+    FeatureFlag::CreatingSharedSessions,
+    FeatureFlag::ViewingSharedSessions,
+    FeatureFlag::AgentSharedSessions,
+    FeatureFlag::SessionSharingAcls,
+    FeatureFlag::SharedSessionWriteToLongRunningCommands,
+    FeatureFlag::HOARemoteControl,
+    FeatureFlag::SharedBlockTitleGeneration,
+    // Drive, cloud objects and teams.
+    FeatureFlag::CloudObjects,
+    FeatureFlag::SharedWithMe,
+    FeatureFlag::FetchGenericStringObjects,
+    FeatureFlag::MultiWorkspace,
+    FeatureFlag::WarpPacks,
+    FeatureFlag::DriveObjectsAsContext,
+    // Billing and plans.
+    FeatureFlag::UsageBasedPricing,
+    FeatureFlag::BillingAndUsagePageV2,
+    FeatureFlag::CreditEquivalentBillingUsage,
+    FeatureFlag::BuildPlanAutoReloadBannerToggle,
+    FeatureFlag::BuildPlanAutoReloadPostPurchaseModal,
+    FeatureFlag::SoloUserByok,
+    FeatureFlag::ChatGPTSubscription,
+    FeatureFlag::SuperGrok,
+    // Cloud agents and the platform around them.
+    FeatureFlag::CloudMode,
+    FeatureFlag::CloudModeFromLocalSession,
+    FeatureFlag::CloudModeHostSelector,
+    FeatureFlag::CloudModeImageContext,
+    FeatureFlag::CloudModeSetupV2,
+    FeatureFlag::CloudModeInputV2,
+    FeatureFlag::CloudEnvironments,
+    FeatureFlag::CreateEnvironmentSlashCommand,
+    FeatureFlag::CloudRunners,
+    FeatureFlag::CloudAgentRunners,
+    FeatureFlag::CloudAgentExecutionConfig,
+    FeatureFlag::CloudAgentShellRespawn,
+    FeatureFlag::CloudConversations,
+    FeatureFlag::AmbientAgentsCommandLine,
+    FeatureFlag::AmbientAgentsImageUpload,
+    FeatureFlag::AmbientAgentsRTC,
+    FeatureFlag::ScheduledAmbientAgents,
+    FeatureFlag::OzHandoff,
+    FeatureFlag::HandoffCloudCloud,
+    FeatureFlag::HandoffLocalCloud,
+    FeatureFlag::PeriodicHandoffCheckpoints,
+    FeatureFlag::AgentManagementView,
+    FeatureFlag::AgentManagementDetailsView,
+    FeatureFlag::ConversationApi,
+    FeatureFlag::NamedAgents,
+    FeatureFlag::TeamApiKeys,
+    FeatureFlag::APIKeyManagement,
+    FeatureFlag::WarpManagedSecrets,
+    FeatureFlag::OzPlatformSkills,
+    FeatureFlag::OzIdentityFederation,
+    FeatureFlag::SyncAmbientPlans,
+    FeatureFlag::CwdScopedCloudSkills,
+    FeatureFlag::ProviderCommand,
+    FeatureFlag::IntegrationCommand,
+    FeatureFlag::ArtifactCommand,
+    FeatureFlag::OzLaunchModal,
+    FeatureFlag::OpenWarpLaunchModal,
+    FeatureFlag::OrchestrationLaunchModal,
+    FeatureFlag::AgentCliLaunchModal,
+    // Codebase embeddings are computed and searched server-side.
+    FeatureFlag::FullSourceCodeEmbedding,
+    FeatureFlag::RemoteCodebaseIndexing,
+    FeatureFlag::CodebaseIndexPersistence,
+    FeatureFlag::CodebaseIndexSpeedbump,
+    FeatureFlag::CrossRepoContext,
+    // Warp-hosted MCP servers. The local MCP client stays enabled.
+    FeatureFlag::FactoryMcp,
+    FeatureFlag::PreviewUrlsMcp,
+    FeatureFlag::ManagedMcpCredentialRefresh,
+    // Downloads its remote helper binary from Warp's servers.
+    FeatureFlag::SshRemoteServer,
+    // Debug-only telemetry sinks.
+    FeatureFlag::WithSandboxTelemetry,
+];
+
+/// Switches the process into offline mode and force-disables [`DISABLED_FEATURES`].
+pub fn enable() {
+    OFFLINE.store(true, Ordering::Relaxed);
+    FeatureFlag::force_disable(DISABLED_FEATURES);
+}
+
+/// Whether this build runs without any Warp-operated service.
+pub fn is_offline() -> bool {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(overridden) = test_override::get() {
+        return overridden;
+    }
+    OFFLINE.load(Ordering::Relaxed)
+}
+
+/// Overrides [`is_offline`] on the current thread until the returned guard is dropped. Like
+/// [`FeatureFlag::override_enabled`], it does not reach other threads.
+#[cfg(any(test, feature = "test-util"))]
+pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
+    test_override::set(offline)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<bool> {
+        OVERRIDE.get()
+    }
+
+    pub(super) fn set(offline: bool) -> OfflineOverrideGuard {
+        let previous = OVERRIDE.replace(Some(offline));
+        OfflineOverrideGuard { previous }
+    }
+
+    /// Restores the previous override when dropped.
+    #[must_use]
+    pub struct OfflineOverrideGuard {
+        previous: Option<bool>,
+    }
+
+    impl Drop for OfflineOverrideGuard {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.previous);
+        }
+    }
+}
+
+impl WarpServerConfig {
+    pub fn offline() -> Self {
+        Self {
+            server_root_url: OFFLINE_HTTP_URL.into(),
+            prewarmed_sandbox_control_url: None,
+            rtc_server_url: OFFLINE_WS_URL.into(),
+            session_sharing_server_url: None,
+            firebase_auth_api_key: "".into(),
+            iap_config: None,
+        }
+    }
+}
+
+impl OzConfig {
+    pub fn offline() -> Self {
+        Self {
+            oz_root_url: OFFLINE_HTTP_URL.into(),
+            workload_audience_url: None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "offline_tests.rs"]
+mod tests;

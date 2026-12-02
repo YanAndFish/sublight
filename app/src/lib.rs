@@ -51,6 +51,7 @@ mod modal;
 mod network;
 mod notebooks;
 mod notification;
+mod offline_ui;
 mod palette;
 mod persistence;
 mod platform;
@@ -225,6 +226,7 @@ use url::Url;
 // Re-export the debounce function to simplify imports.
 pub use warp_core::r#async::debounce;
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
+use warp_core::offline::is_offline;
 // Re-export the send_telemetry_from_ctx macro at the crate root level
 pub use warp_core::send_telemetry_from_app_ctx;
 pub use warp_core::send_telemetry_from_ctx;
@@ -1405,6 +1407,8 @@ fn run_internal(mut launch_mode: LaunchMode) -> Result<()> {
     );
 
     app_builder.run(move |ctx| {
+        ctx.set_editable_binding_filter(offline_ui::is_binding_allowed);
+
         #[cfg(not(target_family = "wasm"))]
         // Rotate the log files in the background.
         ctx.background_executor()
@@ -1856,6 +1860,12 @@ pub(crate) fn initialize_app(
     // Initialize a global model to track server-side experiment state.
     // This depends on the [`GlobalResourceHandlesProvider`] and so it must
     // be initialized after it.
+    // Offline builds keep upstream defaults instead of experiment groups cached by older builds.
+    let experiments = if is_offline() {
+        Vec::new()
+    } else {
+        experiments
+    };
     ctx.add_singleton_model(|ctx| ServerExperiments::new_from_cache(experiments, ctx));
 
     ctx.add_singleton_model(|ctx| AIRequestUsageModel::new(ai_client, ctx));

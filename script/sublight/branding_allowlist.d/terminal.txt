@@ -4,14 +4,14 @@
 app/src/terminal/warpify/settings.rs	^warpify\.(subshells|ssh)\.[a-z_]+$  # settings storage key (persisted TOML path)
 
 # Wire formats / protocol identifiers.
-app/src/terminal/cli_agent.rs	^WarpTui$  # M2: telemetry_name() analytics value
+app/src/terminal/cli_agent.rs	^WarpTui$  # hidden: telemetry_name() analytics value
 app/src/terminal/model/session/command_executor/in_band_command_executor.rs	^Warp-Run-GeneratorCommand  # shell function name defined by the bootstrap scripts (protocol identifier)
 app/src/terminal/cli_agent_sessions/event/mod.rs	^Received CLI agent event with unsupported schema version\.  # report_error! message, not user-visible
 
 # Upstream Warp backend.
-app/src/terminal/view/ambient_agent/tips.rs	^https://oz\.warp\.dev$  # M2: upstream cloud agents web app
-app/src/terminal/view/ambient_agent/host_selector.rs	^Warp$  # M2: Host::Warp, the upstream Warp-hosted cloud agent infrastructure
-app/src/terminal/view/init_project/mod.rs	No code is stored on Warp servers  # M2: codebase indexing statement about upstream servers
+app/src/terminal/view/ambient_agent/tips.rs	^https://oz\.warp\.dev$  # hidden: upstream cloud agents web app
+app/src/terminal/view/ambient_agent/host_selector.rs	^Warp$  # hidden: Host::Warp, the upstream Warp-hosted cloud agent infrastructure
+app/src/terminal/view/init_project/mod.rs	No code is stored on Warp servers  # hidden: codebase indexing statement about upstream servers
 
 # Upstream project rules file name, kept for compatibility with existing repos.
 app/src/terminal/view.rs	^WARP\.md$  # upstream rules file name (compat)

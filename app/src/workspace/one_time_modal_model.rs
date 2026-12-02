@@ -3,6 +3,7 @@ use std::future::Future;
 use ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent};
 use settings::Setting as _;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::send_telemetry_from_ctx;
 use warp_util::sync::Condition;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, WindowId};
@@ -649,6 +650,11 @@ impl OneTimeModalModel {
                 log::warn!("Failed to mark code toolbelt new feature popup as dismissed: {e}");
             }
         });
+
+        // The remaining modals announce or sell server-backed features.
+        if is_offline() {
+            return;
+        }
 
         // The ChatGPT plan modal may already have opened from a connection-status event;
         // either way, don't stack launch modals on top of it. They keep their unseen

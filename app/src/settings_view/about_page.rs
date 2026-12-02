@@ -120,13 +120,16 @@ impl SettingsWidget for AboutPageWidget {
                     .finish(),
                 )
                 .with_child(version_row.finish())
-                .with_child(
-                    ui_builder
-                        .span(warp_core::brand::COPYRIGHT_NOTICE)
-                        .build()
-                        .with_margin_top(16.)
-                        .finish(),
-                )
+                // Spans don't break on newlines, so each copyright holder gets its own line.
+                .with_children(warp_core::brand::COPYRIGHT_NOTICE.lines().enumerate().map(
+                    |(index, line)| {
+                        ui_builder
+                            .span(line)
+                            .build()
+                            .with_margin_top(if index == 0 { 16. } else { 4. })
+                            .finish()
+                    },
+                ))
                 .with_child(
                     ui_builder
                         .span(format!(
