@@ -8,7 +8,7 @@
 //! goes to the user through a [`PermissionPrompter`]; whether the agent asks at all is its own
 //! configuration.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -38,24 +38,25 @@ use warpui::r#async::{Timer, block_on};
 use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
 
 use self::link::{AgentKind, AttachOutcome, Listing, SessionLink};
+use self::mcp::McpCapabilities;
 use self::options::{Announcements, OptionChoice, SessionOptions, observe_announcements};
 use self::tool_calls::announce_complete_tool_calls;
+use super::HANDSHAKE_TIMEOUT;
 use super::attachments::AttachmentResolver;
 use super::connection::{AcpConnection, AgentRequestHandler, Notifications, RpcError};
 use super::mapping::{AcpTurnMapper, TurnEvent, command_from_raw_input};
 use super::mcp_projection::KnownMcpServers;
 use super::protocol::{
     self, AcpSetSettingParams, ClientCapabilities, ClientInfo, ContentBlock, FsCapabilities,
-    InitializeParams, InitializeResponse, METHOD_SESSION_SET_CONFIG_OPTION, McpServer,
-    PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome, PromptCapabilities,
-    RequestPermissionParams, RequestPermissionResponse, SessionUpdate, ToolCallContent,
+    InitializeParams, InitializeResponse, METHOD_SESSION_SET_CONFIG_OPTION, PROTOCOL_VERSION,
+    PermissionOptionKind, PermissionOutcome, PromptCapabilities, RequestPermissionParams,
+    RequestPermissionResponse, SessionUpdate, ToolCallContent,
 };
 use super::resume::{self, PhaseClock, ReopenMethod, SessionOrigin, SessionPlan};
 use super::turn_driver::{
     STEER_CANCEL_DEADLINE, STEER_SETTLE_DEADLINE, TurnCancellation, TurnDriver, TurnHost,
     TurnState, TurnTelemetry, cancel_deadline,
 };
-use super::{HANDSHAKE_TIMEOUT, mcp_servers_for_acp};
 use crate::ai::agent::CancellationReason;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_sdk::driver::HarnessSetupStage;
@@ -70,6 +71,8 @@ use crate::server::server_api::ServerApiProvider;
 
 #[path = "local_link.rs"]
 pub(in crate::ai) mod link;
+#[path = "local_mcp.rs"]
+pub(in crate::ai) mod mcp;
 #[path = "local_options.rs"]
 pub(crate) mod options;
 #[path = "local_tool_calls.rs"]
@@ -445,9 +448,6 @@ fn run_session(
         choices,
         permissions,
     } = start;
-    let mcp_servers = mcp_servers_for_acp(Harness::OpenCode, &mcp, &HashMap::new(), |name| {
-        std::env::var_os(name)
-    });
     executor
         .spawn(forward_interrupts(cancels, interrupts.clone()))
         .detach();
@@ -465,7 +465,7 @@ fn run_session(
                 agent,
                 &launch,
                 link,
-                mcp_servers,
+                &mcp,
                 &choices,
                 handler,
                 &task_executor,
@@ -938,7 +938,7 @@ async fn open_session(
     agent: SpawnedAgent,
     launch: &LocalAgentLaunch,
     link: Option<SessionLink>,
-    mcp_servers: Vec<McpServer>,
+    mcp: &ResolvedMCPServers,
     choices: &async_channel::Receiver<OptionChoice>,
     handler: AgentRequestHandler,
     executor: &Arc<Background>,
@@ -963,7 +963,7 @@ async fn open_session(
         &clock,
         launch,
         link,
-        mcp_servers,
+        mcp,
         announcements,
         choices,
     )
@@ -1003,8 +1003,8 @@ async fn open_session(
 }
 
 /// `initialize`; then `session/resume` (or `session/load`) of the linked session when the agent
-/// can reopen it, falling back to a new session if it refuses, else `session/new`; then the
-/// choices sent so far.
+/// can reopen it, falling back to a new session if it refuses, else `session/new`, either with the
+/// servers of `mcp` the agent takes; then the choices sent so far.
 #[allow(clippy::too_many_arguments)]
 async fn handshake(
     connection: AcpConnection,
@@ -1012,7 +1012,7 @@ async fn handshake(
     clock: &PhaseClock,
     launch: &LocalAgentLaunch,
     link: Option<SessionLink>,
-    mcp_servers: Vec<McpServer>,
+    mcp: &ResolvedMCPServers,
     announcements: Announcements,
     choices: &async_channel::Receiver<OptionChoice>,
 ) -> Result<OpenedSession> {
@@ -1051,6 +1051,10 @@ async fn handshake(
             initialize.protocol_version
         );
     }
+    let mcp_servers = mcp::servers_for_agent(
+        mcp,
+        McpCapabilities::announced(initialize.agent_capabilities.extra.get("mcpCapabilities")),
+    );
     clock.restart(HarnessSetupStage::SessionOpen, "opening its session");
     let reopen_method = ReopenMethod::for_agent(&initialize.agent_capabilities);
     let reopening = link::session_to_reopen(

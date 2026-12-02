@@ -13,7 +13,8 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | 协议版本 | 1 | 与客户端的 `PROTOCOL_VERSION` 一致 |
 | 会话续接 | `loadSession: true`，`sessionCapabilities.resume` 存在 | 重启后用 `session/resume` 续接 |
 | 回合中追问 | `_meta.steering.supported: true`；回合进行中发 `_session/steering` 立即应答 `{"outcome":"injected"}`，下一步才采纳 | `TurnDriver` 走 `_session/steering`，不必先取消；回显另起一段，见下文 |
-| MCP | `http: true`，`sse: false` | 只透传 stdio 和 http 服务器 |
+| MCP | `http: true`，`sse: false` | 只透传 stdio 和 http 服务器；按代理宣布的能力决定，不按代理名字 |
+| 会话带上连不上的 MCP 服务器 | `session/new` 带一个命令不存在的 stdio 服务器和一个连接被拒的 http 服务器：1.2 秒正常应答（不带时约 0.5 秒），没有通知也没有错误，随后的提示照常作答（2026-12-02） | 透传的服务器坏了不影响会话，只是在 OpenCode 里用不了 |
 | 提示能力 | `embeddedContext`、`image` | 文本附件可内嵌；图片留待后续 |
 | 认证方式 | 一项：`opencode-login`，说明为 "Run `opencode auth login` in the terminal" | 登录提示沿用这句话，应用不代办 |
 | 未登录时发提示 | **不报错**。回落到自带的免费模型正常作答 | 不做登录预检；认证错误只是边缘情况 |
@@ -242,6 +243,9 @@ script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `
 script/sublight/acp_probe --cwd /tmp/acp-probe --before session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --eof
 script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_… --eof
 script/sublight/acp_probe --cwd /tmp/acp-probe --eof
+
+# 带 MCP 服务器开会话（这里是两个连不上的）
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp '[{"name": "probe-missing", "command": "/nonexistent/probe-mcp", "args": [], "env": []}, {"type": "http", "name": "probe-http", "url": "http://127.0.0.1:9/mcp", "headers": []}]' --prompt 'Reply with the single word OK.' --eof
 ```
 
-未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话、`session/set_config_option` 改推理强度和模式（只测了模型）。
+未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话、`session/set_config_option` 改推理强度和模式（只测了模型）、透传的 MCP 服务器与 OpenCode 自己配置的服务器同名时谁生效。

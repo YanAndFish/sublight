@@ -24,6 +24,7 @@ use crate::ai::agent::{
 };
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{SessionLink, SessionLinks};
+use crate::ai::agent_sdk::driver::harness::acp::local::mcp::configured_mcp_servers;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, OptionsState};
 use crate::ai::agent_sdk::driver::harness::acp::local::{
     ChoiceOutcome, LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch,
@@ -63,6 +64,9 @@ pub(super) struct LocalAgentState {
     /// Runs in place of the installed agent.
     #[cfg(test)]
     launch: Option<LocalAgentLaunch>,
+    /// The MCP servers handed to the agent that runs in place of the installed one.
+    #[cfg(test)]
+    mcp: HashMap<String, crate::ai::mcp::JSONMCPServer>,
 }
 
 /// The conversation whose turns the pane's local agent runs. It outlives a session that fails or
@@ -97,6 +101,8 @@ impl LocalAgentState {
             links: SessionLinks::in_app_state(),
             #[cfg(test)]
             launch: None,
+            #[cfg(test)]
+            mcp: HashMap::new(),
         }
     }
 }
@@ -279,7 +285,7 @@ impl BlocklistAIController {
                 return None;
             }
         };
-        let mcp = ResolvedMCPServers::default();
+        let mcp = self.local_agent_mcp_servers(ctx);
         let mut opening = LocalAgentOpening::new(root_task_id, &turn.request_id, &query, &mcp);
         self.apply_external_harness_event(
             &turn.stream_id,
@@ -372,6 +378,29 @@ impl BlocklistAIController {
         }
     }
 
+    /// The MCP servers the next session is handed: those the app runs for the pane's working
+    /// directory.
+    fn local_agent_mcp_servers(&self, ctx: &AppContext) -> ResolvedMCPServers {
+        #[cfg(test)]
+        if self.local_agent.launch.is_some() {
+            return ResolvedMCPServers {
+                configs: self.local_agent.mcp.clone(),
+                ..Default::default()
+            };
+        }
+        configured_mcp_servers(&self.local_agent_cwd(ctx), ctx)
+    }
+
+    /// The pane's working directory, where the next session works.
+    fn local_agent_cwd(&self, ctx: &AppContext) -> PathBuf {
+        self.active_session
+            .as_ref(ctx)
+            .current_working_directory()
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default()
+    }
+
     /// What the next session runs: the installed agent, in the pane's working directory, with
     /// the user's interactive `PATH`.
     fn local_agent_launch(
@@ -382,13 +411,7 @@ impl BlocklistAIController {
         if let Some(launch) = &self.local_agent.launch {
             return futures::future::ready(launch.clone()).boxed();
         }
-        let cwd = self
-            .active_session
-            .as_ref(ctx)
-            .current_working_directory()
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)
-            .unwrap_or_default();
+        let cwd = self.local_agent_cwd(ctx);
         let path_env = LocalShellState::handle(ctx)
             .update(ctx, |shell, ctx| shell.get_interactive_path_env_var(ctx));
         async move { LocalAgentLaunch::opencode(cwd, path_env.await) }.boxed()

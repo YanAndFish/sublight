@@ -225,6 +225,14 @@ impl Pane {
         self.use_launch(app, fake_agent(flags));
     }
 
+    /// Hands the sessions started from now on `servers`, a `{name: config}` object, as the MCP
+    /// servers the app runs.
+    fn use_mcp_servers(&self, app: &mut App, servers: serde_json::Value) {
+        self.controller.update(app, |controller, _| {
+            controller.local_agent.mcp = serde_json::from_value(servers).unwrap();
+        });
+    }
+
     fn use_launch(&self, app: &mut App, launch: LocalAgentLaunch) {
         self.controller.update(app, |controller, _| {
             controller.local_agent.launch = Some(launch);
@@ -1644,5 +1652,80 @@ fn a_resumed_session_shows_the_model_the_agent_kept_without_it_being_sent_again(
             );
         });
         assert_eq!(wire.settings_received(), ["provider/model-b"]);
+    });
+}
+
+/// The `mcpServers` each session of the conversation was opened with, as the fake agent echoes
+/// them.
+fn mcp_servers_received(ctx: &AppContext, id: AIConversationId) -> Vec<serde_json::Value> {
+    transcript(ctx, id)
+        .iter()
+        .filter_map(|line| line.strip_prefix("agent: mcpServers: "))
+        .map(|servers| serde_json::from_str(servers).unwrap())
+        .collect()
+}
+
+fn app_mcp_config() -> serde_json::Value {
+    serde_json::json!({
+        "files": {"command": "files-server", "args": ["--root", "."], "env": {"FILES_TOKEN": "t"}},
+        "search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer s"}},
+        "hosted": {"url": "https://app.warp.dev/mcp"}
+    })
+}
+
+fn files_server() -> serde_json::Value {
+    serde_json::json!({
+        "name": "files", "command": "files-server", "args": ["--root", "."],
+        "env": [{"name": "FILES_TOKEN", "value": "t"}]
+    })
+}
+
+#[test]
+fn the_mcp_servers_the_app_runs_open_and_reopen_the_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        pane.use_mcp_servers(&mut app, app_mcp_config());
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        pane.wait_for_link(&app, id, &sessions).await;
+        pane.serve_another_conversation(&mut app, id).await;
+
+        pane.follow_up(&mut app, id, "and then").await;
+
+        let search = serde_json::json!({
+            "type": "http", "name": "search", "url": "https://mcp.example.com/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer s"}]
+        });
+        let handed = serde_json::json!([files_server(), search]);
+        app.read(|ctx| {
+            assert_eq!(
+                mcp_servers_received(ctx, id),
+                [handed.clone(), handed],
+                "the new session and the resumed one"
+            );
+        });
+    });
+}
+
+#[test]
+fn an_agent_that_takes_no_http_servers_is_handed_the_command_servers_only() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--no-http-mcp"]);
+        pane.use_mcp_servers(&mut app, app_mcp_config());
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| {
+            assert_eq!(
+                mcp_servers_received(ctx, id),
+                [serde_json::json!([files_server()])]
+            );
+        });
     });
 }

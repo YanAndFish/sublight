@@ -14,3 +14,4 @@ crates/ai/src/geap_credentials.rs	failed to mint a Warp identity token  # hidden
 crates/ai/src/geap_credentials.rs	Google rejected Warp's identity token  # hidden: upstream OIDC identity used for Gemini Enterprise federation
 crates/ai/src/geap_credentials.rs	the provider trusts Warp's OIDC issuer  # hidden: upstream OIDC issuer admins must trust
 crates/ai/src/geap_credentials.rs	confirm the Warp \\$  # hidden: upstream workload identity admins must grant access to
+app/src/ai/agent_sdk/driver/harness/acp/local_mcp.rs	^warp\.dev$  # the upstream domain whose MCP servers are withheld from the local agent; it is compared against, never requested

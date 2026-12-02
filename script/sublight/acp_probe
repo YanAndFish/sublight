@@ -20,6 +20,8 @@ Examples:
       '{"sessionId": "$SESSION", "configId": "model", "value": "provider/model"}' --prompt 'Reply OK'
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 5`' --permission allow_once \
       --during session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "provider/model"}'
+  script/sublight/acp_probe --cwd /tmp/probe --eof \
+      --mcp '[{"name": "files", "command": "npx", "args": ["-y", "files-server"], "env": []}]'
 """
 
 import argparse
@@ -202,6 +204,8 @@ def main():
     parser.add_argument("--load", metavar="SESSION_ID",
                         help="reopen this session with session/load, which replays its history")
     parser.add_argument("--no-session", action="store_true", help="open no session")
+    parser.add_argument("--mcp", default="[]", metavar="JSON",
+                        help="the mcpServers to open or reopen the session with (default: none)")
     parser.add_argument("--then", nargs=2, action="append", default=[], metavar=("METHOD", "PARAMS"),
                         help="send this request after the prompt and read until its answer; $SESSION "
                              "and $CWD in the JSON params are replaced; repeatable")
@@ -250,7 +254,7 @@ def main():
             },
             30,
         )
-        session_params = {"cwd": os.path.abspath(args.cwd), "mcpServers": []}
+        session_params = {"cwd": os.path.abspath(args.cwd), "mcpServers": json.loads(args.mcp)}
         if args.no_session:
             session_id = None
         elif args.resume or args.load:

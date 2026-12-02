@@ -12,6 +12,7 @@
 //          [--crash-after N] [--auth-required] [--ignore-cancel]
 //          [--ask-permission [--concurrent-asks]] [--log PATH]
 //          [--echo-model] [--switch-model VALUE] [--no-model-option] [--refuse-config]
+//          [--no-http-mcp]
 //
 //   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
 //   --resume          advertise and accept `session/resume` of any session
@@ -37,6 +38,7 @@
 //   --no-model-option offer no setting of category `model`
 //   --refuse-config   refuse every `session/set_config_option` the way OpenCode refuses a value
 //                     it does not have
+//   --no-http-mcp     announce that it takes no HTTP MCP servers
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -65,6 +67,7 @@ const echoModel = flag("--echo-model");
 const switchModel = valueFlag("--switch-model");
 const noModelOption = flag("--no-model-option");
 const refuseConfig = flag("--refuse-config");
+const httpMcp = !flag("--no-http-mcp");
 
 const readSessions = () => (existsSync(sessionsPath) ? JSON.parse(readFileSync(sessionsPath, "utf8")) : {});
 const writeSessions = (sessions) => writeFileSync(sessionsPath, JSON.stringify(sessions));
@@ -433,7 +436,7 @@ async function handleRequest(message) {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: reopens,
-          mcpCapabilities: { http: true, sse: false },
+          mcpCapabilities: { http: httpMcp, sse: false },
           promptCapabilities: { embeddedContext: true, image: true },
           sessionCapabilities: {
             additionalDirectories: {}, close: {}, delete: {}, fork: {},
