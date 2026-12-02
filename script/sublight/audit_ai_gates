@@ -10,16 +10,17 @@ the local agent; others need the hosted backend and must stay hidden. This scrip
     `function` is the innermost enclosing `fn` (best effort), `source` the trimmed line, and `auto`
     a mechanical pre-classification (see AUTO_CLASSES). `verdict` and `note` are for a reviewer.
   * docs/fork/ai-gate-bindings.tsv: every keymap/binding predicate that reads the
-    IS_ANY_AI_ENABLED context flag, with columns file, line, binding, source. `binding` is the
-    first argument of the nearest preceding binding constructor (best effort).
+    IS_ANY_AI_ENABLED context flag, with columns file, line, binding, source, verdict, note.
+    `binding` is the first argument of the nearest preceding binding constructor (best effort).
 
-Rerunning keeps `verdict` and `note`: rows are matched on file, function and trimmed source line
-(plus occurrence order for identical lines), never on line numbers, so upstream merges that move
-code do not wipe the review. Verdicts of call sites that disappeared are reported on stderr.
+Rerunning keeps `verdict` and `note` in both files: rows are matched on file, function (or
+binding) and trimmed source line (plus occurrence order for identical lines), never on line
+numbers, so upstream merges that move code do not wipe the review. Verdicts of rows that
+disappeared are reported on stderr.
 
 Usage:
   ./script/sublight/audit_ai_gates          # regenerate both TSV files
-  ./script/sublight/audit_ai_gates --check  # write nothing; exit 1 if a call site has no verdict
+  ./script/sublight/audit_ai_gates --check  # write nothing; exit 1 if a row has no verdict
 """
 
 from __future__ import annotations
@@ -103,7 +104,7 @@ SECTION_PAGES = {
 AUTO_CLASSES = ["gate-definition", "hidden-settings-page", "server-suspect", "review"]
 
 AUDIT_COLUMNS = ["file", "line", "function", "source", "auto", "verdict", "note"]
-BINDING_COLUMNS = ["file", "line", "binding", "source"]
+BINDING_COLUMNS = ["file", "line", "binding", "source", "verdict", "note"]
 
 
 @dataclass
@@ -121,15 +122,17 @@ class CallSite:
                 self.note]
 
 
-@dataclass(frozen=True)
+@dataclass
 class FlagUse:
     file: str
     line: int
     binding: str
     source: str
+    verdict: str = ""
+    note: str = ""
 
     def cells(self) -> list[str]:
-        return [self.file, str(self.line), self.binding, self.source]
+        return [self.file, str(self.line), self.binding, self.source, self.verdict, self.note]
 
 
 def git_files() -> list[str]:
@@ -315,7 +318,8 @@ def scan() -> tuple[list[CallSite], list[FlagUse]]:
 
 
 def keyed(rows: list[list[str]]) -> dict[tuple[str, str, str, int], list[str]]:
-    """Keys rows (cells in AUDIT_COLUMNS order) by file, function, source and occurrence."""
+    """Keys rows (cells in AUDIT_COLUMNS or BINDING_COLUMNS order) by file, function or binding,
+    source and occurrence."""
     seen: Counter = Counter()
     out = {}
     for cells in rows:
@@ -345,37 +349,43 @@ def write_atomically(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def carry_reviews(rows: list[CallSite] | list[FlagUse], path: Path, columns: list[str]) -> None:
+    """Copies `verdict` and `note` from `path`'s current contents onto the matching `rows`."""
+    verdict, note = columns.index("verdict"), columns.index("note")
+    previous = keyed(read_tsv(path, len(columns)))
+    current = keyed([row.cells() for row in rows])
+    for key, row in zip(current, rows):
+        if key in previous:
+            row.verdict, row.note = previous[key][verdict], previous[key][note]
+    for key, cells in previous.items():
+        if key not in current and (cells[verdict] or cells[note]):
+            print(f"warning: row gone, review dropped: {cells[0]}:{cells[1]} "
+                  f"[{cells[verdict]}] {cells[3]}", file=sys.stderr)
+
+
 def main() -> int:
     check = "--check" in sys.argv[1:]
     sites, uses = scan()
-
-    previous = keyed(read_tsv(AUDIT_FILE, len(AUDIT_COLUMNS)))
-    current = keyed([s.cells() for s in sites])
-    for key, site in zip(current, sites):
-        if key in previous:
-            site.verdict, site.note = previous[key][5], previous[key][6]
-    dropped = [cells for key, cells in previous.items()
-               if key not in current and (cells[5] or cells[6])]
-    for cells in dropped:
-        print(f"warning: call site gone, review dropped: {cells[0]}:{cells[1]} "
-              f"[{cells[5]}] {cells[3]}", file=sys.stderr)
+    carry_reviews(sites, AUDIT_FILE, AUDIT_COLUMNS)
+    carry_reviews(uses, BINDINGS_FILE, BINDING_COLUMNS)
 
     audit_text = render(AUDIT_COLUMNS, [s.cells() for s in sites])
     bindings_text = render(BINDING_COLUMNS, [u.cells() for u in uses])
 
     if check:
-        missing = [s for s in sites if not s.verdict]
+        missing = [(AUDIT_FILE, s.file, s.line, s.source) for s in sites if not s.verdict]
+        missing += [(BINDINGS_FILE, u.file, u.line, u.source) for u in uses if not u.verdict]
         stale = [p for p, text in [(AUDIT_FILE, audit_text), (BINDINGS_FILE, bindings_text)]
                  if not p.exists() or p.read_text(encoding="utf-8") != text]
         for p in stale:
             print(f"note: {p.relative_to(REPO_ROOT)} is out of date; rerun without --check")
-        for s in missing:
-            print(f"{s.file}:{s.line}: no verdict ({s.auto}) {s.source}")
+        for tsv, file, line, source in missing:
+            print(f"{file}:{line}: no verdict in {tsv.name}: {source}")
         if missing:
-            print(f"\n{len(missing)} of {len(sites)} call site(s) have no verdict in "
-                  f"{AUDIT_FILE.relative_to(REPO_ROOT)}.", file=sys.stderr)
+            print(f"\n{len(missing)} of {len(sites) + len(uses)} row(s) have no verdict.",
+                  file=sys.stderr)
             return 1
-        print(f"All {len(sites)} call sites have a verdict.")
+        print(f"All {len(sites)} call sites and {len(uses)} binding predicates have a verdict.")
         return 0
 
     write_atomically(AUDIT_FILE, audit_text)

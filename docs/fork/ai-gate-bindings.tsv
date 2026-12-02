@@ -1,57 +1,57 @@
-file	line	binding	source
-app/src/settings_view/agent_profiles_page.rs	1855	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/agent_profiles_page.rs	1869	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/knowledge_page.rs	165	Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/knowledge_page.rs	175	Suggested Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/knowledge_page.rs	187	Drive as agent context	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/privacy_page.rs	2023	cloud AI conversation storage	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	148	AI	flags::IS_ANY_AI_ENABLED,
-app/src/settings_view/warp_agent_page.rs	162	Active AI	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	181	terminal command autodetection in agent input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	196	agent prompt autodetection in terminal input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	211	'#' trigger for AI command search	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	271	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	274	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	296	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	299	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	314	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
-app/src/settings_view/warp_agent_page.rs	339	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
-app/src/settings_view/warp_agent_page.rs	368	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
-app/src/settings_view/warp_agent_page.rs	470	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	490	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	493	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	509	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	523	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	526	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/settings_view/warp_agent_page.rs	537	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	551	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/settings_view/warp_agent_page.rs	570	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/terminal/input.rs	2293	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/terminal/input.rs	2310	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),
-app/src/terminal/input.rs	2324	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/terminal/view/init.rs	771	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),
-app/src/terminal/view/init.rs	790	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),
-app/src/terminal/view/init.rs	806	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED)
-app/src/terminal/view/init.rs	823	terminal:ask_ai_assistant_last_block	id!("Terminal") & id!("TerminalView_NonEmptyBlockList") & id!(flags::IS_ANY_AI_ENABLED),
-app/src/terminal/view/init.rs	833	terminal:ask_ai_assistant	.with_context_predicate(id!("Input") & id!(flags::IS_ANY_AI_ENABLED)),
-app/src/terminal/view/init.rs	995	TOGGLE_AUTOEXECUTE_MODE_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))
-app/src/terminal/view/init.rs	1004	TOGGLE_QUEUE_NEXT_PROMPT_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))
-app/src/terminal/view/init.rs	1048	workspace:init_project_rules	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);
-app/src/terminal/view/init.rs	1056	workspace:add_current_dir_as_project	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);
-app/src/terminal/view/init.rs	1075	CYCLE_NEXT_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),
-app/src/terminal/view/init.rs	1086	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),
-app/src/terminal/view/init.rs	1100	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),
-app/src/terminal/view/init.rs	1117	cmd-meta-enter	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),
-app/src/terminal/view/init.rs	1131	let base_context	let base_context = id!(flags::IS_ANY_AI_ENABLED)
-app/src/terminal/view/init.rs	1223	TOGGLE_HIDE_CLI_RESPONSES_KEYBINDING	id!(flags::IS_ANY_AI_ENABLED) & !id!(LONG_RUNNING_AGENT_REQUESTED_COMMAND_CONTEXT_KEY),
-app/src/workspace/mod.rs	758	NEW_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),
-app/src/workspace/mod.rs	767	NEW_AMBIENT_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),
-app/src/workspace/mod.rs	1370	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
-app/src/workspace/mod.rs	1379	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
-app/src/workspace/mod.rs	1425	workspace:create_personal_ai_prompt	id!("Workspace") & id!(flags::ENABLE_WARP_DRIVE) & id!(flags::IS_ANY_AI_ENABLED),
-app/src/workspace/mod.rs	1440	workspace:create_team_ai_prompt	& id!(flags::IS_ANY_AI_ENABLED),
-app/src/workspace/mod.rs	1515	workspace:open_ai_fact_collection	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
-app/src/workspace/mod.rs	1529	workspace:open_mcp_servers	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
-app/src/workspace/mod.rs	1538	workspace:jump_to_latest_toast	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
-app/src/workspace/mod.rs	1563	workspace:toggle_agent_management_view	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+file	line	binding	source	verdict	note
+app/src/settings_view/agent_profiles_page.rs	1855	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Palette toggle; suffix 'model picker in prompt' in HIDDEN_TOGGLE_SUFFIXES. Keep: the picker lists server models.
+app/src/settings_view/agent_profiles_page.rs	1869	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/knowledge_page.rs	165	Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Rules' in HIDDEN_TOGGLE_SUFFIXES. Keep (rules are server-side).
+app/src/settings_view/knowledge_page.rs	175	Suggested Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Suggested Rules' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/knowledge_page.rs	187	Drive as agent context	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Drive as agent context' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/privacy_page.rs	2023	cloud AI conversation storage	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Suffix 'cloud AI conversation storage' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	148	AI	flags::IS_ANY_AI_ENABLED,	hidden	UNHIDE: palette 'Enable/Disable AI' is the master toggle and the only one reachable while the WarpAgent page stays hidden. Remove 'AI' from HIDDEN_TOGGLE_SUFFIXES.
+app/src/settings_view/warp_agent_page.rs	162	Active AI	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Active AI' in HIDDEN_TOGGLE_SUFFIXES. Keep (server).
+app/src/settings_view/warp_agent_page.rs	181	terminal command autodetection in agent input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in agent input; local classifier. Becomes visible.
+app/src/settings_view/warp_agent_page.rs	196	agent prompt autodetection in terminal input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in terminal input; local classifier. Becomes visible.
+app/src/settings_view/warp_agent_page.rs	211	'#' trigger for AI command search	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix "'#' trigger for AI command search" in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	271	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hide	'Show/Hide agent tips' (custom description, not matched by hides_toggle_setting). Tips advertise dead features (Drive, /init, profiles, /usage, handoff, voice). Fix: force tips off offline and hide this pair by full description.
+app/src/settings_view/warp_agent_page.rs	274	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hide	Disable half of the agent-tips pair; same fix as :271.
+app/src/settings_view/warp_agent_page.rs	296	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hide	'Show/Hide Agent changelog …' toggles upstream changelog content (OzChangelogUpdates off), so it does nothing. Needs description-based hiding (custom pair).
+app/src/settings_view/warp_agent_page.rs	299	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hide	Disable half of the agent-changelog pair; same fix as :296.
+app/src/settings_view/warp_agent_page.rs	314	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Thinking display mode (FixedBinding::empty); the ACP mapper streams agent thoughts (mapping.rs ThoughtState).
+app/src/settings_view/warp_agent_page.rs	339	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	hide	Orchestration message display mode (FixedBinding::empty, no name to filter); orchestration is forced off. Fix: skip registering this block when is_offline().
+app/src/settings_view/warp_agent_page.rs	368	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Prompt submission mode (interrupt/steer/queue) works with the local agent (steering supported). The LRC submission entries in the same block are inert offline (the local agent never runs a command in the PTY) but harmless.
+app/src/settings_view/warp_agent_page.rs	470	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'voice input' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	490	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	hide	'Show/Hide "Use Agent" footer' (custom pair); the footer is forced off offline (use_agent_footer/mod.rs:335), so this does nothing. Needs description-based hiding.
+app/src/settings_view/warp_agent_page.rs	493	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	hide	Disable half of the Use Agent footer pair; same fix as :490.
+app/src/settings_view/warp_agent_page.rs	509	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hide	'include agent-executed commands in history': the local agent runs its own processes, never Warp's PTY, so nothing is affected. Fix: add suffix to HIDDEN_TOGGLE_SUFFIXES.
+app/src/settings_view/warp_agent_page.rs	523	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hide	'Allow auto-approve to bypass command denylist' (custom pair); the local PermissionPrompter never auto-approves. Needs description-based hiding.
+app/src/settings_view/warp_agent_page.rs	526	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hide	Disable half of the auto-approve/denylist pair; same fix as :523.
+app/src/settings_view/warp_agent_page.rs	537	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	UNHIDE: 'conversation history in tools panel' controls the local conversation list. Remove the suffix from HIDDEN_TOGGLE_SUFFIXES.
+app/src/settings_view/warp_agent_page.rs	551	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	File-based MCP auto-spawn; local.
+app/src/settings_view/warp_agent_page.rs	570	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'AI credit fallback' in HIDDEN_TOGGLE_SUFFIXES; also unsupported without BYOK. Keep.
+app/src/terminal/input.rs	2293	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)	hide	input:toggle_natural_language_command_search opens AI command suggestions (server). Fix: add to HIDDEN_BINDINGS.
+app/src/terminal/input.rs	2310	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),	hidden	input:start_new_agent_conversation is .with_enabled(!AgentView); AgentView is on.
+app/src/terminal/input.rs	2324	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)	ok	input:enable_auto_detection; local NLD.
+app/src/terminal/view/init.rs	771	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected block) is in HIDDEN_BINDINGS. Keep: block context not carried.
+app/src/terminal/view/init.rs	790	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected text) is in HIDDEN_BINDINGS. Keep.
+app/src/terminal/view/init.rs	806	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED)	hidden	terminal:ask_ai_assistant legacy variant; in HIDDEN_BINDINGS and disabled (AgentMode on).
+app/src/terminal/view/init.rs	823	terminal:ask_ai_assistant_last_block	id!("Terminal") & id!("TerminalView_NonEmptyBlockList") & id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant_last_block is in HIDDEN_BINDINGS and disabled (AgentMode on).
+app/src/terminal/view/init.rs	833	terminal:ask_ai_assistant	.with_context_predicate(id!("Input") & id!(flags::IS_ANY_AI_ENABLED)),	hidden	terminal:ask_ai_assistant legacy input variant; in HIDDEN_BINDINGS and disabled (AgentMode on).
+app/src/terminal/view/init.rs	995	TOGGLE_AUTOEXECUTE_MODE_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))	hide	terminal:toggle_autoexecute_mode (auto-approve); the local PermissionPrompter always asks. Fix: add to HIDDEN_BINDINGS.
+app/src/terminal/view/init.rs	1004	TOGGLE_QUEUE_NEXT_PROMPT_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))	ok	terminal:toggle_queue_next_prompt; queued prompts work locally.
+app/src/terminal/view/init.rs	1048	workspace:init_project_rules	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);	hidden	workspace:init_project_rules is in HIDDEN_BINDINGS. Keep.
+app/src/terminal/view/init.rs	1056	workspace:add_current_dir_as_project	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);	hidden	workspace:add_current_dir_as_project needs FeatureFlag::Projects, off in this build.
+app/src/terminal/view/init.rs	1075	CYCLE_NEXT_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),	hide	terminal:cycle_next_orchestration_child_agent; orchestration forced off, no children. Fix: add to HIDDEN_BINDINGS.
+app/src/terminal/view/init.rs	1086	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),	hide	terminal:cycle_previous_orchestration_child_agent; same. Fix: add to HIDDEN_BINDINGS.
+app/src/terminal/view/init.rs	1100	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),	hidden	Name mislabeled by the scanner: this is the cmd-alt-enter EnterCloudAgentView fixed binding, .with_enabled(CloudMode…), force-disabled.
+app/src/terminal/view/init.rs	1117	cmd-meta-enter	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),	hide	macOS cmd-meta-enter fixed binding to EnterCloudAgentView has no flag guard and no name. Fix: register it only when CloudMode is enabled (or !is_offline()).
+app/src/terminal/view/init.rs	1131	let base_context	let base_context = id!(flags::IS_ANY_AI_ENABLED)	ok	base_context for cmd-enter new conversation and cmd-i agent/terminal mode switch; local.
+app/src/terminal/view/init.rs	1223	TOGGLE_HIDE_CLI_RESPONSES_KEYBINDING	id!(flags::IS_ANY_AI_ENABLED) & !id!(LONG_RUNNING_AGENT_REQUESTED_COMMAND_CONTEXT_KEY),	hide	terminal:toggle_hide_cli_responses (cmd-g) acts on the built-in agent driving an interactive CLI; the local agent never does. Fix: add to HIDDEN_BINDINGS (also frees cmd-g).
+app/src/workspace/mod.rs	758	NEW_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),	ok	workspace:new_agent_tab; local agent tab.
+app/src/workspace/mod.rs	767	NEW_AMBIENT_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),	hidden	workspace:new_ambient_agent_tab is .with_enabled(CloudMode), force-disabled.
+app/src/workspace/mod.rs	1370	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	hidden	UNHIDE: with AgentMode on, workspace:toggle_ai_assistant is 'New Agent Pane' (NewPaneInAgentMode) and backs the AI menu item. Remove it from HIDDEN_BINDINGS.
+app/src/workspace/mod.rs	1379	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	hidden	Legacy 'Toggle AI' variant of the same name, .with_enabled(!AgentMode); stays disabled.
+app/src/workspace/mod.rs	1425	workspace:create_personal_ai_prompt	id!("Workspace") & id!(flags::ENABLE_WARP_DRIVE) & id!(flags::IS_ANY_AI_ENABLED),	hidden	workspace:create_personal_ai_prompt in HIDDEN_BINDINGS and needs ENABLE_WARP_DRIVE.
+app/src/workspace/mod.rs	1440	workspace:create_team_ai_prompt	& id!(flags::IS_ANY_AI_ENABLED),	hidden	workspace:create_team_ai_prompt in HIDDEN_BINDINGS and needs ENABLE_WARP_DRIVE.
+app/src/workspace/mod.rs	1515	workspace:open_ai_fact_collection	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	hidden	workspace:open_ai_fact_collection (rules) in HIDDEN_BINDINGS. Keep.
+app/src/workspace/mod.rs	1529	workspace:open_mcp_servers	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	ok	workspace:open_mcp_servers; local MCP configuration.
+app/src/workspace/mod.rs	1538	workspace:jump_to_latest_toast	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	ok	workspace:jump_to_latest_toast ('Jump to latest agent task'); local conversations.
+app/src/workspace/mod.rs	1563	workspace:toggle_agent_management_view	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))	hidden	workspace:toggle_agent_management_view in HIDDEN_BINDINGS and AgentManagementView force-disabled.
