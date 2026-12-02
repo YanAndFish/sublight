@@ -136,6 +136,25 @@ impl BlocklistAIController {
             && self.bound_local_agent_conversation() == Some(conversation_id)
     }
 
+    /// Hands a cancellation of `stream_id` to the local agent when the stream is a turn of the
+    /// conversation it drives: such a turn has no server stream to cancel. Returns whether the
+    /// cancellation was the local agent's to handle.
+    pub(super) fn cancel_local_agent_stream(
+        &self,
+        stream_id: &ResponseStreamId,
+        reason: CancellationReason,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        let Some(conversation_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation_for_response_stream(stream_id)
+            .filter(|id| is_active() && self.bound_local_agent_conversation() == Some(*id))
+        else {
+            return false;
+        };
+        self.local_agent_keeps_turn(conversation_id, reason)
+            || self.cancel_via_external_harness(conversation_id, ctx)
+    }
+
     /// Ends the local agent's turn on `stream_id` with the card for `failure`.
     pub(in crate::ai) fn fail_local_agent_turn(
         &mut self,

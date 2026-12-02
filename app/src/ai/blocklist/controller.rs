@@ -3982,6 +3982,7 @@ impl BlocklistAIController {
     ) -> bool {
         self.in_flight_response_streams
             .try_cancel_stream(response_stream_id, reason, ctx)
+            || self.cancel_local_agent_stream(response_stream_id, reason, ctx)
     }
 
     /// Forwards a response event to shared-session viewers when this controller is the sharer.
