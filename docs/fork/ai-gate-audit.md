@@ -2,8 +2,10 @@
 
 M3 要让 `AISettings::is_any_ai_enabled`（`app/src/settings/ai.rs:2277`）在离线时等于用户的 AI 总开关。本文件列出翻转之后必须一起做的改动。逐行结论在两个 TSV 里：
 
-- `ai-gate-audit.tsv`：197 个调用点。gate 23、hidden 107、hide 35、ok 32、check 0。
-- `ai-gate-bindings.tsv`：56 个读取 `IS_ANY_AI_ENABLED` 的快捷键/命令面板谓词。hidden 29、hide 16、ok 11。
+- `ai-gate-audit.tsv`：197 个调用点。gate 23、hidden 142、ok 32。
+- `ai-gate-bindings.tsv`：56 个读取 `IS_ANY_AI_ENABLED` 的快捷键/命令面板谓词。hidden 42、ok 14。
+
+切片 S3 已处理下文全部 `hide` 行，所用机制写在 TSV 的 note 列里。下文保留审计时的建议，未逐条改写。
 
 `./script/sublight/audit_ai_gates` 重新生成两个文件，结论按"文件 + 函数（或绑定名）+ 源码行"保留，与行号无关；`--check` 在任一行缺结论时退出 1。本文件中的行号以 `832a849e` 为准。
 
