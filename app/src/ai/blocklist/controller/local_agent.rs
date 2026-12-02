@@ -791,7 +791,11 @@ fn error_card(failure: LocalAgentFailure) -> RenderableAIError {
         LocalAgentFailure::Start(LocalAgentError::Handshake(detail)) => {
             ("The local agent did not open a session", detail, Vec::new())
         }
-        LocalAgentFailure::Turn(detail) => ("The local agent stopped", detail, Vec::new()),
+        LocalAgentFailure::Turn(detail) => (
+            "The local agent did not finish this turn",
+            detail,
+            Vec::new(),
+        ),
         LocalAgentFailure::RemoteSession => (
             "Not available in remote sessions",
             "The local agent runs on this computer, so it cannot work in a session on another \
