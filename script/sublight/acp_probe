@@ -2,22 +2,27 @@
 """Record what a local ACP agent says on the wire.
 
 Spawns the agent (default: `opencode acp`), runs initialize and session/new, optionally sends one
-prompt, and prints every JSON-RPC message in both directions as JSON lines. Permission requests
-from the agent are answered with the option kind given by --permission.
+prompt, and prints every JSON-RPC message in both directions as JSON lines, each with the seconds
+since the agent started (`t`). Permission requests from the agent are answered with the option
+kind given by --permission.
 
 Examples:
   script/sublight/acp_probe --cwd /tmp/probe
   script/sublight/acp_probe --cwd /tmp/probe --isolated --prompt hi
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `echo probe`' --permission allow_once
   script/sublight/acp_probe --cwd /tmp/probe --eof
+  script/sublight/acp_probe --cwd /tmp/probe --resume ses_... --eof
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 5`' --steer 'Then run `date`'
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel --eof
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel-then-eof
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel --kill
 """
 
 import argparse
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,14 +38,18 @@ class Probe:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            # A process group of its own, as the app gives it, so --kill reaches its children.
+            start_new_session=True,
         )
+        self.started = time.time()
         self.buffer = b""
         self.next_id = 1
         self.permission = permission
         self.answered_permission = False
 
     def log(self, direction, message):
-        print(json.dumps({"dir": direction, "msg": message}, ensure_ascii=False), flush=True)
+        t = round(time.time() - self.started, 3)
+        print(json.dumps({"t": t, "dir": direction, "msg": message}, ensure_ascii=False), flush=True)
 
     def send(self, message):
         self.log("client", message)
@@ -76,27 +85,35 @@ class Probe:
 
         return self.read_until(done, timeout)
 
-    def prompt_and_cancel(self, session_id, prompt, timeout, close_stdin=False):
+    def prompt_and_cancel(self, session_id, prompt, timeout, close_stdin=False, cancel=True):
         """Sends the prompt, then `session/cancel` once the agent has started its first tool call
-        (after any permission request for it was answered). Reads until the prompt's answer.
-        With `close_stdin`, closes the agent's stdin at that point instead of cancelling."""
+        (after any permission request for it was answered). Reads until the prompt's answer, or
+        until the agent closes its stdout. With `close_stdin`, also closes the agent's stdin at
+        that point, right after the cancel; without `cancel`, instead of it."""
         prompt_id = self.next_id
         self.next_id += 1
         self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
         cancelled = False
 
+        # OpenCode sends a call's input before asking for it, so an allowed call runs only once the
+        # answer has gone out.
+        waits_for_answer = self.permission in ("allow_once", "allow_always")
+
         def done(message):
             nonlocal cancelled
             update = message.get("params", {}).get("update", {})
             started = update.get("sessionUpdate") == "tool_call_update" and update.get("status") == "in_progress"
-            if not cancelled and (started and update.get("rawInput") or self.answered_permission):
+            running = self.answered_permission if waits_for_answer else started and update.get("rawInput")
+            if not cancelled and running:
                 cancelled = True
                 time.sleep(2)
+                if cancel:
+                    self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
                 if close_stdin:
                     self.process.stdin.close()
-                    return True
-                self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+                    self.log("probe", {"closed_stdin": True})
+                    return not cancel
             return message.get("id") == prompt_id and "method" not in message
 
         return self.read_until(done, timeout)
@@ -155,10 +172,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--cwd", required=True, help="working directory for the session")
     parser.add_argument("--agent", nargs="+", default=["opencode", "acp"], help="agent command")
+    parser.add_argument("--resume", metavar="SESSION_ID",
+                        help="reopen this session with session/resume instead of opening a new one")
+    parser.add_argument("--load", metavar="SESSION_ID",
+                        help="reopen this session with session/load, which replays its history")
+    parser.add_argument("--no-session", action="store_true", help="open no session")
+    parser.add_argument("--then", nargs=2, action="append", default=[], metavar=("METHOD", "PARAMS"),
+                        help="send this request after the prompt and read until its answer; $SESSION "
+                             "and $CWD in the JSON params are replaced; repeatable")
     parser.add_argument("--prompt", help="send this prompt after opening the session")
     parser.add_argument("--steer", help="steer this follow-up into the prompt's turn")
     parser.add_argument("--cancel", action="store_true", help="cancel the prompt's turn once a tool call runs")
     parser.add_argument("--eof-mid-turn", action="store_true", help="close stdin once a tool call runs")
+    parser.add_argument("--cancel-then-eof", action="store_true",
+                        help="cancel once a tool call runs and close stdin right after, without "
+                             "waiting for the prompt's answer")
+    parser.add_argument("--kill", action="store_true",
+                        help="SIGKILL the agent's process group at the end instead of closing stdin")
     parser.add_argument("--cancel-after-turn", action="store_true", help="send session/cancel after the prompt returns")
     parser.add_argument("--permission", default="reject_once",
                         help="option kind to answer with; cancel_turn cancels the turn instead")
@@ -189,12 +219,26 @@ def main():
             },
             30,
         )
-        session = probe.request("session/new", {"cwd": os.path.abspath(args.cwd), "mcpServers": []}, 60)
-        session_id = (session or {}).get("result", {}).get("sessionId")
+        session_params = {"cwd": os.path.abspath(args.cwd), "mcpServers": []}
+        if args.no_session:
+            session_id = None
+        elif args.resume or args.load:
+            method, reopened = ("session/resume", args.resume) if args.resume else ("session/load", args.load)
+            session = probe.request(method, {"sessionId": reopened, **session_params}, 60)
+            session_id = reopened if "result" in (session or {}) else None
+        else:
+            session = probe.request("session/new", session_params, 60)
+            session_id = (session or {}).get("result", {}).get("sessionId")
         if args.prompt and session_id and args.steer:
             probe.prompt_and_steer(session_id, args.prompt, args.steer, args.timeout)
-        elif args.prompt and session_id and (args.cancel or args.eof_mid_turn):
-            probe.prompt_and_cancel(session_id, args.prompt, args.timeout, close_stdin=args.eof_mid_turn)
+        elif args.prompt and session_id and (args.cancel or args.eof_mid_turn or args.cancel_then_eof):
+            probe.prompt_and_cancel(
+                session_id,
+                args.prompt,
+                args.timeout,
+                close_stdin=args.eof_mid_turn or args.cancel_then_eof,
+                cancel=args.cancel or args.cancel_then_eof,
+            )
         elif args.prompt and session_id:
             probe.request(
                 "session/prompt",
@@ -204,12 +248,18 @@ def main():
         if args.cancel_after_turn and session_id:
             probe.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
             probe.read_until(lambda m: False, 3)
-        if args.eof_mid_turn:
+        for method, params in args.then:
+            params = params.replace("$SESSION", session_id or "").replace("$CWD", os.path.abspath(args.cwd))
+            probe.request(method, json.loads(params), 60)
+        if args.eof_mid_turn or args.cancel_then_eof:
             try:
                 code = probe.process.wait(timeout=15)
                 probe.log("probe", {"exited_on_stdin_eof": True, "code": code})
             except subprocess.TimeoutExpired:
                 probe.log("probe", {"exited_on_stdin_eof": False})
+        elif args.kill:
+            os.killpg(probe.process.pid, signal.SIGKILL)
+            probe.log("probe", {"killed": True, "code": probe.process.wait(timeout=10)})
         elif args.eof:
             probe.process.stdin.close()
             try:

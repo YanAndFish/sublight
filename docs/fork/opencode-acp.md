@@ -26,6 +26,11 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | 权限选项 | `once`（allow_once）、`always`（allow_always）、`reject`（reject_once） | 没有 reject_always |
 | 拒绝权限请求之后 | 该工具调用收到 `failed`（"The user declined this tool call"），随后 `session/prompt` 以 `stopReason: "cancelled"` 返回 | 拒绝即结束这一回合，对话显示为已取消；用户再发消息才继续 |
 | 回合怎样才算收尾 | 只有 `session/cancel` 和正常结束会在 OpenCode 的会话记录里写下空闲标记。选择 `reject`、回合中关闭 stdin、回合中杀进程都不会，会话停在"进行中" | 见下文"未收尾的回合会被后台服务接着执行" |
+| `session/cancel` 的应答 | 命令运行中或权限请求待答时发出，`session/prompt` 在 21–34 ms 内以 `stopReason: "cancelled"` 返回（5 次）；待答的工具调用收到 `failed` | 放手一个回合中的会话时等应答，上限 1 秒 |
+| 续接不存在的会话 | `session/resume` 回错误 `-32602`，`"Invalid params: session not found: <id>"`，`data: {sessionId}` | 任何 JSON-RPC 错误都回落到 `session/new`，覆盖这一形状 |
+| 续接成功 | 应答只有 `configOptions`，不带 `sessionId`；不改变会话的 `updatedAt` | 会话号沿用请求里的 |
+| `session/list` | 见下文"会话清单、重放与关闭" | 用 `updatedAt` 判断会话是否在应用外被续写 |
+| `session/close` | 应答 `{}`；会话仍在库里，仍可列出、可续接；不写空闲标记 | 不能代替 `session/cancel` |
 | 修改文件（edit 工具） | 差异内容只出现在权限请求和 `completed` 通知里，宣布和 in_progress 时没有 | 映射器要能处理迟到的差异 |
 | 新建文件（write 工具） | 全程没有差异内容，`rawInput` 为 `{path, content}`；在 `edit: ask` 下也没有发权限请求 | 按现状会渲染成通用工具调用，需要归一化成差异 |
 | 读文件（read 工具） | `rawInput` 为 `{path}`（相对路径），`locations` 带绝对路径；结果是带行号的文本 | 扣到 in_progress 后宣布为读文件 |
@@ -155,14 +160,33 @@ OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命
 | 回合中发 `session/cancel`，等应答后关闭 stdin | 有（`interrupted`） | 不动 |
 | 权限请求到达时发 `session/cancel` 并应答 `cancelled` | 有（`interrupted`） | 不动 |
 | 权限请求选 `reject`（之后无论是否再发 `session/cancel`、是否正常关闭 stdin） | **无** | 接着执行，被拒绝的操作会被执行 |
+| 权限请求选 `reject` 后发 `session/close` | **无** | 接着执行 |
 | 回合中关闭 stdin（进程以 0 退出） | **无** | 接着执行 |
+| 回合中发 `session/cancel` 后立即关闭 stdin，不等应答 | **无** | 接着执行 |
+| 回合中发 `session/cancel`，等到应答后杀进程组 | 有（3 次） | 不动 |
 | 回合中杀进程 | **无** | 接着执行 |
 
 对实现的要求：
 
 - 用户选择拒绝时，不把 `reject` 发给 OpenCode，而是取消这一回合（`session/cancel`，待确认的请求应答 `cancelled`）。用户看到的结果相同：OpenCode 本来就在拒绝后结束回合。
-- 结束一个还在回合中的会话（关闭面板、切换对话、删除对话、退出应用）时，先发 `session/cancel` 并等回合返回，再关闭进程。
+- 结束一个还在回合中的会话（关闭面板、切换对话、删除对话、退出应用）时，先发 `session/cancel` 并等回合返回，再关闭进程。发完立即关闭 stdin 不够，必须等到 `session/prompt` 的应答；应答之后杀进程不影响空闲标记。
 - 应用崩溃或被强制结束时无法收尾，这种情况下回合可能在后台服务下次启动时继续。
+
+## 会话清单、重放与关闭（2026-12-02 实测）
+
+`session/list` 的请求是 `{cwd?, cursor?}`，应答是 `{sessions, nextCursor}`，每条为 `{sessionId, cwd, title, updatedAt}`，`updatedAt` 是 ISO 8601 字符串：
+
+```json
+{"sessions":[{"sessionId":"ses_…","cwd":"/work","title":"Run shell command echo turn-one","updatedAt":"2026-12-02T12:13:34.407Z"}],"nextCursor":"eyJvcmRlciI6ImRlc2MiLCJkaXJlY3Rvcnki…"}
+```
+
+- 带 `cwd` 时只列这个目录的会话（14 条全部同一目录）；不带时列出库里所有目录的会话（84 条，16 个目录）。
+- 按 `updatedAt` 倒序。`nextCursor` 是 base64 的 JSON（排序、目录、锚点会话），即使后面没有更多条目也会给出；拿它再请求一次得到空列表，且不再带 `nextCursor`。
+- `updatedAt` 在会话多一个回合后变化（12:12:38.872Z → 12:13:34.407Z），换一个进程读到的值相同。只续接不发提示不改变它；第一回合结束时标题已经生成，15 秒后再读 `updatedAt` 不变。
+
+`session/load` 在应答前把整个历史作为 `session/update` 一次发完（两回合的会话，约 2 ms 内）。每回合依次是：`user_message_chunk`（整条提示）、`agent_thought_chunk`、`tool_call`（`status: "pending"`，`rawInput` 带完整命令，与实时时不同）、`tool_call_update`（`completed`，带输出）、再一段 `agent_thought_chunk`、`agent_message_chunk`（整条消息，一个块）。每条都带 `messageId`。不重放 `in_progress` 更新和权限请求。应答只有 `configOptions`。
+
+`session/close` 应答 `{}`。之后会话仍在 `session/list` 里，仍可 `session/resume`；对一个选了 `reject` 的回合，关闭后仍然没有空闲标记。
 
 ## 重录
 
@@ -178,6 +202,17 @@ script/sublight/acp_probe --cwd /tmp/acp-probe --permission allow_once --prompt 
 
 # 回合中追问：首个工具调用宣布后发 _session/steering
 script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 8 && echo first`' --steer 'Also run `echo steered` afterwards.'
+
+# 收尾方式：命令运行时取消，立即关闭 stdin；或等应答后杀进程组。之后用
+# `opencode session export <id>`（在会话目录下运行）看 info.time 里有没有 idle
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 20 && echo probe`' --permission allow_once --cancel-then-eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 20 && echo probe`' --permission allow_once --cancel --kill
+
+# 续接不存在的会话；会话清单（第二页用上一页的 nextCursor）；重放；关闭
+script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_dc9600000ffeSublightProbeX --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --no-session --then session/list '{"cwd": "$CWD"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --load ses_… --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `echo probe`' --permission reject_once --then session/close '{"sessionId": "$SESSION"}' --eof
 ```
 
-未实测：`session/resume` 的应答、`session/cancel` 后的 `stopReason`、认证失败时的错误码、空闲时 `_session/steering` 的应答。这些在 S1 和 S6 用假 agent 覆盖逻辑，再用真实 OpenCode 冒烟。
+未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话。
