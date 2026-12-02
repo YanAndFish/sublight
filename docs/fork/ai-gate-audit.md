@@ -46,6 +46,8 @@ M3 要让 `AISettings::is_any_ai_enabled`（`app/src/settings/ai.rs:2277`）在�
 
 同一批还要删掉另外两处 `!is_offline()`：`workspace/view.rs:24141`（工具面板里的会话列表）、`settings_view/appearance_page.rs:3645`（会话历史开关）。
 
+会话列表面板另有一道与 `is_any_ai_enabled` 无关的登录门槛：`ToolPanelView::availability`（`workspace/view/left_panel.rs`）对未登录用户显示 "Sign in to access Agent conversations"。离线没有账号可登录，S3b 起离线时跳过这道门槛。
+
 **加入**：
 
 | 列表 | 条目 | 理由 |
