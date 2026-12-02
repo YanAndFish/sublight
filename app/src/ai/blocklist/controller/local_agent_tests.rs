@@ -15,6 +15,7 @@ use crate::ai::agent::{
     AIAgentExchangeId, AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput,
 };
 use crate::ai::agent_sdk::driver::harness::acp::local::PermissionSubject;
+use crate::ai::agent_sdk::driver::harness::acp::local::link::{AgentKind, SessionLink};
 use crate::ai::blocklist::CancellationRoute;
 use crate::ai::blocklist::block::external_permission_prompt::{
     self, ExternalPermissionPrompt, ExternalPermissionPromptAction,
@@ -41,6 +42,7 @@ fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
         "the local agent tests run their fake agent with Node.js; install it and put `node` on PATH"
     );
     LocalAgentLaunch {
+        kind: AgentKind::OPENCODE,
         program: "node".to_owned(),
         args: std::iter::once(FAKE_AGENT)
             .chain(flags.iter().copied())
@@ -85,6 +87,60 @@ impl Drop for WireLog {
     }
 }
 
+/// The fake agent's sessions, kept in a file across its runs through `--sessions`.
+struct AgentSessions(PathBuf);
+
+impl AgentSessions {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "local-agent-sessions-{}.json",
+            uuid::Uuid::new_v4()
+        )))
+    }
+
+    fn flag(&self) -> String {
+        self.0.display().to_string()
+    }
+
+    fn read(&self) -> serde_json::Map<String, serde_json::Value> {
+        std::fs::read(&self.0)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, sessions: serde_json::Map<String, serde_json::Value>) {
+        std::fs::write(&self.0, serde_json::to_vec(&sessions).unwrap()).unwrap();
+    }
+
+    fn updated_at(&self, session_id: &str) -> Option<String> {
+        self.read()
+            .get(session_id)?
+            .get("updatedAt")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// Updates the session the way a turn run outside the app would.
+    fn touch(&self, session_id: &str) {
+        let mut sessions = self.read();
+        sessions[session_id]["updatedAt"] = "2099-01-01T00:00:00.000Z".into();
+        self.write(sessions);
+    }
+
+    fn remove(&self, session_id: &str) {
+        let mut sessions = self.read();
+        sessions.remove(session_id);
+        self.write(sessions);
+    }
+}
+
+impl Drop for AgentSessions {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// What the controller told its subscribers.
 #[derive(Debug, Clone, PartialEq)]
 enum Emitted {
@@ -107,6 +163,11 @@ impl Pane {
         app.update(external_permission_prompt::init);
         let terminal = add_window_with_terminal(app, None);
         let controller = terminal.read(app, |view, _| view.ai_controller().clone());
+        controller.update(app, |controller, _| {
+            controller.local_agent.links = SessionLinks::at(
+                std::env::temp_dir().join(format!("local-agent-links-{}", uuid::Uuid::new_v4())),
+            );
+        });
         let pane = Self {
             terminal,
             controller,
@@ -187,6 +248,47 @@ impl Pane {
 
     fn emitted(&self) -> Vec<Emitted> {
         self.emitted.borrow().clone()
+    }
+
+    fn link(&self, ctx: &AppContext, id: AIConversationId) -> Option<SessionLink> {
+        self.controller.as_ref(ctx).local_agent.links.load(id)
+    }
+
+    /// Waits until the conversation's link records the session as the agent last updated it.
+    async fn wait_for_link(
+        &self,
+        app: &App,
+        id: AIConversationId,
+        sessions: &AgentSessions,
+    ) -> SessionLink {
+        wait_until(app, "the link records the session's last update", |ctx| {
+            self.link(ctx, id).is_some_and(|link| {
+                link.updated_at.is_some()
+                    && link.updated_at == sessions.updated_at(&link.session_id)
+            })
+        })
+        .await;
+        app.read(|ctx| self.link(ctx, id)).unwrap()
+    }
+
+    /// Runs a turn of another conversation in the pane, which stops the agent serving `id`.
+    async fn serve_another_conversation(&self, app: &mut App, id: AIConversationId) {
+        let other = self.prompt_new_conversation(app, "something else");
+        assert_ne!(other, id);
+        wait_until(app, "the other conversation is answered", |ctx| {
+            status(ctx, other) == ConversationStatus::Success
+        })
+        .await;
+    }
+
+    /// Sends a follow-up to `id` and waits for its turn to end.
+    async fn follow_up(&self, app: &mut App, id: AIConversationId, query: &str) {
+        self.prompt(app, id, query);
+        wait_until(app, "the follow-up is answered", |ctx| {
+            count(&transcript(ctx, id), "agent: Done.") == 2
+                && status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
     }
 
     /// Stops the running turn the way the status bar's Stop button and ctrl-c do.
@@ -780,6 +882,7 @@ fn a_missing_agent_ends_the_turn_with_the_install_card() {
         pane.use_launch(
             &mut app,
             LocalAgentLaunch {
+                kind: AgentKind::OPENCODE,
                 program: "sublight-test-no-such-agent".to_owned(),
                 args: Vec::new(),
                 cwd: std::env::temp_dir(),
@@ -1067,5 +1170,156 @@ fn stopping_the_turn_while_a_permission_request_waits_answers_it_cancelled() {
                 .contains(&Emitted::FinishedReceivingOutput(id))
         );
         assert!(is_running(pid), "the session stays up for a follow-up");
+    });
+}
+
+/// The note the conversation's latest prompt was shown with, if any.
+fn notes(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
+    let prefix = format!("agent: Note from {}:", warp_core::brand::PRODUCT_NAME);
+    transcript(ctx, id)
+        .into_iter()
+        .filter(|line| line.starts_with(&prefix))
+        .collect()
+}
+
+fn position(lines: &[String], wanted: impl Fn(&str) -> bool) -> usize {
+    lines
+        .iter()
+        .position(|line| wanted(line))
+        .unwrap_or_else(|| panic!("not found in {lines:#?}"))
+}
+
+#[test]
+fn a_finished_turn_links_the_conversation_to_its_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+
+        assert!(link.session_id.starts_with("ses_new_"), "{link:?}");
+        assert_eq!(link.agent, AgentKind::OPENCODE);
+        assert_eq!(link.cwd, std::env::temp_dir());
+        app.read(|ctx| assert_eq!(notes(ctx, id), Vec::<String>::new()));
+    });
+}
+
+#[test]
+fn a_new_agent_process_for_the_conversation_resumes_its_session_quietly() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+        let first_pid = pane.wait_for_agent_pid(&app).await;
+        pane.serve_another_conversation(&mut app, id).await;
+        wait_for_exit(&app, first_pid).await;
+
+        pane.follow_up(&mut app, id, "and then").await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&format!("agent: Resumed {}", link.session_id)),
+                "{transcript:#?}"
+            );
+            assert_eq!(notes(ctx, id), Vec::<String>::new());
+        });
+        let relinked = pane.wait_for_link(&app, id, &sessions).await;
+        assert_eq!(relinked.session_id, link.session_id);
+    });
+}
+
+#[test]
+fn a_session_updated_outside_the_app_is_resumed_with_a_note() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+        pane.serve_another_conversation(&mut app, id).await;
+        sessions.touch(&link.session_id);
+
+        pane.follow_up(&mut app, id, "and then").await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            let [note] = notes(ctx, id).try_into().expect("one note");
+            assert!(note.contains("updated outside"), "{note}");
+            let follow_up = position(&transcript, |line| line == "user: and then");
+            let noted = position(&transcript, |line| line == note);
+            let resumed = position(&transcript, |line| line.starts_with("agent: Resumed"));
+            assert!(follow_up < noted && noted < resumed, "{transcript:#?}");
+        });
+    });
+}
+
+#[test]
+fn a_session_the_agent_no_longer_has_is_replaced_with_a_note_and_relinked() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+        pane.serve_another_conversation(&mut app, id).await;
+        sessions.remove(&link.session_id);
+
+        pane.follow_up(&mut app, id, "and then").await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            let [note] = notes(ctx, id).try_into().expect("one note");
+            assert!(note.contains("started a new session"), "{note}");
+            assert!(
+                !transcript
+                    .iter()
+                    .any(|line| line.starts_with("agent: Resumed")),
+                "{transcript:#?}"
+            );
+        });
+        let relinked = pane.wait_for_link(&app, id, &sessions).await;
+        assert_ne!(relinked.session_id, link.session_id);
+    });
+}
+
+#[test]
+fn a_conversation_is_never_offered_another_conversations_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(&mut app, &["--sessions", &sessions.flag()]);
+        let first = pane.prompt_new_conversation(&mut app, PROMPT);
+        let first_link = pane.wait_for_link(&app, first, &sessions).await;
+
+        let second_wire = WireLog::new();
+        pane.use_agent(
+            &mut app,
+            &["--sessions", &sessions.flag(), "--log", &second_wire.flag()],
+        );
+        let second = pane.prompt_new_conversation(&mut app, "something else");
+        let second_link = pane.wait_for_link(&app, second, &sessions).await;
+
+        assert_ne!(second_link.session_id, first_link.session_id);
+        assert!(
+            !second_wire
+                .methods_received()
+                .contains(&"session/resume".to_owned()),
+            "{:?}",
+            second_wire.methods_received()
+        );
+        assert_eq!(
+            app.read(|ctx| pane.link(ctx, first)),
+            Some(first_link),
+            "the first conversation keeps its own link"
+        );
     });
 }

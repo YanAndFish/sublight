@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -37,18 +37,20 @@ use warpui::r#async::executor::{Background, BackgroundTask};
 use warpui::r#async::{Timer, block_on};
 use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
 
+use self::link::{AgentKind, AttachOutcome, Listing, SessionLink};
 use self::tool_calls::announce_complete_tool_calls;
 use super::attachments::AttachmentResolver;
 use super::connection::{AcpConnection, AgentRequestHandler, Notifications, RpcError};
-use super::mapping::{AcpTurnMapper, command_from_raw_input};
+use super::mapping::{AcpTurnMapper, TurnEvent, command_from_raw_input};
 use super::mcp_projection::KnownMcpServers;
 use super::model_config::configure_model_and_thinking_through_acp;
 use super::protocol::{
-    self, ClientCapabilities, ClientInfo, FsCapabilities, InitializeParams, InitializeResponse,
-    McpServer, PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome, PromptCapabilities,
-    RequestPermissionParams, RequestPermissionResponse, ToolCallContent,
+    self, ClientCapabilities, ClientInfo, ContentBlock, FsCapabilities, InitializeParams,
+    InitializeResponse, McpServer, PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome,
+    PromptCapabilities, RequestPermissionParams, RequestPermissionResponse, SessionUpdate,
+    ToolCallContent,
 };
-use super::resume::{self, PhaseClock, ReopenMethod, ResumeMiss, SessionOrigin, SessionPlan};
+use super::resume::{self, PhaseClock, ReopenMethod, SessionOrigin, SessionPlan};
 use super::turn_driver::{
     STEER_CANCEL_DEADLINE, STEER_SETTLE_DEADLINE, TurnCancellation, TurnDriver, TurnHost,
     TurnState, TurnTelemetry, cancel_deadline,
@@ -67,6 +69,8 @@ use crate::ai::blocklist::{
 };
 use crate::server::server_api::ServerApiProvider;
 
+#[path = "local_link.rs"]
+pub(in crate::ai) mod link;
 #[path = "local_tool_calls.rs"]
 mod tool_calls;
 
@@ -87,6 +91,9 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// docs/fork/opencode-acp.md). The app's exit waits this long as well.
 const STOP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
 
+/// The id of the message that says what became of the conversation's earlier session.
+const ATTACH_NOTICE_MESSAGE_ID: &str = "local-agent-attach-notice";
+
 /// How long the app's exit waits, past [`STOP_CANCEL_DEADLINE`], for the agents to be killed.
 const QUIT_KILL_GRACE: Duration = Duration::from_millis(200);
 
@@ -96,6 +103,7 @@ static AGENTS: Mutex<Vec<Weak<AgentProcess>>> = Mutex::new(Vec::new());
 /// What to run as the local agent.
 #[derive(Clone)]
 pub(in crate::ai) struct LocalAgentLaunch {
+    pub kind: AgentKind,
     pub program: String,
     pub args: Vec<String>,
     /// The session's working directory, fixed for its lifetime.
@@ -111,6 +119,7 @@ pub(in crate::ai) struct LocalAgentLaunch {
 impl LocalAgentLaunch {
     pub fn opencode(cwd: PathBuf, path_env: Option<String>) -> Self {
         Self {
+            kind: AgentKind::OPENCODE,
             program: OPENCODE_PROGRAM.to_owned(),
             args: OPENCODE_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             cwd,
@@ -220,6 +229,8 @@ pub(in crate::ai) struct LocalAgentOpening {
     /// For the caller to apply to the opening turn's stream, once. The session sends the prompt
     /// to the agent without echoing it.
     pub actions: Vec<ClientAction>,
+    /// Whether the conversation had turns before this one.
+    continues_conversation: bool,
 }
 
 impl LocalAgentOpening {
@@ -242,7 +253,11 @@ impl LocalAgentOpening {
         } else {
             vec![mapper.user_query_action(user_prompt, None)]
         };
-        Self { mapper, actions }
+        Self {
+            mapper,
+            actions,
+            continues_conversation: !new_conversation,
+        }
     }
 }
 
@@ -251,8 +266,8 @@ pub(in crate::ai) struct LocalAgentStart {
     pub launch: LocalAgentLaunch,
     pub conversation_id: AIConversationId,
     pub opening: LocalAgentOpening,
-    /// The agent's session from an earlier run of this conversation, to continue.
-    pub resume_session_id: Option<String>,
+    /// The session the conversation's earlier turns ran in, to continue if the agent can.
+    pub link: Option<SessionLink>,
     /// The opening prompt as the agent receives it.
     pub prompt_text: String,
     /// The opening turn, already begun on the conversation.
@@ -266,8 +281,13 @@ pub(in crate::ai) struct LocalAgentStart {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ai) enum LocalAgentEvent {
-    /// `resumed` when the agent continued the session it was asked to resume.
-    SessionOpened { session_id: String, resumed: bool },
+    /// `link` ties the conversation to the session from now on.
+    SessionOpened {
+        link: SessionLink,
+        outcome: AttachOutcome,
+    },
+    /// The session's link, after a turn that ended updated the session.
+    Linked(SessionLink),
     /// The session never opened. Nothing follows.
     Failed(LocalAgentError),
     /// The turn driver stopped: the agent exited, or the follow-up sink closed between turns.
@@ -281,12 +301,19 @@ pub(in crate::ai) struct LocalAgentSession {
     pub events: async_channel::Receiver<LocalAgentEvent>,
     /// `None` when the agent could not be spawned.
     process: Option<Arc<AgentProcess>>,
+    turns_ended: async_channel::Sender<()>,
 }
 
 impl LocalAgentSession {
     /// The agent's process id, or `None` when it could not be spawned.
     pub fn pid(&self) -> Option<u32> {
         self.process.as_ref().map(|process| process.pid)
+    }
+
+    /// Tells the session that a turn of its conversation ended, so that it reports the session's
+    /// link once the agent's record of the session reflects the turn.
+    pub fn note_turn_ended(&self) {
+        let _ = self.turns_ended.try_send(());
     }
 }
 
@@ -361,6 +388,7 @@ fn run_session(
     host: impl FnOnce(Arc<AgentProcess>) -> Arc<dyn TurnHost>,
 ) -> LocalAgentSession {
     let (events_tx, events) = async_channel::unbounded();
+    let (turns_ended, turn_ends) = async_channel::unbounded();
     let (interrupts, driver_cancels) = async_channel::unbounded();
     let turn_state = Arc::<TurnState>::default();
     let turn_control = TurnControl {
@@ -374,6 +402,7 @@ fn run_session(
             return LocalAgentSession {
                 events,
                 process: None,
+                turns_ended,
             };
         }
     };
@@ -383,7 +412,7 @@ fn run_session(
         launch,
         conversation_id,
         opening,
-        resume_session_id,
+        link,
         prompt_text,
         turn,
         follow_ups,
@@ -409,8 +438,8 @@ fn run_session(
         .spawn(async move {
             let opened = match open_session(
                 agent,
-                &launch.cwd,
-                resume_session_id,
+                &launch,
+                link,
                 mcp_servers,
                 model_config.as_ref(),
                 handler,
@@ -426,12 +455,39 @@ fn run_session(
             };
             let _ = events_tx
                 .send(LocalAgentEvent::SessionOpened {
-                    session_id: opened.session_id.clone(),
-                    resumed: opened.resumed,
+                    link: opened.link.clone(),
+                    outcome: opened.outcome,
                 })
                 .await;
+            if opened.lists_sessions {
+                task_executor
+                    .spawn(report_link_after_turns(
+                        opened.connection.clone(),
+                        opened.link,
+                        turn_ends,
+                        events_tx.clone(),
+                    ))
+                    .detach();
+            }
             attachments.set_prompt_capabilities(opened.prompt_capabilities);
-            let LocalAgentOpening { mut mapper, .. } = opening;
+            let LocalAgentOpening {
+                mut mapper,
+                continues_conversation,
+                ..
+            } = opening;
+            if let Some(notice) = link::attach_notice(opened.outcome, continues_conversation) {
+                let notice = SessionUpdate::AgentMessageChunk {
+                    content: ContentBlock::Text { text: notice },
+                    message_id: Some(ATTACH_NOTICE_MESSAGE_ID.to_owned()),
+                };
+                for event in mapper.map_update(notice) {
+                    if let TurnEvent::Actions(actions) = event {
+                        let _ = host.apply_actions(&turn.stream_id, actions).await;
+                    }
+                }
+                // The agent's own first message starts after the notice, whatever its id.
+                mapper.start_segment(turn.request_id.clone());
+            }
             let driver = TurnDriver {
                 connection: opened.connection,
                 notifications: opened.notifications,
@@ -468,6 +524,36 @@ fn run_session(
     LocalAgentSession {
         events,
         process: Some(process),
+        turns_ended,
+    }
+}
+
+/// Reports `link` again, with the session's latest update as the agent lists it, after each
+/// end of a turn noted on `turn_ends`.
+async fn report_link_after_turns(
+    connection: Arc<AcpConnection>,
+    mut link: SessionLink,
+    turn_ends: async_channel::Receiver<()>,
+    events: async_channel::Sender<LocalAgentEvent>,
+) {
+    while turn_ends.recv().await.is_ok() {
+        while turn_ends.try_recv().is_ok() {}
+        let Listing::Listed {
+            updated_at: Some(updated_at),
+        } = link::list_session(&connection, &link.session_id, &link.cwd).await
+        else {
+            continue;
+        };
+        if link.updated_at.as_ref() != Some(&updated_at) {
+            link.updated_at = Some(updated_at);
+            if events
+                .send(LocalAgentEvent::Linked(link.clone()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -683,7 +769,10 @@ struct OpenedSession {
     connection: Arc<AcpConnection>,
     notifications: Notifications,
     session_id: String,
-    resumed: bool,
+    link: SessionLink,
+    outcome: AttachOutcome,
+    /// Whether the agent lists its sessions through `session/list`.
+    lists_sessions: bool,
     steering_supported: bool,
     prompt_capabilities: PromptCapabilities,
 }
@@ -692,8 +781,8 @@ struct OpenedSession {
 /// On failure the agent is killed.
 async fn open_session(
     agent: SpawnedAgent,
-    cwd: &Path,
-    resume_session_id: Option<String>,
+    launch: &LocalAgentLaunch,
+    link: Option<SessionLink>,
     mcp_servers: Vec<McpServer>,
     model_config: Option<&HarnessModelConfig>,
     handler: AgentRequestHandler,
@@ -716,8 +805,8 @@ async fn open_session(
         connection,
         notifications,
         &clock,
-        cwd,
-        resume_session_id,
+        launch,
+        link,
         mcp_servers,
         model_config,
     )
@@ -756,19 +845,19 @@ async fn open_session(
     }))
 }
 
-/// `initialize`; then `session/resume` (or `session/load`) of `resume_session_id` when the agent
-/// can reopen sessions, falling back to a new session if it refuses, else `session/new`; then the
+/// `initialize`; then `session/resume` (or `session/load`) of the linked session when the agent
+/// can reopen it, falling back to a new session if it refuses, else `session/new`; then the
 /// requested model.
 async fn handshake(
     connection: AcpConnection,
     notifications: Notifications,
     clock: &PhaseClock,
-    cwd: &Path,
-    resume_session_id: Option<String>,
+    launch: &LocalAgentLaunch,
+    link: Option<SessionLink>,
     mcp_servers: Vec<McpServer>,
     model_config: Option<&HarnessModelConfig>,
 ) -> Result<OpenedSession> {
-    let initialize: InitializeResponse = connection
+    let initialize: serde_json::Value = connection
         .request(
             protocol::METHOD_INITIALIZE,
             InitializeParams {
@@ -791,6 +880,12 @@ async fn handshake(
         )
         .await
         .context("initialize failed")?;
+    // `InitializeResponse` leaves out `session/list`, which only the local agent uses.
+    let lists_sessions = initialize
+        .pointer("/agentCapabilities/sessionCapabilities/list")
+        .is_some_and(|list| !list.is_null());
+    let initialize: InitializeResponse =
+        serde_json::from_value(initialize).context("initialize failed")?;
     if initialize.protocol_version != PROTOCOL_VERSION {
         bail!(
             "the agent speaks ACP protocol v{} but this client requires v{PROTOCOL_VERSION}",
@@ -798,18 +893,29 @@ async fn handshake(
         );
     }
     clock.restart(HarnessSetupStage::SessionOpen, "opening its session");
-    let plan = match (
-        resume_session_id,
-        ReopenMethod::for_agent(&initialize.agent_capabilities),
-    ) {
-        (Some(session_id), Some(method)) => SessionPlan::Reopen { method, session_id },
-        (Some(_), None) => SessionPlan::Missed(ResumeMiss::AgentCannotReopen),
-        (None, _) => SessionPlan::New,
+    let reopen_method = ReopenMethod::for_agent(&initialize.agent_capabilities);
+    let reopening = link::session_to_reopen(
+        link.as_ref(),
+        &launch.kind,
+        &launch.cwd,
+        reopen_method.is_some(),
+    );
+    let (plan, listing) = match (&reopening, reopen_method) {
+        (Ok(link), Some(method)) => {
+            let listing = if lists_sessions {
+                link::list_session(&connection, &link.session_id, &link.cwd).await
+            } else {
+                Listing::Unavailable
+            };
+            let session_id = link.session_id.clone();
+            (SessionPlan::Reopen { method, session_id }, listing)
+        }
+        (Ok(_), None) | (Err(_), _) => (SessionPlan::New, Listing::Unavailable),
     };
     let (mut session, origin) = resume::open_session(
         &connection,
         plan,
-        cwd.display().to_string(),
+        launch.cwd.display().to_string(),
         mcp_servers,
         clock,
     )
@@ -817,13 +923,31 @@ async fn handshake(
     if let SessionOrigin::ResumeMissed(miss) = &origin {
         log::warn!("Could not resume the local agent's session ({miss}); continuing in a new one");
     }
+    let outcome = match reopening {
+        Ok(link) => {
+            link::reopen_outcome(link, &listing, matches!(origin, SessionOrigin::Resumed(_)))
+        }
+        Err(reason) => AttachOutcome::Fresh(reason),
+    };
+    let updated_at = match (outcome, listing) {
+        (AttachOutcome::Resumed(_), Listing::Listed { updated_at }) => updated_at,
+        (AttachOutcome::Resumed(_), Listing::Absent | Listing::Unavailable)
+        | (AttachOutcome::Fresh(_), _) => None,
+    };
     clock.restart(HarnessSetupStage::ModelConfig, "configuring its model");
     configure_model_and_thinking_through_acp(&connection, &mut session, model_config).await?;
     Ok(OpenedSession {
         connection: Arc::new(connection),
         notifications,
+        link: SessionLink {
+            agent: launch.kind.clone(),
+            session_id: session.session_id.clone(),
+            cwd: launch.cwd.clone(),
+            updated_at,
+        },
         session_id: session.session_id,
-        resumed: matches!(origin, SessionOrigin::Resumed(_)),
+        outcome,
+        lists_sessions,
         steering_supported: initialize.supports_steering(),
         prompt_capabilities: initialize.agent_capabilities.prompt_capabilities,
     })

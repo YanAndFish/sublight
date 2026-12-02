@@ -11,6 +11,7 @@ use warp_multi_agent_api::{
     apply_file_diffs_result, call_mcp_tool_result, read_files_result, run_shell_command_result,
 };
 
+use super::link::{FreshReason, SessionChange};
 use super::*;
 use crate::server::server_api::ai::MockAIClient;
 
@@ -44,6 +45,7 @@ fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
         "the local agent tests run their fake agent with Node.js; install it and put `node` on PATH"
     );
     LocalAgentLaunch {
+        kind: AgentKind::OPENCODE,
         program: "node".to_owned(),
         args: std::iter::once(FAKE_AGENT)
             .chain(flags.iter().copied())
@@ -270,7 +272,7 @@ struct TestSession {
 impl TestSession {
     fn start(
         launch: LocalAgentLaunch,
-        resume_session_id: Option<&str>,
+        link: Option<SessionLink>,
         permissions: Arc<dyn PermissionPrompter>,
     ) -> Self {
         let executor = Arc::new(Background::new(1, |_| "local-agent-test".to_owned()));
@@ -285,7 +287,7 @@ impl TestSession {
             launch,
             conversation_id,
             opening,
-            resume_session_id: resume_session_id.map(str::to_owned),
+            link,
             prompt_text: PROMPT.to_owned(),
             turn,
             follow_ups: follow_up_rx,
@@ -551,55 +553,86 @@ fn an_existing_conversation_opens_by_echoing_the_prompt_into_its_root_task() {
     );
 }
 
+impl TestSession {
+    /// The session's link and what became of the one it started from.
+    fn expect_opened_with(&self) -> (SessionLink, AttachOutcome) {
+        match self.next_event() {
+            LocalAgentEvent::SessionOpened { link, outcome } => (link, outcome),
+            event => panic!("the session did not open: {event:?}"),
+        }
+    }
+}
+
+fn link_to(session_id: &str) -> SessionLink {
+    SessionLink {
+        agent: AgentKind::OPENCODE,
+        session_id: session_id.to_owned(),
+        cwd: std::env::temp_dir(),
+        updated_at: None,
+    }
+}
+
 #[test]
 fn a_session_without_one_to_resume_is_new() {
     let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
 
-    let LocalAgentEvent::SessionOpened {
-        session_id,
-        resumed,
-    } = session.next_event()
-    else {
-        panic!("the session did not open");
-    };
-    assert!(session_id.starts_with("ses_new_"), "{session_id}");
-    assert!(!resumed);
+    let (link, outcome) = session.expect_opened_with();
+    assert!(link.session_id.starts_with("ses_new_"), "{link:?}");
+    assert_eq!(link.agent, AgentKind::OPENCODE);
+    assert_eq!(link.cwd, std::env::temp_dir());
+    assert_eq!(outcome, AttachOutcome::Fresh(FreshReason::NoLink));
 }
 
 #[test]
 fn a_session_the_agent_still_has_is_resumed() {
     let session = TestSession::start(
         fake_agent(&["--resume"]),
-        Some("ses_earlier"),
+        Some(link_to("ses_earlier")),
         answering_nothing(),
     );
 
-    assert_eq!(
-        session.next_event(),
-        LocalAgentEvent::SessionOpened {
-            session_id: "ses_earlier".to_owned(),
-            resumed: true,
-        }
-    );
+    let (link, outcome) = session.expect_opened_with();
+    assert_eq!(link, link_to("ses_earlier"));
+    // The agent lists no sessions, so whether the session changed cannot be told.
+    assert_eq!(outcome, AttachOutcome::Resumed(SessionChange::Unknown));
 }
 
 #[test]
 fn a_session_the_agent_refuses_to_resume_is_replaced_by_a_new_one() {
     let session = TestSession::start(
         fake_agent(&["--refuse-resume"]),
-        Some("ses_earlier"),
+        Some(link_to("ses_earlier")),
         answering_nothing(),
     );
 
-    let LocalAgentEvent::SessionOpened {
-        session_id,
-        resumed,
-    } = session.next_event()
-    else {
-        panic!("the session did not open");
-    };
-    assert_ne!(session_id, "ses_earlier");
-    assert!(!resumed);
+    let (link, outcome) = session.expect_opened_with();
+    assert_ne!(link.session_id, "ses_earlier");
+    assert_eq!(outcome, AttachOutcome::Fresh(FreshReason::Refused));
+}
+
+#[test]
+fn a_session_of_another_kind_of_agent_is_not_offered_to_it() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--resume", "--log", &wire.flag()]),
+        Some(SessionLink {
+            agent: AgentKind::named("other-agent"),
+            ..link_to("ses_earlier")
+        }),
+        answering_nothing(),
+    );
+
+    let (link, outcome) = session.expect_opened_with();
+    assert_ne!(link.session_id, "ses_earlier");
+    assert_eq!(outcome, AttachOutcome::Fresh(FreshReason::OtherAgent));
+    assert!(
+        !wire
+            .messages()
+            .iter()
+            .any(|(dir, msg)| dir == "in" && msg.to_string().contains("ses_earlier")),
+        "{:#?}",
+        wire.messages()
+    );
 }
 
 #[test]
@@ -615,6 +648,7 @@ fn an_agent_that_requires_signing_in_fails_the_start_with_auth_required() {
 #[test]
 fn a_missing_program_fails_the_start_as_not_installed() {
     let launch = LocalAgentLaunch {
+        kind: AgentKind::OPENCODE,
         program: "sublight-test-no-such-agent".to_owned(),
         args: Vec::new(),
         cwd: std::env::temp_dir(),

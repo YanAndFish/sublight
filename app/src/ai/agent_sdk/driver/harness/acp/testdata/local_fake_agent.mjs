@@ -7,12 +7,18 @@
 // then `end_turn`. A follow-up steered into
 // the turn is answered with a `Steered: <text>` message at the next step.
 //
-// Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume] [--crash-after N]
-//          [--auth-required] [--ignore-cancel] [--ask-permission [--concurrent-asks]] [--log PATH]
+// Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume | --sessions PATH]
+//          [--crash-after N] [--auth-required] [--ignore-cancel]
+//          [--ask-permission [--concurrent-asks]] [--log PATH]
 //
 //   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
-//   --resume          advertise and accept `session/resume`
-//   --refuse-resume   advertise `session/resume` but refuse it as an unknown session
+//   --resume          advertise and accept `session/resume` of any session
+//   --refuse-resume   advertise `session/resume` but refuse it the way OpenCode refuses a session
+//                     it does not have
+//   --sessions PATH   keep sessions in PATH across runs, as {sessionId: {cwd, updatedAt}}: list
+//                     them through `session/list` and reopen only those through `session/resume`.
+//                     Every turn that ends updates its session's `updatedAt`.
+//                     A resumed session's first turn opens with `Resumed <sessionId>`.
 //   --crash-after N   exit with status 3 right after the Nth `session/update`
 //   --auth-required   fail `session/new` with ACP's auth-required error
 //   --ignore-cancel   keep running a turn after `session/cancel`
@@ -23,7 +29,7 @@
 //   --log PATH        append every message received and sent to PATH, one JSON line each:
 //                     {"dir": "in" | "out", "msg": ...}
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -40,15 +46,32 @@ const authRequired = flag("--auth-required");
 const ignoreCancel = flag("--ignore-cancel");
 const askPermission = flag("--ask-permission");
 const concurrentAsks = flag("--concurrent-asks");
-const logIndex = args.indexOf("--log");
-const logPath = logIndex === -1 ? null : args[logIndex + 1];
+const valueFlag = (name) => {
+  const index = args.indexOf(name);
+  return index === -1 ? null : args[index + 1];
+};
+const logPath = valueFlag("--log");
+const sessionsPath = valueFlag("--sessions");
+
+const readSessions = () => (existsSync(sessionsPath) ? JSON.parse(readFileSync(sessionsPath, "utf8")) : {});
+const writeSessions = (sessions) => writeFileSync(sessionsPath, JSON.stringify(sessions));
+let lastUpdate = 0;
+
+// Records that the current session was updated, at a time no earlier update had.
+function touchSession() {
+  if (sessionsPath === null) return;
+  lastUpdate = Math.max(Date.now(), lastUpdate + 1);
+  const sessions = readSessions();
+  sessions[session.id] = { cwd: session.cwd, updatedAt: new Date(lastUpdate).toISOString() };
+  writeSessions(sessions);
+}
 
 function log(dir, msg) {
   if (logPath !== null) appendFileSync(logPath, `${JSON.stringify({ dir, msg })}\n`);
 }
 
 const AUTH_REQUIRED = -32000;
-const RESOURCE_NOT_FOUND = -32002;
+const INVALID_PARAMS = -32602;
 const METHOD_NOT_FOUND = -32601;
 
 const CONFIG_OPTIONS = [
@@ -295,6 +318,7 @@ async function runTurn(prompt) {
     update({ sessionUpdate: "available_commands_update", availableCommands: [] });
     if (!session.mcpEchoed) {
       session.mcpEchoed = true;
+      if (session.resumed) message("resumed", `Resumed ${session.id}`);
       message("mcp", `mcpServers: ${JSON.stringify(session.mcpServers)}`);
     }
     message("msg_1", "Working on: ");
@@ -315,35 +339,48 @@ async function runTurn(prompt) {
     });
     message("msg_2", "Done.");
     update({ sessionUpdate: "usage_update", used: 4005, size: 200000 });
+    touchSession();
     return {
       stopReason: "end_turn",
       usage: { inputTokens: 4005, outputTokens: 51, totalTokens: 38143, thoughtTokens: 295, cachedReadTokens: 33792 },
       _meta: {},
     };
   } catch (error) {
-    if (error === CANCELLED) return { stopReason: "cancelled" };
+    if (error === CANCELLED) {
+      touchSession();
+      return { stopReason: "cancelled" };
+    }
     throw error;
   } finally {
     turn = null;
   }
 }
 
-function openSession(id, params) {
-  session = { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [], mcpEchoed: false };
+function openSession(id, params, resumed) {
+  session = { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [], mcpEchoed: false, resumed };
+}
+
+// OpenCode's answer to a `session/resume` of a session it does not have.
+function sessionNotFound(sessionId) {
+  return { code: INVALID_PARAMS, message: `Invalid params: session not found: ${sessionId}`, data: { sessionId } };
 }
 
 async function handleRequest(message) {
   const params = message.params ?? {};
   switch (message.method) {
     case "initialize": {
-      const reopens = acceptResume || refuseResume;
+      const reopens = acceptResume || refuseResume || sessionsPath !== null;
       return {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: reopens,
           mcpCapabilities: { http: true, sse: false },
           promptCapabilities: { embeddedContext: true, image: true },
-          sessionCapabilities: { additionalDirectories: {}, close: {}, delete: {}, fork: {}, list: {}, ...(reopens ? { resume: {} } : {}) },
+          sessionCapabilities: {
+            additionalDirectories: {}, close: {}, delete: {}, fork: {},
+            ...(sessionsPath !== null ? { list: {} } : {}),
+            ...(reopens ? { resume: {} } : {}),
+          },
           _meta: { "opencode/child-session-updates": true },
         },
         authMethods: [{ description: "Run `opencode auth login` in the terminal", name: "Login with opencode", id: "opencode-login" }],
@@ -353,13 +390,22 @@ async function handleRequest(message) {
     }
     case "session/new":
       if (authRequired) throw { code: AUTH_REQUIRED, message: "Authentication required" };
-      openSession(`ses_new_${nextSession++}`, params);
+      openSession(`ses_new_${process.pid}_${nextSession++}`, params, false);
+      touchSession();
       return { sessionId: session.id, configOptions: CONFIG_OPTIONS };
-    case "session/resume":
-      if (refuseResume) throw { code: RESOURCE_NOT_FOUND, message: "Resource not found", data: { uri: params.sessionId } };
-      if (!acceptResume) throw { code: METHOD_NOT_FOUND, message: "Method session/resume not found" };
-      openSession(params.sessionId, params);
+    case "session/resume": {
+      const known = sessionsPath === null ? acceptResume : params.sessionId in readSessions();
+      if (refuseResume || (!known && sessionsPath !== null)) throw sessionNotFound(params.sessionId);
+      if (!known) throw { code: METHOD_NOT_FOUND, message: "Method session/resume not found" };
+      openSession(params.sessionId, params, true);
       return { configOptions: CONFIG_OPTIONS };
+    }
+    case "session/list": {
+      const sessions = Object.entries(readSessions())
+        .filter(([, listed]) => params.cwd === undefined || listed.cwd === params.cwd)
+        .map(([sessionId, listed]) => ({ sessionId, cwd: listed.cwd, title: "fake", updatedAt: listed.updatedAt }));
+      return { sessions };
+    }
     case "session/set_config_option":
       return { configOptions: CONFIG_OPTIONS };
     case "session/prompt":

@@ -23,6 +23,7 @@ use crate::ai::agent::{
     ChatGPTSubscriptionErrorActionKind, RenderableAIError,
 };
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
+use crate::ai::agent_sdk::driver::harness::acp::local::link::SessionLinks;
 use crate::ai::agent_sdk::driver::harness::acp::local::{
     LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch, LocalAgentOpening,
     LocalAgentSession, LocalAgentStart, PermissionPrompt, PermissionPrompter, start_local_agent,
@@ -54,6 +55,7 @@ pub(super) struct LocalAgentState {
     permissions: ModelHandle<ExternalPermissionRequests>,
     /// Numbers the sessions started here, so a replaced session's late events are ignored.
     sessions_started: u64,
+    links: SessionLinks,
     /// Runs in place of the installed agent.
     #[cfg(test)]
     launch: Option<LocalAgentLaunch>,
@@ -87,6 +89,7 @@ impl LocalAgentState {
             binding: None,
             permissions,
             sessions_started: 0,
+            links: SessionLinks::in_app_state(),
             #[cfg(test)]
             launch: None,
         }
@@ -302,6 +305,7 @@ impl BlocklistAIController {
         let (cancel_sink, cancels) = async_channel::unbounded();
         self.set_external_harness_prompt_sink(prompt_sink, ctx);
         self.set_external_harness_cancel_sink(cancel_sink);
+        let link = self.local_agent.links.load(conversation_id);
         let launch = self.local_agent_launch(ctx);
         ctx.spawn(launch, move |me, launch, ctx| {
             let (asks, asked) = async_channel::unbounded();
@@ -314,7 +318,7 @@ impl BlocklistAIController {
                 launch,
                 conversation_id,
                 opening,
-                resume_session_id: None,
+                link,
                 prompt_text: query,
                 turn,
                 follow_ups,
@@ -419,14 +423,16 @@ impl BlocklistAIController {
             return;
         };
         match event {
-            LocalAgentEvent::SessionOpened {
-                session_id,
-                resumed,
-            } => {
+            LocalAgentEvent::SessionOpened { link, outcome } => {
                 let pid = binding.session.as_ref().and_then(LocalAgentSession::pid);
                 log::info!(
-                    "The local agent (pid {pid:?}) opened session {session_id} (resumed: {resumed})"
+                    "The local agent (pid {pid:?}) opened session {} ({outcome:?})",
+                    link.session_id
                 );
+                self.local_agent.links.save(binding.conversation_id, &link);
+            }
+            LocalAgentEvent::Linked(link) => {
+                self.local_agent.links.save(binding.conversation_id, &link);
             }
             LocalAgentEvent::Failed(error) => {
                 let stream_id = binding.last_stream.clone();
@@ -446,6 +452,12 @@ impl BlocklistAIController {
         event: &BlocklistAIHistoryEvent,
         ctx: &mut ModelContext<Self>,
     ) {
+        if let BlocklistAIHistoryEvent::DeletedConversation {
+            conversation_id, ..
+        } = event
+        {
+            self.local_agent.links.forget(*conversation_id);
+        }
         let Some(binding) = &mut self.local_agent.binding else {
             return;
         };
@@ -476,6 +488,9 @@ impl BlocklistAIController {
                 && is_turn_running(prev_status)
                 && !is_turn_running(new_status) =>
             {
+                if let Some(session) = &binding.session {
+                    session.note_turn_ended();
+                }
                 ctx.emit(BlocklistAIControllerEvent::FinishedReceivingOutput {
                     stream_id: binding.last_stream.clone(),
                     conversation_id: bound,
