@@ -7,7 +7,8 @@
 # at the local agent program (default: opencode) talk to model providers by design: their peers are
 # listed as agent traffic and not checked. The app itself and every other descendant stay checked.
 # After the watch window, the app's logs are searched for the offline sink address 127.0.0.1:9; a
-# hit means some code path still tried to reach the closed backend, and fails the check.
+# hit other than the startup configuration line means some code path still tried to reach the
+# closed backend, and fails the check.
 #
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
@@ -41,6 +42,9 @@ AGENT_PROGRAMS=(opencode)
 AGENT_PROGRAMS_SET=0
 # Address of the offline backend sink (warp_core::offline). A trailing digit would be another port.
 SINK_PATTERN='127\.0\.0\.1:9([^0-9]|$)'
+# The app logs its configuration at startup, sink address included (app/src/lib.rs); that line is
+# not a request.
+CONFIG_DUMP_PATTERN='Starting .* with channel state ChannelState \{'
 # warp_core::brand::LOG_FILE_NAME; the GUI writes it to $HOME/Library/Logs when stdout is not a tty.
 LOG_FILE_NAME="sublight.log"
 
@@ -231,7 +235,8 @@ sink_hits() {
   for file in "${WORK_DIR}/stdout.log" "${WORK_DIR}/stderr.log" \
       "${APP_HOME}/Library/Logs/${LOG_FILE_NAME}"*; do
     [[ -f "${file}" && "${file}" != *.old.* ]] || continue
-    grep -En "${SINK_PATTERN}" "${file}" | head -n 20 | sed "s|^|  ${file}:|" || true
+    grep -En "${SINK_PATTERN}" "${file}" | grep -Ev "${CONFIG_DUMP_PATTERN}" | head -n 20 \
+      | sed "s|^|  ${file}:|" || true
   done
 }
 
