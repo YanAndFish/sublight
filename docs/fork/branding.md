@@ -55,7 +55,9 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 ./script/sublight/check_branding --list   # 列出全部命中（含已放行的）
 ```
 
-扫描范围：`app/src` 与 `crates/` 下 Rust 源码中的字符串字面量（跳过注释、文档注释、日志宏参数和测试文件），以及打包进应用的文本资源、`app/channels/oss/`、安装脚本。命中模式：`Warp`、`WARP`、`Warpify`、`WarpOss`/`WarpTerminal` 等、`warp-oss`、`warp.dev`、`Oz`。
+扫描范围：`app/src` 与 `crates/` 下 Rust 源码中的字符串字面量（跳过注释、文档注释、日志宏参数和测试文件），以及打包进应用的文本资源、`app/channels/oss/`、安装脚本。命中模式：`Warp`、`WARP`、`Warpify`、由产品名派生的词（`Warping` 等，`\bWarp[a-z]+\b`）、`WarpOss`/`WarpTerminal` 等、`warp-oss`、`warp.dev`、`Oz`。
+
+另查图形资源：`app/assets/` 下文件名为 `warp*`、`oz_*`、`openwarp*`、`ambient-agent-mode.svg` 的文件，若是 SVG 必须带 `generate_logo_svgs` 写入的生成标记，否则（含 PNG）必须在白名单里写明为何离线不可见。
 
 例外写在 `script/sublight/branding_allowlist.txt` 与 `script/sublight/branding_allowlist.d/*.txt`，每条必须带理由。标注 `hidden` 的条目所在代码路径已被离线模式（`warp_core::offline`）在运行时关闭或隐藏，为减少合并冲突保留上游代码。
 
@@ -73,6 +75,7 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 | 应用图标（各尺寸 PNG 与 `icon.ico`；`.icns` 由 cargo-bundle 打包时生成） | `app/channels/oss/icon/no-padding/`，由 `script/sublight/generate_icons` 生成 |
 | DMG 背景 | `app/assets/resources/mac/sublight_install_image.{svg,png}`，同上 |
 | Linux `.desktop`（不做 Linux 目标，仅保留不维护） | `app/channels/oss/io.github.yanandfish.Sublight.desktop` |
-| 界面内 logo | `app/assets/bundled/svg/warp*.svg`：保留上游文件名以减少冲突，内容换成 Sublight 图形，由 `script/sublight/generate_logo_svgs` 生成 |
+| 界面内 logo | `app/assets/bundled/svg/warp*.svg`、`ambient-agent-mode.svg`：保留上游文件名以减少冲突，内容换成 Sublight 图形，由 `script/sublight/generate_logo_svgs` 生成。`warp-drive.svg` 是 `Icon::Agent`/`Icon::Warp` 的图形（标签页、Agent 视图标题、状态徽标），`warp-loading-*.svg` 是加载动画 |
+| 字体里的 logo 字形 | 打包的 6 个 Roboto 字体中 U+E500（Agent 运行时状态文字前的图形）：同一脚本原地替换字形轮廓，字宽与外框不变 |
 
 图标为自行设计：深色圆角方块上，一个终端提示符 `>` 跟着一道水平光束，寓意"亚光速"，不沿用任何上游图形元素。OSS 通道不打包上游的 Dock 插件，也隐藏了可选替代图标（均为上游作品）。

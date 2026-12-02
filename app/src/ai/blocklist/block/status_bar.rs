@@ -856,17 +856,17 @@ impl BlocklistAIStatusBar {
                 shimmering_text_handle: &self.shimmering_text_handle,
                 model_in_use_name,
                 summarization_start_time: self.summarization_start_time,
-                auto_execute_button: (!model.request_type(app).is_passive_code_diff()).then_some(
-                    AutoExecuteButtonProps {
-                        button_handle: &self.state_handles.autoexecute_button,
-                        keystroke: self.autoexecute_keystroke.as_ref(),
-                        is_active: model
-                            .conversation(app)
-                            .map(|c| c.autoexecute_any_action())
-                            .unwrap_or(false),
-                        is_locked: is_in_cloud_context(&terminal_model),
-                    },
-                ),
+                auto_execute_button: (!model.request_type(app).is_passive_code_diff()
+                    && FeatureFlag::FastForwardAutoexecuteButton.is_enabled())
+                .then_some(AutoExecuteButtonProps {
+                    button_handle: &self.state_handles.autoexecute_button,
+                    keystroke: self.autoexecute_keystroke.as_ref(),
+                    is_active: model
+                        .conversation(app)
+                        .map(|c| c.autoexecute_any_action())
+                        .unwrap_or(false),
+                    is_locked: is_in_cloud_context(&terminal_model),
+                }),
                 queue_next_prompt_button: FeatureFlag::QueueSlashCommand.is_enabled().then_some(
                     ButtonProps {
                         button_handle: &self.state_handles.queue_next_prompt_button,
@@ -1159,7 +1159,7 @@ struct WarpingModelInputs {
     is_new_user_query: bool,
 }
 
-const UNNAMED_FALLBACK_MODEL_WARPING_TEXT: &str = "Warping with another model.";
+const UNNAMED_FALLBACK_MODEL_WARPING_TEXT: &str = "Working with another model.";
 
 /// The fallback message's copy. It shipped before model naming existed and keeps
 /// its full stop, where everything named since ends in the row's ellipsis. The
