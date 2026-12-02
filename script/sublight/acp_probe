@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Record what a local ACP agent says on the wire.
+
+Spawns the agent (default: `opencode acp`), runs initialize and session/new, optionally sends one
+prompt, and prints every JSON-RPC message in both directions as JSON lines. Permission requests
+from the agent are answered with the option kind given by --permission.
+
+Examples:
+  script/sublight/acp_probe --cwd /tmp/probe
+  script/sublight/acp_probe --cwd /tmp/probe --isolated --prompt hi
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `echo probe`' --permission allow_once
+  script/sublight/acp_probe --cwd /tmp/probe --eof
+"""
+
+import argparse
+import json
+import os
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+
+class Probe:
+    def __init__(self, command, cwd, env, permission):
+        self.process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self.buffer = b""
+        self.next_id = 1
+        self.permission = permission
+
+    def log(self, direction, message):
+        print(json.dumps({"dir": direction, "msg": message}, ensure_ascii=False), flush=True)
+
+    def send(self, message):
+        self.log("client", message)
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+        self.process.stdin.flush()
+
+    def request(self, method, params, timeout):
+        request_id = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        return self.read_until(lambda m: m.get("id") == request_id and "method" not in m, timeout)
+
+    def read_message(self, deadline):
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.process.stdout], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                return None
+            self.buffer += chunk
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        if not line.strip():
+            return self.read_message(deadline)
+        return json.loads(line)
+
+    def read_until(self, done, timeout):
+        deadline = time.time() + timeout
+        while True:
+            message = self.read_message(deadline)
+            if message is None:
+                self.log("probe", {"timeout_or_eof": True})
+                return None
+            self.log("agent", message)
+            if "method" in message and "id" in message:
+                self.answer(message)
+            if done(message):
+                return message
+
+    def answer(self, request):
+        if request["method"] == "session/request_permission":
+            options = request["params"].get("options", [])
+            chosen = next((o for o in options if o.get("kind") == self.permission), None)
+            outcome = (
+                {"outcome": "selected", "optionId": chosen["optionId"]}
+                if chosen
+                else {"outcome": "cancelled"}
+            )
+            result = {"outcome": outcome}
+            self.send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+        else:
+            error = {"code": -32601, "message": "method not found"}
+            self.send({"jsonrpc": "2.0", "id": request["id"], "error": error})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--cwd", required=True, help="working directory for the session")
+    parser.add_argument("--agent", nargs="+", default=["opencode", "acp"], help="agent command")
+    parser.add_argument("--prompt", help="send this prompt after opening the session")
+    parser.add_argument("--permission", default="reject_once", help="option kind to answer with")
+    parser.add_argument("--isolated", action="store_true", help="run with an empty HOME (no login)")
+    parser.add_argument("--eof", action="store_true", help="close stdin and report whether it exits")
+    parser.add_argument("--timeout", type=float, default=120, help="seconds to wait for the prompt")
+    args = parser.parse_args()
+
+    os.makedirs(args.cwd, exist_ok=True)
+    env = dict(os.environ)
+    if args.isolated:
+        home = tempfile.mkdtemp(prefix="acp-probe-home-")
+        env["HOME"] = home
+        for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            env.pop(name, None)
+
+    probe = Probe(args.agent, args.cwd, env, args.permission)
+    try:
+        probe.request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": True, "writeTextFile": True},
+                    "terminal": False,
+                },
+                "clientInfo": {"name": "acp-probe", "title": "acp-probe", "version": "0"},
+            },
+            30,
+        )
+        session = probe.request("session/new", {"cwd": os.path.abspath(args.cwd), "mcpServers": []}, 60)
+        session_id = (session or {}).get("result", {}).get("sessionId")
+        if args.prompt and session_id:
+            probe.request(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": [{"type": "text", "text": args.prompt}]},
+                args.timeout,
+            )
+        if args.eof:
+            probe.process.stdin.close()
+            try:
+                code = probe.process.wait(timeout=10)
+                probe.log("probe", {"exited_on_stdin_eof": True, "code": code})
+            except subprocess.TimeoutExpired:
+                probe.log("probe", {"exited_on_stdin_eof": False})
+    finally:
+        if probe.process.poll() is None:
+            probe.process.kill()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
