@@ -1,0 +1,928 @@
+//! Runs the agent the user installed locally (`opencode acp`) as a child process speaking ACP over
+//! its stdio, and drives its prompt turns into a native conversation through [`TurnDriver`]. No
+//! server is involved: the conversation is never registered remotely, nothing is uploaded, and
+//! turn telemetry goes nowhere.
+//!
+//! The agent does its own file I/O and runs its own commands, so the client offers it neither `fs`
+//! methods nor terminals. The one request it answers is `session/request_permission`, which always
+//! goes to the user through a [`PermissionPrompter`]; whether the agent asks at all is its own
+//! configuration.
+// Only the tests reach this module until the controller seam is wired to it; that change removes
+// this allowance.
+#![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use command::r#async::Command;
+use futures::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, future, pin_mut, select};
+use parking_lot::Mutex;
+use session_sharing_protocol::common::ParticipantId;
+use uuid::Uuid;
+use warp_cli::agent::Harness;
+use warp_core::brand::{PRODUCT_ID, PRODUCT_NAME};
+use warp_core::channel::ChannelState;
+use warp_multi_agent_api::response_event::StreamFinished;
+use warp_multi_agent_api::{ClientAction, ResponseEvent, response_event};
+use warp_util::path::{resolve_executable, resolve_executable_in_path};
+use warpui::r#async::Timer;
+use warpui::r#async::executor::{Background, BackgroundTask};
+use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
+
+use super::attachments::AttachmentResolver;
+use super::connection::{AcpConnection, AgentRequestHandler, Notifications, RpcError};
+use super::mapping::{AcpTurnMapper, command_from_raw_input};
+use super::mcp_projection::KnownMcpServers;
+use super::model_config::configure_model_and_thinking_through_acp;
+use super::protocol::{
+    self, ClientCapabilities, ClientInfo, FsCapabilities, InitializeParams, InitializeResponse,
+    McpServer, PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome, PromptCapabilities,
+    RequestPermissionParams, RequestPermissionResponse, ToolCallContent,
+};
+use super::resume::{self, PhaseClock, ReopenMethod, ResumeMiss, SessionOrigin, SessionPlan};
+use super::turn_driver::{
+    STEER_CANCEL_DEADLINE, STEER_SETTLE_DEADLINE, TurnCancellation, TurnDriver, TurnHost,
+    TurnTelemetry, cancel_deadline,
+};
+use super::{HANDSHAKE_TIMEOUT, mcp_servers_for_acp};
+use crate::ai::agent::CancellationReason;
+use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent_sdk::driver::HarnessSetupStage;
+use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
+use crate::ai::agent_sdk::setup_observability::AcpActionEvent;
+use crate::ai::ambient_agents::task::HarnessModelConfig;
+use crate::ai::attachment_utils::attachments_download_dir;
+use crate::ai::blocklist::{
+    BlocklistAIController, ExternalHarnessCancel, ExternalHarnessPrompt, ExternalHarnessTurn,
+    QueuedQueryId, ResponseStreamId,
+};
+use crate::server::server_api::ServerApiProvider;
+
+const OPENCODE_PROGRAM: &str = "opencode";
+const OPENCODE_ARGS: &[&str] = &["acp"];
+
+/// ACP's error code for a session the agent refuses to open until the user signs in.
+const AUTH_REQUIRED: i64 = -32000;
+
+/// How many of the agent's last stderr lines a failed start reports.
+const STDERR_TAIL_LINES: usize = 20;
+
+/// How long a failed start waits for the killed agent's last stderr lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+/// What to run as the local agent.
+pub(in crate::ai) struct LocalAgentLaunch {
+    program: String,
+    args: Vec<String>,
+    /// The session's working directory, fixed for its lifetime.
+    cwd: PathBuf,
+    /// The `PATH` the program is looked up on first and runs with, typically the user's
+    /// interactive shell's. `None` keeps this process's.
+    path_env: Option<String>,
+}
+
+impl LocalAgentLaunch {
+    pub fn opencode(cwd: PathBuf, path_env: Option<String>) -> Self {
+        Self {
+            program: OPENCODE_PROGRAM.to_owned(),
+            args: OPENCODE_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd,
+            path_env,
+        }
+    }
+}
+
+/// Why the local agent's session did not open.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(in crate::ai) enum LocalAgentError {
+    #[error("`{program}` was not found on PATH")]
+    NotInstalled { program: String },
+    #[error("the agent could not be started: {0}")]
+    Spawn(String),
+    /// The agent started but opened no session. The text ends with its last stderr lines.
+    #[error("the agent did not open a session: {0}")]
+    Handshake(String),
+    /// The agent refuses to open a session until the user signs in.
+    #[error("the agent requires signing in")]
+    AuthRequired,
+}
+
+/// A `session/request_permission` from the agent, as the user is asked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) struct PermissionPrompt {
+    pub title: String,
+    pub subject: PermissionSubject,
+    /// Never empty.
+    pub options: Vec<PermissionChoice>,
+}
+
+/// What the agent asks permission to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) enum PermissionSubject {
+    Command(String),
+    Edits(Vec<FileEdit>),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) struct FileEdit {
+    pub path: String,
+    /// `None` when the edit creates the file.
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// One answer the agent offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) struct PermissionChoice {
+    /// Sent back to the agent when chosen.
+    pub id: String,
+    pub label: String,
+    pub kind: PermissionChoiceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ai) enum PermissionChoiceKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+/// Asks the user about the agent's permission requests.
+#[async_trait]
+pub(in crate::ai) trait PermissionPrompter: Send + Sync {
+    /// Returns the chosen option id, or `None` to answer `cancelled`. The future is dropped when
+    /// the request is withdrawn before the user answers, as when the turn is cancelled.
+    async fn ask(
+        &self,
+        conversation_id: AIConversationId,
+        prompt: PermissionPrompt,
+    ) -> Option<String>;
+    /// Drops anything still waiting for this conversation: its turn was cancelled or the session
+    /// stopped.
+    fn clear(&self, conversation_id: AIConversationId);
+}
+
+/// The opening of a prompt's turn, built before the agent is spawned so the prompt shows at once.
+pub(in crate::ai) struct LocalAgentOpening {
+    /// Carried into the session's turns, so the agent's output lands in the task the prompt was
+    /// echoed into.
+    mapper: AcpTurnMapper,
+    /// For the caller to apply to the opening turn's stream, once. The session sends the prompt
+    /// to the agent without echoing it.
+    pub actions: Vec<ClientAction>,
+}
+
+impl LocalAgentOpening {
+    /// `root_task_id` is the conversation's root task, or `None` for a new conversation, whose
+    /// root task the actions create. `request_id` is the opening turn's.
+    pub fn new(
+        root_task_id: Option<String>,
+        request_id: &str,
+        user_prompt: &str,
+        mcp: &ResolvedMCPServers,
+    ) -> Self {
+        let new_conversation = root_task_id.is_none();
+        let mapper = AcpTurnMapper::new(
+            root_task_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            request_id.to_owned(),
+            KnownMcpServers::from_resolved(mcp),
+        );
+        let actions = if new_conversation {
+            mapper.initial_actions(user_prompt, None)
+        } else {
+            vec![mapper.user_query_action(user_prompt, None)]
+        };
+        Self { mapper, actions }
+    }
+}
+
+/// Everything a local agent session starts from.
+pub(in crate::ai) struct LocalAgentStart {
+    pub launch: LocalAgentLaunch,
+    pub conversation_id: AIConversationId,
+    pub opening: LocalAgentOpening,
+    /// The agent's session from an earlier run of this conversation, to continue.
+    pub resume_session_id: Option<String>,
+    /// The opening prompt as the agent receives it.
+    pub prompt_text: String,
+    /// The opening turn, already begun on the conversation.
+    pub turn: ExternalHarnessTurn,
+    pub follow_ups: async_channel::Receiver<ExternalHarnessPrompt>,
+    pub cancels: async_channel::Receiver<ExternalHarnessCancel>,
+    pub mcp: ResolvedMCPServers,
+    pub model_config: Option<HarnessModelConfig>,
+    pub permissions: Arc<dyn PermissionPrompter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) enum LocalAgentEvent {
+    /// `resumed` when the agent continued the session it was asked to resume.
+    SessionOpened { session_id: String, resumed: bool },
+    /// The session never opened. Nothing follows.
+    Failed(LocalAgentError),
+    /// The turn driver stopped: the agent exited, or the follow-up sink closed between turns.
+    Stopped,
+}
+
+/// A running local agent. Dropping it kills the agent, which ends the connection.
+pub(in crate::ai) struct LocalAgentSession {
+    pub events: async_channel::Receiver<LocalAgentEvent>,
+    /// `None` when the agent could not be spawned.
+    process: Option<Arc<AgentProcess>>,
+}
+
+impl Drop for LocalAgentSession {
+    fn drop(&mut self) {
+        if let Some(process) = &self.process {
+            process.release();
+        }
+    }
+}
+
+/// Spawns the agent, opens its session, and runs `start.turn` and every later prompt through it.
+pub(in crate::ai) fn start_local_agent(
+    start: LocalAgentStart,
+    ctx: &mut ModelContext<BlocklistAIController>,
+) -> LocalAgentSession {
+    let server_api = ServerApiProvider::as_ref(ctx);
+    // With no task to download from, the resolver never uses these clients.
+    let attachments = AttachmentResolver::new(
+        server_api.get_ai_client(),
+        server_api.get_http_client(),
+        None,
+        attachments_download_dir(&start.launch.cwd),
+    );
+    let controller = ctx.spawner();
+    let conversation_id = start.conversation_id;
+    let permissions = start.permissions.clone();
+    run_session(
+        start,
+        attachments,
+        &ctx.background_executor(),
+        move |process| {
+            Arc::new(LocalTurnHost {
+                controller,
+                conversation_id,
+                permissions,
+                process,
+            })
+        },
+    )
+}
+
+/// [`start_local_agent`] apart from the app: `host` builds the turn host for the spawned agent.
+fn run_session(
+    start: LocalAgentStart,
+    attachments: AttachmentResolver,
+    executor: &Arc<Background>,
+    host: impl FnOnce(Arc<AgentProcess>) -> Arc<dyn TurnHost>,
+) -> LocalAgentSession {
+    let (events_tx, events) = async_channel::unbounded();
+    let agent = match spawn_agent(&start.launch, executor) {
+        Ok(agent) => agent,
+        Err(error) => {
+            let _ = events_tx.try_send(LocalAgentEvent::Failed(error));
+            return LocalAgentSession {
+                events,
+                process: None,
+            };
+        }
+    };
+    let process = agent.process.clone();
+    let host = host(process.clone());
+    let LocalAgentStart {
+        launch,
+        conversation_id,
+        opening,
+        resume_session_id,
+        prompt_text,
+        turn,
+        follow_ups,
+        cancels,
+        mcp,
+        model_config,
+        permissions,
+    } = start;
+    let mcp_servers = mcp_servers_for_acp(Harness::OpenCode, &mcp, &HashMap::new(), |name| {
+        std::env::var_os(name)
+    });
+    let handler = permission_handler(conversation_id, permissions);
+    let task_executor = executor.clone();
+    executor
+        .spawn(async move {
+            let opened = match open_session(
+                agent,
+                &launch.cwd,
+                resume_session_id,
+                mcp_servers,
+                model_config.as_ref(),
+                handler,
+                &task_executor,
+            )
+            .await
+            {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = events_tx.send(LocalAgentEvent::Failed(error)).await;
+                    return;
+                }
+            };
+            let _ = events_tx
+                .send(LocalAgentEvent::SessionOpened {
+                    session_id: opened.session_id.clone(),
+                    resumed: opened.resumed,
+                })
+                .await;
+            attachments.set_prompt_capabilities(opened.prompt_capabilities);
+            let LocalAgentOpening { mut mapper, .. } = opening;
+            let driver = TurnDriver {
+                connection: opened.connection,
+                notifications: opened.notifications,
+                follow_ups: Some(follow_ups),
+                cancels: Some(cancels),
+                host,
+                telemetry: Arc::new(NoTelemetry),
+                state: Arc::default(),
+                harness: Harness::OpenCode,
+                turn,
+                session_id: opened.session_id,
+                suppressed_startup_message: None,
+                prompt_text,
+                initial_inbox_ready: None,
+                skip_initial_prompt: false,
+                initial_attachments: Vec::new(),
+                attachments: Arc::new(attachments),
+                boundary_snapshot: Arc::default(),
+                // The host captures no snapshots, so nothing is ever saved.
+                save_requests: async_channel::bounded(1).0,
+                queued: VecDeque::new(),
+                cancel_deadline: STEER_CANCEL_DEADLINE,
+                steer_settle_deadline: STEER_SETTLE_DEADLINE,
+                timer_factory: Arc::new(cancel_deadline),
+                steering_supported: opened.steering_supported,
+                steering: None,
+                awaiting_steer: VecDeque::new(),
+                late_steers: Mutex::new(FuturesUnordered::new()),
+            };
+            driver.run(&mut mapper).await;
+            let _ = events_tx.send(LocalAgentEvent::Stopped).await;
+        })
+        .detach();
+    LocalAgentSession {
+        events,
+        process: Some(process),
+    }
+}
+
+/// Handle on the agent's child process. A supervisor task owns the child until it exits, so its
+/// pid, and with it the process group a kill targets, cannot be reused while a handle can kill.
+struct AgentProcess {
+    pid: u32,
+    /// Asks the supervisor to kill the agent; dropping every handle does too.
+    kill_requests: async_channel::Sender<()>,
+    /// Set once the session's owner has dropped it, after which the controller's sinks may belong
+    /// to a later session.
+    released: AtomicBool,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl AgentProcess {
+    /// Kills the agent and its process group, unless it has already exited.
+    fn kill(&self) {
+        let _ = self.kill_requests.try_send(());
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.kill();
+    }
+
+    fn is_released(&self) -> bool {
+        self.released.load(Ordering::SeqCst)
+    }
+
+    fn stderr_tail(&self) -> String {
+        Vec::from(self.stderr_tail.lock().clone()).join("\n")
+    }
+}
+
+/// A spawned agent whose stdio the session has yet to connect to.
+struct SpawnedAgent {
+    process: Arc<AgentProcess>,
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: Box<dyn AsyncRead + Send + Unpin>,
+    /// Collects the agent's stderr into its tail; finishes when the agent closes it.
+    stderr: BackgroundTask,
+}
+
+fn spawn_agent(
+    launch: &LocalAgentLaunch,
+    executor: &Background,
+) -> Result<SpawnedAgent, LocalAgentError> {
+    let program = match &launch.path_env {
+        Some(path_env) => resolve_executable_in_path(&launch.program, OsStr::new(path_env))
+            .or_else(|| resolve_executable(&launch.program)),
+        None => resolve_executable(&launch.program),
+    }
+    .ok_or_else(|| LocalAgentError::NotInstalled {
+        program: launch.program.clone(),
+    })?
+    .into_owned();
+    // A session of its own keeps the agent off this process's controlling terminal and makes it
+    // the leader of a process group that can be killed as a whole.
+    #[cfg(unix)]
+    let mut command = Command::new_with_session(&program);
+    #[cfg(not(unix))]
+    let mut command = Command::new(&program);
+    command
+        .args(&launch.args)
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path_env) = &launch.path_env {
+        command.env("PATH", path_env);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| LocalAgentError::Spawn(format!("{}: {error}", program.display())))?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err(LocalAgentError::Spawn(
+            "the agent's stdio was not piped".to_owned(),
+        ));
+    };
+    let pid = child.id();
+    let (kill_requests, kill_request) = async_channel::bounded(1);
+    executor
+        .spawn(async move {
+            let killed = {
+                let exited = child.status().fuse();
+                let kill = kill_request.recv().fuse();
+                pin_mut!(exited, kill);
+                select! {
+                    status = exited => {
+                        log::info!("The local agent exited: {status:?}");
+                        false
+                    }
+                    _ = kill => true,
+                }
+            };
+            if killed {
+                #[cfg(unix)]
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.status().await;
+            }
+        })
+        .detach();
+    let stderr_tail = Arc::<Mutex<VecDeque<String>>>::default();
+    let stderr = executor.spawn(collect_stderr(stderr, stderr_tail.clone()));
+    Ok(SpawnedAgent {
+        process: Arc::new(AgentProcess {
+            pid,
+            kill_requests,
+            released: AtomicBool::new(false),
+            stderr_tail,
+        }),
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr,
+    })
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
+/// Keeps the last [`STDERR_TAIL_LINES`] lines the agent writes to stderr. Reads until the agent
+/// closes it, so a chatty agent never blocks on a full pipe.
+async fn collect_stderr(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<VecDeque<String>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let mut tail = tail.lock();
+                if tail.len() == STDERR_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(String::from_utf8_lossy(&line).trim_end().to_owned());
+            }
+        }
+    }
+}
+
+/// A session the agent opened.
+struct OpenedSession {
+    connection: Arc<AcpConnection>,
+    notifications: Notifications,
+    session_id: String,
+    resumed: bool,
+    steering_supported: bool,
+    prompt_capabilities: PromptCapabilities,
+}
+
+/// Connects to the spawned agent and opens its session within [`HANDSHAKE_TIMEOUT`] per phase.
+/// On failure the agent is killed.
+async fn open_session(
+    agent: SpawnedAgent,
+    cwd: &Path,
+    resume_session_id: Option<String>,
+    mcp_servers: Vec<McpServer>,
+    model_config: Option<&HarnessModelConfig>,
+    handler: AgentRequestHandler,
+    executor: &Arc<Background>,
+) -> Result<OpenedSession, LocalAgentError> {
+    let SpawnedAgent {
+        process,
+        stdin,
+        stdout,
+        stderr,
+    } = agent;
+    let (connection, notifications) = AcpConnection::new(stdout, stdin, handler, executor);
+    let clock = PhaseClock::start(HarnessSetupStage::Initialize, "initializing");
+    let handshake = handshake(
+        connection,
+        notifications,
+        &clock,
+        cwd,
+        resume_session_id,
+        mcp_servers,
+        model_config,
+    )
+    .fuse();
+    let deadline = clock.expire(HANDSHAKE_TIMEOUT).fuse();
+    pin_mut!(handshake, deadline);
+    let error = select! {
+        opened = handshake => match opened {
+            Ok(opened) => {
+                stderr.detach();
+                return Ok(opened);
+            }
+            Err(error) => error,
+        },
+        _ = deadline => anyhow!(
+            "the agent did not finish {} within {HANDSHAKE_TIMEOUT:?}",
+            clock.phase()
+        ),
+    };
+    process.kill();
+    if error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| error.code == AUTH_REQUIRED)
+    {
+        return Err(LocalAgentError::AuthRequired);
+    }
+    select! {
+        _ = stderr.fuse() => {}
+        _ = Timer::after(STDERR_DRAIN_GRACE).fuse() => {}
+    }
+    let tail = process.stderr_tail();
+    Err(LocalAgentError::Handshake(if tail.is_empty() {
+        format!("{error:#}")
+    } else {
+        format!("{error:#}\n{tail}")
+    }))
+}
+
+/// `initialize`; then `session/resume` (or `session/load`) of `resume_session_id` when the agent
+/// can reopen sessions, falling back to a new session if it refuses, else `session/new`; then the
+/// requested model.
+async fn handshake(
+    connection: AcpConnection,
+    notifications: Notifications,
+    clock: &PhaseClock,
+    cwd: &Path,
+    resume_session_id: Option<String>,
+    mcp_servers: Vec<McpServer>,
+    model_config: Option<&HarnessModelConfig>,
+) -> Result<OpenedSession> {
+    let initialize: InitializeResponse = connection
+        .request(
+            protocol::METHOD_INITIALIZE,
+            InitializeParams {
+                protocol_version: PROTOCOL_VERSION,
+                client_capabilities: ClientCapabilities {
+                    fs: FsCapabilities {
+                        read_text_file: false,
+                        write_text_file: false,
+                    },
+                    terminal: false,
+                },
+                client_info: ClientInfo {
+                    name: PRODUCT_ID.to_owned(),
+                    title: PRODUCT_NAME.to_owned(),
+                    version: ChannelState::app_version()
+                        .unwrap_or(env!("CARGO_PKG_VERSION"))
+                        .to_owned(),
+                },
+            },
+        )
+        .await
+        .context("initialize failed")?;
+    if initialize.protocol_version != PROTOCOL_VERSION {
+        bail!(
+            "the agent speaks ACP protocol v{} but this client requires v{PROTOCOL_VERSION}",
+            initialize.protocol_version
+        );
+    }
+    clock.restart(HarnessSetupStage::SessionOpen, "opening its session");
+    let plan = match (
+        resume_session_id,
+        ReopenMethod::for_agent(&initialize.agent_capabilities),
+    ) {
+        (Some(session_id), Some(method)) => SessionPlan::Reopen { method, session_id },
+        (Some(_), None) => SessionPlan::Missed(ResumeMiss::AgentCannotReopen),
+        (None, _) => SessionPlan::New,
+    };
+    let (mut session, origin) = resume::open_session(
+        &connection,
+        plan,
+        cwd.display().to_string(),
+        mcp_servers,
+        clock,
+    )
+    .await?;
+    if let SessionOrigin::ResumeMissed(miss) = &origin {
+        log::warn!("Could not resume the local agent's session ({miss}); continuing in a new one");
+    }
+    clock.restart(HarnessSetupStage::ModelConfig, "configuring its model");
+    configure_model_and_thinking_through_acp(&connection, &mut session, model_config).await?;
+    Ok(OpenedSession {
+        connection: Arc::new(connection),
+        notifications,
+        session_id: session.session_id,
+        resumed: matches!(origin, SessionOrigin::Resumed(_)),
+        steering_supported: initialize.supports_steering(),
+        prompt_capabilities: initialize.agent_capabilities.prompt_capabilities,
+    })
+}
+
+/// Answers the agent's requests: permission requests go to the user, and nothing else is
+/// offered.
+fn permission_handler(
+    conversation_id: AIConversationId,
+    permissions: Arc<dyn PermissionPrompter>,
+) -> AgentRequestHandler {
+    Arc::new(move |method, params| match method {
+        protocol::METHOD_REQUEST_PERMISSION => {
+            let permissions = permissions.clone();
+            async move {
+                let params: RequestPermissionParams =
+                    serde_json::from_value(params).map_err(RpcError::internal)?;
+                let outcome = match permission_prompt(params) {
+                    Some(prompt) => match permissions.ask(conversation_id, prompt).await {
+                        Some(option_id) => PermissionOutcome::Selected { option_id },
+                        None => PermissionOutcome::Cancelled,
+                    },
+                    None => {
+                        log::warn!(
+                            "The local agent asked for permission without an option to answer with"
+                        );
+                        PermissionOutcome::Cancelled
+                    }
+                };
+                serde_json::to_value(RequestPermissionResponse { outcome })
+                    .map_err(RpcError::internal)
+            }
+            .boxed()
+        }
+        other => future::ready(Err(RpcError::method_not_found(other))).boxed(),
+    })
+}
+
+/// The prompt for a permission request, or `None` when it offers no option of a known kind.
+fn permission_prompt(params: RequestPermissionParams) -> Option<PermissionPrompt> {
+    let options: Vec<PermissionChoice> = params
+        .options
+        .into_iter()
+        .filter_map(|option| {
+            let kind = match option.kind {
+                PermissionOptionKind::AllowOnce => PermissionChoiceKind::AllowOnce,
+                PermissionOptionKind::AllowAlways => PermissionChoiceKind::AllowAlways,
+                PermissionOptionKind::RejectOnce => PermissionChoiceKind::RejectOnce,
+                PermissionOptionKind::RejectAlways => PermissionChoiceKind::RejectAlways,
+                PermissionOptionKind::Unknown => return None,
+            };
+            Some(PermissionChoice {
+                id: option.option_id,
+                label: option.name,
+                kind,
+            })
+        })
+        .collect();
+    if options.is_empty() {
+        return None;
+    }
+    let call = params.tool_call;
+    let edits: Vec<FileEdit> = call
+        .content
+        .into_iter()
+        .flatten()
+        .filter_map(|content| match content {
+            ToolCallContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => Some(FileEdit {
+                path,
+                old_text,
+                new_text,
+            }),
+            ToolCallContent::Content { .. }
+            | ToolCallContent::Terminal { .. }
+            | ToolCallContent::Unsupported => None,
+        })
+        .collect();
+    let subject = if !edits.is_empty() {
+        PermissionSubject::Edits(edits)
+    } else if let Some(command) = command_from_raw_input(call.raw_input.as_ref(), call.kind, "") {
+        PermissionSubject::Command(command)
+    } else {
+        PermissionSubject::Other
+    };
+    Some(PermissionPrompt {
+        title: call.title.or(call.name).unwrap_or_default(),
+        subject,
+        options,
+    })
+}
+
+/// The turn driver's view of the terminal's AI controller, reached on the foreground thread.
+struct LocalTurnHost {
+    controller: ModelSpawner<BlocklistAIController>,
+    conversation_id: AIConversationId,
+    permissions: Arc<dyn PermissionPrompter>,
+    process: Arc<AgentProcess>,
+}
+
+impl LocalTurnHost {
+    async fn update<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut BlocklistAIController, &mut ModelContext<BlocklistAIController>) -> T
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        self.controller
+            .spawn(f)
+            .await
+            .map_err(|_| anyhow!("the terminal's AI controller was dropped"))
+    }
+
+    async fn apply_event(
+        &self,
+        stream_id: ResponseStreamId,
+        event: response_event::Type,
+    ) -> Result<()> {
+        self.update(move |controller, ctx| {
+            controller.apply_external_harness_event(
+                &stream_id,
+                ResponseEvent {
+                    r#type: Some(event),
+                },
+                ctx,
+            );
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl TurnHost for LocalTurnHost {
+    async fn begin_turn(&self, initiator: Option<ParticipantId>) -> Result<ExternalHarnessTurn> {
+        let conversation_id = self.conversation_id;
+        self.update(move |controller, ctx| {
+            if let Some(initiator) = initiator {
+                controller.set_current_response_initiator(initiator);
+            }
+            controller.begin_external_harness_turn(conversation_id, None, ctx)
+        })
+        .await?
+        .map_err(|error| anyhow!("could not open conversation turn: {error}"))
+    }
+
+    async fn on_prompt_submitted(&self) {}
+
+    async fn apply_actions(
+        &self,
+        stream_id: &ResponseStreamId,
+        actions: Vec<ClientAction>,
+    ) -> Result<()> {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        self.apply_event(
+            stream_id.clone(),
+            response_event::Type::ClientActions(response_event::ClientActions { actions }),
+        )
+        .await
+    }
+
+    /// Also ends every tool round trip within a turn, so it leaves pending permission requests
+    /// alone: another of the turn's tool calls may still be waiting on one.
+    async fn finish_turn(
+        &self,
+        stream_id: ResponseStreamId,
+        finished: StreamFinished,
+    ) -> Result<()> {
+        self.apply_event(stream_id, response_event::Type::Finished(finished))
+            .await
+    }
+
+    async fn cancel_turn(&self, stream_id: ResponseStreamId, by: TurnCancellation) {
+        self.permissions.clear(self.conversation_id);
+        let reason = match by {
+            TurnCancellation::FollowUp => CancellationReason::FollowUpSubmitted {
+                is_for_same_conversation: true,
+            },
+            TurnCancellation::Interrupt => CancellationReason::ManuallyCancelled,
+        };
+        let _ = self
+            .update(move |controller, ctx| {
+                controller.cancel_external_harness_turn(&stream_id, reason, ctx);
+            })
+            .await;
+    }
+
+    async fn mark_conversation_cancelled(&self) {
+        let conversation_id = self.conversation_id;
+        let _ = self
+            .update(move |controller, ctx| {
+                controller.mark_external_harness_conversation_cancelled(conversation_id, ctx);
+            })
+            .await;
+    }
+
+    async fn capture_snapshot(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    async fn interrupt_terminal(&self) {
+        self.process.kill();
+    }
+
+    async fn show_queued_prompt(&self, prompt: &ExternalHarnessPrompt) -> Option<QueuedQueryId> {
+        let conversation_id = self.conversation_id;
+        let prompt = prompt.clone();
+        self.update(move |controller, ctx| {
+            controller.show_external_harness_prompt_queued(conversation_id, &prompt, ctx)
+        })
+        .await
+        .ok()
+    }
+
+    async fn hide_queued_prompt(&self, query_id: QueuedQueryId) {
+        let conversation_id = self.conversation_id;
+        let _ = self
+            .update(move |controller, ctx| {
+                controller.hide_external_harness_prompt_queued(conversation_id, query_id, ctx);
+            })
+            .await;
+    }
+
+    async fn turn_driver_stopped(&self) {
+        self.permissions.clear(self.conversation_id);
+        let process = self.process.clone();
+        let _ = self
+            .update(move |controller, _| {
+                if !process.is_released() {
+                    controller.release_external_harness_sinks();
+                }
+            })
+            .await;
+    }
+}
+
+/// Turn telemetry is reported to the server, which a local session never talks to.
+struct NoTelemetry;
+
+impl TurnTelemetry for NoTelemetry {
+    fn action(&self, _: AcpActionEvent, _: &'static str, _: DateTime<Utc>, _: bool) {}
+}
+
+#[cfg(test)]
+#[path = "local_tests.rs"]
+mod tests;

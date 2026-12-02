@@ -1,0 +1,343 @@
+#!/usr/bin/env node
+// A scripted ACP agent that replays the wire sequences OpenCode 2.4.2 was recorded sending (see
+// docs/fork/opencode-acp.md), for exercising the local agent session without a model. Each prompt
+// runs one turn: the received `mcpServers` echoed once per session, a message streamed in chunks,
+// a shell call (announced without its command), an edit whose diff only arrives on completion, a
+// write that never carries a diff, a closing message, then `end_turn`. A follow-up steered into
+// the turn is answered with a `Steered: <text>` message at the next step.
+//
+// Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume] [--crash-after N]
+//          [--auth-required] [--ignore-cancel] [--ask-permission]
+//
+//   --delay-ms N      pause N ms between steps (default 0)
+//   --resume          advertise and accept `session/resume`
+//   --refuse-resume   advertise `session/resume` but refuse it as an unknown session
+//   --crash-after N   exit with status 3 right after the Nth `session/update`
+//   --auth-required   fail `session/new` with ACP's auth-required error
+//   --ignore-cancel   keep running a turn after `session/cancel`
+//   --ask-permission  ask before the shell and edit calls; a rejected call is reported failed and
+//                     not run. Each answer is echoed as `permission <toolCallId>: <optionId>`.
+import { createInterface } from "node:readline";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const numberFlag = (name) => {
+  const index = args.indexOf(name);
+  return index === -1 ? null : Number(args[index + 1]);
+};
+const delayMs = numberFlag("--delay-ms") ?? 0;
+const crashAfter = numberFlag("--crash-after");
+const acceptResume = flag("--resume");
+const refuseResume = flag("--refuse-resume");
+const authRequired = flag("--auth-required");
+const ignoreCancel = flag("--ignore-cancel");
+const askPermission = flag("--ask-permission");
+
+const AUTH_REQUIRED = -32000;
+const RESOURCE_NOT_FOUND = -32002;
+const METHOD_NOT_FOUND = -32601;
+
+const CONFIG_OPTIONS = [
+  {
+    id: "model", name: "Model", category: "model", type: "select", currentValue: "provider/model-a",
+    options: [
+      { value: "provider/model-a", name: "provider/Model A" },
+      { value: "provider/model-b", name: "provider/Model B" },
+    ],
+  },
+  {
+    id: "effort", name: "Effort", description: "Available effort levels for this model",
+    category: "thought_level", type: "select", currentValue: "default",
+    options: [
+      { value: "minimal", name: "Minimal" },
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+    ],
+  },
+  {
+    id: "mode", name: "Session Mode", category: "mode", type: "select", currentValue: "build",
+    options: [
+      { value: "build", name: "Build", description: "The default agent. Executes tools based on configured permissions." },
+      { value: "plan", name: "Plan", description: "Read-only agent for exploring the codebase and planning work before implementation." },
+    ],
+  },
+];
+
+const PERMISSION_OPTIONS = [
+  { optionId: "once", kind: "allow_once", name: "Allow once" },
+  { optionId: "always", kind: "allow_always", name: "Always allow" },
+  { optionId: "reject", kind: "reject_once", name: "Reject" },
+];
+
+let nextRequestId = 0;
+const pending = new Map();
+let nextSession = 1;
+let session = null;
+let turn = null;
+let updatesSent = 0;
+let steersAnswered = 0;
+// Set once `--crash-after` is reached: nothing more goes out while the process exits.
+let crashing = false;
+
+const CANCELLED = Symbol("cancelled");
+
+function send(message, onWritten) {
+  if (crashing) return;
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, onWritten);
+}
+
+function request(method, params) {
+  const id = nextRequestId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    send({ id, method, params });
+  });
+}
+
+function update(update) {
+  updatesSent += 1;
+  const crash = crashAfter !== null && updatesSent >= crashAfter;
+  send({ method: "session/update", params: { sessionId: session.id, update } }, crash ? () => {
+    process.stderr.write("fake agent crashing on purpose\n");
+    process.exit(3);
+  } : undefined);
+  crashing ||= crash;
+}
+
+function message(messageId, text) {
+  update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Waits between steps, delivering steered prompts and stopping a cancelled turn.
+async function step() {
+  await sleep(delayMs);
+  if (turn.cancelled) throw CANCELLED;
+  while (turn.steers.length > 0) {
+    message(`steer-${++steersAnswered}`, `Steered: ${turn.steers.shift()}`);
+  }
+}
+
+// Asks for permission the way OpenCode does: after the call's in-progress update, with the full
+// tool call. Returns whether the call may run; a refused call is reported failed.
+async function permitted(toolCall) {
+  if (!askPermission) return true;
+  const answer = await request("session/request_permission", {
+    sessionId: session.id,
+    toolCall,
+    options: PERMISSION_OPTIONS,
+  });
+  const choice = answer.outcome.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+  message(`permission-${toolCall.toolCallId}`, `permission ${toolCall.toolCallId}: ${choice}`);
+  if (choice === "once" || choice === "always") return true;
+  update({
+    sessionUpdate: "tool_call_update",
+    toolCallId: toolCall.toolCallId,
+    status: "failed",
+    content: [{ type: "content", content: { type: "text", text: "The user rejected permission to use this tool call." } }],
+  });
+  return false;
+}
+
+async function shell() {
+  const toolCallId = "call_1";
+  const locations = [{ path: session.cwd }];
+  update({
+    sessionUpdate: "tool_call", toolCallId, name: "shell", title: "shell", kind: "execute",
+    status: "pending", locations, rawInput: { cwd: session.cwd },
+  });
+  await step();
+  const rawInput = { command: "echo probe", cwd: session.cwd };
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "execute",
+    title: "echo probe", locations, rawInput,
+  });
+  const allowed = await permitted({
+    toolCallId, name: "shell", title: "echo probe", kind: "execute", status: "pending", locations, rawInput,
+  });
+  if (!allowed) return;
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
+    content: [{ type: "content", content: { type: "text", text: "probe\n" } }],
+    rawOutput: { metadata: { status: "completed", truncated: false, exit: 0 } },
+  });
+}
+
+async function edit() {
+  const toolCallId = "call_2";
+  const path = join(session.cwd, "notes.txt");
+  const locations = [{ path }];
+  update({
+    sessionUpdate: "tool_call", toolCallId, name: "edit", title: "edit", kind: "edit",
+    status: "pending", locations: [], rawInput: {},
+  });
+  await step();
+  const rawInput = { path: "notes.txt", oldString: "line two", newString: "line 2" };
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "edit",
+    title: "edit", locations, rawInput,
+  });
+  const diff = {
+    type: "diff", path, oldText: "line one\nline two\nline three\n", newText: "line one\nline 2\nline three\n",
+  };
+  const allowed = await permitted({
+    toolCallId, name: "edit", title: "notes.txt", kind: "edit", status: "pending", locations, rawInput,
+    content: [diff],
+  });
+  if (!allowed) return;
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
+    content: [{ type: "content", content: { type: "text", text: "Edited notes.txt (1 replacement)" } }, diff],
+    rawOutput: {
+      metadata: {
+        files: [{ file: "notes.txt", patch: "@@ -2 +2 @@", status: "modified", additions: 1, deletions: 1 }],
+        truncated: false,
+      },
+    },
+  });
+}
+
+// OpenCode's write tool reports no diff at any point and, in the recording, asked for no
+// permission even with `edit: ask`.
+async function write() {
+  const toolCallId = "call_3";
+  const locations = [{ path: join(session.cwd, "probe.txt") }];
+  update({
+    sessionUpdate: "tool_call", toolCallId, name: "write", title: "write", kind: "edit",
+    status: "pending", locations: [], rawInput: {},
+  });
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "edit",
+    title: "write", locations, rawInput: { path: "probe.txt", content: "hi" },
+  });
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
+    content: [{ type: "content", content: { type: "text", text: "Created file successfully: probe.txt" } }],
+    rawOutput: { metadata: { truncated: false } },
+  });
+}
+
+async function runTurn(prompt) {
+  turn = { cancelled: false, steers: [] };
+  try {
+    const promptText = prompt
+      .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
+      .join("\n");
+    update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+    if (!session.mcpEchoed) {
+      session.mcpEchoed = true;
+      message("mcp", `mcpServers: ${JSON.stringify(session.mcpServers)}`);
+    }
+    message("msg_1", "Working on: ");
+    await step();
+    message("msg_1", promptText);
+    await step();
+    await shell();
+    await step();
+    await edit();
+    await step();
+    await write();
+    await step();
+    update({
+      sessionUpdate: "config_option_update",
+      configOptions: CONFIG_OPTIONS,
+    });
+    message("msg_2", "Done.");
+    update({ sessionUpdate: "usage_update", used: 4005, size: 200000 });
+    return {
+      stopReason: "end_turn",
+      usage: { inputTokens: 4005, outputTokens: 51, totalTokens: 38143, thoughtTokens: 295, cachedReadTokens: 33792 },
+      _meta: {},
+    };
+  } catch (error) {
+    if (error === CANCELLED) return { stopReason: "cancelled" };
+    throw error;
+  } finally {
+    turn = null;
+  }
+}
+
+function openSession(id, params) {
+  session = { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [], mcpEchoed: false };
+}
+
+async function handleRequest(message) {
+  const params = message.params ?? {};
+  switch (message.method) {
+    case "initialize": {
+      const reopens = acceptResume || refuseResume;
+      return {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: reopens,
+          mcpCapabilities: { http: true, sse: false },
+          promptCapabilities: { embeddedContext: true, image: true },
+          sessionCapabilities: { additionalDirectories: {}, close: {}, delete: {}, fork: {}, list: {}, ...(reopens ? { resume: {} } : {}) },
+          _meta: { "opencode/child-session-updates": true },
+        },
+        authMethods: [{ description: "Run `opencode auth login` in the terminal", name: "Login with opencode", id: "opencode-login" }],
+        _meta: { steering: { supported: true } },
+        agentInfo: { name: "OpenCode", version: "2.4.2" },
+      };
+    }
+    case "session/new":
+      if (authRequired) throw { code: AUTH_REQUIRED, message: "Authentication required" };
+      openSession(`ses_new_${nextSession++}`, params);
+      return { sessionId: session.id, configOptions: CONFIG_OPTIONS };
+    case "session/resume":
+      if (refuseResume) throw { code: RESOURCE_NOT_FOUND, message: "Resource not found", data: { uri: params.sessionId } };
+      if (!acceptResume) throw { code: METHOD_NOT_FOUND, message: "Method session/resume not found" };
+      openSession(params.sessionId, params);
+      return { configOptions: CONFIG_OPTIONS };
+    case "session/set_config_option":
+      return { configOptions: CONFIG_OPTIONS };
+    case "session/prompt":
+      return runTurn(params.prompt ?? []);
+    case "_session/steering": {
+      if (turn === null || turn.cancelled) return { outcome: "promptRequired" };
+      const text = (params.prompt ?? []).map((block) => block.text ?? "").join("");
+      turn.steers.push(text);
+      return { outcome: "injected" };
+    }
+    default:
+      throw { code: METHOD_NOT_FOUND, message: `Method ${message.method} not found` };
+  }
+}
+
+const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
+reader.on("line", async (line) => {
+  if (!line.trim()) return;
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch (error) {
+    process.stderr.write(`bad json: ${error}\n`);
+    return;
+  }
+  if (message.method !== undefined && message.id !== undefined) {
+    try {
+      const result = await handleRequest(message);
+      send({ id: message.id, result });
+    } catch (error) {
+      send({
+        id: message.id,
+        error: { code: error.code ?? -32603, message: String(error.message ?? error), data: error.data },
+      });
+    }
+  } else if (message.id !== undefined) {
+    const waiter = pending.get(message.id);
+    pending.delete(message.id);
+    if (!waiter) return;
+    if (message.error) waiter.reject(new Error(message.error.message));
+    else waiter.resolve(message.result);
+  } else if (message.method === "session/cancel") {
+    if (turn !== null && !ignoreCancel) turn.cancelled = true;
+  }
+});
+reader.on("close", () => process.exit(0));
