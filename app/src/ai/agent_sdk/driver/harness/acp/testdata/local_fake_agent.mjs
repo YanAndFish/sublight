@@ -8,9 +8,9 @@
 // the turn is answered with a `Steered: <text>` message at the next step.
 //
 // Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume] [--crash-after N]
-//          [--auth-required] [--ignore-cancel] [--ask-permission [--concurrent-asks]]
+//          [--auth-required] [--ignore-cancel] [--ask-permission [--concurrent-asks]] [--log PATH]
 //
-//   --delay-ms N      pause N ms between steps (default 0)
+//   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
 //   --resume          advertise and accept `session/resume`
 //   --refuse-resume   advertise `session/resume` but refuse it as an unknown session
 //   --crash-after N   exit with status 3 right after the Nth `session/update`
@@ -20,7 +20,10 @@
 //                     not run. Each answer is echoed as `permission <toolCallId>: <optionId>`.
 //   --concurrent-asks with --ask-permission, a second command (`echo second`, call_5) asks while
 //                     the shell call's request is still waiting
+//   --log PATH        append every message received and sent to PATH, one JSON line each:
+//                     {"dir": "in" | "out", "msg": ...}
 import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -37,6 +40,12 @@ const authRequired = flag("--auth-required");
 const ignoreCancel = flag("--ignore-cancel");
 const askPermission = flag("--ask-permission");
 const concurrentAsks = flag("--concurrent-asks");
+const logIndex = args.indexOf("--log");
+const logPath = logIndex === -1 ? null : args[logIndex + 1];
+
+function log(dir, msg) {
+  if (logPath !== null) appendFileSync(logPath, `${JSON.stringify({ dir, msg })}\n`);
+}
 
 const AUTH_REQUIRED = -32000;
 const RESOURCE_NOT_FOUND = -32002;
@@ -88,7 +97,9 @@ const CANCELLED = Symbol("cancelled");
 
 function send(message, onWritten) {
   if (crashing) return;
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, onWritten);
+  const framed = { jsonrpc: "2.0", ...message };
+  log("out", framed);
+  process.stdout.write(`${JSON.stringify(framed)}\n`, onWritten);
 }
 
 function request(method, params) {
@@ -113,11 +124,12 @@ function message(messageId, text) {
   update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 // Waits between steps, delivering steered prompts and stopping a cancelled turn.
 async function step() {
-  await sleep(delayMs);
+  await new Promise((resolve) => {
+    turn.wake = resolve;
+    setTimeout(resolve, delayMs);
+  });
   if (turn.cancelled) throw CANCELLED;
   while (turn.steers.length > 0) {
     message(`steer-${++steersAnswered}`, `Steered: ${turn.steers.shift()}`);
@@ -275,7 +287,7 @@ async function write() {
 }
 
 async function runTurn(prompt) {
-  turn = { cancelled: false, steers: [] };
+  turn = { cancelled: false, steers: [], wake: () => {} };
   try {
     const promptText = prompt
       .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
@@ -373,6 +385,7 @@ reader.on("line", async (line) => {
     process.stderr.write(`bad json: ${error}\n`);
     return;
   }
+  log("in", message);
   if (message.method !== undefined && message.id !== undefined) {
     try {
       const result = await handleRequest(message);
@@ -390,7 +403,10 @@ reader.on("line", async (line) => {
     if (message.error) waiter.reject(new Error(message.error.message));
     else waiter.resolve(message.result);
   } else if (message.method === "session/cancel") {
-    if (turn !== null && !ignoreCancel) turn.cancelled = true;
+    if (turn !== null && !ignoreCancel) {
+      turn.cancelled = true;
+      turn.wake();
+    }
   }
 });
 reader.on("close", () => process.exit(0));

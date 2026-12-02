@@ -21,7 +21,7 @@ mod cli_transcript;
 mod connection;
 mod inbox;
 mod launch;
-pub(in crate::ai) mod local;
+pub(crate) mod local;
 mod manifest;
 mod mapping;
 mod mcp_projection;

@@ -48,6 +48,40 @@ fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
             .collect(),
         cwd: std::env::temp_dir(),
         path_env: None,
+        cancels_on_reject: true,
+    }
+}
+
+/// Where a fake agent logs every message it receives, through `--log`.
+struct WireLog(PathBuf);
+
+impl WireLog {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("local-agent-wire-{}.jsonl", uuid::Uuid::new_v4())))
+    }
+
+    fn flag(&self) -> String {
+        self.0.display().to_string()
+    }
+
+    /// The methods of the messages the agent received, in order.
+    fn methods_received(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                (entry["dir"] == "in")
+                    .then(|| entry["msg"]["method"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
+    }
+}
+
+impl Drop for WireLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -624,7 +658,11 @@ fn the_status_bar_stop_ends_the_turn_through_the_agent() {
 fn a_prompt_for_another_conversation_stops_the_first_session() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
-        let pane = Pane::new(&mut app, &["--delay-ms", "5000"]);
+        let first_wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &["--delay-ms", "5000", "--log", &first_wire.flag()],
+        );
         let first = pane.prompt_new_conversation(&mut app, PROMPT);
         let first_pid = pane.wait_for_agent_pid(&app).await;
         wait_until(&app, "the first agent starts answering", |ctx| {
@@ -652,6 +690,12 @@ fn a_prompt_for_another_conversation_stops_the_first_session() {
                 .contains(&Emitted::FinishedReceivingOutput(first))
         );
         wait_for_exit(&app, first_pid).await;
+        assert!(
+            first_wire
+                .methods_received()
+                .contains(&"session/cancel".to_owned()),
+            "the first agent's turn was cancelled before it was let go"
+        );
         wait_until(&app, "the second conversation is answered", |ctx| {
             status(ctx, second) == ConversationStatus::Success
         })
@@ -740,6 +784,7 @@ fn a_missing_agent_ends_the_turn_with_the_install_card() {
                 args: Vec::new(),
                 cwd: std::env::temp_dir(),
                 path_env: Some("/nonexistent".to_owned()),
+                cancels_on_reject: true,
             },
         );
         let id = pane.prompt_new_conversation(&mut app, PROMPT);
@@ -844,6 +889,7 @@ fn enter_allows_once_and_ctrl_c_rejects_from_the_prompt_at_the_end_of_the_conver
         let _offline = override_offline(true);
         let pane = Pane::new(&mut app, &["--ask-permission"]);
         let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let pid = pane.wait_for_agent_pid(&app).await;
 
         let prompt = pane
             .wait_for_prompt(&app, id, is_command("echo probe"))
@@ -866,9 +912,12 @@ fn enter_allows_once_and_ctrl_c_rejects_from_the_prompt_at_the_end_of_the_conver
             assert_eq!(status(ctx, id), blocked_on("notes.txt"));
         });
         pane.press(&mut app, &prompt, "ctrl-c");
+        app.read(|ctx| assert!(pane.shown_prompts(ctx).is_empty()));
 
+        // The agent is told to cancel rather than sent the rejection, and ends the turn as it
+        // would on a rejection.
         wait_until(&app, "the turn ends", |ctx| {
-            status(ctx, id) == ConversationStatus::Success
+            status(ctx, id) == ConversationStatus::Cancelled
         })
         .await;
         app.read(|ctx| {
@@ -878,8 +927,13 @@ fn enter_allows_once_and_ctrl_c_rejects_from_the_prompt_at_the_end_of_the_conver
                 "{transcript:#?}"
             );
             assert!(
-                transcript.contains(&"agent: permission call_2: reject".to_owned()),
+                transcript.contains(&"agent: permission call_2: cancelled".to_owned()),
                 "{transcript:#?}"
+            );
+            assert!(!transcript.contains(&"agent: Done.".to_owned()));
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
             );
             assert!(pane.shown_prompts(ctx).is_empty());
             assert!(
@@ -887,6 +941,7 @@ fn enter_allows_once_and_ctrl_c_rejects_from_the_prompt_at_the_end_of_the_conver
                 "the agent runs what it was allowed to, not the pane"
             );
         });
+        assert!(is_running(pid), "the session stays up for a follow-up");
     });
 }
 
@@ -951,7 +1006,7 @@ fn a_second_request_waits_until_the_first_is_answered() {
         let second = pane
             .wait_for_prompt(&app, id, is_command("echo second"))
             .await;
-        pane.press(&mut app, &second, "3");
+        pane.press(&mut app, &second, "2");
         let edit = pane.wait_for_prompt(&app, id, is_edit_of_notes).await;
         pane.press(&mut app, &edit, "1");
 
@@ -966,7 +1021,7 @@ fn a_second_request_waits_until_the_first_is_answered() {
                 "{transcript:#?}"
             );
             assert!(
-                transcript.contains(&"agent: permission call_5: reject".to_owned()),
+                transcript.contains(&"agent: permission call_5: always".to_owned()),
                 "{transcript:#?}"
             );
         });

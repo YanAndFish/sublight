@@ -12,8 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -33,8 +33,8 @@ use warp_core::channel::ChannelState;
 use warp_multi_agent_api::response_event::{StreamFinished, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent, response_event};
 use warp_util::path::{resolve_executable, resolve_executable_in_path};
-use warpui::r#async::Timer;
 use warpui::r#async::executor::{Background, BackgroundTask};
+use warpui::r#async::{Timer, block_on};
 use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
 
 use self::tool_calls::announce_complete_tool_calls;
@@ -51,7 +51,7 @@ use super::protocol::{
 use super::resume::{self, PhaseClock, ReopenMethod, ResumeMiss, SessionOrigin, SessionPlan};
 use super::turn_driver::{
     STEER_CANCEL_DEADLINE, STEER_SETTLE_DEADLINE, TurnCancellation, TurnDriver, TurnHost,
-    TurnTelemetry, cancel_deadline,
+    TurnState, TurnTelemetry, cancel_deadline,
 };
 use super::{HANDSHAKE_TIMEOUT, mcp_servers_for_acp};
 use crate::ai::agent::CancellationReason;
@@ -82,6 +82,17 @@ const STDERR_TAIL_LINES: usize = 20;
 /// How long a failed start waits for the killed agent's last stderr lines.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// How long an agent let go mid-turn has to answer the `session/cancel` that ends the turn
+/// before it is killed. OpenCode answered within 40 ms in every measurement (see
+/// docs/fork/opencode-acp.md). The app's exit waits this long as well.
+const STOP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
+
+/// How long the app's exit waits, past [`STOP_CANCEL_DEADLINE`], for the agents to be killed.
+const QUIT_KILL_GRACE: Duration = Duration::from_millis(200);
+
+/// Every agent spawned that may still be running, so the app's exit can end their turns.
+static AGENTS: Mutex<Vec<Weak<AgentProcess>>> = Mutex::new(Vec::new());
+
 /// What to run as the local agent.
 #[derive(Clone)]
 pub(in crate::ai) struct LocalAgentLaunch {
@@ -92,6 +103,9 @@ pub(in crate::ai) struct LocalAgentLaunch {
     /// The `PATH` the program is looked up on first and runs with, typically the user's
     /// interactive shell's. `None` keeps this process's.
     pub path_env: Option<String>,
+    /// Whether a permission request the user does not allow cancels the turn instead of being
+    /// answered with the reject option they chose.
+    pub cancels_on_reject: bool,
 }
 
 impl LocalAgentLaunch {
@@ -101,6 +115,10 @@ impl LocalAgentLaunch {
             args: OPENCODE_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             cwd,
             path_env,
+            // OpenCode ends the turn on a rejection but leaves its session marked busy, and its
+            // background service later carries such a session on, rejected call included. Only
+            // a cancelled turn is left idle.
+            cancels_on_reject: true,
         }
     }
 }
@@ -170,6 +188,15 @@ pub(in crate::ai) enum PermissionChoiceKind {
     AllowAlways,
     RejectOnce,
     RejectAlways,
+}
+
+impl PermissionChoiceKind {
+    fn is_reject(self) -> bool {
+        match self {
+            Self::RejectOnce | Self::RejectAlways => true,
+            Self::AllowOnce | Self::AllowAlways => false,
+        }
+    }
 }
 
 /// Asks the user about the agent's permission requests.
@@ -247,7 +274,9 @@ pub(in crate::ai) enum LocalAgentEvent {
     Stopped,
 }
 
-/// A running local agent. Dropping it kills the agent, which ends the connection.
+/// A running local agent. Dropping it cancels the turn the agent is running, if any, and kills
+/// the agent once the turn has ended or [`STOP_CANCEL_DEADLINE`] has passed, without waiting for
+/// either.
 pub(in crate::ai) struct LocalAgentSession {
     pub events: async_channel::Receiver<LocalAgentEvent>,
     /// `None` when the agent could not be spawned.
@@ -267,6 +296,32 @@ impl Drop for LocalAgentSession {
             process.release();
         }
     }
+}
+
+/// Lets every local agent go as if its session were dropped, and waits until each has been
+/// killed, about [`STOP_CANCEL_DEADLINE`] at most, so no agent is left mid-turn when the app
+/// exits. Blocks the calling thread.
+pub(crate) fn stop_local_agents_before_quit() {
+    let agents: Vec<Arc<AgentProcess>> = AGENTS
+        .lock()
+        .drain(..)
+        .filter_map(|agent| agent.upgrade())
+        .collect();
+    if agents.is_empty() {
+        return;
+    }
+    for agent in &agents {
+        agent.release();
+    }
+    block_on(async {
+        let killed = future::join_all(agents.iter().map(|agent| agent.alive.recv())).fuse();
+        let deadline = Timer::after(STOP_CANCEL_DEADLINE + QUIT_KILL_GRACE).fuse();
+        pin_mut!(killed, deadline);
+        select! {
+            _ = killed => {}
+            _ = deadline => log::warn!("Quitting before every local agent was stopped"),
+        }
+    });
 }
 
 /// Spawns the agent, opens its session, and runs `start.turn` and every later prompt through it.
@@ -306,7 +361,13 @@ fn run_session(
     host: impl FnOnce(Arc<AgentProcess>) -> Arc<dyn TurnHost>,
 ) -> LocalAgentSession {
     let (events_tx, events) = async_channel::unbounded();
-    let agent = match spawn_agent(&start.launch, executor) {
+    let (interrupts, driver_cancels) = async_channel::unbounded();
+    let turn_state = Arc::<TurnState>::default();
+    let turn_control = TurnControl {
+        state: turn_state.clone(),
+        interrupts: interrupts.clone(),
+    };
+    let agent = match spawn_agent(&start.launch, turn_control, executor) {
         Ok(agent) => agent,
         Err(error) => {
             let _ = events_tx.try_send(LocalAgentEvent::Failed(error));
@@ -334,7 +395,15 @@ fn run_session(
     let mcp_servers = mcp_servers_for_acp(Harness::OpenCode, &mcp, &HashMap::new(), |name| {
         std::env::var_os(name)
     });
-    let handler = permission_handler(conversation_id, permissions);
+    executor
+        .spawn(forward_interrupts(cancels, interrupts.clone()))
+        .detach();
+    let handler = permission_handler(
+        conversation_id,
+        permissions,
+        launch.cancels_on_reject,
+        interrupts,
+    );
     let task_executor = executor.clone();
     executor
         .spawn(async move {
@@ -367,10 +436,10 @@ fn run_session(
                 connection: opened.connection,
                 notifications: opened.notifications,
                 follow_ups: Some(follow_ups),
-                cancels: Some(cancels),
+                cancels: Some(driver_cancels),
                 host,
                 telemetry: Arc::new(NoTelemetry),
-                state: Arc::default(),
+                state: turn_state,
                 harness: Harness::OpenCode,
                 turn,
                 session_id: opened.session_id,
@@ -406,24 +475,45 @@ fn run_session(
 /// pid, and with it the process group a kill targets, cannot be reused while a handle can kill.
 struct AgentProcess {
     pid: u32,
-    /// Asks the supervisor to kill the agent; dropping every handle does too.
-    kill_requests: async_channel::Sender<()>,
+    /// Asks the supervisor to end the agent; dropping every handle ends it at once.
+    endings: async_channel::Sender<Ending>,
     /// Set once the session's owner has dropped it, after which the session leaves the
     /// conversation alone: the owner has settled its turn, and the controller's sinks may belong
     /// to a later session.
     released: AtomicBool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// Closed once the supervisor has seen the agent exit or has killed it.
+    alive: async_channel::Receiver<()>,
+}
+
+/// How the supervisor ends the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Now,
+    /// Once the turn the agent is running, if any, has been cancelled, or after
+    /// [`STOP_CANCEL_DEADLINE`]. Killed mid-turn, OpenCode leaves the turn to be carried on
+    /// later by its background service, without the user.
+    AfterTurn,
+}
+
+/// Ends the turn the agent is running through the session's turn driver.
+struct TurnControl {
+    state: Arc<TurnState>,
+    /// Handled like the user's interrupts: `session/cancel`, then every permission request still
+    /// waiting answered `cancelled`.
+    interrupts: async_channel::Sender<ExternalHarnessCancel>,
 }
 
 impl AgentProcess {
     /// Kills the agent and its process group, unless it has already exited.
     fn kill(&self) {
-        let _ = self.kill_requests.try_send(());
+        let _ = self.endings.try_send(Ending::Now);
     }
 
     fn release(&self) {
-        self.released.store(true, Ordering::SeqCst);
-        self.kill();
+        if !self.released.swap(true, Ordering::SeqCst) {
+            let _ = self.endings.try_send(Ending::AfterTurn);
+        }
     }
 
     fn is_released(&self) -> bool {
@@ -446,6 +536,7 @@ struct SpawnedAgent {
 
 fn spawn_agent(
     launch: &LocalAgentLaunch,
+    turn: TurnControl,
     executor: &Background,
 ) -> Result<SpawnedAgent, LocalAgentError> {
     let program = match &launch.path_env {
@@ -484,22 +575,39 @@ fn spawn_agent(
         ));
     };
     let pid = child.id();
-    let (kill_requests, kill_request) = async_channel::bounded(1);
+    let (endings, ending_requests) = async_channel::bounded(1);
+    let (alive_while_supervised, alive) = async_channel::bounded::<()>(1);
     executor
         .spawn(async move {
-            let killed = {
+            let _alive = alive_while_supervised;
+            let kill = async {
                 let exited = child.status().fuse();
-                let kill = kill_request.recv().fuse();
-                pin_mut!(exited, kill);
-                select! {
+                pin_mut!(exited);
+                let ending = select! {
                     status = exited => {
                         log::info!("The local agent exited: {status:?}");
-                        false
+                        return false;
                     }
-                    _ = kill => true,
+                    ending = ending_requests.recv().fuse() => ending.unwrap_or(Ending::Now),
+                };
+                if ending == Ending::AfterTurn && turn.state.is_in_turn() {
+                    let _ = turn.interrupts.try_send(ExternalHarnessCancel);
+                    select! {
+                        status = exited => {
+                            log::info!("The local agent exited: {status:?}");
+                            return false;
+                        }
+                        _ = turn.state.wait_until_idle().fuse() => {}
+                        _ = Timer::after(STOP_CANCEL_DEADLINE).fuse() => log::warn!(
+                            "The local agent did not end its turn within \
+                             {STOP_CANCEL_DEADLINE:?} of session/cancel"
+                        ),
+                    }
                 }
-            };
-            if killed {
+                true
+            }
+            .await;
+            if kill {
                 #[cfg(unix)]
                 kill_process_group(pid);
                 let _ = child.kill();
@@ -509,17 +617,35 @@ fn spawn_agent(
         .detach();
     let stderr_tail = Arc::<Mutex<VecDeque<String>>>::default();
     let stderr = executor.spawn(collect_stderr(stderr, stderr_tail.clone()));
+    let process = Arc::new(AgentProcess {
+        pid,
+        endings,
+        released: AtomicBool::new(false),
+        stderr_tail,
+        alive,
+    });
+    let mut agents = AGENTS.lock();
+    agents.retain(|agent| agent.strong_count() > 0);
+    agents.push(Arc::downgrade(&process));
+    drop(agents);
     Ok(SpawnedAgent {
-        process: Arc::new(AgentProcess {
-            pid,
-            kill_requests,
-            released: AtomicBool::new(false),
-            stderr_tail,
-        }),
+        process,
         stdin: Box::new(stdin),
         stdout: Box::new(stdout),
         stderr,
     })
+}
+
+/// Passes the user's interrupts on to the turn driver, which takes the session's own as well.
+async fn forward_interrupts(
+    from: async_channel::Receiver<ExternalHarnessCancel>,
+    to: async_channel::Sender<ExternalHarnessCancel>,
+) {
+    while let Ok(interrupt) = from.recv().await {
+        if to.send(interrupt).await.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -704,10 +830,13 @@ async fn handshake(
 }
 
 /// Answers the agent's requests: permission requests go to the user, and nothing else is
-/// offered.
+/// offered. With `cancels_on_reject`, a request the user does not allow cancels the turn through
+/// `interrupts`.
 fn permission_handler(
     conversation_id: AIConversationId,
     permissions: Arc<dyn PermissionPrompter>,
+    cancels_on_reject: bool,
+    interrupts: async_channel::Sender<ExternalHarnessCancel>,
 ) -> AgentRequestHandler {
     Arc::new(move |method, params| match method {
         protocol::METHOD_REQUEST_PERMISSION => {
@@ -717,19 +846,31 @@ fn permission_handler(
                 Ok(params) => params,
                 Err(error) => return future::ready(Err(RpcError::internal(error))).boxed(),
             };
-            let chosen = match permission_prompt(params) {
-                Some(prompt) => permissions.ask(conversation_id, prompt),
+            let (chosen, options) = match permission_prompt(params) {
+                Some(prompt) => {
+                    let options = prompt.options.clone();
+                    (permissions.ask(conversation_id, prompt), options)
+                }
                 None => {
                     log::warn!(
                         "The local agent asked for permission without an option to answer with"
                     );
-                    future::ready(None).boxed()
+                    (future::ready(None).boxed(), Vec::new())
                 }
             };
+            let interrupts = interrupts.clone();
             async move {
-                let outcome = match chosen.await {
-                    Some(option_id) => PermissionOutcome::Selected { option_id },
-                    None => PermissionOutcome::Cancelled,
+                let outcome = match permission_reply(chosen.await, &options, cancels_on_reject) {
+                    PermissionReply::Selected(option_id) => {
+                        PermissionOutcome::Selected { option_id }
+                    }
+                    PermissionReply::Cancelled => PermissionOutcome::Cancelled,
+                    PermissionReply::CancelTurn => {
+                        // The turn driver sends `session/cancel` and only then answers this
+                        // request `cancelled`, in this handler's place.
+                        let _ = interrupts.send(ExternalHarnessCancel).await;
+                        return future::pending().await;
+                    }
                 };
                 serde_json::to_value(RequestPermissionResponse { outcome })
                     .map_err(RpcError::internal)
@@ -738,6 +879,35 @@ fn permission_handler(
         }
         other => future::ready(Err(RpcError::method_not_found(other))).boxed(),
     })
+}
+
+/// How a permission request is answered once the user has decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PermissionReply {
+    Selected(String),
+    Cancelled,
+    /// The request is not answered on its own: the whole turn is cancelled.
+    CancelTurn,
+}
+
+/// The reply to the user's decision `chosen` (an option id, or `None` for no choice) among
+/// `options`.
+fn permission_reply(
+    chosen: Option<String>,
+    options: &[PermissionChoice],
+    cancels_on_reject: bool,
+) -> PermissionReply {
+    let is_reject = |id: &str| {
+        options
+            .iter()
+            .any(|option| option.id == id && option.kind.is_reject())
+    };
+    match (chosen, cancels_on_reject) {
+        (Some(option_id), false) => PermissionReply::Selected(option_id),
+        (None, false) => PermissionReply::Cancelled,
+        (Some(option_id), true) if !is_reject(&option_id) => PermissionReply::Selected(option_id),
+        (Some(_) | None, true) => PermissionReply::CancelTurn,
+    }
 }
 
 /// The prompt for a permission request, or `None` when it offers no option of a known kind.
@@ -812,6 +982,11 @@ impl LocalTurnHost {
         + Send
         + 'static,
     ) -> Result<T> {
+        // Checked before reaching the foreground thread too, which waits on the turn to end
+        // while the app quits.
+        if self.process.is_released() {
+            return Err(anyhow!("the session was closed"));
+        }
         let process = self.process.clone();
         self.controller
             .spawn(move |controller, ctx| (!process.is_released()).then(|| f(controller, ctx)))

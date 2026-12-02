@@ -37,6 +37,7 @@ fn within<T>(future: impl Future<Output = T>) -> T {
     })
 }
 
+/// The fake agent run with `flags`, launched the way OpenCode is.
 fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
     assert!(
         resolve_executable("node").is_some(),
@@ -50,6 +51,74 @@ fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
             .collect(),
         cwd: std::env::temp_dir(),
         path_env: None,
+        cancels_on_reject: true,
+    }
+}
+
+/// Where a fake agent logs its wire, through `--log`.
+struct WireLog(PathBuf);
+
+impl WireLog {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("local-agent-wire-{}.jsonl", Uuid::new_v4())))
+    }
+
+    fn flag(&self) -> String {
+        self.0.display().to_string()
+    }
+
+    /// Every message the agent received (`"in"`) or sent (`"out"`), in order.
+    fn messages(&self) -> Vec<(String, serde_json::Value)> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                let dir = entry["dir"].as_str().unwrap().to_owned();
+                (dir, entry["msg"].take())
+            })
+            .collect()
+    }
+
+    /// Where the agent received a `session/cancel`.
+    fn cancel_received(&self) -> Option<usize> {
+        self.messages()
+            .iter()
+            .position(|(dir, msg)| dir == "in" && msg["method"] == "session/cancel")
+    }
+
+    /// Where the agent answered its `session/prompt`, and the stop reason it gave.
+    fn prompt_answered(&self) -> Option<(usize, String)> {
+        let messages = self.messages();
+        let prompt_id = messages
+            .iter()
+            .find(|(dir, msg)| dir == "in" && msg["method"] == "session/prompt")
+            .map(|(_, msg)| msg["id"].clone())?;
+        messages.iter().enumerate().find_map(|(index, (dir, msg))| {
+            (dir == "out" && msg["id"] == prompt_id && msg.get("method").is_none()).then(|| {
+                let stop_reason = msg["result"]["stopReason"].as_str().unwrap_or_default();
+                (index, stop_reason.to_owned())
+            })
+        })
+    }
+}
+
+impl Drop for WireLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn is_running(pid: u32) -> bool {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+    nix::sys::signal::kill(pid, None).is_ok()
+}
+
+#[cfg(unix)]
+async fn exited(pid: u32) {
+    while is_running(pid) {
+        Timer::after(Duration::from_millis(20)).await;
     }
 }
 
@@ -550,6 +619,7 @@ fn a_missing_program_fails_the_start_as_not_installed() {
         args: Vec::new(),
         cwd: std::env::temp_dir(),
         path_env: Some("/nonexistent".to_owned()),
+        cancels_on_reject: true,
     };
     let session = TestSession::start(launch, None, answering_nothing());
 
@@ -752,14 +822,23 @@ fn an_agent_that_crashes_mid_turn_fails_the_turn_and_stops_the_session() {
     );
 }
 
-#[test]
-fn permission_requests_are_put_to_the_user_and_their_choice_is_sent_back() {
-    let permissions = RecordingPrompter::answering(|prompt| match prompt.subject {
+/// Allows commands and rejects edits.
+fn rejecting_edits() -> Arc<RecordingPrompter> {
+    RecordingPrompter::answering(|prompt| match prompt.subject {
         PermissionSubject::Command(_) => Some("once".to_owned()),
         PermissionSubject::Edits(_) => Some("reject".to_owned()),
         PermissionSubject::Other => None,
-    });
-    let session = TestSession::start(fake_agent(&["--ask-permission"]), None, permissions.clone());
+    })
+}
+
+#[test]
+fn permission_requests_are_put_to_the_user_and_their_choice_is_sent_back() {
+    let permissions = rejecting_edits();
+    let launch = LocalAgentLaunch {
+        cancels_on_reject: false,
+        ..fake_agent(&["--ask-permission"])
+    };
+    let session = TestSession::start(launch, None, permissions.clone());
     session.expect_opened();
 
     let transcript = session.wait_for_turn_end();
@@ -828,32 +907,207 @@ fn permission_requests_are_put_to_the_user_and_their_choice_is_sent_back() {
     );
 }
 
+#[test]
+fn a_rejection_cancels_the_turn_of_an_agent_that_cancels_on_reject() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--ask-permission", "--log", &wire.flag()]),
+        None,
+        rejecting_edits(),
+    );
+    session.expect_opened();
+
+    within(session.host.wait_for(|events| {
+        events
+            .iter()
+            .any(|event| matches!(event, HostEvent::Cancelled(_)))
+    }));
+
+    let events = session.host.events();
+    assert_eq!(
+        events.last(),
+        Some(&HostEvent::Cancelled(TurnCancellation::Interrupt))
+    );
+    let transcript = transcript(&events);
+    assert!(
+        transcript.contains(&"agent: permission call_1: once".to_owned()),
+        "{transcript:#?}"
+    );
+    assert!(
+        transcript.contains(&"agent: permission call_2: cancelled".to_owned()),
+        "{transcript:#?}"
+    );
+    assert!(!transcript.contains(&"agent: Done.".to_owned()));
+    let messages = wire.messages();
+    let edit_request_id = messages
+        .iter()
+        .find(|(dir, msg)| {
+            dir == "out"
+                && msg["method"] == "session/request_permission"
+                && msg["params"]["toolCall"]["toolCallId"] == "call_2"
+        })
+        .map(|(_, msg)| msg["id"].clone())
+        .expect("the agent asked about the edit");
+    let edit_answer = messages
+        .iter()
+        .position(|(dir, msg)| {
+            dir == "in" && msg.get("method").is_none() && msg["id"] == edit_request_id
+        })
+        .expect("the edit's request was answered");
+    let cancel = wire.cancel_received().expect("the turn was cancelled");
+    assert!(cancel < edit_answer, "{messages:#?}");
+    assert_eq!(
+        messages[edit_answer].1["result"]["outcome"],
+        serde_json::json!({"outcome": "cancelled"})
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(dir, msg)| dir == "in" && msg.to_string().contains("\"reject\"")),
+        "the reject option never reaches the agent: {messages:#?}"
+    );
+    assert_eq!(
+        wire.prompt_answered().map(|(_, reason)| reason).as_deref(),
+        Some("cancelled")
+    );
+}
+
+#[test]
+fn a_decision_is_sent_as_chosen_unless_a_refusal_cancels_the_turn() {
+    let options = [
+        ("once", PermissionChoiceKind::AllowOnce),
+        ("always", PermissionChoiceKind::AllowAlways),
+        ("reject", PermissionChoiceKind::RejectOnce),
+        ("never", PermissionChoiceKind::RejectAlways),
+    ]
+    .map(|(id, kind)| PermissionChoice {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        kind,
+    });
+    let selected = |id: &str| PermissionReply::Selected(id.to_owned());
+    for (chosen, cancels_on_reject, reply) in [
+        (Some("once"), false, selected("once")),
+        (Some("reject"), false, selected("reject")),
+        (Some("never"), false, selected("never")),
+        (None, false, PermissionReply::Cancelled),
+        (Some("once"), true, selected("once")),
+        (Some("always"), true, selected("always")),
+        (Some("reject"), true, PermissionReply::CancelTurn),
+        (Some("never"), true, PermissionReply::CancelTurn),
+        (None, true, PermissionReply::CancelTurn),
+    ] {
+        assert_eq!(
+            permission_reply(chosen.map(str::to_owned), &options, cancels_on_reject),
+            reply,
+            "{chosen:?} with cancels_on_reject: {cancels_on_reject}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn dropping_the_session_kills_the_agent() {
-    fn is_running(pid: u32) -> bool {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
-        nix::sys::signal::kill(pid, None).is_ok()
-    }
-
+fn dropping_the_session_mid_turn_cancels_the_turn_before_the_agent_is_killed() {
+    let wire = WireLog::new();
     let session = TestSession::start(
-        fake_agent(&["--delay-ms", "5000"]),
+        fake_agent(&["--delay-ms", "200", "--log", &wire.flag()]),
         None,
         answering_nothing(),
     );
     session.expect_opened();
-    let pid = session.session.process.as_ref().unwrap().pid;
-    assert!(is_running(pid));
+    session.wait_for_line("agent: Working on: ");
+    let pid = session.session.pid().unwrap();
 
     let TestSession {
         session, executor, ..
     } = session;
     drop(session);
-
-    within(async {
-        while is_running(pid) {
-            Timer::after(Duration::from_millis(20)).await;
-        }
-    });
+    within(exited(pid));
     drop(executor);
+
+    let cancel = wire.cancel_received().expect("the turn was cancelled");
+    let (answer, stop_reason) = wire.prompt_answered().expect("the agent ended the turn");
+    assert!(cancel < answer);
+    assert_eq!(stop_reason, "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_that_ignores_the_cancel_is_killed_after_the_deadline() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&[
+            "--delay-ms",
+            "1000",
+            "--ignore-cancel",
+            "--log",
+            &wire.flag(),
+        ]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_line("agent: Working on: ");
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    let dropped = instant::Instant::now();
+    drop(session);
+    within(exited(pid));
+    let waited = dropped.elapsed();
+    drop(executor);
+
+    assert!(wire.cancel_received().is_some());
+    assert_eq!(wire.prompt_answered(), None, "killed mid-turn");
+    assert!(
+        waited >= STOP_CANCEL_DEADLINE && waited < STOP_CANCEL_DEADLINE * 5,
+        "killed after {waited:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_session_between_turns_kills_the_agent_without_a_cancel() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    drop(session);
+    within(exited(pid));
+    drop(executor);
+
+    assert_eq!(wire.cancel_received(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_cancels_running_turns_and_kills_the_agents_before_returning() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--delay-ms", "200", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_line("agent: Working on: ");
+    let pid = session.session.pid().unwrap();
+
+    stop_local_agents_before_quit();
+
+    assert!(!is_running(pid));
+    let cancel = wire.cancel_received().expect("the turn was cancelled");
+    let (answer, stop_reason) = wire.prompt_answered().expect("the agent ended the turn");
+    assert!(cancel < answer);
+    assert_eq!(stop_reason, "cancelled");
 }
