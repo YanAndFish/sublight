@@ -2,8 +2,9 @@
 // A scripted ACP agent that replays the wire sequences OpenCode 2.4.2 was recorded sending (see
 // docs/fork/opencode-acp.md), for exercising the local agent session without a model. Each prompt
 // runs one turn: the received `mcpServers` echoed once per session, a message streamed in chunks,
-// a shell call (announced without its command), an edit whose diff only arrives on completion, a
-// write that never carries a diff, a closing message, then `end_turn`. A follow-up steered into
+// a shell call (announced without its command), a read (announced without its path), an edit
+// whose diff only arrives on completion, a write that never carries a diff, a closing message,
+// then `end_turn`. A follow-up steered into
 // the turn is answered with a `Steered: <text>` message at the next step.
 //
 // Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume] [--crash-after N]
@@ -166,6 +167,26 @@ async function shell() {
   });
 }
 
+async function read() {
+  const toolCallId = "call_4";
+  const locations = [{ path: join(session.cwd, "notes.txt") }];
+  update({
+    sessionUpdate: "tool_call", toolCallId, name: "read", title: "read", kind: "read",
+    status: "pending", locations: [], rawInput: {},
+  });
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "read",
+    title: "read", locations, rawInput: { path: "notes.txt" },
+  });
+  await step();
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
+    content: [{ type: "content", content: { type: "text", text: "Read file notes.txt, lines 1-3\n1: line one\n2: line two\n3: line three" } }],
+    rawOutput: { metadata: { truncated: false } },
+  });
+}
+
 async function edit() {
   const toolCallId = "call_2";
   const path = join(session.cwd, "notes.txt");
@@ -239,6 +260,8 @@ async function runTurn(prompt) {
     message("msg_1", promptText);
     await step();
     await shell();
+    await step();
+    await read();
     await step();
     await edit();
     await step();

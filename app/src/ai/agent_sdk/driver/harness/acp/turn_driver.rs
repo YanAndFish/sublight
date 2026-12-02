@@ -115,6 +115,11 @@ pub(super) trait TurnHost: Send + Sync {
     /// The turn driver has stopped taking prompts and cancellations; whatever routed them here
     /// must fall back to its native handling.
     async fn turn_driver_stopped(&self);
+    /// Whether a prompt steered into the turn opens a request stream of its own, for a
+    /// conversation that shows only the prompt a stream opens with.
+    fn opens_stream_for_steer(&self) -> bool {
+        false
+    }
 }
 
 /// Where the turn driver reports what it did, so the state machine can be driven against a
@@ -1127,6 +1132,10 @@ impl TurnDriver {
         }
         while let Ok(notification) = self.notifications.try_recv() {
             self.handle_notification(mapper, notification).await?;
+        }
+        if self.host.opens_stream_for_steer() {
+            self.apply_events(mapper, vec![TurnEvent::SegmentBoundary])
+                .await?;
         }
         let echo = mapper.steered_user_query_action(&steer.prompt.text, steer.prompt.base.as_ref());
         self.apply_events(mapper, vec![TurnEvent::Actions(vec![echo])])

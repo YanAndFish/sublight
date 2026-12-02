@@ -12,7 +12,7 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 |---|---|---|
 | 协议版本 | 1 | 与客户端的 `PROTOCOL_VERSION` 一致 |
 | 会话续接 | `loadSession: true`，`sessionCapabilities.resume` 存在 | 重启后用 `session/resume` 续接 |
-| 回合中追问 | `_meta.steering.supported: true` | `TurnDriver` 走 `_session/steering`，不必先取消 |
+| 回合中追问 | `_meta.steering.supported: true`；回合进行中发 `_session/steering` 立即应答 `{"outcome":"injected"}`，下一步才采纳 | `TurnDriver` 走 `_session/steering`，不必先取消；回显另起一段，见下文 |
 | MCP | `http: true`，`sse: false` | 只透传 stdio 和 http 服务器 |
 | 提示能力 | `embeddedContext`、`image` | 文本附件可内嵌；图片留待后续 |
 | 认证方式 | 一项：`opencode-login`，说明为 "Run `opencode auth login` in the terminal" | 登录提示沿用这句话，应用不代办 |
@@ -20,12 +20,15 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | 模型、推理强度、模式 | 都在 `session/new` 的 `configOptions` 里，类别为 `model`、`thought_level`、`mode`，每项带 `name`、`currentValue` | 模型选择器读这里；`AcpAdvertisedSetting` 需要加这两个可选字段 |
 | 配置变化 | 回合中会发 `config_option_update` | 模型清单可能在会话建立后更新 |
 | stdin 关闭 | 进程以 0 退出 | 应用退出时不会留下孤儿进程 |
+| 工具调用的宣布 | 录到的四个工具（shell、read、edit、write）都先发 `tool_call`，`title` 为工具名、`rawInput` 为空（命令只带 `cwd`），下一条 `tool_call_update`（in_progress）才带输入；in_progress 有时连发两次 | 本地路径在连接前按行改写（`local_tool_calls.rs`）：宣布扣到输入已知再整条发出 |
 | 命令的权限请求 | `tool_call`（pending，无命令）→ `tool_call_update`（in_progress，带命令）→ `session/request_permission` | 请求到达时命令已知；请求体自带标题和 `rawInput.command` |
 | 修改文件的权限请求 | 请求体的 `content` 带完整差异（`oldText`、`newText`） | 确认框可以直接显示差异 |
 | 权限选项 | `once`（allow_once）、`always`（allow_always）、`reject`（reject_once） | 没有 reject_always |
 | 修改文件（edit 工具） | 差异内容只出现在权限请求和 `completed` 通知里，宣布和 in_progress 时没有 | 映射器要能处理迟到的差异 |
 | 新建文件（write 工具） | 全程没有差异内容，`rawInput` 为 `{path, content}`；在 `edit: ask` 下也没有发权限请求 | 按现状会渲染成通用工具调用，需要归一化成差异 |
-| 其他通知 | `available_commands_update`、`usage_update` | 映射器丢弃，无影响 |
+| 读文件（read 工具） | `rawInput` 为 `{path}`（相对路径），`locations` 带绝对路径；结果是带行号的文本 | 扣到 in_progress 后宣布为读文件 |
+| 斜杠命令 | `available_commands_update` 列出 `init`、`review`、`goal`、`automation`、`compact`；提示文本以 `/compact` 开头时执行自己的压缩，回 `session_info_update`（`_meta."opencode/compaction"`） | Agent 面板保留 `/compact`，文本原样交给 OpenCode |
+| 其他通知 | `available_commands_update`、`usage_update`、`session_info_update` | 映射器丢弃，无影响 |
 
 ## 样本
 
@@ -103,6 +106,33 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 {"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"completed","locations":[{"path":"/work/probe.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Created file successfully: probe.txt"}}],"rawOutput":{"metadata":{"truncated":false}}}
 ```
 
+### 读文件（read）：宣布、执行、完成（2026-12-02 录制）
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"read","title":"read","kind":"read","status":"pending","locations":[],"rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_4","status":"in_progress","kind":"read","title":"read","locations":[{"path":"/work/notes.txt"}],"rawInput":{"path":"notes.txt"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_4","status":"completed","locations":[{"path":"/work/notes.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Read file notes.txt, lines 1-3\n1: line one\n2: line two\n3: line three"}}],"rawOutput":{"metadata":{"truncated":false}}}
+```
+
+### 回合中追问（`_session/steering`，2026-12-02 录制）
+
+命令宣布后、执行中发出追问。应答立刻到达，命令照常完成，OpenCode 在下一步按追问继续：
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"_session/steering","params":{"sessionId":"ses_…","prompt":[{"type":"text","text":"Also run `echo steered` afterwards."}],"_meta":{"steering":{"idleBehavior":"promptRequired"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}
+```
+
+应用一侧：回显的提问若留在进行中的交换里不会显示（AI 块只显示交换的第一条输入），所以本地路径在回显前另开一段（`TurnHost::opens_stream_for_steer`）。
+
+### `/compact`（2026-12-02 录制）
+
+```json
+{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"started","messageId":"msg_…","reason":"manual"}}}
+{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"failed","messageId":"msg_…","reason":"manual","error":{"type":"compaction.unavailable","message":"Nothing to compact yet"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{}}}
+```
+
 ### 回合结束
 
 ```json
@@ -120,6 +150,9 @@ script/sublight/acp_probe --cwd /tmp/acp-probe --isolated --prompt hi
 
 # 权限请求：先在目录里放 {"permission":{"bash":"ask","edit":"ask"}} 的 opencode.json
 script/sublight/acp_probe --cwd /tmp/acp-probe --permission allow_once --prompt 'Run `echo probe`'
+
+# 回合中追问：首个工具调用宣布后发 _session/steering
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 8 && echo first`' --steer 'Also run `echo steered` afterwards.'
 ```
 
-未实测：`session/resume` 的应答、`session/cancel` 后的 `stopReason`、认证失败时的错误码、`_session/steering` 的应答。这些在 S1 和 S6 用假 agent 覆盖逻辑，再用真实 OpenCode 冒烟。
+未实测：`session/resume` 的应答、`session/cancel` 后的 `stopReason`、认证失败时的错误码、空闲时 `_session/steering` 的应答。这些在 S1 和 S6 用假 agent 覆盖逻辑，再用真实 OpenCode 冒烟。

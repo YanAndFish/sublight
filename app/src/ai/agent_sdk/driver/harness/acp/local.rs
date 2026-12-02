@@ -36,6 +36,7 @@ use warpui::r#async::Timer;
 use warpui::r#async::executor::{Background, BackgroundTask};
 use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
 
+use self::tool_calls::announce_complete_tool_calls;
 use super::attachments::AttachmentResolver;
 use super::connection::{AcpConnection, AgentRequestHandler, Notifications, RpcError};
 use super::mapping::{AcpTurnMapper, command_from_raw_input};
@@ -64,6 +65,9 @@ use crate::ai::blocklist::{
     QueuedQueryId, ResponseStreamId,
 };
 use crate::server::server_api::ServerApiProvider;
+
+#[path = "local_tool_calls.rs"]
+mod tool_calls;
 
 const OPENCODE_PROGRAM: &str = "opencode";
 const OPENCODE_ARGS: &[&str] = &["acp"];
@@ -578,7 +582,12 @@ async fn open_session(
         stdout,
         stderr,
     } = agent;
-    let (connection, notifications) = AcpConnection::new(stdout, stdin, handler, executor);
+    let (connection, notifications) = AcpConnection::new(
+        announce_complete_tool_calls(stdout),
+        stdin,
+        handler,
+        executor,
+    );
     let clock = PhaseClock::start(HarnessSetupStage::Initialize, "initializing");
     let handshake = handshake(
         connection,
@@ -935,6 +944,12 @@ impl TurnHost for LocalTurnHost {
         let _ = self
             .update(|controller, _| controller.release_external_harness_sinks())
             .await;
+    }
+
+    /// A block shows the prompt its exchange opened with and no other, so a steered prompt left
+    /// in the running exchange would not show at all.
+    fn opens_stream_for_steer(&self) -> bool {
+        true
     }
 }
 

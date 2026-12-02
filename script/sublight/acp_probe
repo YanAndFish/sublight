@@ -10,6 +10,7 @@ Examples:
   script/sublight/acp_probe --cwd /tmp/probe --isolated --prompt hi
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `echo probe`' --permission allow_once
   script/sublight/acp_probe --cwd /tmp/probe --eof
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 5`' --steer 'Then run `date`'
 """
 
 import argparse
@@ -49,6 +50,29 @@ class Probe:
         self.next_id += 1
         self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         return self.read_until(lambda m: m.get("id") == request_id and "method" not in m, timeout)
+
+    def prompt_and_steer(self, session_id, prompt, steer, timeout):
+        """Sends the prompt, then `_session/steering` with `steer` once the agent announces its
+        first tool call, so the turn is known to be running. Reads until the prompt's answer."""
+        prompt_id = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                   "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
+        steered = False
+
+        def done(message):
+            nonlocal steered
+            update = message.get("params", {}).get("update", {})
+            if not steered and update.get("sessionUpdate") == "tool_call":
+                steered = True
+                self.send({"jsonrpc": "2.0", "id": self.next_id, "method": "_session/steering",
+                           "params": {"sessionId": session_id,
+                                      "prompt": [{"type": "text", "text": steer}],
+                                      "_meta": {"steering": {"idleBehavior": "promptRequired"}}}})
+                self.next_id += 1
+            return message.get("id") == prompt_id and "method" not in message
+
+        return self.read_until(done, timeout)
 
     def read_message(self, deadline):
         while b"\n" not in self.buffer:
@@ -101,6 +125,7 @@ def main():
     parser.add_argument("--cwd", required=True, help="working directory for the session")
     parser.add_argument("--agent", nargs="+", default=["opencode", "acp"], help="agent command")
     parser.add_argument("--prompt", help="send this prompt after opening the session")
+    parser.add_argument("--steer", help="steer this follow-up into the prompt's turn")
     parser.add_argument("--permission", default="reject_once", help="option kind to answer with")
     parser.add_argument("--isolated", action="store_true", help="run with an empty HOME (no login)")
     parser.add_argument("--eof", action="store_true", help="close stdin and report whether it exits")
@@ -131,7 +156,9 @@ def main():
         )
         session = probe.request("session/new", {"cwd": os.path.abspath(args.cwd), "mcpServers": []}, 60)
         session_id = (session or {}).get("result", {}).get("sessionId")
-        if args.prompt and session_id:
+        if args.prompt and session_id and args.steer:
+            probe.prompt_and_steer(session_id, args.prompt, args.steer, args.timeout)
+        elif args.prompt and session_id:
             probe.request(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": args.prompt}]},

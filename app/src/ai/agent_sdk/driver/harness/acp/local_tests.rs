@@ -8,7 +8,7 @@ use warp_multi_agent_api::message::tool_call::Tool;
 use warp_multi_agent_api::message::tool_call_result::Result as ToolResult;
 use warp_multi_agent_api::response_event::{StreamInit, stream_finished};
 use warp_multi_agent_api::{
-    apply_file_diffs_result, call_mcp_tool_result, run_shell_command_result,
+    apply_file_diffs_result, call_mcp_tool_result, read_files_result, run_shell_command_result,
 };
 
 use super::*;
@@ -334,6 +334,14 @@ fn transcript(events: &[HostEvent]) -> Vec<String> {
 fn describe_tool(tool: Option<&Tool>) -> String {
     match tool {
         Some(Tool::RunShellCommand(shell)) => format!("shell `{}`", shell.command),
+        Some(Tool::ReadFiles(read)) => format!(
+            "read {}",
+            read.files
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Some(Tool::ApplyFileDiffs(edits)) => edits
             .diffs
             .iter()
@@ -374,6 +382,17 @@ fn describe_result(result: Option<&ToolResult>) -> String {
             Some(run_shell_command_result::Result::CommandFinished(finished)) => {
                 format!("shell output {:?}", finished.output)
             }
+            other => format!("{other:?}"),
+        },
+        Some(ToolResult::ReadFiles(read)) => match &read.result {
+            Some(read_files_result::Result::TextFilesSuccess(success)) => format!(
+                "read {} lines",
+                success
+                    .files
+                    .iter()
+                    .map(|file| file.content.lines().count())
+                    .sum::<usize>()
+            ),
             other => format!("{other:?}"),
         },
         Some(ToolResult::ApplyFileDiffs(edits)) => match &edits.result {
@@ -417,6 +436,10 @@ fn lines_matching(transcript: &[String], wanted: impl Fn(&str) -> bool) -> Vec<&
 
 fn notes_path() -> String {
     std::env::temp_dir().join("notes.txt").display().to_string()
+}
+
+fn probe_path() -> String {
+    std::env::temp_dir().join("probe.txt").display().to_string()
 }
 
 #[test]
@@ -571,36 +594,45 @@ fn a_turn_streams_the_agent_reply_and_finishes() {
 }
 
 #[test]
-fn a_command_is_shown_with_the_command_it_ran_and_its_output() {
+fn a_command_is_announced_once_with_the_command_it_runs() {
     let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
     session.expect_opened();
 
     let transcript = session.wait_for_turn_end();
 
-    // Announced before its command is known, under its title; the command follows.
+    // The agent announces the call before its command; the conversation sees it once, whole.
     assert_eq!(
         lines_matching(&transcript, |line| line.contains("#1:")),
         [
-            "call #1: shell `shell`",
-            "updated call #1: shell `echo probe`",
+            "call #1: shell `echo probe`",
             "result #1: shell output \"probe\\n\"",
         ]
     );
 }
 
 #[test]
-fn an_edit_whose_diff_arrives_late_is_reannounced_as_a_file_edit() {
+fn a_read_is_announced_as_a_file_read_of_its_path() {
     let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
     session.expect_opened();
 
     let transcript = session.wait_for_turn_end();
 
     assert_eq!(
-        lines_matching(&transcript, |line| line.contains("#2:") || line.contains("#3:")),
+        lines_matching(&transcript, |line| line.contains("#2:")),
+        ["call #2: read notes.txt", "result #2: read 4 lines"]
+    );
+}
+
+#[test]
+fn an_edit_is_announced_once_as_a_file_edit() {
+    let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
+    session.expect_opened();
+
+    let transcript = session.wait_for_turn_end();
+
+    assert_eq!(
+        lines_matching(&transcript, |line| line.contains("#3:")),
         [
-            "call #2: tool `edit: edit` {}",
-            "updated call #2: tool `edit: edit` {newString=\"line 2\", oldString=\"line two\", path=\"notes.txt\"}",
-            "result #2: cancelled",
             format!(
                 "call #3: edit {}: \"line one\\nline two\\nline three\\n\" -> \"line one\\nline 2\\nline three\\n\"",
                 notes_path()
@@ -609,10 +641,14 @@ fn an_edit_whose_diff_arrives_late_is_reannounced_as_a_file_edit() {
             "result #3: edit applied",
         ]
     );
+    assert!(
+        !transcript.iter().any(|line| line.contains("cancelled")),
+        "{transcript:#?}"
+    );
 }
 
 #[test]
-fn a_write_without_a_diff_stays_a_generic_tool_call() {
+fn a_write_is_announced_as_creating_its_file() {
     let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
     session.expect_opened();
 
@@ -621,9 +657,8 @@ fn a_write_without_a_diff_stays_a_generic_tool_call() {
     assert_eq!(
         lines_matching(&transcript, |line| line.contains("#4:")),
         [
-            "call #4: tool `edit: write` {}",
-            "updated call #4: tool `edit: write` {content=\"hi\", path=\"probe.txt\"}",
-            "result #4: tool output \"Created file successfully: probe.txt\"",
+            format!("call #4: create {}: \"hi\"", probe_path()).as_str(),
+            "result #4: edit applied",
         ]
     );
 }
@@ -697,9 +732,9 @@ fn an_interrupt_cancels_the_turn() {
 
 #[test]
 fn an_agent_that_crashes_mid_turn_fails_the_turn_and_stops_the_session() {
-    // The fifth update announces the shell call.
+    // The sixth update gives the shell call its command, which announces it.
     let session = TestSession::start(
-        fake_agent(&["--crash-after", "5"]),
+        fake_agent(&["--crash-after", "6"]),
         None,
         answering_nothing(),
     );
@@ -779,15 +814,19 @@ fn permission_requests_are_put_to_the_user_and_their_choice_is_sent_back() {
     assert!(transcript.contains(&"agent: permission call_2: reject".to_owned()));
     // The allowed command ran; the rejected edit did not.
     assert!(transcript.contains(&"result #1: shell output \"probe\\n\"".to_owned()));
+    // The edit is shown with the diff the user was asked about, and as not applied.
     assert!(
-        transcript.contains(
-            &"result #2: tool failed: The user rejected permission to use this tool call."
-                .to_owned()
-        ),
+        transcript.contains(&format!(
+            "call #3: edit {}: \"line one\\nline two\\nline three\\n\" -> \"line one\\nline 2\\nline three\\n\"",
+            notes_path()
+        )),
         "{transcript:#?}"
     );
     assert!(
-        !transcript.iter().any(|line| line.contains(": edit /")),
+        transcript.contains(
+            &"result #3: edit failed: The user rejected permission to use this tool call."
+                .to_owned()
+        ),
         "{transcript:#?}"
     );
 }
