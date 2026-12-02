@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::settings::{ChangeEventReason, Setting};
 use warp_core::user_preferences::GetUserPreferences;
 use warp_errors::report_error;
@@ -1642,7 +1643,7 @@ impl UserWorkspaces {
 
     /// Returns whether codebase context is enabled across all of the user's teams.
     pub fn is_codebase_context_enabled(&self, app: &AppContext) -> bool {
-        let ai_globally_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
+        let ai_globally_enabled = AISettings::as_ref(app).is_any_ai_enabled(app) && !is_offline();
         match self.teams_allow_codebase_context() {
             AdminEnablementSetting::Enable => ai_globally_enabled,
             AdminEnablementSetting::Disable => false,

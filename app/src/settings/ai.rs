@@ -23,6 +23,7 @@ use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 use warp_core::execution_mode::AppExecutionMode;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_errors::report_if_error;
 use warpui::platform::OperatingSystem;
 use warpui::platform::keyboard::KeyCode;
@@ -2275,6 +2276,10 @@ impl AISettings {
     }
 
     pub fn is_any_ai_enabled(&self, app: &AppContext) -> bool {
+        // Offline there is no account and no team policy; the local agent needs neither.
+        if is_offline() {
+            return *self.is_any_ai_enabled;
+        }
         // Disable AI for anonymous and logged-out users.
         let is_anonymous_or_logged_out = AuthStateProvider::as_ref(app)
             .get()
@@ -2303,6 +2308,9 @@ impl AISettings {
 
     pub fn default_session_mode(&self, app: &AppContext) -> DefaultSessionMode {
         let mode = *self.default_session_mode_internal.value();
+        if is_offline() && mode == DefaultSessionMode::CloudAgent {
+            return DefaultSessionMode::Terminal;
+        }
         match mode {
             // Terminal and TabConfig don't require AI.
             DefaultSessionMode::Terminal | DefaultSessionMode::TabConfig => mode,
@@ -2353,6 +2361,7 @@ impl AISettings {
         self.is_any_ai_enabled(app)
             && *self.is_active_ai_enabled_internal
             && AppExecutionMode::as_ref(app).allows_active_ai()
+            && !is_offline()
     }
 
     pub fn is_prompt_suggestions_enabled(&self, app: &warpui::AppContext) -> bool {
@@ -2388,6 +2397,7 @@ impl AISettings {
         cfg!(feature = "voice_input")
             && self.is_any_ai_enabled(app)
             && *self.voice_input_enabled_internal
+            && !is_offline()
     }
 
     /// Preferred spoken language for voice transcription, or `None` for auto-detect.
@@ -2414,11 +2424,11 @@ impl AISettings {
     }
 
     pub fn is_memory_enabled(&self, app: &warpui::AppContext) -> bool {
-        self.is_any_ai_enabled(app) && *self.memory_enabled
+        self.is_any_ai_enabled(app) && *self.memory_enabled && !is_offline()
     }
 
     pub fn is_warp_drive_context_enabled(&self, app: &warpui::AppContext) -> bool {
-        self.is_any_ai_enabled(app) && *self.warp_drive_context_enabled
+        self.is_any_ai_enabled(app) && *self.warp_drive_context_enabled && !is_offline()
     }
 
     pub fn is_file_based_mcp_enabled(&self, app: &warpui::AppContext) -> bool {
@@ -2437,7 +2447,7 @@ impl AISettings {
     }
 
     pub fn is_orchestration_enabled(&self, app: &warpui::AppContext) -> bool {
-        self.is_any_ai_enabled(app)
+        self.is_any_ai_enabled(app) && !is_offline()
     }
 
     /// Returns true when local-to-cloud handoff is effectively enabled.
@@ -2662,7 +2672,7 @@ impl AISettings {
     }
 
     pub fn show_code_suggestion_speedbump(&self, app: &AppContext) -> bool {
-        self.is_any_ai_enabled(app) && *self.show_code_suggestion_speedbump
+        self.is_any_ai_enabled(app) && *self.show_code_suggestion_speedbump && !is_offline()
     }
 
     /// Handles first-time voice input setup when user clicks the voice button.
