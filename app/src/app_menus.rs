@@ -71,9 +71,10 @@ pub fn menu_bar(ctx: &mut AppContext) -> MenuBar {
         make_new_view_menu(ctx),
         make_new_tab_menu(ctx),
         make_new_blocks_menu(ctx),
+        make_new_ai_menu(ctx),
     ];
     if !is_offline() {
-        menus.extend([make_new_ai_menu(ctx), make_new_drive_menu(ctx)]);
+        menus.push(make_new_drive_menu(ctx));
     }
     menus.extend([make_new_window_menu(), make_new_help_menu()]);
     MenuBar::new(menus)
@@ -390,14 +391,7 @@ fn make_new_view_menu(ctx: &AppContext) -> Menu {
         updateable_custom_item_without_checkmark(CustomAction::LaunchConfigPalette, ctx),
         updateable_custom_item_without_checkmark(CustomAction::FilesPalette, ctx),
         updateable_custom_item_without_checkmark(CustomAction::ToggleProjectExplorer, ctx),
-    ];
-    if !is_offline() {
-        items.push(updateable_custom_item_without_checkmark(
-            CustomAction::ToggleConversationListView,
-            ctx,
-        ));
-    }
-    items.extend([
+        updateable_custom_item_without_checkmark(CustomAction::ToggleConversationListView, ctx),
         updateable_custom_item_without_checkmark(CustomAction::ToggleGlobalSearch, ctx),
         MenuItem::Separator,
         updateable_custom_item_without_checkmark(CustomAction::History, ctx),
@@ -450,7 +444,7 @@ fn make_new_view_menu(ctx: &AppContext) -> Menu {
             },
             None,
         )),
-    ]);
+    ];
 
     let is_compact_mode = matches!(
         TerminalSettings::handle(ctx)
@@ -534,6 +528,18 @@ fn make_new_ai_menu(ctx: &AppContext) -> Menu {
         CustomAction::NewAgentModePane,
         ctx,
     )];
+
+    // The local agent that answers offline takes no selection context, and AI command search and
+    // rules live on the server.
+    if is_offline() {
+        if FeatureFlag::McpServer.is_enabled() && ContextFlag::ShowMCPServers.is_enabled() {
+            items.push(updateable_custom_item_without_checkmark(
+                CustomAction::OpenMCPServerCollection,
+                ctx,
+            ));
+        }
+        return Menu::new("AI", items);
+    }
 
     items.push(updateable_custom_item_without_checkmark(
         CustomAction::AttachSelectionAsAgentModeContext,

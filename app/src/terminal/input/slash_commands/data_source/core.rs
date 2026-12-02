@@ -7,6 +7,7 @@ use ordered_float::OrderedFloat;
 #[cfg(not(target_family = "wasm"))]
 use repo_metadata::repositories::DetectedRepositories;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::Icon as WarpIcon;
 use warp_core::ui::appearance::Appearance;
 #[cfg(not(target_family = "wasm"))]
@@ -18,6 +19,7 @@ use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConvers
 use crate::ai::blocklist::block::cli_controller::{CLISubagentController, CLISubagentEvent};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::skills::{SkillDescriptor, SkillManager};
+use crate::offline_ui;
 use crate::search::slash_command_menu::fuzzy_match::SlashCommandFuzzyMatchResult;
 use crate::search::slash_command_menu::static_commands::{Availability, commands};
 use crate::search::slash_command_menu::{SlashCommandId, StaticCommand};
@@ -272,6 +274,10 @@ pub trait SlashCommandDataSource {
     /// Matches `buffer` against skills available for the active working directory, returning the
     /// detected skill and space-delimited argument, if provided.
     fn parse_skill_command(&self, buffer: &str, ctx: &AppContext) -> Option<DetectedSkillCommand> {
+        // Skills run on Warp's own agent; offline the text goes to the local agent as typed.
+        if is_offline() {
+            return None;
+        }
         let (possible_command, possible_argument) = split_command_and_argument(buffer);
         let skill_name = possible_command.strip_prefix('/')?;
 
@@ -411,7 +417,7 @@ pub trait SlashCommandDataSource {
         availability: Availability,
         gates: &CommonCommandGates,
     ) -> bool {
-        if !command.is_active(availability) {
+        if !command.is_active(availability) || offline_ui::hides_slash_command(command.name) {
             return false;
         }
         if command.name == commands::ORCHESTRATE_NAME && !gates.is_orchestration_enabled {
@@ -516,7 +522,9 @@ pub trait SlashCommandDataSource {
     /// vector when skills are globally unavailable. The caller decides whether skills apply for its
     /// surface (e.g. GUI hides them in cloud mode).
     fn match_skills(&self, query_text: &str, app: &AppContext) -> Vec<InlineItem> {
-        if !FeatureFlag::ListSkills.is_enabled() || !AISettings::as_ref(app).is_any_ai_enabled(app)
+        if !FeatureFlag::ListSkills.is_enabled()
+            || !AISettings::as_ref(app).is_any_ai_enabled(app)
+            || is_offline()
         {
             return Vec::new();
         }

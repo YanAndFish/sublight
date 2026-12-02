@@ -3641,10 +3641,6 @@ impl SettingsWidget for ToolsPanelConversationHistoryWidget {
         "tools panel tabs conversation history agent conversations left panel visibility"
     }
 
-    fn should_render(&self, _app: &AppContext) -> bool {
-        !is_offline()
-    }
-
     fn render(
         &self,
         _view: &Self::View,

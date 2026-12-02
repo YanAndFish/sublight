@@ -1115,7 +1115,8 @@ pub fn init(app: &mut AppContext) {
                 "cmd-meta-enter",
                 TerminalAction::EnterCloudAgentView,
                 id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),
-            )]);
+            )
+            .with_enabled(|| FeatureFlag::CloudMode.is_enabled())]);
         }
     }
 }

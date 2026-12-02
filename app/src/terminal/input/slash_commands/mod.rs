@@ -24,7 +24,6 @@ use warp_util::path::{CleanPathResult, LineAndColumnArg, expand_session_home};
 use warpui::clipboard::ClipboardContent;
 use warpui::{AppContext, SingletonEntity, ViewContext};
 
-use crate::TelemetryEvent;
 use crate::ai::agent::conversation::AIConversationId;
 #[cfg(not(target_family = "wasm"))]
 use crate::ai::agent_conversations_model::AgentConversationsModel;
@@ -71,6 +70,7 @@ use crate::view_components::DismissibleToast;
 use crate::workflows::command_parser::compute_workflow_display_data;
 use crate::workflows::{WorkflowSelectionSource, WorkflowSource, WorkflowType};
 use crate::workspace::{ForkedConversationDestination, ToastStack, WorkspaceAction};
+use crate::{TelemetryEvent, offline_ui};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptSlashCommandOrSavedPrompt {
@@ -483,6 +483,9 @@ impl Input {
         {
             show_error_toast(format!("{} requires AI to be enabled", command.name), ctx);
             return true;
+        }
+        if offline_ui::hides_slash_command(command.name) {
+            return false;
         }
 
         // Handle the slash command action based on its kind
