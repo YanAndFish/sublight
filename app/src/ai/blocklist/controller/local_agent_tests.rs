@@ -7,11 +7,18 @@ use warp_files::FileModel;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warp_util::path::resolve_executable;
 use warpui::r#async::Timer;
-use warpui::{App, AppContext, ModelHandle, ViewHandle};
+use warpui::keymap::Keystroke;
+use warpui::{App, AppContext, ModelHandle, TypedActionView as _, ViewHandle};
 
 use super::*;
-use crate::ai::agent::{AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput};
+use crate::ai::agent::{
+    AIAgentExchangeId, AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput,
+};
+use crate::ai::agent_sdk::driver::harness::acp::local::PermissionSubject;
 use crate::ai::blocklist::CancellationRoute;
+use crate::ai::blocklist::block::external_permission_prompt::{
+    self, ExternalPermissionPrompt, ExternalPermissionPromptAction,
+};
 use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
 use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
@@ -63,6 +70,7 @@ impl Pane {
         initialize_app_for_terminal_view(app);
         // The diff of an edit the agent made is drawn from its payload by the code views.
         app.add_singleton_model(FileModel::new);
+        app.update(external_permission_prompt::init);
         let terminal = add_window_with_terminal(app, None);
         let controller = terminal.read(app, |view, _| view.ai_controller().clone());
         let pane = Self {
@@ -153,6 +161,114 @@ impl Pane {
             terminal.input().as_ref(ctx).agent_status_bar().clone()
         });
         status_bar.update(app, |status_bar, ctx| status_bar.handle_ctrl_c(ctx));
+    }
+
+    /// The permission prompts on screen in the pane.
+    fn shown_prompts(&self, ctx: &AppContext) -> Vec<ViewHandle<ExternalPermissionPrompt>> {
+        ctx.views_of_type::<ExternalPermissionPrompt>(self.terminal.window_id(ctx))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|prompt| prompt.as_ref(ctx).is_asking())
+            .collect()
+    }
+
+    /// What the conversation's current permission request is about, and the exchange whose block
+    /// shows it.
+    fn current_request(
+        &self,
+        ctx: &AppContext,
+        id: AIConversationId,
+    ) -> Option<(PermissionSubject, AIAgentExchangeId)> {
+        self.controller
+            .as_ref(ctx)
+            .external_permission_requests()
+            .as_ref(ctx)
+            .current(id)
+            .map(|request| (request.prompt.subject.clone(), request.exchange_id))
+    }
+
+    fn waiting_requests(&self, ctx: &AppContext, id: AIConversationId) -> usize {
+        self.controller
+            .as_ref(ctx)
+            .external_permission_requests()
+            .as_ref(ctx)
+            .waiting(id)
+    }
+
+    /// Waits until the one prompt on screen asks about `subject`, and returns it.
+    async fn wait_for_prompt(
+        &self,
+        app: &App,
+        id: AIConversationId,
+        subject: impl Fn(&PermissionSubject) -> bool,
+    ) -> ViewHandle<ExternalPermissionPrompt> {
+        wait_until(app, "the permission prompt shows", |ctx| {
+            self.shown_prompts(ctx).len() == 1
+                && self
+                    .current_request(ctx, id)
+                    .is_some_and(|(asked, _)| subject(&asked))
+        })
+        .await;
+        app.read(|ctx| self.shown_prompts(ctx).remove(0))
+    }
+
+    fn press(&self, app: &mut App, prompt: &ViewHandle<ExternalPermissionPrompt>, key: &str) {
+        let window_id = app.read(|ctx| self.terminal.window_id(ctx));
+        let handled = app
+            .dispatch_keystroke(
+                window_id,
+                &[prompt.id()],
+                &Keystroke::parse(key).expect("a valid keystroke"),
+                false,
+            )
+            .expect("the keystroke is dispatched");
+        assert!(handled, "`{key}` is bound in the prompt");
+    }
+
+    /// Picks the option at `index` the way clicking its button does.
+    fn click_option(
+        &self,
+        app: &mut App,
+        prompt: &ViewHandle<ExternalPermissionPrompt>,
+        index: usize,
+    ) {
+        prompt.update(app, |prompt, ctx| {
+            prompt.handle_action(&ExternalPermissionPromptAction::Choose(index), ctx);
+        });
+    }
+
+    /// Whether the pane's shell ran a command containing `command`.
+    fn ran_in_pane(&self, ctx: &AppContext, command: &str) -> bool {
+        self.controller
+            .as_ref(ctx)
+            .terminal_model
+            .lock()
+            .block_list()
+            .blocks()
+            .iter()
+            .any(|block| block.command_to_string().contains(command))
+    }
+}
+
+fn is_command(command: &'static str) -> impl Fn(&PermissionSubject) -> bool {
+    move |subject| *subject == PermissionSubject::Command(command.to_owned())
+}
+
+fn is_edit_of_notes(subject: &PermissionSubject) -> bool {
+    matches!(subject, PermissionSubject::Edits(edits)
+        if edits.len() == 1 && edits[0].path.ends_with("notes.txt"))
+}
+
+fn latest_exchange(ctx: &AppContext, id: AIConversationId) -> Option<AIAgentExchangeId> {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)?
+        .latest_visible_exchange()
+        .map(|exchange| exchange.id)
+}
+
+fn blocked_on(title: &str) -> ConversationStatus {
+    ConversationStatus::Blocked {
+        blocked_action: format!("Needs your permission: {title}"),
     }
 }
 
@@ -719,5 +835,182 @@ fn no_request_reaches_the_server_while_offline() {
             );
         });
         assert_eq!(pane.emitted(), []);
+    });
+}
+
+#[test]
+fn enter_allows_once_and_ctrl_c_rejects_from_the_prompt_at_the_end_of_the_conversation() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--ask-permission"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        let prompt = pane
+            .wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        app.read(|ctx| {
+            let (_, shown_in) = pane.current_request(ctx, id).unwrap();
+            assert_eq!(Some(shown_in), latest_exchange(ctx, id));
+            assert_eq!(status(ctx, id), blocked_on("echo probe"));
+        });
+        pane.press(&mut app, &prompt, "enter");
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::InProgress);
+            assert!(pane.shown_prompts(ctx).is_empty());
+        });
+
+        let prompt = pane.wait_for_prompt(&app, id, is_edit_of_notes).await;
+        app.read(|ctx| {
+            let (_, shown_in) = pane.current_request(ctx, id).unwrap();
+            assert_eq!(Some(shown_in), latest_exchange(ctx, id));
+            assert_eq!(status(ctx, id), blocked_on("notes.txt"));
+        });
+        pane.press(&mut app, &prompt, "ctrl-c");
+
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&"agent: permission call_1: once".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(
+                transcript.contains(&"agent: permission call_2: reject".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(pane.shown_prompts(ctx).is_empty());
+            assert!(
+                !pane.ran_in_pane(ctx, "echo probe"),
+                "the agent runs what it was allowed to, not the pane"
+            );
+        });
+    });
+}
+
+#[test]
+fn a_number_key_or_a_click_answers_with_the_option_it_picks() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--ask-permission"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        let prompt = pane
+            .wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        pane.press(&mut app, &prompt, "2");
+        let prompt = pane.wait_for_prompt(&app, id, is_edit_of_notes).await;
+        pane.click_option(&mut app, &prompt, 0);
+
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&"agent: permission call_1: always".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(
+                transcript.contains(&"agent: permission call_2: once".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(!pane.ran_in_pane(ctx, "echo probe"));
+        });
+    });
+}
+
+#[test]
+fn a_second_request_waits_until_the_first_is_answered() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--ask-permission", "--concurrent-asks"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        let first = pane
+            .wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        wait_until(&app, "the second request arrives", |ctx| {
+            pane.waiting_requests(ctx, id) == 2
+        })
+        .await;
+        app.read(|ctx| {
+            assert_eq!(
+                pane.shown_prompts(ctx).len(),
+                1,
+                "one request is asked at a time"
+            );
+            assert_eq!(status(ctx, id), blocked_on("echo probe"));
+        });
+
+        pane.press(&mut app, &first, "1");
+        app.read(|ctx| assert!(status(ctx, id).is_blocked(), "still waiting on the user"));
+        let second = pane
+            .wait_for_prompt(&app, id, is_command("echo second"))
+            .await;
+        pane.press(&mut app, &second, "3");
+        let edit = pane.wait_for_prompt(&app, id, is_edit_of_notes).await;
+        pane.press(&mut app, &edit, "1");
+
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&"agent: permission call_1: once".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(
+                transcript.contains(&"agent: permission call_5: reject".to_owned()),
+                "{transcript:#?}"
+            );
+        });
+    });
+}
+
+#[test]
+fn stopping_the_turn_while_a_permission_request_waits_answers_it_cancelled() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--ask-permission"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        pane.wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+
+        pane.press_stop(&mut app);
+
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        wait_until(&app, "the prompt goes away", |ctx| {
+            pane.shown_prompts(ctx).is_empty()
+        })
+        .await;
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&"agent: permission call_1: cancelled".to_owned()),
+                "{transcript:#?}"
+            );
+            assert!(!transcript.contains(&"agent: Done.".to_owned()));
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
+            );
+            assert_eq!(pane.current_request(ctx, id), None);
+            assert!(!pane.ran_in_pane(ctx, "echo probe"));
+        });
+        assert!(
+            pane.emitted()
+                .contains(&Emitted::FinishedReceivingOutput(id))
+        );
+        assert!(is_running(pid), "the session stays up for a follow-up");
     });
 }

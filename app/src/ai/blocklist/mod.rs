@@ -9,6 +9,7 @@ mod controller;
 pub(crate) mod conversation_selection;
 pub(crate) mod diff_storage;
 pub(crate) mod diff_types;
+pub(crate) mod external_permission;
 pub(crate) mod handoff;
 pub(crate) mod hooks;
 

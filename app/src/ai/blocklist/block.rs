@@ -2,6 +2,7 @@
 pub mod cli;
 pub mod cli_controller;
 pub mod compact_agent_input;
+pub mod external_permission_prompt;
 pub(super) mod find;
 pub mod keyboard_navigable_buttons;
 pub mod model;
@@ -107,6 +108,7 @@ use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConvers
 use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::blocklist::action_model::NewConversationDecision;
 use crate::ai::blocklist::agent_view::{AgentViewController, AgentViewEntryOrigin};
+use crate::ai::blocklist::block::external_permission_prompt::ExternalPermissionPrompt;
 use crate::ai::blocklist::block::keyboard_navigable_buttons::{
     KeyboardNavigableButtonBuilder, KeyboardNavigableButtons,
 };
@@ -326,6 +328,7 @@ pub fn init(app: &mut AppContext) {
     ]);
 
     ask_user_question_view::init(app);
+    external_permission_prompt::init(app);
     code_diff_view::init(app);
     requested_command::init(app);
     run_agents_card_view::init(app);
@@ -1125,6 +1128,7 @@ pub struct AIBlock {
     terminal_view_handle: WeakViewHandle<TerminalView>,
 
     ask_user_question_view: Option<ViewHandle<AskUserQuestionView>>,
+    external_permission_prompt: ViewHandle<ExternalPermissionPrompt>,
 }
 
 struct EmbeddedCodeEditorView {
@@ -1495,6 +1499,14 @@ impl AIBlock {
         let is_passive = model.request_type(ctx).is_passive();
         let receives_live_output_updates = model.status(ctx).is_streaming();
 
+        let external_permission_prompt = ctx.add_typed_action_view(|ctx| {
+            ExternalPermissionPrompt::new(&controller, conversation_id, exchange_id, ctx)
+        });
+        ctx.subscribe_to_view(
+            &external_permission_prompt,
+            Self::on_external_permission_prompt,
+        );
+
         let mut me = Self {
             model,
             is_passive,
@@ -1574,6 +1586,7 @@ impl AIBlock {
             resolved_blocklist_image_sources: Default::default(),
             terminal_view_handle,
             ask_user_question_view: None,
+            external_permission_prompt,
         };
         me.run_secret_redaction_on_user_query(me.client_ids.conversation_id, ctx);
         me.spawn_link_detection(ctx);
@@ -5077,6 +5090,10 @@ impl AIBlock {
     }
 
     pub fn focus_subview_if_necessary(&self, ctx: &mut ViewContext<Self>) -> bool {
+        if self.external_permission_prompt.as_ref(ctx).is_asking() {
+            ctx.focus(&self.external_permission_prompt);
+            return true;
+        }
         let mut did_focus_subview = false;
         let pending_action_id = self
             .action_model

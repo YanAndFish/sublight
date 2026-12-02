@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::FutureExt as _;
+use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use session_sharing_protocol::common::ParticipantId;
 use warp_multi_agent_api::{ResponseEvent, response_event};
-use warpui::{ModelContext, SingletonEntity as _};
+use warpui::{ModelContext, ModelHandle, SingletonEntity as _};
 
 use super::external_harness::ExternalHarnessPrompt;
 use super::response_stream::ResponseStreamId;
@@ -26,6 +26,9 @@ use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::agent_sdk::driver::harness::acp::local::{
     LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch, LocalAgentOpening,
     LocalAgentSession, LocalAgentStart, PermissionPrompt, PermissionPrompter, start_local_agent,
+};
+use crate::ai::blocklist::external_permission::{
+    ExternalPermissionEvent, ExternalPermissionRequests, PermissionAnswer,
 };
 use crate::ai::blocklist::history_model::{
     BlocklistAIHistoryEvent, BlocklistAIHistoryModel, ConversationStatusUpdate,
@@ -45,9 +48,10 @@ pub(super) fn is_active() -> bool {
 }
 
 /// The local agent of one pane.
-#[derive(Default)]
 pub(super) struct LocalAgentState {
     binding: Option<Binding>,
+    /// The agent's permission requests waiting on the user.
+    permissions: ModelHandle<ExternalPermissionRequests>,
     /// Numbers the sessions started here, so a replaced session's late events are ignored.
     sessions_started: u64,
     /// Runs in place of the installed agent.
@@ -73,7 +77,19 @@ impl LocalAgentState {
         ctx.subscribe_to_model(&history, |me, _, event, ctx| {
             me.on_history_event_for_local_agent(event, ctx);
         });
-        Self::default()
+        let permissions = ctx.add_model(|_| ExternalPermissionRequests::default());
+        ctx.subscribe_to_model(&permissions, |me, _, event, ctx| match event {
+            ExternalPermissionEvent::Changed(conversation_id) => {
+                me.show_permission_wait_in_status(*conversation_id, ctx);
+            }
+        });
+        Self {
+            binding: None,
+            permissions,
+            sessions_started: 0,
+            #[cfg(test)]
+            launch: None,
+        }
     }
 }
 
@@ -183,6 +199,12 @@ impl BlocklistAIController {
         });
     }
 
+    pub(in crate::ai) fn external_permission_requests(
+        &self,
+    ) -> &ModelHandle<ExternalPermissionRequests> {
+        &self.local_agent.permissions
+    }
+
     fn bound_local_agent_conversation(&self) -> Option<AIConversationId> {
         self.local_agent
             .binding
@@ -282,6 +304,12 @@ impl BlocklistAIController {
         self.set_external_harness_cancel_sink(cancel_sink);
         let launch = self.local_agent_launch(ctx);
         ctx.spawn(launch, move |me, launch, ctx| {
+            let (asks, asked) = async_channel::unbounded();
+            ctx.spawn_stream_local(
+                asked,
+                move |me, ask, ctx| me.ask_local_agent_permission(generation, ask, ctx),
+                |_, _| {},
+            );
             let start = LocalAgentStart {
                 launch,
                 conversation_id,
@@ -293,7 +321,7 @@ impl BlocklistAIController {
                 cancels,
                 mcp,
                 model_config: None,
-                permissions: Arc::new(NoPermissionPrompts),
+                permissions: Arc::new(PanePermissionPrompter { asks }),
             };
             me.run_local_agent_session(generation, start, ctx);
         });
@@ -311,6 +339,7 @@ impl BlocklistAIController {
             return;
         };
         self.release_external_harness_sinks();
+        self.clear_local_agent_permissions(previous.conversation_id, ctx);
         let is_running = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&previous.conversation_id)
             .is_some_and(|conversation| is_turn_running(conversation.status()));
@@ -424,9 +453,20 @@ impl BlocklistAIController {
         match event {
             BlocklistAIHistoryEvent::AppendedExchange {
                 conversation_id,
+                exchange_id,
+                is_hidden,
                 response_stream_id: Some(stream_id),
                 ..
-            } if *conversation_id == bound => binding.last_stream = stream_id.clone(),
+            } if *conversation_id == bound => {
+                binding.last_stream = stream_id.clone();
+                if !is_hidden {
+                    self.local_agent
+                        .permissions
+                        .update(ctx, |permissions, ctx| {
+                            permissions.show_in_exchange(bound, *exchange_id, ctx);
+                        });
+                }
+            }
             BlocklistAIHistoryEvent::UpdatedConversationStatus {
                 conversation_id,
                 update: ConversationStatusUpdate::Changed { prev_status },
@@ -441,25 +481,121 @@ impl BlocklistAIController {
                     conversation_id: bound,
                 });
             }
+            // Each new stream of a turn marks the conversation in progress, though the agent may
+            // still be waiting on the user.
+            BlocklistAIHistoryEvent::UpdatedConversationStatus {
+                conversation_id,
+                new_status: ConversationStatus::InProgress,
+                ..
+            } if *conversation_id == bound => self.show_permission_wait_in_status(bound, ctx),
             BlocklistAIHistoryEvent::DeletedConversation {
                 conversation_id, ..
             }
             | BlocklistAIHistoryEvent::RemoveConversation {
                 conversation_id, ..
-            } if *conversation_id == bound => self.unbind_local_agent(),
+            } if *conversation_id == bound => self.unbind_local_agent(ctx),
             BlocklistAIHistoryEvent::ClearedConversationsForTerminalSurface {
                 cleared_conversation_ids,
                 ..
-            } if cleared_conversation_ids.contains(&bound) => self.unbind_local_agent(),
+            } if cleared_conversation_ids.contains(&bound) => self.unbind_local_agent(ctx),
             _ => {}
         }
     }
 
     /// Stops the pane's session and forgets its conversation.
-    fn unbind_local_agent(&mut self) {
-        self.local_agent.binding = None;
+    fn unbind_local_agent(&mut self, ctx: &mut ModelContext<Self>) {
+        if let Some(binding) = self.local_agent.binding.take() {
+            self.clear_local_agent_permissions(binding.conversation_id, ctx);
+        }
         self.native_prompt_conversation_id = None;
         self.release_external_harness_sinks();
+    }
+
+    /// Puts a permission request of the session numbered `generation` to the user, in the block
+    /// of the conversation's latest exchange. A request from a session the pane has moved on from
+    /// is dropped, which answers it `cancelled`.
+    fn ask_local_agent_permission(
+        &mut self,
+        generation: u64,
+        ask: PermissionAsk,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let PermissionAsk {
+            conversation_id,
+            prompt,
+            reply,
+        } = ask;
+        let is_current_session = self.local_agent.binding.as_ref().is_some_and(|binding| {
+            binding.generation == generation && binding.conversation_id == conversation_id
+        });
+        if !is_current_session {
+            return;
+        }
+        let Some(exchange_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .and_then(|conversation| conversation.latest_visible_exchange())
+            .map(|exchange| exchange.id)
+        else {
+            return;
+        };
+        let answer = self
+            .local_agent
+            .permissions
+            .update(ctx, |permissions, ctx| {
+                permissions.ask(conversation_id, exchange_id, prompt, ctx)
+            });
+        // A request the agent has stopped waiting for is withdrawn when its answer drops here.
+        let _ = reply.send(answer);
+    }
+
+    fn clear_local_agent_permissions(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.local_agent
+            .permissions
+            .update(ctx, |permissions, ctx| {
+                permissions.clear(conversation_id, ctx);
+            });
+    }
+
+    /// Marks a running turn blocked while the agent waits on the user, and in progress again once
+    /// it no longer does.
+    fn show_permission_wait_in_status(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let waiting_on = self
+            .local_agent
+            .permissions
+            .as_ref(ctx)
+            .current(conversation_id)
+            .map(|request| request.prompt.title.clone());
+        let history = BlocklistAIHistoryModel::handle(ctx);
+        let Some(status) = history
+            .as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| conversation.status())
+        else {
+            return;
+        };
+        let status = match (waiting_on, status) {
+            (Some(title), ConversationStatus::InProgress) => ConversationStatus::Blocked {
+                blocked_action: if title.is_empty() {
+                    "Needs your permission".to_owned()
+                } else {
+                    format!("Needs your permission: {title}")
+                },
+            },
+            (None, ConversationStatus::Blocked { .. }) => ConversationStatus::InProgress,
+            _ => return,
+        };
+        let terminal_surface_id = self.terminal_surface_id;
+        history.update(ctx, |history, ctx| {
+            history.update_conversation_status(terminal_surface_id, conversation_id, status, ctx);
+        });
     }
 }
 
@@ -521,21 +657,32 @@ fn error_card(failure: LocalAgentFailure) -> RenderableAIError {
     }
 }
 
-/// Declines every permission request, which the agent sees as `cancelled`, until permission
-/// prompts can be shown.
-struct NoPermissionPrompts;
+/// A permission request on its way to the pane, which replies with the user's answer.
+struct PermissionAsk {
+    conversation_id: AIConversationId,
+    prompt: PermissionPrompt,
+    reply: oneshot::Sender<PermissionAnswer>,
+}
 
-#[async_trait]
-impl PermissionPrompter for NoPermissionPrompts {
-    async fn ask(&self, _: AIConversationId, prompt: PermissionPrompt) -> Option<String> {
-        log::warn!(
-            "Declined the local agent's permission request: {}",
-            prompt.title
-        );
-        None
+/// Asks the user about a session's permission requests, in order, through the pane.
+struct PanePermissionPrompter {
+    asks: async_channel::Sender<PermissionAsk>,
+}
+
+impl PermissionPrompter for PanePermissionPrompter {
+    fn ask(
+        &self,
+        conversation_id: AIConversationId,
+        prompt: PermissionPrompt,
+    ) -> BoxFuture<'static, Option<String>> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.asks.try_send(PermissionAsk {
+            conversation_id,
+            prompt,
+            reply,
+        });
+        async move { answer.await.ok()?.chosen().await }.boxed()
     }
-
-    fn clear(&self, _: AIConversationId) {}
 }
 
 #[cfg(test)]

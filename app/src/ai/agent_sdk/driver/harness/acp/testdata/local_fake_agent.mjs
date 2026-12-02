@@ -8,7 +8,7 @@
 // the turn is answered with a `Steered: <text>` message at the next step.
 //
 // Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume] [--crash-after N]
-//          [--auth-required] [--ignore-cancel] [--ask-permission]
+//          [--auth-required] [--ignore-cancel] [--ask-permission [--concurrent-asks]]
 //
 //   --delay-ms N      pause N ms between steps (default 0)
 //   --resume          advertise and accept `session/resume`
@@ -18,6 +18,8 @@
 //   --ignore-cancel   keep running a turn after `session/cancel`
 //   --ask-permission  ask before the shell and edit calls; a rejected call is reported failed and
 //                     not run. Each answer is echoed as `permission <toolCallId>: <optionId>`.
+//   --concurrent-asks with --ask-permission, a second command (`echo second`, call_5) asks while
+//                     the shell call's request is still waiting
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 
@@ -34,6 +36,7 @@ const refuseResume = flag("--refuse-resume");
 const authRequired = flag("--auth-required");
 const ignoreCancel = flag("--ignore-cancel");
 const askPermission = flag("--ask-permission");
+const concurrentAsks = flag("--concurrent-asks");
 
 const AUTH_REQUIRED = -32000;
 const RESOURCE_NOT_FOUND = -32002;
@@ -155,14 +158,41 @@ async function shell() {
     sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "execute",
     title: "echo probe", locations, rawInput,
   });
-  const allowed = await permitted({
+  const asked = permitted({
     toolCallId, name: "shell", title: "echo probe", kind: "execute", status: "pending", locations, rawInput,
   });
+  const second = concurrentAsks ? secondShell() : Promise.resolve();
+  const allowed = await asked;
+  await second;
   if (!allowed) return;
   await step();
   update({
     sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
     content: [{ type: "content", content: { type: "text", text: "probe\n" } }],
+    rawOutput: { metadata: { status: "completed", truncated: false, exit: 0 } },
+  });
+}
+
+// Announced and asked for synchronously, so its request goes out right behind the first one's.
+async function secondShell() {
+  const toolCallId = "call_5";
+  const locations = [{ path: session.cwd }];
+  const rawInput = { command: "echo second", cwd: session.cwd };
+  update({
+    sessionUpdate: "tool_call", toolCallId, name: "shell", title: "shell", kind: "execute",
+    status: "pending", locations, rawInput: { cwd: session.cwd },
+  });
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", kind: "execute",
+    title: "echo second", locations, rawInput,
+  });
+  const allowed = await permitted({
+    toolCallId, name: "shell", title: "echo second", kind: "execute", status: "pending", locations, rawInput,
+  });
+  if (!allowed) return;
+  update({
+    sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations,
+    content: [{ type: "content", content: { type: "text", text: "second\n" } }],
     rawOutput: { metadata: { status: "completed", truncated: false, exit: 0 } },
   });
 }

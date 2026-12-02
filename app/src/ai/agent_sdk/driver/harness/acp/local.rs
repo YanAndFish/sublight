@@ -20,6 +20,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use command::r#async::Command;
+use futures::future::BoxFuture;
 use futures::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, future, pin_mut, select};
@@ -172,18 +173,16 @@ pub(in crate::ai) enum PermissionChoiceKind {
 }
 
 /// Asks the user about the agent's permission requests.
-#[async_trait]
 pub(in crate::ai) trait PermissionPrompter: Send + Sync {
-    /// Returns the chosen option id, or `None` to answer `cancelled`. The future is dropped when
-    /// the request is withdrawn before the user answers, as when the turn is cancelled.
-    async fn ask(
+    /// Puts `prompt` to the user after every request asked before it. The future resolves to the
+    /// chosen option id, or `None` to answer `cancelled`. It is dropped when the request is
+    /// withdrawn before the user answers: the turn was cancelled, which answers it `cancelled`,
+    /// or the agent went away.
+    fn ask(
         &self,
         conversation_id: AIConversationId,
         prompt: PermissionPrompt,
-    ) -> Option<String>;
-    /// Drops anything still waiting for this conversation: its turn was cancelled or the session
-    /// stopped.
-    fn clear(&self, conversation_id: AIConversationId);
+    ) -> BoxFuture<'static, Option<String>>;
 }
 
 /// The opening of a prompt's turn, built before the agent is spawned so the prompt shows at once.
@@ -285,7 +284,6 @@ pub(in crate::ai) fn start_local_agent(
     );
     let controller = ctx.spawner();
     let conversation_id = start.conversation_id;
-    let permissions = start.permissions.clone();
     run_session(
         start,
         attachments,
@@ -294,7 +292,6 @@ pub(in crate::ai) fn start_local_agent(
             Arc::new(LocalTurnHost {
                 controller,
                 conversation_id,
-                permissions,
                 process,
             })
         },
@@ -714,21 +711,25 @@ fn permission_handler(
 ) -> AgentRequestHandler {
     Arc::new(move |method, params| match method {
         protocol::METHOD_REQUEST_PERMISSION => {
-            let permissions = permissions.clone();
+            // Asked here rather than in the returned future, which runs on a task of its own, so
+            // the user is asked in the order the agent sent its requests.
+            let params: RequestPermissionParams = match serde_json::from_value(params) {
+                Ok(params) => params,
+                Err(error) => return future::ready(Err(RpcError::internal(error))).boxed(),
+            };
+            let chosen = match permission_prompt(params) {
+                Some(prompt) => permissions.ask(conversation_id, prompt),
+                None => {
+                    log::warn!(
+                        "The local agent asked for permission without an option to answer with"
+                    );
+                    future::ready(None).boxed()
+                }
+            };
             async move {
-                let params: RequestPermissionParams =
-                    serde_json::from_value(params).map_err(RpcError::internal)?;
-                let outcome = match permission_prompt(params) {
-                    Some(prompt) => match permissions.ask(conversation_id, prompt).await {
-                        Some(option_id) => PermissionOutcome::Selected { option_id },
-                        None => PermissionOutcome::Cancelled,
-                    },
-                    None => {
-                        log::warn!(
-                            "The local agent asked for permission without an option to answer with"
-                        );
-                        PermissionOutcome::Cancelled
-                    }
+                let outcome = match chosen.await {
+                    Some(option_id) => PermissionOutcome::Selected { option_id },
+                    None => PermissionOutcome::Cancelled,
                 };
                 serde_json::to_value(RequestPermissionResponse { outcome })
                     .map_err(RpcError::internal)
@@ -800,7 +801,6 @@ fn permission_prompt(params: RequestPermissionParams) -> Option<PermissionPrompt
 struct LocalTurnHost {
     controller: ModelSpawner<BlocklistAIController>,
     conversation_id: AIConversationId,
-    permissions: Arc<dyn PermissionPrompter>,
     process: Arc<AgentProcess>,
 }
 
@@ -869,8 +869,6 @@ impl TurnHost for LocalTurnHost {
         .await
     }
 
-    /// Also ends every tool round trip within a turn, so it leaves pending permission requests
-    /// alone: another of the turn's tool calls may still be waiting on one.
     async fn finish_turn(
         &self,
         stream_id: ResponseStreamId,
@@ -889,7 +887,6 @@ impl TurnHost for LocalTurnHost {
     }
 
     async fn cancel_turn(&self, stream_id: ResponseStreamId, by: TurnCancellation) {
-        self.permissions.clear(self.conversation_id);
         let reason = match by {
             TurnCancellation::FollowUp => CancellationReason::FollowUpSubmitted {
                 is_for_same_conversation: true,
@@ -940,7 +937,6 @@ impl TurnHost for LocalTurnHost {
     }
 
     async fn turn_driver_stopped(&self) {
-        self.permissions.clear(self.conversation_id);
         let _ = self
             .update(|controller, _| controller.release_external_harness_sinks())
             .await;

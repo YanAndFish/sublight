@@ -175,19 +175,16 @@ impl RecordingPrompter {
     }
 }
 
-#[async_trait]
 impl PermissionPrompter for RecordingPrompter {
-    async fn ask(
+    fn ask(
         &self,
         conversation_id: AIConversationId,
         prompt: PermissionPrompt,
-    ) -> Option<String> {
+    ) -> BoxFuture<'static, Option<String>> {
         let answer = (self.answer)(&prompt);
         self.asked.lock().push((conversation_id, prompt));
-        answer
+        future::ready(answer).boxed()
     }
-
-    fn clear(&self, _: AIConversationId) {}
 }
 
 /// A session on the fake agent whose opening turn the test began on a [`RecordingHost`].

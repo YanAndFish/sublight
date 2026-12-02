@@ -1156,6 +1156,8 @@ impl View for AIBlock {
             },
             app,
         ));
+        contents
+            .add_child(warpui::elements::ChildView::new(&self.external_permission_prompt).finish());
 
         let should_use_transparent_overlay = InputSettings::as_ref(app)
             .is_universal_developer_input_enabled(app)
