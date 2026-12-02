@@ -30,6 +30,7 @@ use warp_core::ui::color::{Opacity, coloru_with_opacity};
 use warp_core::ui::theme::Fill;
 use warp_core::ui::theme::color::internal_colors;
 
+use crate::ai::agent_sdk::driver::harness::acp::local::options::OptionChoice;
 use crate::ai::blocklist::prompt::PromptIconButtonTheme;
 use crate::ai::blocklist::{
     BlocklistAIController, BlocklistAIControllerEvent, BlocklistAIHistoryEvent,
@@ -92,6 +93,8 @@ const CHATGPT_ICON_SCALE: f32 = 0.875;
 const MAX_PROFILE_NAME_WIDTH_SCALE_FACTOR: f32 = 10.0;
 
 const PROFILE_SELECTOR_POSITION_ID: &str = "profile_selector";
+
+mod local_agent;
 
 const PROFILE_PICKER_TOOLTIP: &str = "Choose an AI execution profile";
 const MODEL_PICKER_TOOLTIP: &str = "Choose an agent model";
@@ -216,6 +219,7 @@ pub enum ProfileModelSelectorAction {
         model_id: String,
         reasoning_level: Option<String>,
     },
+    SelectLocalAgentOption(OptionChoice),
     ManageProfiles,
     ToggleProfileMenu,
     ToggleModelMenu,
@@ -614,6 +618,7 @@ impl ProfileModelSelector {
             terminal_model,
             all_model_choices: Vec::new(),
         };
+        Self::observe_local_agent_options(ctx);
         // Route ambient wiring through the setter so construction and the lazy shared-session
         // viewer path share one implementation.
         if let Some(ambient_agent_view_model) = ambient_agent_view_model {
@@ -732,6 +737,9 @@ impl ProfileModelSelector {
 
     /// True when a non-Oz harness is selected.
     fn is_third_party_harness(&self, app: &AppContext) -> bool {
+        if self.shows_local_agent_models(app) {
+            return true;
+        }
         self.ambient_agent_view_model.as_ref().is_some_and(|m| {
             let model = m.as_ref(app);
             !matches!(model.selected_harness(), Harness::Oz | Harness::Unknown)
@@ -955,12 +963,18 @@ impl ProfileModelSelector {
     }
 
     fn harness_model_display_name(&self, app: &AppContext) -> String {
+        if let Some(label) = self.local_agent_model_label(app) {
+            return label;
+        }
         self.active_harness_model_info(app)
             .map(|info| info.display_name.clone())
             .unwrap_or_else(|| HARNESS_DEFAULT_MODEL_LABEL.to_string())
     }
 
     fn refresh_harness_model_menu(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.refresh_local_agent_model_menu(ctx) {
+            return;
+        }
         let ambient_model = match self.ambient_agent_view_model.as_ref() {
             Some(m) => m,
             None => return,
@@ -2312,6 +2326,9 @@ impl TypedActionView for ProfileModelSelector {
                     });
                 }
                 self.set_model_menu_visibility(false, ctx);
+            }
+            ProfileModelSelectorAction::SelectLocalAgentOption(choice) => {
+                self.select_local_agent_option(choice, ctx);
             }
             ProfileModelSelectorAction::ManageProfiles => {
                 self.set_profile_menu_visibility(false, ctx);

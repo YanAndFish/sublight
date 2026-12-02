@@ -12,6 +12,7 @@ use warp_multi_agent_api::{
 };
 
 use super::link::{FreshReason, SessionChange};
+use super::options::{OptionCategory, OptionValue};
 use super::*;
 use crate::server::server_api::ai::MockAIClient;
 
@@ -265,6 +266,7 @@ struct TestSession {
     conversation_id: AIConversationId,
     follow_ups: async_channel::Sender<ExternalHarnessPrompt>,
     cancels: async_channel::Sender<ExternalHarnessCancel>,
+    choices: async_channel::Sender<OptionChoice>,
     /// Runs the session's tasks, which stop when it is dropped.
     executor: Arc<Background>,
 }
@@ -275,6 +277,16 @@ impl TestSession {
         link: Option<SessionLink>,
         permissions: Arc<dyn PermissionPrompter>,
     ) -> Self {
+        Self::start_choosing(launch, link, permissions, Vec::new())
+    }
+
+    /// Starts a session with `chosen` sent before it opens.
+    fn start_choosing(
+        launch: LocalAgentLaunch,
+        link: Option<SessionLink>,
+        permissions: Arc<dyn PermissionPrompter>,
+        chosen: Vec<OptionChoice>,
+    ) -> Self {
         let executor = Arc::new(Background::new(1, |_| "local-agent-test".to_owned()));
         let host = Arc::new(RecordingHost::default());
         let turn = block_on(host.begin_turn(None)).unwrap();
@@ -283,6 +295,10 @@ impl TestSession {
         let conversation_id = AIConversationId::new();
         let (follow_ups, follow_up_rx) = async_channel::unbounded();
         let (cancels, cancel_rx) = async_channel::unbounded();
+        let (choices, choice_rx) = async_channel::unbounded();
+        for choice in chosen {
+            choices.try_send(choice).unwrap();
+        }
         let start = LocalAgentStart {
             launch,
             conversation_id,
@@ -293,7 +309,7 @@ impl TestSession {
             follow_ups: follow_up_rx,
             cancels: cancel_rx,
             mcp,
-            model_config: None,
+            choices: choice_rx,
             permissions,
         };
         let attachments = AttachmentResolver::new(
@@ -312,6 +328,7 @@ impl TestSession {
             conversation_id,
             follow_ups,
             cancels,
+            choices,
             executor,
         }
     }
@@ -557,7 +574,7 @@ impl TestSession {
     /// The session's link and what became of the one it started from.
     fn expect_opened_with(&self) -> (SessionLink, AttachOutcome) {
         match self.next_event() {
-            LocalAgentEvent::SessionOpened { link, outcome } => (link, outcome),
+            LocalAgentEvent::SessionOpened { link, outcome, .. } => (link, outcome),
             event => panic!("the session did not open: {event:?}"),
         }
     }
@@ -1158,4 +1175,299 @@ fn quitting_cancels_running_turns_and_kills_the_agents_before_returning() {
     let (answer, stop_reason) = wire.prompt_answered().expect("the agent ended the turn");
     assert!(cancel < answer);
     assert_eq!(stop_reason, "cancelled");
+}
+
+fn fake_value(model: &str) -> OptionValue {
+    let name = match model {
+        "provider/model-a" => "provider/Model A",
+        "provider/model-b" => "provider/Model B",
+        other => other,
+    };
+    OptionValue {
+        value: model.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn choose_model(model: &str) -> OptionChoice {
+    OptionChoice {
+        category: OptionCategory::Model,
+        value: fake_value(model),
+    }
+}
+
+fn current_model(options: &SessionOptions) -> String {
+    options
+        .get(&OptionCategory::Model)
+        .expect("the agent offers a model")
+        .current
+        .clone()
+}
+
+impl TestSession {
+    /// The settings the session opened with.
+    fn expect_opened_with_options(&self) -> Option<SessionOptions> {
+        match self.next_event() {
+            LocalAgentEvent::SessionOpened { options, .. } => options,
+            event => panic!("the session did not open: {event:?}"),
+        }
+    }
+
+    /// Reads events until one matches `wanted`, returning it and the events before it.
+    fn events_until(
+        &self,
+        wanted: impl Fn(&LocalAgentEvent) -> bool,
+    ) -> (LocalAgentEvent, Vec<LocalAgentEvent>) {
+        let mut before = Vec::new();
+        loop {
+            let event = self.next_event();
+            if wanted(&event) {
+                return (event, before);
+            }
+            before.push(event);
+        }
+    }
+}
+
+impl WireLog {
+    /// The `session/set_config_option` requests the agent received, as (configId, value).
+    fn settings_received(&self) -> Vec<(String, String)> {
+        self.messages()
+            .iter()
+            .filter(|(dir, msg)| dir == "in" && msg["method"] == "session/set_config_option")
+            .map(|(_, msg)| {
+                let params = &msg["params"];
+                (
+                    params["configId"].as_str().unwrap().to_owned(),
+                    params["value"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn position_received(&self, method: &str) -> Option<usize> {
+        self.messages()
+            .iter()
+            .position(|(dir, msg)| dir == "in" && msg["method"] == method)
+    }
+}
+
+#[test]
+fn the_session_opens_with_the_settings_the_agent_announced() {
+    let session = TestSession::start(fake_agent(&[]), None, answering_nothing());
+
+    let options = session
+        .expect_opened_with_options()
+        .expect("the agent announced its settings");
+
+    let model = options.get(&OptionCategory::Model).unwrap();
+    assert_eq!(model.current, "provider/model-a");
+    assert_eq!(
+        model.values,
+        [
+            fake_value("provider/model-a"),
+            fake_value("provider/model-b")
+        ]
+    );
+    assert!(options.get(&OptionCategory::ThoughtLevel).is_some());
+}
+
+#[test]
+fn a_choice_sent_before_the_session_opens_is_applied_before_the_opening_prompt() {
+    let wire = WireLog::new();
+    let session = TestSession::start_choosing(
+        fake_agent(&["--echo-model", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+        vec![choose_model("provider/model-b")],
+    );
+
+    let options = session.expect_opened_with_options().unwrap();
+    assert_eq!(current_model(&options), "provider/model-b");
+    assert_eq!(
+        session.next_event(),
+        LocalAgentEvent::ChoiceSettled {
+            choice: choose_model("provider/model-b"),
+            outcome: ChoiceOutcome::Applied,
+        }
+    );
+    let transcript = session.wait_for_turn_end();
+    assert!(
+        transcript.contains(&"agent: model: provider/model-b".to_owned()),
+        "{transcript:#?}"
+    );
+    assert_eq!(
+        wire.settings_received(),
+        [("model".to_owned(), "provider/model-b".to_owned())]
+    );
+    assert!(
+        wire.position_received("session/set_config_option")
+            < wire.position_received("session/prompt")
+    );
+}
+
+#[test]
+fn a_choice_the_session_does_not_offer_is_not_sent_and_the_turn_says_so() {
+    let wire = WireLog::new();
+    let gone = choose_model("provider/gone");
+    let session = TestSession::start_choosing(
+        fake_agent(&["--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+        vec![gone.clone()],
+    );
+
+    let options = session.expect_opened_with_options().unwrap();
+    assert_eq!(current_model(&options), "provider/model-a");
+    assert_eq!(
+        session.next_event(),
+        LocalAgentEvent::ChoiceSettled {
+            choice: gone,
+            outcome: ChoiceOutcome::NotOffered,
+        }
+    );
+    let transcript = session.wait_for_turn_end();
+    let note = format!(
+        "agent: Note from {PRODUCT_NAME}: the agent's session did not take \"provider/gone\", so \
+         it uses \"provider/Model A\"."
+    );
+    assert!(transcript.contains(&note), "{transcript:#?}");
+    assert_eq!(wire.settings_received(), []);
+}
+
+#[test]
+fn a_choice_made_between_turns_reaches_the_agent_and_the_next_turn_runs_with_it() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--echo-model", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+
+    session
+        .choices
+        .try_send(choose_model("provider/model-b"))
+        .unwrap();
+
+    let (settled, before) =
+        session.events_until(|event| matches!(event, LocalAgentEvent::ChoiceSettled { .. }));
+    assert_eq!(
+        settled,
+        LocalAgentEvent::ChoiceSettled {
+            choice: choose_model("provider/model-b"),
+            outcome: ChoiceOutcome::Applied,
+        }
+    );
+    let announced = match before.as_slice() {
+        [LocalAgentEvent::Options(options)] => options.clone(),
+        [] => match session.next_event() {
+            LocalAgentEvent::Options(options) => options,
+            event => panic!("the new setting was not announced: {event:?}"),
+        },
+        other => panic!("unexpected events: {other:?}"),
+    };
+    assert_eq!(current_model(&announced), "provider/model-b");
+    assert_eq!(
+        wire.settings_received(),
+        [("model".to_owned(), "provider/model-b".to_owned())]
+    );
+
+    session.follow_ups.try_send(follow_up("again")).unwrap();
+    session.wait_for_line("agent: model: provider/model-b");
+    let transcript = session.host.transcript();
+    let models = lines_matching(&transcript, |line| line.starts_with("agent: model: "));
+    assert_eq!(
+        models,
+        [
+            "agent: model: provider/model-a",
+            "agent: model: provider/model-b"
+        ]
+    );
+}
+
+#[test]
+fn a_choice_made_mid_turn_is_sent_at_once() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--delay-ms", "100", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_line("agent: Working on: ");
+
+    session
+        .choices
+        .try_send(choose_model("provider/model-b"))
+        .unwrap();
+    let (settled, _) =
+        session.events_until(|event| matches!(event, LocalAgentEvent::ChoiceSettled { .. }));
+
+    assert!(matches!(
+        settled,
+        LocalAgentEvent::ChoiceSettled {
+            outcome: ChoiceOutcome::Applied,
+            ..
+        }
+    ));
+    let (prompt_answered, _) = wire
+        .prompt_answered()
+        .unwrap_or((usize::MAX, String::new()));
+    assert!(wire.position_received("session/set_config_option").unwrap() < prompt_answered);
+}
+
+#[test]
+fn a_choice_the_agent_refuses_is_reported_and_changes_nothing() {
+    let session = TestSession::start(fake_agent(&["--refuse-config"]), None, answering_nothing());
+    session.expect_opened();
+    session.wait_for_turn_end();
+
+    session
+        .choices
+        .try_send(choose_model("provider/model-b"))
+        .unwrap();
+    let (settled, before) =
+        session.events_until(|event| matches!(event, LocalAgentEvent::ChoiceSettled { .. }));
+
+    assert!(
+        matches!(
+            &settled,
+            LocalAgentEvent::ChoiceSettled {
+                outcome: ChoiceOutcome::Refused(reason),
+                ..
+            } if reason.contains("model not found")
+        ),
+        "{settled:?}"
+    );
+    assert_eq!(before, []);
+}
+
+#[test]
+fn a_setting_the_agent_changes_on_its_own_is_reported() {
+    let session = TestSession::start(
+        fake_agent(&["--switch-model", "provider/model-b"]),
+        None,
+        answering_nothing(),
+    );
+    let opened = session.expect_opened_with_options().unwrap();
+    assert_eq!(current_model(&opened), "provider/model-a");
+
+    let (announced, _) = session.events_until(|event| matches!(event, LocalAgentEvent::Options(_)));
+
+    let LocalAgentEvent::Options(options) = announced else {
+        unreachable!()
+    };
+    assert_eq!(current_model(&options), "provider/model-b");
+}
+
+fn follow_up(text: &str) -> ExternalHarnessPrompt {
+    ExternalHarnessPrompt {
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        participant_id: ParticipantId::new(),
+        base: None,
+        accepted: None,
+    }
 }

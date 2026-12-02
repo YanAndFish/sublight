@@ -38,17 +38,17 @@ use warpui::r#async::{Timer, block_on};
 use warpui::{ModelContext, ModelSpawner, SingletonEntity as _};
 
 use self::link::{AgentKind, AttachOutcome, Listing, SessionLink};
+use self::options::{Announcements, OptionChoice, SessionOptions, observe_announcements};
 use self::tool_calls::announce_complete_tool_calls;
 use super::attachments::AttachmentResolver;
 use super::connection::{AcpConnection, AgentRequestHandler, Notifications, RpcError};
 use super::mapping::{AcpTurnMapper, TurnEvent, command_from_raw_input};
 use super::mcp_projection::KnownMcpServers;
-use super::model_config::configure_model_and_thinking_through_acp;
 use super::protocol::{
-    self, ClientCapabilities, ClientInfo, ContentBlock, FsCapabilities, InitializeParams,
-    InitializeResponse, McpServer, PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome,
-    PromptCapabilities, RequestPermissionParams, RequestPermissionResponse, SessionUpdate,
-    ToolCallContent,
+    self, AcpSetSettingParams, ClientCapabilities, ClientInfo, ContentBlock, FsCapabilities,
+    InitializeParams, InitializeResponse, METHOD_SESSION_SET_CONFIG_OPTION, McpServer,
+    PROTOCOL_VERSION, PermissionOptionKind, PermissionOutcome, PromptCapabilities,
+    RequestPermissionParams, RequestPermissionResponse, SessionUpdate, ToolCallContent,
 };
 use super::resume::{self, PhaseClock, ReopenMethod, SessionOrigin, SessionPlan};
 use super::turn_driver::{
@@ -61,7 +61,6 @@ use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_sdk::driver::HarnessSetupStage;
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::agent_sdk::setup_observability::AcpActionEvent;
-use crate::ai::ambient_agents::task::HarnessModelConfig;
 use crate::ai::attachment_utils::attachments_download_dir;
 use crate::ai::blocklist::{
     BlocklistAIController, ExternalHarnessCancel, ExternalHarnessPrompt, ExternalHarnessTurn,
@@ -71,6 +70,8 @@ use crate::server::server_api::ServerApiProvider;
 
 #[path = "local_link.rs"]
 pub(in crate::ai) mod link;
+#[path = "local_options.rs"]
+pub(crate) mod options;
 #[path = "local_tool_calls.rs"]
 mod tool_calls;
 
@@ -276,7 +277,9 @@ pub(in crate::ai) struct LocalAgentStart {
     pub follow_ups: async_channel::Receiver<ExternalHarnessPrompt>,
     pub cancels: async_channel::Receiver<ExternalHarnessCancel>,
     pub mcp: ResolvedMCPServers,
-    pub model_config: Option<HarnessModelConfig>,
+    /// The user's choices among the session's settings. Those sent before the session opens are
+    /// applied before the opening prompt, later ones as they come.
+    pub choices: async_channel::Receiver<OptionChoice>,
     pub permissions: Arc<dyn PermissionPrompter>,
 }
 
@@ -286,6 +289,16 @@ pub(in crate::ai) enum LocalAgentEvent {
     SessionOpened {
         link: SessionLink,
         outcome: AttachOutcome,
+        /// The session's settings once the choices sent before it opened were applied, or
+        /// `None` when the agent announced none.
+        options: Option<SessionOptions>,
+    },
+    /// The agent announced its session's settings anew.
+    Options(SessionOptions),
+    /// The agent applied or turned down a choice.
+    ChoiceSettled {
+        choice: OptionChoice,
+        outcome: ChoiceOutcome,
     },
     /// The session's link, after a turn that ended updated the session.
     Linked(SessionLink),
@@ -293,6 +306,16 @@ pub(in crate::ai) enum LocalAgentEvent {
     Failed(LocalAgentError),
     /// The turn driver stopped: the agent exited, or the follow-up sink closed between turns.
     Stopped,
+}
+
+/// What came of a choice among the session's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) enum ChoiceOutcome {
+    Applied,
+    /// The session, as the agent last announced it, does not offer the chosen value.
+    NotOffered,
+    /// The agent refused it. The text says why.
+    Refused(String),
 }
 
 /// A running local agent. Dropping it cancels the turn the agent is running, if any, and kills
@@ -419,7 +442,7 @@ fn run_session(
         follow_ups,
         cancels,
         mcp,
-        model_config,
+        choices,
         permissions,
     } = start;
     let mcp_servers = mcp_servers_for_acp(Harness::OpenCode, &mcp, &HashMap::new(), |name| {
@@ -443,7 +466,7 @@ fn run_session(
                 &launch,
                 link,
                 mcp_servers,
-                model_config.as_ref(),
+                &choices,
                 handler,
                 &task_executor,
             )
@@ -455,12 +478,37 @@ fn run_session(
                     return;
                 }
             };
+            // The opening reports the settings the agent announced while the session opened.
+            while opened.announcements.received.try_recv().is_ok() {}
+            let options = opened.announcements.latest.lock().clone();
             let _ = events_tx
                 .send(LocalAgentEvent::SessionOpened {
                     link: opened.link.clone(),
                     outcome: opened.outcome,
+                    options: options.clone(),
                 })
                 .await;
+            for (choice, outcome) in &opened.settled {
+                let _ = events_tx
+                    .send(LocalAgentEvent::ChoiceSettled {
+                        choice: choice.clone(),
+                        outcome: outcome.clone(),
+                    })
+                    .await;
+            }
+            // Both stop with the session.
+            let _forwarding = task_executor.spawn(forward_announcements(
+                opened.announcements.received.clone(),
+                options.clone(),
+                events_tx.clone(),
+            ));
+            let _choosing = task_executor.spawn(apply_later_choices(
+                opened.connection.clone(),
+                opened.session_id.clone(),
+                opened.announcements.latest.clone(),
+                choices,
+                events_tx.clone(),
+            ));
             if opened.lists_sessions {
                 task_executor
                     .spawn(report_link_after_turns(
@@ -477,7 +525,11 @@ fn run_session(
                 continues_conversation,
                 ..
             } = opening;
-            if let Some(notice) = link::attach_notice(opened.outcome, continues_conversation) {
+            if let Some(notice) = opening_notice(
+                link::attach_notice(opened.outcome, continues_conversation),
+                &opened.settled,
+                options.as_ref(),
+            ) {
                 let notice = SessionUpdate::AgentMessageChunk {
                     content: ContentBlock::Text { text: notice },
                     message_id: Some(ATTACH_NOTICE_MESSAGE_ID.to_owned()),
@@ -557,6 +609,106 @@ async fn report_link_after_turns(
             }
         }
     }
+}
+
+/// Reports each announcement of the session's settings that differs from the one before it,
+/// starting from `last`.
+async fn forward_announcements(
+    received: async_channel::Receiver<SessionOptions>,
+    mut last: Option<SessionOptions>,
+    events: async_channel::Sender<LocalAgentEvent>,
+) {
+    while let Ok(options) = received.recv().await {
+        if last.as_ref() == Some(&options) {
+            continue;
+        }
+        last = Some(options.clone());
+        if events
+            .send(LocalAgentEvent::Options(options))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Applies each choice as it comes, and reports what came of it.
+async fn apply_later_choices(
+    connection: Arc<AcpConnection>,
+    session_id: String,
+    latest: Arc<Mutex<Option<SessionOptions>>>,
+    choices: async_channel::Receiver<OptionChoice>,
+    events: async_channel::Sender<LocalAgentEvent>,
+) {
+    while let Ok(choice) = choices.recv().await {
+        let outcome = apply_choice(&connection, &session_id, &latest, &choice).await;
+        if events
+            .send(LocalAgentEvent::ChoiceSettled { choice, outcome })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Asks the agent to apply `choice` to its session, when the session offers the chosen value as
+/// the agent last announced it.
+async fn apply_choice(
+    connection: &AcpConnection,
+    session_id: &str,
+    latest: &Mutex<Option<SessionOptions>>,
+    choice: &OptionChoice,
+) -> ChoiceOutcome {
+    let config_id = latest
+        .lock()
+        .as_ref()
+        .and_then(|options| options.offering(choice))
+        .map(|option| option.id.clone());
+    let Some(config_id) = config_id else {
+        return ChoiceOutcome::NotOffered;
+    };
+    let params = AcpSetSettingParams {
+        session_id: session_id.to_owned(),
+        config_id,
+        value: choice.value.value.clone(),
+    };
+    match connection
+        .request::<_, serde_json::Value>(METHOD_SESSION_SET_CONFIG_OPTION, params)
+        .await
+    {
+        Ok(_) => ChoiceOutcome::Applied,
+        Err(error) => ChoiceOutcome::Refused(format!("{error:#}")),
+    }
+}
+
+/// The note shown with the opening prompt: `attach`, what became of the conversation's earlier
+/// session, then a line for each choice the session did not take. `options` are the session's
+/// settings.
+fn opening_notice(
+    attach: Option<String>,
+    settled: &[(OptionChoice, ChoiceOutcome)],
+    options: Option<&SessionOptions>,
+) -> Option<String> {
+    let untaken = settled.iter().filter_map(|(choice, outcome)| match outcome {
+        ChoiceOutcome::Applied => None,
+        ChoiceOutcome::NotOffered | ChoiceOutcome::Refused(_) => {
+            let chosen = &choice.value.name;
+            Some(match options.and_then(|options| options.get(&choice.category)) {
+                Some(option) => format!(
+                    "Note from {PRODUCT_NAME}: the agent's session did not take \"{chosen}\", so \
+                     it uses \"{}\".",
+                    option.current_value().name
+                ),
+                None => format!(
+                    "Note from {PRODUCT_NAME}: the agent's session did not take \"{chosen}\"."
+                ),
+            })
+        }
+    });
+    let notes: Vec<String> = attach.into_iter().chain(untaken).collect();
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
 }
 
 /// Handle on the agent's child process. A supervisor task owns the child until it exits, so its
@@ -777,6 +929,9 @@ struct OpenedSession {
     lists_sessions: bool,
     steering_supported: bool,
     prompt_capabilities: PromptCapabilities,
+    announcements: Announcements,
+    /// The choices sent before the session opened, and what came of each.
+    settled: Vec<(OptionChoice, ChoiceOutcome)>,
 }
 
 /// Connects to the spawned agent and opens its session within [`HANDSHAKE_TIMEOUT`] per phase.
@@ -786,7 +941,7 @@ async fn open_session(
     launch: &LocalAgentLaunch,
     link: Option<SessionLink>,
     mcp_servers: Vec<McpServer>,
-    model_config: Option<&HarnessModelConfig>,
+    choices: &async_channel::Receiver<OptionChoice>,
     handler: AgentRequestHandler,
     executor: &Arc<Background>,
 ) -> Result<OpenedSession, LocalAgentError> {
@@ -796,6 +951,7 @@ async fn open_session(
         stdout,
         stderr,
     } = agent;
+    let (stdout, announcements) = observe_announcements(stdout);
     let (connection, notifications) = AcpConnection::new(
         announce_complete_tool_calls(stdout),
         stdin,
@@ -810,7 +966,8 @@ async fn open_session(
         launch,
         link,
         mcp_servers,
-        model_config,
+        announcements,
+        choices,
     )
     .fuse();
     let deadline = clock.expire(HANDSHAKE_TIMEOUT).fuse();
@@ -849,7 +1006,8 @@ async fn open_session(
 
 /// `initialize`; then `session/resume` (or `session/load`) of the linked session when the agent
 /// can reopen it, falling back to a new session if it refuses, else `session/new`; then the
-/// requested model.
+/// choices sent so far.
+#[allow(clippy::too_many_arguments)]
 async fn handshake(
     connection: AcpConnection,
     notifications: Notifications,
@@ -857,7 +1015,8 @@ async fn handshake(
     launch: &LocalAgentLaunch,
     link: Option<SessionLink>,
     mcp_servers: Vec<McpServer>,
-    model_config: Option<&HarnessModelConfig>,
+    announcements: Announcements,
+    choices: &async_channel::Receiver<OptionChoice>,
 ) -> Result<OpenedSession> {
     let initialize: serde_json::Value = connection
         .request(
@@ -914,7 +1073,7 @@ async fn handshake(
         }
         (Ok(_), None) | (Err(_), _) => (SessionPlan::New, Listing::Unavailable),
     };
-    let (mut session, origin) = resume::open_session(
+    let (session, origin) = resume::open_session(
         &connection,
         plan,
         launch.cwd.display().to_string(),
@@ -936,8 +1095,21 @@ async fn handshake(
         (AttachOutcome::Resumed(_), Listing::Absent | Listing::Unavailable)
         | (AttachOutcome::Fresh(_), _) => None,
     };
-    clock.restart(HarnessSetupStage::ModelConfig, "configuring its model");
-    configure_model_and_thinking_through_acp(&connection, &mut session, model_config).await?;
+    clock.restart(
+        HarnessSetupStage::ModelConfig,
+        "applying the chosen settings",
+    );
+    let mut settled = Vec::new();
+    while let Ok(choice) = choices.try_recv() {
+        let outcome = apply_choice(
+            &connection,
+            &session.session_id,
+            &announcements.latest,
+            &choice,
+        )
+        .await;
+        settled.push((choice, outcome));
+    }
     Ok(OpenedSession {
         connection: Arc::new(connection),
         notifications,
@@ -952,6 +1124,8 @@ async fn handshake(
         lists_sessions,
         steering_supported: initialize.supports_steering(),
         prompt_capabilities: initialize.agent_capabilities.prompt_capabilities,
+        announcements,
+        settled,
     })
 }
 

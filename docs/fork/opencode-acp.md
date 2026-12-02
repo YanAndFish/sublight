@@ -17,8 +17,11 @@ M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/subl
 | 提示能力 | `embeddedContext`、`image` | 文本附件可内嵌；图片留待后续 |
 | 认证方式 | 一项：`opencode-login`，说明为 "Run `opencode auth login` in the terminal" | 登录提示沿用这句话，应用不代办 |
 | 未登录时发提示 | **不报错**。回落到自带的免费模型正常作答 | 不做登录预检；认证错误只是边缘情况 |
-| 模型、推理强度、模式 | 都在 `session/new` 的 `configOptions` 里，类别为 `model`、`thought_level`、`mode`，每项带 `name`、`currentValue` | 模型选择器读这里；`AcpAdvertisedSetting` 需要加这两个可选字段 |
-| 配置变化 | 回合中会发 `config_option_update` | 模型清单可能在会话建立后更新 |
+| 模型、推理强度、模式 | 都在 `session/new` 的 `configOptions` 里，类别为 `model`、`thought_level`、`mode`，每项带 `name`、`currentValue`；模型清单不分组（实测 117 项，值形如 `provider/model`） | 模型选择器读这里。客户端在代理的输出上直接解析 `configOptions`（`local_options.rs`），不改 `AcpAdvertisedSetting` |
+| 配置变化 | `config_option_update` 带完整的 `configOptions`，整张替换。录到的一次在未登录时回合开头发出（回落到免费模型）；`session/set_config_option` 之后不发 | 应答和通知都当作"代理宣布了设置"处理 |
+| 改设置 | `session/set_config_option {sessionId, configId, value}` 约 20 ms 应答 `{configOptions}`（完整清单）；换模型后推理强度的选项随之变化（7 项变 4 项）。不认识的值回 `-32602`，`"Invalid params: model not found: <value>"` | 选项按类别找 `configId`；只发会话宣布过的值 |
+| 设置归谁 | 属于会话：OpenCode 自己保存，进程退出后 `session/resume`、`session/load` 都带回会话的值，不需要先发提示。新会话总从 OpenCode 自己的默认值开始，不受别的会话改动影响 | 应用不保存设置值；没有会话时用户的选择暂存，等会话打开后、第一次提示前发出 |
+| 回合中改设置 | 立即接受，回合剩下的步骤就用新模型 | 选择随时发出，不等回合结束 |
 | stdin 关闭 | 进程以 0 退出 | 应用退出时不会留下孤儿进程 |
 | 工具调用的宣布 | 录到的四个工具（shell、read、edit、write）都先发 `tool_call`，`title` 为工具名、`rawInput` 为空（命令只带 `cwd`），下一条 `tool_call_update`（in_progress）才带输入；in_progress 有时连发两次 | 本地路径在连接前按行改写（`local_tool_calls.rs`）：宣布扣到输入已知再整条发出 |
 | 命令的权限请求 | `tool_call`（pending，无命令）→ `tool_call_update`（in_progress，带命令）→ `session/request_permission` | 请求到达时命令已知；请求体自带标题和 `rawInput.command` |
@@ -188,6 +191,25 @@ OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命
 
 `session/close` 应答 `{}`。之后会话仍在 `session/list` 里，仍可 `session/resume`；对一个选了 `reject` 的回合，关闭后仍然没有空闲标记。
 
+## 设置的选择（2026-12-02 实测）
+
+`session/set_config_option` 的应答是完整清单，之后没有 `config_option_update`：
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"ses_…","configId":"model","value":"opencode/model-b"}}
+{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"model","currentValue":"opencode/model-b","options":["…117 项…"]},{"id":"effort","currentValue":"default","options":["…4 项…"]},{"id":"mode","currentValue":"build","options":["…"]}]}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params: model not found: nonexistent/model-x","data":{"providerId":"nonexistent","modelId":"nonexistent/model-x"}}}
+```
+
+怎么确认用的是哪个模型：`usage_update` 的 `size` 是模型的上下文长度，两个模型不同（默认模型 1048576，换上的模型 200000）。改完再发提示，`size` 是新模型的；回合中（第一个工具调用宣布时）改，回合结束时的 `size` 也是新模型的。
+
+| 做法 | 结果 |
+|---|---|
+| 新会话改模型，发提示 | 应答 `size` 为新模型；用 `session/load` 在另一个进程打开，`currentValue` 是新模型 |
+| 改模型后不发提示就关闭 stdin，另起进程 `session/resume` | `currentValue` 是改后的模型 |
+| 改过模型之后另起进程 `session/new` | `currentValue` 仍是 OpenCode 的默认模型，用户的默认设置没有被改 |
+| 回合中改模型 | 5 ms 内应答；回合以 `end_turn` 结束，结束时的 `size` 为新模型 |
+
 ## 重录
 
 ```bash
@@ -213,6 +235,13 @@ script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_dc9600000ffeSublight
 script/sublight/acp_probe --cwd /tmp/acp-probe --no-session --then session/list '{"cwd": "$CWD"}' --eof
 script/sublight/acp_probe --cwd /tmp/acp-probe --load ses_… --eof
 script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `echo probe`' --permission reject_once --then session/close '{"sessionId": "$SESSION"}' --eof
+
+# 设置：先改模型再发提示（看 usage_update 的 size）；回合中改；改后不发提示，再续接或新开看 currentValue
+script/sublight/acp_probe --cwd /tmp/acp-probe --before session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --prompt 'Reply with the single word OK.' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 4 && echo probe`, then reply with the single word DONE.' --permission allow_once --during session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --before session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_… --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --eof
 ```
 
-未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话。
+未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话、`session/set_config_option` 改推理强度和模式（只测了模型）。

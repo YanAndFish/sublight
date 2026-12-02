@@ -8,7 +8,7 @@ use warp_multi_agent_api::message::Message as MessageKind;
 use warp_util::path::resolve_executable;
 use warpui::r#async::Timer;
 use warpui::keymap::Keystroke;
-use warpui::{App, AppContext, ModelHandle, TypedActionView as _, ViewHandle};
+use warpui::{App, AppContext, EntityId, ModelHandle, TypedActionView as _, ViewHandle};
 
 use super::*;
 use crate::ai::agent::{
@@ -16,14 +16,20 @@ use crate::ai::agent::{
 };
 use crate::ai::agent_sdk::driver::harness::acp::local::PermissionSubject;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{AgentKind, SessionLink};
+use crate::ai::agent_sdk::driver::harness::acp::local::options::{
+    OptionCategory, OptionChoice, OptionMenu, OptionValue, model_menu,
+};
 use crate::ai::blocklist::CancellationRoute;
+use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::ai::blocklist::block::external_permission_prompt::{
     self, ExternalPermissionPrompt, ExternalPermissionPromptAction,
 };
 use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
 use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
+use crate::offline_ui;
 use crate::terminal::TerminalView;
+use crate::terminal::profile_model_selector::{ProfileModelSelector, ProfileModelSelectorAction};
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 const FAKE_AGENT: &str = concat!(
@@ -75,6 +81,20 @@ impl WireLog {
                 let entry: serde_json::Value = serde_json::from_str(line).unwrap();
                 (entry["dir"] == "in")
                     .then(|| entry["msg"]["method"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// The values of the `session/set_config_option` requests the agent received, in order.
+    fn settings_received(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                (entry["dir"] == "in" && entry["msg"]["method"] == "session/set_config_option")
+                    .then(|| entry["msg"]["params"]["value"].as_str().map(str::to_owned))
                     .flatten()
             })
             .collect()
@@ -131,6 +151,13 @@ impl AgentSessions {
     fn remove(&self, session_id: &str) {
         let mut sessions = self.read();
         sessions.remove(session_id);
+        self.write(sessions);
+    }
+
+    /// Changes the session's model the way the agent's own interface would.
+    fn set_model(&self, session_id: &str, model: &str) {
+        let mut sessions = self.read();
+        sessions[session_id]["model"] = model.into();
         self.write(sessions);
     }
 }
@@ -373,6 +400,63 @@ impl Pane {
         });
     }
 
+    /// Opens a new conversation without a prompt, as entering the Agent view for one does.
+    fn open_new_conversation(&self, app: &mut App) -> AIConversationId {
+        self.controller.update(app, |controller, ctx| {
+            let surface = controller.terminal_surface_id;
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                let id = history.start_new_conversation(surface, false, false, false, ctx);
+                history.set_active_conversation_id(id, surface, ctx);
+                id
+            })
+        })
+    }
+
+    fn surface(&self, ctx: &AppContext) -> EntityId {
+        self.controller.as_ref(ctx).terminal_surface_id
+    }
+
+    /// What the model chip offers for the pane's active conversation.
+    fn model_chip(&self, ctx: &AppContext) -> Option<OptionMenu> {
+        model_menu(self.surface(ctx), ctx)
+    }
+
+    fn current_model(&self, ctx: &AppContext) -> Option<String> {
+        self.model_chip(ctx)?.current.map(|value| value.value)
+    }
+
+    /// The model chip of the conversation `id`, whether or not it is active.
+    fn model_chip_of(&self, ctx: &AppContext, id: AIConversationId) -> Option<OptionMenu> {
+        self.controller
+            .as_ref(ctx)
+            .local_agent
+            .options
+            .as_ref(ctx)
+            .state()
+            .menu(id, false, &OptionCategory::Model)
+    }
+
+    fn shows_model_chip(&self, ctx: &AppContext) -> bool {
+        !offline_ui::hides_agent_toolbar_item(
+            &AgentToolbarItemKind::ModelSelector,
+            self.surface(ctx),
+            ctx,
+        )
+    }
+
+    /// The pane's model selector views: the Agent view toolbar's and the terminal input's.
+    fn model_selectors(&self, ctx: &AppContext) -> Vec<ViewHandle<ProfileModelSelector>> {
+        ctx.views_of_type::<ProfileModelSelector>(self.terminal.window_id(ctx))
+            .unwrap_or_default()
+    }
+
+    /// Picks `model` in the model menu the way clicking it does.
+    fn pick_model(&self, app: &mut App, model: &str) {
+        let selector = app.read(|ctx| self.model_selectors(ctx).remove(0));
+        let action = ProfileModelSelectorAction::SelectLocalAgentOption(fake_model(model));
+        selector.update(app, |selector, ctx| selector.handle_action(&action, ctx));
+    }
+
     /// Whether the pane's shell ran a command containing `command`.
     fn ran_in_pane(&self, ctx: &AppContext, command: &str) -> bool {
         self.controller
@@ -384,6 +468,31 @@ impl Pane {
             .iter()
             .any(|block| block.command_to_string().contains(command))
     }
+}
+
+fn fake_model(model: &str) -> OptionChoice {
+    let name = match model {
+        "provider/model-a" => "provider/Model A",
+        "provider/model-b" => "provider/Model B",
+        other => other,
+    };
+    OptionChoice {
+        category: OptionCategory::Model,
+        value: OptionValue {
+            value: model.to_owned(),
+            name: name.to_owned(),
+        },
+    }
+}
+
+/// The lines of the conversation's transcript from its last `user: {query}` on.
+fn turn_of(ctx: &AppContext, id: AIConversationId, query: &str) -> Vec<String> {
+    let transcript = transcript(ctx, id);
+    let start = transcript
+        .iter()
+        .rposition(|line| *line == format!("user: {query}"))
+        .unwrap_or_else(|| panic!("no turn for {query:?}: {transcript:#?}"));
+    transcript[start..].to_vec()
 }
 
 fn is_command(command: &'static str) -> impl Fn(&PermissionSubject) -> bool {
@@ -1321,5 +1430,183 @@ fn a_conversation_is_never_offered_another_conversations_session() {
             Some(first_link),
             "the first conversation keeps its own link"
         );
+    });
+}
+
+#[test]
+fn the_model_chip_lists_the_announced_models_and_a_pick_runs_the_next_turn() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--echo-model", "--log", &wire.flag()]);
+        assert!(
+            app.read(|ctx| !pane.shows_model_chip(ctx)),
+            "nothing is offered before a session announced its models"
+        );
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| {
+            assert!(pane.shows_model_chip(ctx));
+            assert_eq!(pane.current_model(ctx).as_deref(), Some("provider/model-a"));
+            let selectors = pane.model_selectors(ctx);
+            assert!(!selectors.is_empty());
+            for selector in selectors {
+                assert_eq!(
+                    selector.as_ref(ctx).model_menu_names(ctx),
+                    ["provider/Model A", "provider/Model B"]
+                );
+            }
+        });
+
+        pane.pick_model(&mut app, "provider/model-b");
+        wait_until(&app, "the agent took the model", |ctx| {
+            pane.current_model(ctx).as_deref() == Some("provider/model-b")
+                && wire.settings_received() == ["provider/model-b"]
+        })
+        .await;
+        pane.follow_up(&mut app, id, "again").await;
+
+        app.read(|ctx| {
+            let turn = turn_of(ctx, id, "again");
+            assert!(
+                turn.contains(&"agent: model: provider/model-b".to_owned()),
+                "{turn:#?}"
+            );
+        });
+    });
+}
+
+#[test]
+fn a_model_picked_before_a_conversations_first_prompt_runs_its_first_turn() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--echo-model", "--log", &wire.flag()]);
+        let first = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first conversation is answered", |ctx| {
+            status(ctx, first) == ConversationStatus::Success
+        })
+        .await;
+
+        let second = pane.open_new_conversation(&mut app);
+        app.read(|ctx| {
+            let chip = pane.model_chip(ctx).expect("the latest list is offered");
+            assert_eq!(chip.current, None, "the agent's default applies");
+            assert_eq!(chip.values.len(), 2);
+        });
+        pane.pick_model(&mut app, "provider/model-b");
+        assert_eq!(
+            app.read(|ctx| pane.current_model(ctx)).as_deref(),
+            Some("provider/model-b")
+        );
+        assert_eq!(wire.settings_received(), Vec::<String>::new());
+
+        pane.prompt(&mut app, second, "first of the second");
+        wait_until(&app, "the second conversation is answered", |ctx| {
+            status(ctx, second) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| {
+            let turn = turn_of(ctx, second, "first of the second");
+            assert!(
+                turn.contains(&"agent: model: provider/model-b".to_owned()),
+                "{turn:#?}"
+            );
+            assert_eq!(
+                pane.model_chip_of(ctx, first)
+                    .and_then(|chip| chip.current)
+                    .map(|value| value.value)
+                    .as_deref(),
+                Some("provider/model-a"),
+                "the first conversation keeps its own model"
+            );
+        });
+        assert_eq!(wire.settings_received(), ["provider/model-b"]);
+    });
+}
+
+#[test]
+fn a_model_the_agent_switches_to_on_its_own_shows_in_the_chip() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--switch-model", "provider/model-b"]);
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the chip shows the agent's new model", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+                && pane.current_model(ctx).as_deref() == Some("provider/model-b")
+        })
+        .await;
+    });
+}
+
+#[test]
+fn an_agent_that_offers_no_model_leaves_the_chip_out() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--no-model-option"]);
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| assert!(!pane.shows_model_chip(ctx)));
+    });
+}
+
+#[test]
+fn a_resumed_session_shows_the_model_the_agent_kept_without_it_being_sent_again() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--echo-model",
+                "--sessions",
+                &sessions.flag(),
+                "--log",
+                &wire.flag(),
+            ],
+        );
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let link = pane.wait_for_link(&app, id, &sessions).await;
+        pane.pick_model(&mut app, "provider/model-b");
+        wait_until(&app, "the agent took the model", |ctx| {
+            pane.current_model(ctx).as_deref() == Some("provider/model-b")
+                && wire.settings_received() == ["provider/model-b"]
+        })
+        .await;
+
+        pane.serve_another_conversation(&mut app, id).await;
+        app.read(|ctx| {
+            assert_eq!(
+                pane.current_model(ctx).as_deref(),
+                Some("provider/model-a"),
+                "the other conversation's new session starts at the agent's default"
+            );
+        });
+        // Changed in the agent's own interface while no process of the app had the session.
+        sessions.set_model(&link.session_id, "provider/model-a");
+        pane.follow_up(&mut app, id, "again").await;
+
+        app.read(|ctx| {
+            assert_eq!(pane.current_model(ctx).as_deref(), Some("provider/model-a"));
+            let turn = turn_of(ctx, id, "again");
+            assert!(
+                turn.contains(&"agent: model: provider/model-a".to_owned()),
+                "{turn:#?}"
+            );
+        });
+        assert_eq!(wire.settings_received(), ["provider/model-b"]);
     });
 }

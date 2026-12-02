@@ -24,9 +24,11 @@ use crate::ai::agent::{
 };
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::SessionLinks;
+use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, OptionsState};
 use crate::ai::agent_sdk::driver::harness::acp::local::{
-    LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch, LocalAgentOpening,
-    LocalAgentSession, LocalAgentStart, PermissionPrompt, PermissionPrompter, start_local_agent,
+    ChoiceOutcome, LocalAgentError, LocalAgentEvent, LocalAgentFailure, LocalAgentLaunch,
+    LocalAgentOpening, LocalAgentSession, LocalAgentStart, PermissionPrompt, PermissionPrompter,
+    start_local_agent,
 };
 use crate::ai::blocklist::external_permission::{
     ExternalPermissionEvent, ExternalPermissionRequests, PermissionAnswer,
@@ -53,6 +55,8 @@ pub(super) struct LocalAgentState {
     binding: Option<Binding>,
     /// The agent's permission requests waiting on the user.
     permissions: ModelHandle<ExternalPermissionRequests>,
+    /// The settings the agent offers each conversation, and the user's choices among them.
+    options: ModelHandle<LocalAgentOptions>,
     /// Numbers the sessions started here, so a replaced session's late events are ignored.
     sessions_started: u64,
     links: SessionLinks,
@@ -88,6 +92,7 @@ impl LocalAgentState {
         Self {
             binding: None,
             permissions,
+            options: LocalAgentOptions::store(ctx),
             sessions_started: 0,
             links: SessionLinks::in_app_state(),
             #[cfg(test)]
@@ -306,6 +311,11 @@ impl BlocklistAIController {
         self.set_external_harness_prompt_sink(prompt_sink, ctx);
         self.set_external_harness_cancel_sink(cancel_sink);
         let link = self.local_agent.links.load(conversation_id);
+        let (choice_sink, choices) = async_channel::unbounded();
+        let fresh = link.is_none();
+        self.change_local_agent_options(ctx, |options| {
+            options.start_session(conversation_id, fresh, choice_sink);
+        });
         let launch = self.local_agent_launch(ctx);
         ctx.spawn(launch, move |me, launch, ctx| {
             let (asks, asked) = async_channel::unbounded();
@@ -324,7 +334,7 @@ impl BlocklistAIController {
                 follow_ups,
                 cancels,
                 mcp,
-                model_config: None,
+                choices,
                 permissions: Arc::new(PanePermissionPrompter { asks }),
             };
             me.run_local_agent_session(generation, start, ctx);
@@ -344,6 +354,9 @@ impl BlocklistAIController {
         };
         self.release_external_harness_sinks();
         self.clear_local_agent_permissions(previous.conversation_id, ctx);
+        self.change_local_agent_options(ctx, |options| {
+            options.end_session(previous.conversation_id);
+        });
         let is_running = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&previous.conversation_id)
             .is_some_and(|conversation| is_turn_running(conversation.status()));
@@ -397,10 +410,11 @@ impl BlocklistAIController {
         {
             return;
         }
+        let conversation_id = start.conversation_id;
         let session = start_local_agent(start, ctx);
         ctx.spawn_stream_local(
             session.events.clone(),
-            move |me, event, ctx| me.on_local_agent_event(generation, event, ctx),
+            move |me, event, ctx| me.on_local_agent_event(generation, conversation_id, event, ctx),
             |_, _| {},
         );
         if let Some(binding) = &mut self.local_agent.binding {
@@ -408,43 +422,98 @@ impl BlocklistAIController {
         }
     }
 
+    /// Handles an event of the session numbered `generation`, started for `conversation_id`.
+    /// What the session reports of its settings stays its conversation's after the pane has
+    /// moved on; the rest is dropped then.
     fn on_local_agent_event(
         &mut self,
         generation: u64,
+        conversation_id: AIConversationId,
         event: LocalAgentEvent,
         ctx: &mut ModelContext<Self>,
     ) {
-        let Some(binding) = self
+        let binding = self
             .local_agent
             .binding
             .as_mut()
-            .filter(|binding| binding.generation == generation)
-        else {
-            return;
-        };
-        match event {
-            LocalAgentEvent::SessionOpened { link, outcome } => {
+            .filter(|binding| binding.generation == generation);
+        match (event, binding) {
+            (LocalAgentEvent::Options(options), _) => {
+                self.change_local_agent_options(ctx, |state| {
+                    state.announce(conversation_id, options);
+                });
+            }
+            (LocalAgentEvent::ChoiceSettled { choice, outcome }, _) => {
+                match &outcome {
+                    ChoiceOutcome::Applied => {}
+                    ChoiceOutcome::NotOffered => log::warn!(
+                        "The local agent's session does not offer {:?} {:?}",
+                        choice.category,
+                        choice.value.value
+                    ),
+                    ChoiceOutcome::Refused(reason) => log::warn!(
+                        "The local agent refused {:?} {:?}: {reason}",
+                        choice.category,
+                        choice.value.value
+                    ),
+                }
+                self.change_local_agent_options(ctx, |state| {
+                    state.settle(conversation_id, &choice);
+                });
+            }
+            (
+                LocalAgentEvent::SessionOpened {
+                    link,
+                    outcome,
+                    options,
+                },
+                Some(binding),
+            ) => {
                 let pid = binding.session.as_ref().and_then(LocalAgentSession::pid);
                 log::info!(
                     "The local agent (pid {pid:?}) opened session {} ({outcome:?})",
                     link.session_id
                 );
-                self.local_agent.links.save(binding.conversation_id, &link);
+                self.local_agent.links.save(conversation_id, &link);
+                if let Some(options) = options {
+                    self.change_local_agent_options(ctx, |state| {
+                        state.announce(conversation_id, options);
+                    });
+                }
             }
-            LocalAgentEvent::Linked(link) => {
-                self.local_agent.links.save(binding.conversation_id, &link);
+            (LocalAgentEvent::Linked(link), Some(_)) => {
+                self.local_agent.links.save(conversation_id, &link);
             }
-            LocalAgentEvent::Failed(error) => {
+            (LocalAgentEvent::Failed(error), Some(binding)) => {
                 let stream_id = binding.last_stream.clone();
                 binding.session = None;
                 self.release_external_harness_sinks();
+                self.change_local_agent_options(ctx, |state| state.end_session(conversation_id));
                 self.fail_local_agent_turn(&stream_id, LocalAgentFailure::Start(error), ctx);
             }
-            LocalAgentEvent::Stopped => {
+            (LocalAgentEvent::Stopped, Some(binding)) => {
                 binding.session = None;
                 self.release_external_harness_sinks();
+                self.change_local_agent_options(ctx, |state| state.end_session(conversation_id));
             }
+            (
+                LocalAgentEvent::SessionOpened { .. }
+                | LocalAgentEvent::Linked(_)
+                | LocalAgentEvent::Failed(_)
+                | LocalAgentEvent::Stopped,
+                None,
+            ) => {}
         }
+    }
+
+    fn change_local_agent_options(
+        &self,
+        ctx: &mut ModelContext<Self>,
+        change: impl FnOnce(&mut OptionsState),
+    ) {
+        self.local_agent
+            .options
+            .update(ctx, |options, ctx| options.change(ctx, change));
     }
 
     fn on_history_event_for_local_agent(
@@ -457,6 +526,8 @@ impl BlocklistAIController {
         } = event
         {
             self.local_agent.links.forget(*conversation_id);
+            let conversation_id = *conversation_id;
+            self.change_local_agent_options(ctx, |options| options.forget(conversation_id));
         }
         let Some(binding) = &mut self.local_agent.binding else {
             return;
@@ -521,6 +592,9 @@ impl BlocklistAIController {
     fn unbind_local_agent(&mut self, ctx: &mut ModelContext<Self>) {
         if let Some(binding) = self.local_agent.binding.take() {
             self.clear_local_agent_permissions(binding.conversation_id, ctx);
+            self.change_local_agent_options(ctx, |options| {
+                options.end_session(binding.conversation_id);
+            });
         }
         self.native_prompt_conversation_id = None;
         self.release_external_harness_sinks();

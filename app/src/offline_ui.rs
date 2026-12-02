@@ -2,8 +2,9 @@
 //! or Warp's own agent where the local agent answers instead.
 
 use warp_core::offline::is_offline;
-use warpui::Action;
+use warpui::{Action, AppContext, EntityId, View, ViewContext};
 
+use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
@@ -159,6 +160,8 @@ fn hidden_slash_commands() -> [&'static str; 17] {
         commands::PROMPTS.name,
         commands::ADD_RULE.name,
         commands::OPEN_RULES.name,
+        // Opens the inline selector of the server's models; the local agent's models are in the
+        // model chip's menu.
         commands::MODEL.name,
         commands::PROFILE.name,
         commands::FORK.name,
@@ -287,16 +290,29 @@ pub fn hides_slash_command(name: &str) -> bool {
     is_offline() && hidden_slash_commands().contains(&name)
 }
 
-/// Whether the agent input toolbar leaves out `item`. The model list, attachments and context
-/// window usage belong to Warp's agent.
-pub fn hides_agent_toolbar_item(item: &AgentToolbarItemKind) -> bool {
+/// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
+/// and context window usage belong to Warp's agent; the model list shows only the models the local
+/// agent offers the pane's conversation.
+pub fn hides_agent_toolbar_item(
+    item: &AgentToolbarItemKind,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
     is_offline()
-        && matches!(
-            item,
-            AgentToolbarItemKind::ModelSelector
-                | AgentToolbarItemKind::FileAttach
-                | AgentToolbarItemKind::ContextWindowUsage
-        )
+        && match item {
+            AgentToolbarItemKind::ModelSelector => model_menu(terminal_view_id, app).is_none(),
+            other => matches!(
+                other,
+                AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage
+            ),
+        }
+}
+
+/// Re-renders the agent input toolbar whenever what [`hides_agent_toolbar_item`] decides may have
+/// changed.
+pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
+    let options = LocalAgentOptions::store(ctx);
+    ctx.subscribe_to_model(&options, |_, _, _, ctx| ctx.notify());
 }
 
 /// Removes the `@` menu categories that insert agent context the local agent does not take or

@@ -755,6 +755,7 @@ impl AgentInputFooter {
         ctx.subscribe_to_view(&profile_model_selector_full, |me, _, event, ctx| {
             me.handle_profile_model_selector_event(event, ctx);
         });
+        offline_ui::observe_agent_toolbar_items(ctx);
 
         // Built by the ambient setter (construction + lazy viewer path share that single point).
         let environment_selector: Option<ViewHandle<EnvironmentSelector>> = None;
@@ -2305,7 +2306,7 @@ impl AgentInputFooter {
                 });
         if !item.available_in().is_available_for_agent_view()
             || !item.available_to_session_viewer(shared_status, is_cloud_mode)
-            || offline_ui::hides_agent_toolbar_item(item)
+            || offline_ui::hides_agent_toolbar_item(item, self.terminal_view_id, app)
         {
             return None;
         }

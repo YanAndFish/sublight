@@ -4,12 +4,14 @@
 // runs one turn: the received `mcpServers` echoed once per session, a message streamed in chunks,
 // a shell call (announced without its command), a read (announced without its path), an edit
 // whose diff only arrives on completion, a write that never carries a diff, a closing message,
-// then `end_turn`. A follow-up steered into
-// the turn is answered with a `Steered: <text>` message at the next step.
+// then the session's settings announced in a `config_option_update`, and `end_turn`. A follow-up
+// steered into the turn is answered with a `Steered: <text>` message at the next step. Each session
+// keeps its own settings, which `session/set_config_option` changes the way OpenCode does.
 //
 // Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume | --sessions PATH]
 //          [--crash-after N] [--auth-required] [--ignore-cancel]
 //          [--ask-permission [--concurrent-asks]] [--log PATH]
+//          [--echo-model] [--switch-model VALUE] [--no-model-option] [--refuse-config]
 //
 //   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
 //   --resume          advertise and accept `session/resume` of any session
@@ -17,7 +19,8 @@
 //                     it does not have
 //   --sessions PATH   keep sessions in PATH across runs, as {sessionId: {cwd, updatedAt}}: list
 //                     them through `session/list` and reopen only those through `session/resume`.
-//                     Every turn that ends updates its session's `updatedAt`.
+//                     Every turn that ends updates its session's `updatedAt`. A session's model
+//                     is kept with it, and a resumed session reopens with it.
 //                     A resumed session's first turn opens with `Resumed <sessionId>`.
 //   --crash-after N   exit with status 3 right after the Nth `session/update`
 //   --auth-required   fail `session/new` with ACP's auth-required error
@@ -28,6 +31,12 @@
 //                     the shell call's request is still waiting
 //   --log PATH        append every message received and sent to PATH, one JSON line each:
 //                     {"dir": "in" | "out", "msg": ...}
+//   --echo-model      open each turn with a `model: <value>` message naming the session's model
+//   --switch-model V  at the start of each turn, switch the session's model to V on its own and
+//                     announce it in a `config_option_update`
+//   --no-model-option offer no setting of category `model`
+//   --refuse-config   refuse every `session/set_config_option` the way OpenCode refuses a value
+//                     it does not have
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -52,6 +61,10 @@ const valueFlag = (name) => {
 };
 const logPath = valueFlag("--log");
 const sessionsPath = valueFlag("--sessions");
+const echoModel = flag("--echo-model");
+const switchModel = valueFlag("--switch-model");
+const noModelOption = flag("--no-model-option");
+const refuseConfig = flag("--refuse-config");
 
 const readSessions = () => (existsSync(sessionsPath) ? JSON.parse(readFileSync(sessionsPath, "utf8")) : {});
 const writeSessions = (sessions) => writeFileSync(sessionsPath, JSON.stringify(sessions));
@@ -62,9 +75,26 @@ function touchSession() {
   if (sessionsPath === null) return;
   lastUpdate = Math.max(Date.now(), lastUpdate + 1);
   const sessions = readSessions();
-  sessions[session.id] = { cwd: session.cwd, updatedAt: new Date(lastUpdate).toISOString() };
+  sessions[session.id] = {
+    cwd: session.cwd,
+    updatedAt: new Date(lastUpdate).toISOString(),
+    model: modelOption()?.currentValue,
+  };
   writeSessions(sessions);
 }
+
+// Keeps the session's model with it, as OpenCode does even before a prompt; the session is not
+// marked updated.
+function saveModel() {
+  if (sessionsPath === null) return;
+  const sessions = readSessions();
+  if (sessions[session.id]) {
+    sessions[session.id].model = modelOption()?.currentValue;
+    writeSessions(sessions);
+  }
+}
+
+const modelOption = () => session.options.find((option) => option.category === "model");
 
 function log(dir, msg) {
   if (logPath !== null) appendFileSync(logPath, `${JSON.stringify({ dir, msg })}\n`);
@@ -99,6 +129,24 @@ const CONFIG_OPTIONS = [
     ],
   },
 ];
+
+// The settings a new session opens with.
+function initialOptions() {
+  const options = structuredClone(CONFIG_OPTIONS);
+  return noModelOption ? options.filter((option) => option.category !== "model") : options;
+}
+
+// Changes a setting the way OpenCode answers `session/set_config_option`.
+function setOption(configId, value) {
+  const option = session.options.find((candidate) => candidate.id === configId);
+  if (!option) throw { code: INVALID_PARAMS, message: `Invalid params: unknown config option: ${configId}` };
+  if (refuseConfig || !option.options.some((choice) => choice.value === value)) {
+    throw { code: INVALID_PARAMS, message: `Invalid params: model not found: ${value}` };
+  }
+  option.currentValue = value;
+  saveModel();
+  return { configOptions: session.options };
+}
 
 const PERMISSION_OPTIONS = [
   { optionId: "once", kind: "allow_once", name: "Allow once" },
@@ -316,6 +364,12 @@ async function runTurn(prompt) {
       .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
       .join("\n");
     update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+    if (switchModel !== null && modelOption()?.currentValue !== switchModel) {
+      modelOption().currentValue = switchModel;
+      saveModel();
+      update({ sessionUpdate: "config_option_update", configOptions: session.options });
+    }
+    if (echoModel) message(`model-${updatesSent}`, `model: ${modelOption()?.currentValue}`);
     if (!session.mcpEchoed) {
       session.mcpEchoed = true;
       if (session.resumed) message("resumed", `Resumed ${session.id}`);
@@ -335,7 +389,7 @@ async function runTurn(prompt) {
     await step();
     update({
       sessionUpdate: "config_option_update",
-      configOptions: CONFIG_OPTIONS,
+      configOptions: session.options,
     });
     message("msg_2", "Done.");
     update({ sessionUpdate: "usage_update", used: 4005, size: 200000 });
@@ -357,7 +411,12 @@ async function runTurn(prompt) {
 }
 
 function openSession(id, params, resumed) {
-  session = { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [], mcpEchoed: false, resumed };
+  session = {
+    id, cwd: params.cwd, mcpServers: params.mcpServers ?? [], mcpEchoed: false, resumed,
+    options: initialOptions(),
+  };
+  const kept = resumed && sessionsPath !== null ? readSessions()[id]?.model : undefined;
+  if (kept !== undefined && modelOption()) modelOption().currentValue = kept;
 }
 
 // OpenCode's answer to a `session/resume` of a session it does not have.
@@ -392,13 +451,13 @@ async function handleRequest(message) {
       if (authRequired) throw { code: AUTH_REQUIRED, message: "Authentication required" };
       openSession(`ses_new_${process.pid}_${nextSession++}`, params, false);
       touchSession();
-      return { sessionId: session.id, configOptions: CONFIG_OPTIONS };
+      return { sessionId: session.id, configOptions: session.options };
     case "session/resume": {
       const known = sessionsPath === null ? acceptResume : params.sessionId in readSessions();
       if (refuseResume || (!known && sessionsPath !== null)) throw sessionNotFound(params.sessionId);
       if (!known) throw { code: METHOD_NOT_FOUND, message: "Method session/resume not found" };
       openSession(params.sessionId, params, true);
-      return { configOptions: CONFIG_OPTIONS };
+      return { configOptions: session.options };
     }
     case "session/list": {
       const sessions = Object.entries(readSessions())
@@ -407,7 +466,7 @@ async function handleRequest(message) {
       return { sessions };
     }
     case "session/set_config_option":
-      return { configOptions: CONFIG_OPTIONS };
+      return setOption(params.configId, params.value);
     case "session/prompt":
       return runTurn(params.prompt ?? []);
     case "_session/steering": {

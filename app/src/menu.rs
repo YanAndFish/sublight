@@ -2512,6 +2512,10 @@ impl AnyMenu {
         self.menu.with_height(height);
     }
 
+    pub fn set_menu_variant(&mut self, menu_variant: MenuVariant) {
+        self.menu.with_menu_variant(menu_variant);
+    }
+
     pub fn reset_selection(&mut self, ctx: &mut dyn MenuViewContext) {
         self.menu.reset_selection(ctx)
     }

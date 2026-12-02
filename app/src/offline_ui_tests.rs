@@ -1,4 +1,5 @@
 use warp_core::offline::override_offline;
+use warpui::App;
 
 use super::*;
 use crate::menu::MenuItemFields;
@@ -210,11 +211,18 @@ fn agent_toolbar_and_at_menu_drop_dead_items_offline() {
             AIContextMenuCategory::Skills,
         ]
     };
+    // The local agent offers no pane anything here; the model list is shown when it does (see
+    // the local agent's controller tests).
+    let pane = EntityId::new();
+    let hides = |item: &AgentToolbarItemKind| {
+        let item = item.clone();
+        App::test((), move |app| async move {
+            app.read(|ctx| hides_agent_toolbar_item(&item, pane, ctx))
+        })
+    };
     {
         let _online = override_offline(false);
-        assert!(!hides_agent_toolbar_item(
-            &AgentToolbarItemKind::ModelSelector
-        ));
+        assert!(!hides(&AgentToolbarItemKind::ModelSelector));
         let mut categories = at_menu();
         retain_visible_ai_context_categories(&mut categories);
         assert_eq!(categories, at_menu());
@@ -226,9 +234,9 @@ fn agent_toolbar_and_at_menu_drop_dead_items_offline() {
         AgentToolbarItemKind::FileAttach,
         AgentToolbarItemKind::ContextWindowUsage,
     ] {
-        assert!(hides_agent_toolbar_item(&item), "{item:?} should be hidden");
+        assert!(hides(&item), "{item:?} should be hidden");
     }
-    assert!(!hides_agent_toolbar_item(&AgentToolbarItemKind::NLDToggle));
+    assert!(!hides(&AgentToolbarItemKind::NLDToggle));
     let mut categories = at_menu();
     retain_visible_ai_context_categories(&mut categories);
     assert_eq!(

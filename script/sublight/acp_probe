@@ -16,6 +16,10 @@ Examples:
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel --eof
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel-then-eof
   script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 30`' --permission allow_once --cancel --kill
+  script/sublight/acp_probe --cwd /tmp/probe --before session/set_config_option \
+      '{"sessionId": "$SESSION", "configId": "model", "value": "provider/model"}' --prompt 'Reply OK'
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `sleep 5`' --permission allow_once \
+      --during session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "provider/model"}'
 """
 
 import argparse
@@ -80,6 +84,27 @@ class Probe:
                            "params": {"sessionId": session_id,
                                       "prompt": [{"type": "text", "text": steer}],
                                       "_meta": {"steering": {"idleBehavior": "promptRequired"}}}})
+                self.next_id += 1
+            return message.get("id") == prompt_id and "method" not in message
+
+        return self.read_until(done, timeout)
+
+    def prompt_and_request(self, session_id, prompt, method, params, timeout):
+        """Sends the prompt, then the request `method` once the agent announces its first tool
+        call, so the turn is known to be running. Reads until the prompt's answer; the request's
+        answer is logged as it arrives."""
+        prompt_id = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                   "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
+        sent = False
+
+        def done(message):
+            nonlocal sent
+            update = message.get("params", {}).get("update", {})
+            if not sent and update.get("sessionUpdate") == "tool_call":
+                sent = True
+                self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
                 self.next_id += 1
             return message.get("id") == prompt_id and "method" not in message
 
@@ -180,6 +205,12 @@ def main():
     parser.add_argument("--then", nargs=2, action="append", default=[], metavar=("METHOD", "PARAMS"),
                         help="send this request after the prompt and read until its answer; $SESSION "
                              "and $CWD in the JSON params are replaced; repeatable")
+    parser.add_argument("--before", nargs=2, action="append", default=[], metavar=("METHOD", "PARAMS"),
+                        help="send this request after opening the session and before the prompt, and "
+                             "read until its answer; replaced like --then; repeatable")
+    parser.add_argument("--during", nargs=2, metavar=("METHOD", "PARAMS"),
+                        help="send this request once the prompt's turn announces its first tool call; "
+                             "replaced like --then")
     parser.add_argument("--prompt", help="send this prompt after opening the session")
     parser.add_argument("--steer", help="steer this follow-up into the prompt's turn")
     parser.add_argument("--cancel", action="store_true", help="cancel the prompt's turn once a tool call runs")
@@ -229,7 +260,17 @@ def main():
         else:
             session = probe.request("session/new", session_params, 60)
             session_id = (session or {}).get("result", {}).get("sessionId")
-        if args.prompt and session_id and args.steer:
+        def substitute(params):
+            replaced = params.replace("$SESSION", session_id or "").replace("$CWD", os.path.abspath(args.cwd))
+            return json.loads(replaced)
+
+        for method, params in args.before:
+            probe.request(method, substitute(params), 60)
+        if args.prompt and session_id and args.during:
+            probe.prompt_and_request(
+                session_id, args.prompt, args.during[0], substitute(args.during[1]), args.timeout
+            )
+        elif args.prompt and session_id and args.steer:
             probe.prompt_and_steer(session_id, args.prompt, args.steer, args.timeout)
         elif args.prompt and session_id and (args.cancel or args.eof_mid_turn or args.cancel_then_eof):
             probe.prompt_and_cancel(
@@ -249,8 +290,7 @@ def main():
             probe.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
             probe.read_until(lambda m: False, 3)
         for method, params in args.then:
-            params = params.replace("$SESSION", session_id or "").replace("$CWD", os.path.abspath(args.cwd))
-            probe.request(method, json.loads(params), 60)
+            probe.request(method, substitute(params), 60)
         if args.eof_mid_turn or args.cancel_then_eof:
             try:
                 code = probe.process.wait(timeout=15)
