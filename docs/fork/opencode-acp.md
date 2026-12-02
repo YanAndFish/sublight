@@ -211,6 +211,22 @@ OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命
 | 改过模型之后另起进程 `session/new` | `currentValue` 仍是 OpenCode 的默认模型，用户的默认设置没有被改 |
 | 回合中改模型 | 5 ms 内应答；回合以 `end_turn` 结束，结束时的 `size` 为新模型 |
 
+## MCP 工具的调用与按进程注入配置（2026-12-02 实测）
+
+标"旁路"的是同一天在另一个会话里用 `acp_probe` 的临时副本和一个只有一个假工具的 stdio MCP 服务器测的，没有在本仓库的脚本里复现；标"实机"的是 debug 版 Sublight 连真实 OpenCode 2.4.2 走出来的。
+
+| 事实 | 来源 | 对实现的要求 |
+|---|---|---|
+| `session/new` 的 `mcpServers` 里带的服务器立即可用 | 旁路 | — |
+| `session/resume` 带的 `mcpServers` 同样生效：续接后 OpenCode 另起一份服务器进程并调用了它的工具 | 实机 | 续接时与新开时传同一份清单 |
+| OpenCode 2.x 不直接调用 MCP 工具，而是经内置的 `execute` 工具运行一段代码，例如 `await tools.host.run_in_terminal({ command: "echo hi" })`。线上是 `kind: other`、标题 `execute`、`rawInput.code` 的 `tool_call` | 旁路；实机看到的卡片是 "tool: execute" | 这是 OpenCode 特有的形状，记在代理描述上。要显示成原生命令块，内容得从 Sublight 自己的 MCP 服务端取，不能靠解析这段代码 |
+| MCP 工具调用不发 `session/request_permission` | 旁路、实机各一次 | 透传给代理的服务器，其工具不经用户确认就会运行 |
+| 按进程注入配置可行：`OPENCODE_CONFIG_CONTENT`（内联 JSON）和 `OPENCODE_CONFIG`（文件路径）都会成为自带服务的进程的配置来源（`opencode debug config --standalone`），不影响用户的全局和项目配置。后台服务不看调用方的环境变量 | 旁路 | 只对 Sublight 启动的 `opencode acp` 进程生效 |
+| `{"permission":{"bash":"deny"}}` 让模型看不到 shell 工具 | 旁路 | — |
+| **禁用内置工具只是引导，不是隔离。** bash 被禁、又没有替代工具时，代理翻找自己的工具，经用户全局配置的另一个 MCP 服务器（提供"在 PTY 里运行任意命令"的工具）执行了 `/bin/sh -c "echo hi"`，没有权限请求 | 旁路 | 不能把"禁用 bash"当作安全边界 |
+
+未实测：`{"tools":{"bash":false}}` 在 2.4.2 是否有效；宿主工具长时间运行时的流式输出、取消和超时；禁用 bash 对 OpenCode 其他功能的影响；带请求头的 http 服务器（只有单元测试）。
+
 ## 重录
 
 ```bash
