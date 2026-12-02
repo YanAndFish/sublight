@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use enum_iterator::{Sequence, cardinality};
 #[cfg(feature = "test-util")]
-pub use overrides::{get_overrides, set_overrides};
+pub use overrides::{ForceDisableOverrideGuard, get_overrides, set_overrides};
 
 #[derive(Copy, Clone, Hash, PartialEq, Eq, Debug, Sequence)]
 pub enum FeatureFlag {
@@ -1156,8 +1156,8 @@ impl FeatureFlag {
 
         overrides::get_override(*self)
             .or_else(|| {
-                FORCED_OFF[*self as usize]
-                    .load(Ordering::Relaxed)
+                overrides::get_forced_off_override(*self)
+                    .unwrap_or_else(|| FORCED_OFF[*self as usize].load(Ordering::Relaxed))
                     .then_some(false)
             })
             .or(USER_PREFERENCE_MAP[*self as usize].get())
@@ -1190,6 +1190,16 @@ impl FeatureFlag {
         for flag in flags {
             FORCED_OFF[*flag as usize].store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Overrides the forced-off state of `flags` on the current thread until the returned guard is
+    /// dropped. Explicit per-flag [`Self::override_enabled`] overrides still take precedence.
+    #[cfg(feature = "test-util")]
+    pub fn override_force_disable(
+        flags: &[FeatureFlag],
+        forced_off: bool,
+    ) -> overrides::ForceDisableOverrideGuard {
+        overrides::override_force_disable(flags, forced_off)
     }
 
     /// Sets a thread-local test override for this flag. The override lasts
@@ -1257,6 +1267,11 @@ mod overrides {
     pub fn get_override(_flag: super::FeatureFlag) -> Option<bool> {
         None
     }
+
+    #[inline(always)]
+    pub fn get_forced_off_override(_flag: super::FeatureFlag) -> Option<bool> {
+        None
+    }
 }
 
 /// Thread-local feature flag overrides for unit tests. For isolation, tests
@@ -1266,10 +1281,12 @@ mod overrides {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use super::FeatureFlag;
+    use super::{FeatureFlag, cardinality};
 
     thread_local! {
         static FLAG_OVERRIDES: RefCell<HashMap<FeatureFlag,bool>> = RefCell::new(HashMap::new());
+        static FORCED_OFF_OVERRIDES: RefCell<[Option<bool>; cardinality::<FeatureFlag>()]> =
+            const { RefCell::new([None; cardinality::<FeatureFlag>()]) };
     }
 
     /// RAII guard to set feature flag overrides in tests. When the guard is
@@ -1279,9 +1296,49 @@ mod overrides {
         flag: FeatureFlag,
     }
 
+    /// RAII guard that restores the thread-local forced-off overrides when dropped.
+    #[must_use = "if unused the override will be immediately cleared"]
+    pub struct ForceDisableOverrideGuard {
+        previous: Vec<(FeatureFlag, Option<bool>)>,
+    }
+
     /// Gets the overridden state for a flag, if set.
     pub fn get_override(flag: FeatureFlag) -> Option<bool> {
         FLAG_OVERRIDES.with(|overrides| overrides.borrow().get(&flag).copied())
+    }
+
+    /// Gets the thread-local forced-off override for a flag, if set.
+    pub fn get_forced_off_override(flag: FeatureFlag) -> Option<bool> {
+        FORCED_OFF_OVERRIDES.with(|overrides| overrides.borrow()[flag as usize])
+    }
+
+    /// Overrides the forced-off state for `flags` on the current thread.
+    pub fn override_force_disable(
+        flags: &[FeatureFlag],
+        forced_off: bool,
+    ) -> ForceDisableOverrideGuard {
+        let previous = FORCED_OFF_OVERRIDES.with(|overrides| {
+            let mut overrides = overrides.borrow_mut();
+            flags
+                .iter()
+                .map(|&flag| {
+                    let prev = overrides[flag as usize].replace(forced_off);
+                    (flag, prev)
+                })
+                .collect()
+        });
+        ForceDisableOverrideGuard { previous }
+    }
+
+    impl Drop for ForceDisableOverrideGuard {
+        fn drop(&mut self) {
+            FORCED_OFF_OVERRIDES.with(|overrides| {
+                let mut overrides = overrides.borrow_mut();
+                for (flag, prev) in self.previous.drain(..).rev() {
+                    overrides[flag as usize] = prev;
+                }
+            });
+        }
     }
 
     /// Gets the set of overridden flags.

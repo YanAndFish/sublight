@@ -1,6 +1,22 @@
+use std::collections::HashSet;
+use std::thread;
+
 use url::Url;
 
 use super::*;
+
+struct ResetFlagEnabled(FeatureFlag);
+
+impl Drop for ResetFlagEnabled {
+    fn drop(&mut self) {
+        self.0.set_enabled(false);
+    }
+}
+
+fn enable_globally(flag: FeatureFlag) -> ResetFlagEnabled {
+    flag.set_enabled(true);
+    ResetFlagEnabled(flag)
+}
 
 fn assert_loopback(url: &str) {
     let parsed = Url::parse(url).expect("offline URLs must parse");
@@ -46,6 +62,85 @@ fn override_is_scoped_to_its_guard() {
 
 #[test]
 fn disabled_features_have_no_duplicates() {
-    let unique: std::collections::HashSet<_> = DISABLED_FEATURES.iter().collect();
+    let unique: HashSet<_> = DISABLED_FEATURES.iter().collect();
     assert_eq!(unique.len(), DISABLED_FEATURES.len());
+}
+
+#[test]
+fn override_offline_true_disables_offline_features_and_restores_on_drop() {
+    let _changelog = enable_globally(FeatureFlag::Changelog);
+    let _debug = enable_globally(FeatureFlag::DebugMode);
+    assert!(FeatureFlag::Changelog.is_enabled());
+    assert!(FeatureFlag::DebugMode.is_enabled());
+
+    {
+        let _offline = override_offline(true);
+        assert!(!FeatureFlag::Changelog.is_enabled());
+        assert!(FeatureFlag::DebugMode.is_enabled());
+
+        let other_thread_enabled = thread::spawn(|| FeatureFlag::Changelog.is_enabled())
+            .join()
+            .unwrap();
+        assert!(other_thread_enabled);
+    }
+
+    assert!(FeatureFlag::Changelog.is_enabled());
+}
+
+#[test]
+fn override_enabled_wins_over_override_offline() {
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::Autoupdate.is_enabled());
+
+    {
+        let _enabled = FeatureFlag::Autoupdate.override_enabled(true);
+        assert!(FeatureFlag::Autoupdate.is_enabled());
+    }
+
+    assert!(!FeatureFlag::Autoupdate.is_enabled());
+}
+
+#[test]
+fn nested_override_offline_syncs_disabled_features() {
+    let _crash_reporting = enable_globally(FeatureFlag::CrashReporting);
+    assert!(FeatureFlag::CrashReporting.is_enabled());
+
+    {
+        let _offline = override_offline(true);
+        assert!(!FeatureFlag::CrashReporting.is_enabled());
+        {
+            let _online = override_offline(false);
+            assert!(FeatureFlag::CrashReporting.is_enabled());
+        }
+        assert!(!FeatureFlag::CrashReporting.is_enabled());
+    }
+
+    assert!(FeatureFlag::CrashReporting.is_enabled());
+}
+
+#[test]
+fn override_offline_false_unforces_disabled_features_on_current_thread_only() {
+    // Dedicated flags that no other test in this crate touches, since `force_disable` is
+    // process-wide.
+    let disabled_flag = FeatureFlag::OzChangelogUpdates;
+    let unrelated_flag = FeatureFlag::WelcomeTips;
+    let _enable_disabled = enable_globally(disabled_flag);
+    let _enable_unrelated = enable_globally(unrelated_flag);
+    FeatureFlag::force_disable(&[disabled_flag, unrelated_flag]);
+
+    assert!(!disabled_flag.is_enabled());
+    assert!(!unrelated_flag.is_enabled());
+
+    {
+        let _online = override_offline(false);
+        assert!(disabled_flag.is_enabled());
+        assert!(!unrelated_flag.is_enabled());
+
+        let other_thread_enabled = thread::spawn(move || disabled_flag.is_enabled())
+            .join()
+            .unwrap();
+        assert!(!other_thread_enabled);
+    }
+
+    assert!(!disabled_flag.is_enabled());
 }

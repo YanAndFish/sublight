@@ -125,8 +125,9 @@ pub fn is_offline() -> bool {
     OFFLINE.load(Ordering::Relaxed)
 }
 
-/// Overrides [`is_offline`] on the current thread until the returned guard is dropped. Like
-/// [`FeatureFlag::override_enabled`], it does not reach other threads.
+/// Overrides [`is_offline`] and the forced-off state of [`DISABLED_FEATURES`] on the current thread
+/// until the returned guard is dropped. Like [`FeatureFlag::override_enabled`], it does not reach
+/// other threads.
 #[cfg(any(test, feature = "test-util"))]
 pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
     test_override::set(offline)
@@ -135,6 +136,9 @@ pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_override {
     use std::cell::Cell;
+
+    use super::DISABLED_FEATURES;
+    use crate::features::{FeatureFlag, ForceDisableOverrideGuard};
 
     thread_local! {
         static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -145,14 +149,19 @@ pub mod test_override {
     }
 
     pub(super) fn set(offline: bool) -> OfflineOverrideGuard {
+        let flags = FeatureFlag::override_force_disable(DISABLED_FEATURES, offline);
         let previous = OVERRIDE.replace(Some(offline));
-        OfflineOverrideGuard { previous }
+        OfflineOverrideGuard {
+            previous,
+            _flags: flags,
+        }
     }
 
     /// Restores the previous override when dropped.
     #[must_use]
     pub struct OfflineOverrideGuard {
         previous: Option<bool>,
+        _flags: ForceDisableOverrideGuard,
     }
 
     impl Drop for OfflineOverrideGuard {

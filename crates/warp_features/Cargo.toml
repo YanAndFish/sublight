@@ -12,3 +12,7 @@ test-util = []
 
 [dependencies]
 enum-iterator.workspace = true
+
+[dev-dependencies]
+# Enable the `test-util` feature for our own package when running tests.
+warp_features = { path = ".", features = ["test-util"] }
