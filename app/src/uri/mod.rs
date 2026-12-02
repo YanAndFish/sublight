@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow, ensure};
 use itertools::Itertools;
 use session_sharing_protocol::common::SessionId;
 use url::Url;
+use warp_core::offline::is_offline;
 #[cfg(not(target_family = "wasm"))]
 use warp_errors::report_error;
 use warp_util::path::LineAndColumnArg;
@@ -136,20 +137,20 @@ impl FromStr for UriHost {
 
     fn from_str(s: &str) -> Result<Self> {
         match s {
-            "auth" => Ok(Self::Auth),
-            "team" => Ok(Self::Team),
+            "auth" if !is_offline() => Ok(Self::Auth),
+            "team" if !is_offline() => Ok(Self::Team),
             "action" => Ok(Self::Action),
             "launch" => Ok(Self::Launch),
             "shared_session" if FeatureFlag::ViewingSharedSessions.is_enabled() => {
                 Ok(Self::SharedSession)
             }
-            "conversation" => Ok(Self::Conversation),
-            "drive" => Ok(Self::Drive),
+            "conversation" if !is_offline() => Ok(Self::Conversation),
+            "drive" if !is_offline() => Ok(Self::Drive),
             "settings" => Ok(Self::Settings),
             "home" => Ok(Self::Home),
             "mcp" => Ok(Self::Mcp),
-            "codex" => Ok(Self::Codex),
-            "linear" => Ok(Self::Linear),
+            "codex" if !is_offline() => Ok(Self::Codex),
+            "linear" if !is_offline() => Ok(Self::Linear),
             "tab_config" if FeatureFlag::TabConfigs.is_enabled() => Ok(Self::TabConfig),
             "session" => Ok(Self::Session),
             CHATGPT_LINK_URI_HOST if FeatureFlag::ChatGPTSubscription.is_enabled() => {
@@ -975,10 +976,10 @@ impl Action {
             }
             "/docker/open_subshell" => Ok(Self::Docker),
             "/open-repo" => Ok(Self::OpenRepo),
-            "/cloud_agent_setup" => Ok(Self::CloudAgentSetup),
-            "/new_cloud_agent_conversation" => Ok(Self::NewCloudAgentConversation),
-            "/new_agent_conversation" => Ok(Self::NewAgentConversation),
-            "/create_environment" => {
+            "/cloud_agent_setup" if !is_offline() => Ok(Self::CloudAgentSetup),
+            "/new_cloud_agent_conversation" if !is_offline() => Ok(Self::NewCloudAgentConversation),
+            "/new_agent_conversation" if !is_offline() => Ok(Self::NewAgentConversation),
+            "/create_environment" if !is_offline() => {
                 let repos = url
                     .query_pairs()
                     .filter_map(|(k, v)| (k == "repo").then(|| v.into_owned()))
@@ -986,10 +987,12 @@ impl Action {
 
                 Ok(Self::CreateEnvironment { repos })
             }
-            "/focus_cloud_mode" => Ok(Self::FocusCloudMode),
-            "/auto_handoff_to_cloud" | "/auto-handoff-to-cloud" => Ok(Self::AutoHandoffToCloud {
-                trigger: parse_auto_handoff_trigger(url),
-            }),
+            "/focus_cloud_mode" if !is_offline() => Ok(Self::FocusCloudMode),
+            "/auto_handoff_to_cloud" | "/auto-handoff-to-cloud" if !is_offline() => {
+                Ok(Self::AutoHandoffToCloud {
+                    trigger: parse_auto_handoff_trigger(url),
+                })
+            }
             _ => Err(anyhow!(
                 "Received \"action\" intent with unexpected action: {}",
                 url.path()
