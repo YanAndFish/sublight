@@ -1,3 +1,5 @@
+use warp_core::offline::override_offline;
+
 use self::parse_url_paths::{WarpWebLink, get_item_data_from_warp_link};
 use super::*;
 use crate::ChannelState;
@@ -1115,4 +1117,97 @@ fn test_decode_uuid_hex_rejects_wrong_length() {
 #[test]
 fn test_decode_uuid_hex_rejects_invalid_chars() {
     assert!(super::decode_uuid_hex("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ").is_none());
+}
+
+#[test]
+fn test_validate_custom_uri_rejects_server_hosts_offline() {
+    let _offline = override_offline(true);
+    let scheme = ChannelState::url_scheme();
+
+    for raw in [
+        format!("{scheme}://auth/desktop_redirect"),
+        format!("{scheme}://team/settings"),
+        format!("{scheme}://conversation/123"),
+        format!("{scheme}://drive/notebook?id=123"),
+        format!("{scheme}://codex"),
+        format!("{scheme}://linear/work?prompt=hello"),
+    ] {
+        let url = Url::parse(&raw).unwrap();
+        assert!(
+            validate_custom_uri(&url).is_err(),
+            "{raw} should be rejected offline"
+        );
+    }
+}
+
+#[test]
+fn test_action_parse_rejects_cloud_and_ai_actions_offline() {
+    let _offline = override_offline(true);
+    let scheme = ChannelState::url_scheme();
+
+    for path in [
+        "/cloud_agent_setup",
+        "/new_cloud_agent_conversation",
+        "/new_agent_conversation",
+        "/create_environment?repo=foo",
+        "/focus_cloud_mode",
+        "/auto_handoff_to_cloud",
+        "/auto-handoff-to-cloud",
+    ] {
+        let raw = format!("{scheme}://action{path}");
+        let url = Url::parse(&raw).unwrap();
+        assert!(
+            Action::parse(&url).is_err(),
+            "{raw} should be rejected offline"
+        );
+    }
+}
+
+#[test]
+fn test_local_uris_and_actions_still_work_offline() {
+    let _offline = override_offline(true);
+    let scheme = ChannelState::url_scheme();
+
+    for (raw, expected) in [
+        (format!("{scheme}://settings"), UriHost::Settings),
+        (format!("{scheme}://action/new_tab"), UriHost::Action),
+        (format!("{scheme}://launch/my_config"), UriHost::Launch),
+        (format!("{scheme}://home/desktop_redirect"), UriHost::Home),
+        (format!("{scheme}://mcp/oauth_callback"), UriHost::Mcp),
+        (
+            format!("{scheme}://session/A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"),
+            UriHost::Session,
+        ),
+    ] {
+        let url = Url::parse(&raw).unwrap();
+        assert_eq!(validate_custom_uri(&url).unwrap(), expected, "{raw}");
+    }
+
+    let (path_param, expected_path) = open_file_editor_test_path("test.rs");
+    let new_tab = Url::parse(&format!("{scheme}://action/new_tab")).unwrap();
+    assert!(matches!(Action::parse(&new_tab).unwrap(), Action::NewTab));
+
+    let new_window = Url::parse(&format!("{scheme}://action/new_window")).unwrap();
+    assert!(matches!(
+        Action::parse(&new_window).unwrap(),
+        Action::NewWindow
+    ));
+
+    let open_editor = Url::parse(&format!(
+        "{scheme}://action/open_file_editor?path={path_param}"
+    ))
+    .unwrap();
+    assert!(matches!(
+        Action::parse(&open_editor).unwrap(),
+        Action::OpenFileEditor { path, line_col: None } if path == expected_path
+    ));
+
+    let docker = Url::parse(&format!("{scheme}://action/docker/open_subshell")).unwrap();
+    assert!(matches!(Action::parse(&docker).unwrap(), Action::Docker));
+
+    let open_repo = Url::parse(&format!("{scheme}://action/open-repo")).unwrap();
+    assert!(matches!(
+        Action::parse(&open_repo).unwrap(),
+        Action::OpenRepo
+    ));
 }
