@@ -84,7 +84,7 @@ trap cleanup EXIT
 
 is_loopback_peer() {
   case "$1" in
-    127.*|\[::1\]:*|localhost:*) return 0 ;;
+    127.*|\[::1\]:*|\[::ffff:127.*|localhost:*) return 0 ;;
     *) return 1 ;;
   esac
 }

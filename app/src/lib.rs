@@ -226,6 +226,7 @@ use url::Url;
 // Re-export the debounce function to simplify imports.
 pub use warp_core::r#async::debounce;
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
+use warp_core::offline::is_offline;
 // Re-export the send_telemetry_from_ctx macro at the crate root level
 pub use warp_core::send_telemetry_from_app_ctx;
 pub use warp_core::send_telemetry_from_ctx;
@@ -1860,7 +1861,7 @@ pub(crate) fn initialize_app(
     // This depends on the [`GlobalResourceHandlesProvider`] and so it must
     // be initialized after it.
     // Offline builds keep upstream defaults instead of experiment groups cached by older builds.
-    let experiments = if warp_core::offline::is_offline() {
+    let experiments = if is_offline() {
         Vec::new()
     } else {
         experiments

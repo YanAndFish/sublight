@@ -41,6 +41,7 @@ use warp_cli::skill::SkillSpec;
 use warp_cli::task::{MessageCommand, TaskCommand};
 use warp_cli::{CliCommand, GlobalOptions, OZ_HARNESS_ENV};
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_errors::{report_error, report_if_error};
 use warp_graphql::object_permissions::OwnerType;
 use warp_graphql::queries::execution_config::ExecutionConfiguration;
@@ -223,7 +224,7 @@ pub fn run(
     global_options: GlobalOptions,
 ) -> anyhow::Result<()> {
     // Every CLI command talks to Warp's servers.
-    if warp_core::offline::is_offline() {
+    if is_offline() {
         return Err(anyhow::anyhow!(
             "{} does not support this command",
             warp_core::brand::PRODUCT_NAME

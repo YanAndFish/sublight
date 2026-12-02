@@ -141,6 +141,7 @@ use warp_core::brand;
 use warp_core::channel::ChannelState;
 use warp_core::command::ExitCode;
 use warp_core::context_flag::ContextFlag;
+use warp_core::offline::is_offline;
 use warp_core::semantic_selection::SemanticSelection;
 use warp_core::user_preferences::GetUserPreferences as _;
 use warp_errors::{report_error, report_if_error};
@@ -17849,7 +17850,7 @@ impl TerminalView {
                 }
 
                 // Block permalinks are hosted by Warp's servers.
-                if !warp_core::offline::is_offline() {
+                if !is_offline() {
                     items.push(MenuItem::Separator);
                     items.push(
                         MenuItemFields::new(share_block_label)

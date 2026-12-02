@@ -75,6 +75,7 @@ use warp_cli::agent::Harness;
 use warp_core::context_flag::ContextFlag;
 use warp_core::execution_mode::AppExecutionMode;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::semantic_selection::SemanticSelection;
 use warp_core::ui::Icon;
 use warp_core::ui::color::coloru_with_opacity;
@@ -15002,7 +15003,7 @@ impl Workspace {
 
     fn open_require_login_modal(&mut self, variant: AuthViewVariant, ctx: &mut ViewContext<Self>) {
         // Offline builds have no account to sign in to.
-        if warp_core::offline::is_offline() {
+        if is_offline() {
             return;
         }
         self.require_login_modal.update(ctx, |modal, ctx| {
@@ -23970,7 +23971,7 @@ impl Workspace {
         entrypoint: AnonymousUserSignupEntrypoint,
         ctx: &mut ViewContext<Self>,
     ) {
-        if warp_core::offline::is_offline() {
+        if is_offline() {
             return;
         }
         if self.auth_state.is_user_anonymous().unwrap_or_default() {
@@ -24137,7 +24138,7 @@ impl Workspace {
         }
         if FeatureFlag::AgentViewConversationListView.is_enabled()
             && *AISettings::as_ref(ctx).show_conversation_history
-            && !warp_core::offline::is_offline()
+            && !is_offline()
         {
             views.push(ToolPanelView::ConversationListView);
         }
@@ -24149,7 +24150,7 @@ impl Workspace {
                 entry_focus: GlobalSearchEntryFocus::Results,
             });
         }
-        if *WarpDriveSettings::as_ref(ctx).enable_warp_drive && !warp_core::offline::is_offline() {
+        if *WarpDriveSettings::as_ref(ctx).enable_warp_drive && !is_offline() {
             views.push(ToolPanelView::WarpDrive);
         }
         views

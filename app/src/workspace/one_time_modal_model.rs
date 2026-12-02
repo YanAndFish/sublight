@@ -3,6 +3,7 @@ use std::future::Future;
 use ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent};
 use settings::Setting as _;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::send_telemetry_from_ctx;
 use warp_util::sync::Condition;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, WindowId};
@@ -651,7 +652,7 @@ impl OneTimeModalModel {
         });
 
         // The remaining modals announce or sell server-backed features.
-        if warp_core::offline::is_offline() {
+        if is_offline() {
             return;
         }
 

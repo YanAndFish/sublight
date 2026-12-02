@@ -8,6 +8,7 @@ pub use ai::{LLMId, LLMProvider};
 use parking_lot::FairMutex;
 use serde::{Deserialize, Serialize, de};
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::Icon;
 use warp_errors::report_error;
 use warp_multi_agent_api as api;
@@ -2022,7 +2023,7 @@ impl LLMPreferences {
 
     /// No auth required (i.e. to populate the pre-login onboarding picker).
     fn refresh_public_models(&self, ctx: &mut ModelContext<Self>) {
-        if warp_core::offline::is_offline() {
+        if is_offline() {
             return;
         }
         let ai_api_client = ServerApiProvider::as_ref(ctx).get_ai_client();

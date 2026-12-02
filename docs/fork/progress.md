@@ -89,6 +89,8 @@ PR 评审修正（2026-12-01）：
 - 测试不再永久修改进程级全局状态：离线模式改用线程内、离开作用域自动恢复的测试覆盖（`warp_core::offline::override_offline`）；离线分支、`set_editable_binding_filter`、侧栏过滤都补了单元测试。
 - 另隐藏 5 个 Drive / Agent 会话绑定；用户菜单清理首尾和连续的分隔符；`check_egress` 修正了相对路径、`--duration` 校验、`localhost` 匹配和通过后清理临时目录；TUI 离线时不再检查更新。
 
+独立审查（2026-12-01，`9f8eb4fb`）：没有阻塞问题。修正两处：命令面板的 "Enable/Disable warp completions" 改由品牌常量生成（M1 遗留，`check_branding` 区分大小写所以没查出来）；`check_egress` 把 IPv4 映射的回环地址 `[::ffff:127.x]` 当作回环处理。`app/src` 中新增的 `is_offline()` 调用改为在文件开头导入，不再写完整路径（AGENTS.md 导入规则）。
+
 已知遗留：
 
 - 隐私页"Secret redaction"的说明文字和 MCP 页的介绍文字仍提到 Drive、云端 Agent、团队服务器（上游文案，未改）。
