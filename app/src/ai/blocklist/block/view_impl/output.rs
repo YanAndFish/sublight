@@ -22,6 +22,7 @@ use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use ui_components::{Component as _, Options as _, button};
 use warp_core::channel::ChannelState;
+use warp_core::offline::is_offline;
 use warp_core::ui::theme::color::internal_colors;
 use warp_errors::report_error;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
@@ -3538,7 +3539,7 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
 
     // Thumbs up/down buttons.
     // (we hide these when you're in view-only mode).
-    if !is_passive_code_diff && !props.is_conversation_transcript_viewer {
+    if !is_passive_code_diff && !props.is_conversation_transcript_viewer && !is_offline() {
         let thumbs_up_button = icon_button(
             appearance,
             Icon::ThumbsUp,
@@ -3658,7 +3659,7 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
     }
 
     #[cfg(not(target_family = "wasm"))]
-    if !props.is_conversation_transcript_viewer {
+    if !props.is_conversation_transcript_viewer && !is_offline() {
         let fork_button_tooltip = fork_button_action(
             props.model.conversation_id(app),
             props.is_cloud_agent_context,
@@ -3809,7 +3810,7 @@ fn render_usage_button(props: Props, app: &AppContext) -> Box<dyn Element> {
         || conversation.credits_spent_for_last_block().is_some()
         || !conversation.token_usage().is_empty()
         || conversation.tool_usage_metadata().total_tool_calls() > 0;
-    if !has_any_usage {
+    if !has_any_usage || is_offline() {
         return Empty::new().finish();
     }
 

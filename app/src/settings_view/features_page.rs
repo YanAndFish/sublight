@@ -3744,6 +3744,10 @@ impl FeaturesPageView {
                     .filter(|val| {
                         *val != DefaultSessionMode::DockerSandbox || docker_sandbox_enabled
                     })
+                    .filter(|val| {
+                        *val != DefaultSessionMode::CloudAgent
+                            || FeatureFlag::CloudMode.is_enabled()
+                    })
                     .map(|val| {
                         DropdownItem::new(
                             val.display_name(),

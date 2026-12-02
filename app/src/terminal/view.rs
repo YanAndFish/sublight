@@ -14946,7 +14946,8 @@ impl TerminalView {
         open_code_review_pane_after_rule_generation: bool,
         ctx: &mut ViewContext<Self>,
     ) {
-        if self.has_active_init_project(ctx) {
+        // Project setup indexes on the server and writes rules with Warp's own agent.
+        if self.has_active_init_project(ctx) || is_offline() {
             return;
         }
 
@@ -15472,6 +15473,7 @@ impl TerminalView {
             && self.active_ai_block(ctx).is_none()
             && !is_remote_session
             && InitProjectModel::should_have_available_steps(directory, ctx)
+            && !is_offline()
     }
 
     #[cfg(not(feature = "local_fs"))]
@@ -29758,6 +29760,7 @@ impl View for TerminalView {
                 fork_from_last_known_good_state_exchange_id(conversation, &model_lock)
             })
             .is_some()
+            && !is_offline()
         {
             context
                 .set

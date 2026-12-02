@@ -9,6 +9,7 @@ use super::{
     TerminalView, Tip, TipHint, Vector2F, ViewContext, fork_label_for_query,
     mark_feature_used_and_write_to_user_defaults,
 };
+use crate::offline_ui;
 
 impl TerminalView {
     pub(super) fn ai_block_copying_menu_items(
@@ -503,9 +504,10 @@ impl TerminalView {
     pub(super) fn show_context_menu(
         &mut self,
         menu_state: ContextMenuState,
-        items: Vec<MenuItem<TerminalAction>>,
+        mut items: Vec<MenuItem<TerminalAction>>,
         ctx: &mut ViewContext<Self>,
     ) {
+        offline_ui::strip_hidden_terminal_menu_items(&mut items);
         ctx.update_view(&self.context_menu, |context_menu, view_ctx| {
             context_menu.set_origin(menu_state.menu_type.origin());
             context_menu.set_width(CONTEXT_MENU_WIDTH);

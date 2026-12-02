@@ -24,7 +24,6 @@ use warpui::{
 
 use super::styles;
 use crate::appearance::Appearance;
-use crate::debounce;
 use crate::drive::settings::WarpDriveSettings;
 #[cfg(not(target_family = "wasm"))]
 use crate::search::ai_context_menu::blocks::data_source::BlockDataSource;
@@ -58,6 +57,7 @@ use crate::search::search_bar::{SearchBar, SearchBarEvent, SearchBarState, Searc
 use crate::settings::InputSettings;
 #[cfg(not(target_family = "wasm"))]
 use crate::workspace::ActiveSession;
+use crate::{debounce, offline_ui};
 
 const CORNER_RADIUS: f32 = 8.0;
 const DEFAULT_PALETTE_WIDTH: f32 = 320.0;
@@ -476,6 +476,7 @@ impl AIContextMenu {
                 categories.push(AIContextMenuCategory::Rules);
             }
             categories.push(AIContextMenuCategory::Skills);
+            offline_ui::retain_visible_ai_context_categories(&mut categories);
             categories
         } else if !is_shared_session_viewer {
             // Terminal mode: show Files and Code categories (when enabled)

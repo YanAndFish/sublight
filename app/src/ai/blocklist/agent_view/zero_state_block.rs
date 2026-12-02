@@ -9,6 +9,7 @@ use parking_lot::FairMutex;
 use pathfinder_color::ColorU;
 use settings::Setting;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::Icon;
 use warp_errors::report_if_error;
 use warpui::elements::{
@@ -786,6 +787,10 @@ fn render_body(props: ZeroStateBodyProps<'_>, app: &AppContext) -> Vec<Box<dyn E
                     app,
                 ),
             ];
+            // Cloud agents and the model list need the hosted backend.
+            if is_offline() {
+                body_items.truncate(1);
+            }
 
             // Only show "escape to go back" if there's a parent terminal
             if has_parent_terminal {
