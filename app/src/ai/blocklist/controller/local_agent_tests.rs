@@ -1,0 +1,620 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use warp_core::offline::override_offline;
+use warp_multi_agent_api::message::Message as MessageKind;
+use warp_util::path::resolve_executable;
+use warpui::r#async::Timer;
+use warpui::{App, AppContext, ModelHandle};
+
+use super::*;
+use crate::ai::agent::{AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput};
+use crate::ai::blocklist::CancellationRoute;
+use crate::ai::blocklist::controller::RequestInput;
+use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
+use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+
+const FAKE_AGENT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/ai/agent_sdk/driver/harness/acp/testdata/local_fake_agent.mjs"
+);
+
+const PROMPT: &str = "tidy the notes";
+
+/// Bounds every wait on the agent, so a session that goes wrong fails its test instead of hanging.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn fake_agent(flags: &[&str]) -> LocalAgentLaunch {
+    assert!(
+        resolve_executable("node").is_some(),
+        "the local agent tests run their fake agent with Node.js; install it and put `node` on PATH"
+    );
+    LocalAgentLaunch {
+        program: "node".to_owned(),
+        args: std::iter::once(FAKE_AGENT)
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect(),
+        cwd: std::env::temp_dir(),
+        path_env: None,
+    }
+}
+
+/// What the controller told its subscribers.
+#[derive(Debug, Clone, PartialEq)]
+enum Emitted {
+    SentRequest { is_queued_prompt: bool },
+    FinishedReceivingOutput(AIConversationId),
+}
+
+struct Pane {
+    controller: ModelHandle<BlocklistAIController>,
+    emitted: Rc<RefCell<Vec<Emitted>>>,
+}
+
+impl Pane {
+    /// A pane whose prompts go to the fake agent run with `flags`.
+    fn new(app: &mut App, flags: &[&str]) -> Self {
+        initialize_app_for_terminal_view(app);
+        let terminal = add_window_with_terminal(app, None);
+        let controller = terminal.read(app, |view, _| view.ai_controller().clone());
+        let pane = Self {
+            controller,
+            emitted: Rc::default(),
+        };
+        pane.use_agent(app, flags);
+        let emitted = pane.emitted.clone();
+        app.update(|ctx| {
+            ctx.subscribe_to_model(&pane.controller, move |_, event, _| match event {
+                BlocklistAIControllerEvent::SentRequest {
+                    is_queued_prompt, ..
+                } => emitted.borrow_mut().push(Emitted::SentRequest {
+                    is_queued_prompt: *is_queued_prompt,
+                }),
+                BlocklistAIControllerEvent::FinishedReceivingOutput {
+                    conversation_id, ..
+                } => emitted
+                    .borrow_mut()
+                    .push(Emitted::FinishedReceivingOutput(*conversation_id)),
+                _ => {}
+            });
+        });
+        pane
+    }
+
+    /// Runs the sessions started from now on with `flags`.
+    fn use_agent(&self, app: &mut App, flags: &[&str]) {
+        self.use_launch(app, fake_agent(flags));
+    }
+
+    fn use_launch(&self, app: &mut App, launch: LocalAgentLaunch) {
+        self.controller.update(app, |controller, _| {
+            controller.local_agent.launch = Some(launch);
+        });
+    }
+
+    /// Submits `query` as a new conversation and returns it.
+    fn prompt_new_conversation(&self, app: &mut App, query: &str) -> AIConversationId {
+        self.controller.update(app, |controller, ctx| {
+            controller.send_user_query_in_new_conversation(
+                query.to_owned(),
+                None,
+                EntrypointType::UserInitiated,
+                None,
+                ctx,
+            );
+            BlocklistAIHistoryModel::as_ref(ctx)
+                .active_conversation_id(controller.terminal_surface_id)
+                .expect("the prompt opened a conversation")
+        })
+    }
+
+    fn prompt(&self, app: &mut App, id: AIConversationId, query: &str) {
+        self.controller.update(app, |controller, ctx| {
+            assert!(controller.send_user_query_in_conversation(query.to_owned(), id, None, ctx));
+        });
+    }
+
+    fn agent_pid(&self, app: &App) -> Option<u32> {
+        self.controller.read(app, |controller, _| {
+            controller
+                .local_agent
+                .binding
+                .as_ref()?
+                .session
+                .as_ref()?
+                .pid()
+        })
+    }
+
+    async fn wait_for_agent_pid(&self, app: &App) -> u32 {
+        wait_until(app, "the agent is running", |_| {
+            self.agent_pid(app).is_some()
+        })
+        .await;
+        self.agent_pid(app).unwrap()
+    }
+
+    fn emitted(&self) -> Vec<Emitted> {
+        self.emitted.borrow().clone()
+    }
+}
+
+/// Lets the app run until `done` holds, failing the test after about [`TIMEOUT`].
+async fn wait_until(app: &App, what: &str, done: impl Fn(&AppContext) -> bool) {
+    const POLL: Duration = Duration::from_millis(10);
+    for _ in 0..TIMEOUT.as_millis() / POLL.as_millis() {
+        if app.read(&done) {
+            return;
+        }
+        Timer::after(POLL).await;
+    }
+    panic!("{what} did not happen within {TIMEOUT:?}");
+}
+
+fn status(ctx: &AppContext, id: AIConversationId) -> ConversationStatus {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)
+        .expect("the conversation exists")
+        .status()
+        .clone()
+}
+
+/// The conversation's messages in order, one line each.
+fn transcript(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)
+        .and_then(|conversation| conversation.get_root_task())
+        .into_iter()
+        .flat_map(|task| task.messages())
+        .filter_map(|message| match &message.message {
+            Some(MessageKind::UserQuery(query)) => Some(format!("user: {}", query.query)),
+            Some(MessageKind::AgentOutput(output)) => Some(format!("agent: {}", output.text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count(lines: &[String], wanted: &str) -> usize {
+    lines.iter().filter(|line| *line == wanted).count()
+}
+
+/// The card the conversation's latest turn failed with: its title, message, and actions.
+fn failure_card(
+    ctx: &AppContext,
+    id: AIConversationId,
+) -> Option<(String, String, Vec<ChatGPTSubscriptionErrorActionKind>)> {
+    let conversation = BlocklistAIHistoryModel::as_ref(ctx).conversation(&id)?;
+    match &conversation.latest_exchange()?.output_status {
+        AIAgentOutputStatus::Finished {
+            finished_output:
+                FinishedAIAgentOutput::Error {
+                    error:
+                        RenderableAIError::ChatGPTSubscriptionError {
+                            title,
+                            message,
+                            actions,
+                            ..
+                        },
+                    ..
+                },
+        } => Some((
+            title.clone(),
+            message.clone(),
+            actions.iter().map(|action| action.kind.clone()).collect(),
+        )),
+        _ => None,
+    }
+}
+
+fn exchange_cancel_reasons(ctx: &AppContext, id: AIConversationId) -> Vec<CancellationReason> {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)
+        .unwrap()
+        .root_task_exchanges()
+        .filter_map(|exchange| exchange.output_status.cancel_reason().copied())
+        .collect()
+}
+
+fn is_running(pid: u32) -> bool {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+    nix::sys::signal::kill(pid, None).is_ok()
+}
+
+async fn wait_for_exit(app: &App, pid: u32) {
+    wait_until(app, "the agent exits", |_| !is_running(pid)).await;
+}
+
+#[test]
+fn a_prompt_in_a_new_conversation_is_answered_by_the_local_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        app.read(|ctx| {
+            assert_eq!(
+                transcript(ctx, id),
+                [format!("user: {PROMPT}")],
+                "the prompt shows before the agent starts"
+            );
+            assert!(
+                !pane
+                    .controller
+                    .as_ref(ctx)
+                    .has_active_stream_for_conversation(id, ctx),
+                "nothing is requested from the server"
+            );
+        });
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        wait_until(&app, "the end of output is announced", |_| {
+            pane.emitted().len() == 2
+        })
+        .await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert_eq!(transcript.first(), Some(&format!("user: {PROMPT}")));
+            assert!(
+                transcript.contains(&format!("agent: Working on: {PROMPT}")),
+                "{transcript:#?}"
+            );
+            assert_eq!(transcript.last().map(String::as_str), Some("agent: Done."));
+        });
+        assert_eq!(
+            pane.emitted(),
+            [
+                Emitted::SentRequest {
+                    is_queued_prompt: false
+                },
+                Emitted::FinishedReceivingOutput(id),
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_follow_up_sent_mid_turn_joins_the_turn_instead_of_cancelling_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--delay-ms", "100"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the agent starts answering", |ctx| {
+            transcript(ctx, id)
+                .iter()
+                .any(|line| line.starts_with("agent: Working on:"))
+        })
+        .await;
+
+        // A queued prompt is sent the way the input sends it: after cancelling the conversation's
+        // progress to make way for it.
+        pane.controller.update(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                id,
+                CancellationReason::FollowUpSubmitted {
+                    is_for_same_conversation: true,
+                },
+                ctx,
+            );
+        });
+        pane.prompt(&mut app, id, "and sort them");
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            let echo = transcript
+                .iter()
+                .position(|line| line == "user: and sort them")
+                .expect("the follow-up is shown");
+            let reply = transcript
+                .iter()
+                .position(|line| line == "agent: Steered: and sort them")
+                .expect("the agent took the follow-up into its turn");
+            assert!(echo < reply, "{transcript:#?}");
+            assert_eq!(count(&transcript, "agent: Done."), 1, "{transcript:#?}");
+            assert_eq!(exchange_cancel_reasons(ctx, id), []);
+        });
+    });
+}
+
+#[test]
+fn a_follow_up_after_the_turn_ended_runs_in_the_same_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+
+        pane.prompt(&mut app, id, "and sort them");
+        wait_until(&app, "the second turn ends", |ctx| {
+            count(&transcript(ctx, id), "agent: Done.") == 2
+                && status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        assert_eq!(pane.agent_pid(&app), Some(pid));
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(transcript.contains(&"user: and sort them".to_owned()));
+            // The agent reports the servers it was given once per session.
+            assert_eq!(
+                count(&transcript, "agent: mcpServers: []"),
+                1,
+                "{transcript:#?}"
+            );
+        });
+    });
+}
+
+#[test]
+fn stopping_a_turn_cancels_it_through_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--delay-ms", "200"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the agent starts answering", |ctx| {
+            transcript(ctx, id)
+                .iter()
+                .any(|line| line.starts_with("agent: Working on:"))
+        })
+        .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+
+        let route = pane.controller.update(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress_routed(
+                id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        });
+        assert_eq!(route, CancellationRoute::ExternalHarness);
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        wait_until(&app, "the end of output is announced", |_| {
+            pane.emitted()
+                .contains(&Emitted::FinishedReceivingOutput(id))
+        })
+        .await;
+
+        app.read(|ctx| {
+            assert!(!transcript(ctx, id).contains(&"agent: Done.".to_owned()));
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
+            );
+        });
+        assert!(is_running(pid), "the session stays up for a follow-up");
+    });
+}
+
+#[test]
+fn a_prompt_for_another_conversation_stops_the_first_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--delay-ms", "5000"]);
+        let first = pane.prompt_new_conversation(&mut app, PROMPT);
+        let first_pid = pane.wait_for_agent_pid(&app).await;
+        wait_until(&app, "the first agent starts answering", |ctx| {
+            transcript(ctx, first)
+                .iter()
+                .any(|line| line.starts_with("agent: Working on:"))
+        })
+        .await;
+
+        pane.use_agent(&mut app, &[]);
+        let second = pane.prompt_new_conversation(&mut app, "something else");
+        assert_ne!(first, second);
+
+        app.read(|ctx| {
+            assert_eq!(status(ctx, first), ConversationStatus::Cancelled);
+            assert_eq!(
+                exchange_cancel_reasons(ctx, first),
+                [CancellationReason::FollowUpSubmitted {
+                    is_for_same_conversation: false
+                }]
+            );
+        });
+        assert!(
+            pane.emitted()
+                .contains(&Emitted::FinishedReceivingOutput(first))
+        );
+        wait_for_exit(&app, first_pid).await;
+        wait_until(&app, "the second conversation is answered", |ctx| {
+            status(ctx, second) == ConversationStatus::Success
+        })
+        .await;
+        let second_pid = pane.wait_for_agent_pid(&app).await;
+        assert_ne!(second_pid, first_pid);
+
+        // The stopped session leaves both conversations alone: the second keeps its session.
+        pane.prompt(&mut app, second, "and then");
+        wait_until(&app, "the follow-up is answered", |ctx| {
+            count(&transcript(ctx, second), "agent: Done.") == 2
+                && status(ctx, second) == ConversationStatus::Success
+        })
+        .await;
+        assert_eq!(pane.agent_pid(&app), Some(second_pid));
+        app.read(|ctx| {
+            assert_eq!(status(ctx, first), ConversationStatus::Cancelled);
+            assert!(failure_card(ctx, first).is_none());
+        });
+    });
+}
+
+#[test]
+fn deleting_the_conversation_stops_its_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+
+        pane.controller.update(&mut app, |controller, ctx| {
+            let terminal_surface_id = controller.terminal_surface_id;
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                history.delete_conversation(id, Some(terminal_surface_id), ctx);
+            });
+        });
+
+        wait_for_exit(&app, pid).await;
+        assert_eq!(pane.agent_pid(&app), None);
+    });
+}
+
+#[test]
+fn an_agent_that_requires_signing_in_ends_the_turn_with_the_sign_in_card() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--auth-required"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        wait_until(&app, "the turn fails", |ctx| {
+            status(ctx, id) == ConversationStatus::Error
+        })
+        .await;
+
+        app.read(|ctx| {
+            let (_, message, actions) = failure_card(ctx, id).expect("the turn ends with a card");
+            assert!(message.contains(SIGN_IN_COMMAND), "{message}");
+            assert_eq!(
+                actions,
+                [ChatGPTSubscriptionErrorActionKind::CopyText {
+                    text: SIGN_IN_COMMAND.to_owned()
+                }]
+            );
+        });
+        wait_until(&app, "the end of output is announced", |_| {
+            pane.emitted()
+                .contains(&Emitted::FinishedReceivingOutput(id))
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_missing_agent_ends_the_turn_with_the_install_card() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+        pane.use_launch(
+            &mut app,
+            LocalAgentLaunch {
+                program: "sublight-test-no-such-agent".to_owned(),
+                args: Vec::new(),
+                cwd: std::env::temp_dir(),
+                path_env: Some("/nonexistent".to_owned()),
+            },
+        );
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+
+        wait_until(&app, "the turn fails", |ctx| {
+            status(ctx, id) == ConversationStatus::Error
+        })
+        .await;
+
+        app.read(|ctx| {
+            let (_, message, actions) = failure_card(ctx, id).expect("the turn ends with a card");
+            assert!(message.contains("sublight-test-no-such-agent"), "{message}");
+            assert_eq!(
+                actions,
+                [ChatGPTSubscriptionErrorActionKind::OpenUrl {
+                    url: INSTALL_GUIDE_URL.to_owned()
+                }]
+            );
+        });
+    });
+}
+
+#[test]
+fn an_agent_that_crashes_mid_turn_ends_the_turn_and_the_next_prompt_starts_a_new_one() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        // The fifth update announces the shell call.
+        let pane = Pane::new(&mut app, &["--crash-after", "5"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let crashed_pid = pane.wait_for_agent_pid(&app).await;
+
+        wait_until(&app, "the turn fails", |ctx| {
+            status(ctx, id) == ConversationStatus::Error
+        })
+        .await;
+        app.read(|ctx| {
+            let (_, message, actions) = failure_card(ctx, id).expect("the turn ends with a card");
+            assert!(!message.is_empty());
+            assert_eq!(actions, []);
+            assert!(transcript(ctx, id).contains(&"agent: mcpServers: []".to_owned()));
+        });
+        wait_until(&app, "the session is let go", |_| {
+            pane.agent_pid(&app).is_none()
+        })
+        .await;
+
+        pane.use_agent(&mut app, &[]);
+        pane.prompt(&mut app, id, "try again");
+        wait_until(&app, "the new session answers", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        assert_ne!(pane.agent_pid(&app), Some(crashed_pid));
+    });
+}
+
+#[test]
+fn no_request_reaches_the_server_while_offline() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+
+        pane.controller.update(&mut app, |controller, ctx| {
+            let id = controller.start_new_conversation_for_request(ctx).id();
+            let task_id = BlocklistAIHistoryModel::as_ref(ctx)
+                .conversation(&id)
+                .unwrap()
+                .get_root_task_id()
+                .clone();
+            let scope = ResolvedTeamScope::from_scope(&controller.team_context(ctx));
+            let request = RequestInput::for_task(
+                Vec::new(),
+                task_id,
+                &controller.active_session,
+                None,
+                id,
+                controller.terminal_surface_id,
+                &scope,
+                ctx,
+            );
+
+            let sent =
+                controller.send_request_input(request, None, RecoveryBudget::fresh(), false, ctx);
+
+            assert!(sent.is_err());
+            assert!(!controller.has_active_stream_for_conversation(id, ctx));
+            assert_eq!(
+                BlocklistAIHistoryModel::as_ref(ctx)
+                    .conversation(&id)
+                    .unwrap()
+                    .exchange_count(),
+                0
+            );
+        });
+        assert_eq!(pane.emitted(), []);
+    });
+}

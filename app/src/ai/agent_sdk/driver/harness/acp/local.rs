@@ -7,9 +7,6 @@
 //! methods nor terminals. The one request it answers is `session/request_permission`, which always
 //! goes to the user through a [`PermissionPrompter`]; whether the agent asks at all is its own
 //! configuration.
-// Only the tests reach this module until the controller seam is wired to it; that change removes
-// this allowance.
-#![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -32,7 +29,7 @@ use uuid::Uuid;
 use warp_cli::agent::Harness;
 use warp_core::brand::{PRODUCT_ID, PRODUCT_NAME};
 use warp_core::channel::ChannelState;
-use warp_multi_agent_api::response_event::StreamFinished;
+use warp_multi_agent_api::response_event::{StreamFinished, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent, response_event};
 use warp_util::path::{resolve_executable, resolve_executable_in_path};
 use warpui::r#async::Timer;
@@ -81,14 +78,15 @@ const STDERR_TAIL_LINES: usize = 20;
 const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// What to run as the local agent.
+#[derive(Clone)]
 pub(in crate::ai) struct LocalAgentLaunch {
-    program: String,
-    args: Vec<String>,
+    pub program: String,
+    pub args: Vec<String>,
     /// The session's working directory, fixed for its lifetime.
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     /// The `PATH` the program is looked up on first and runs with, typically the user's
     /// interactive shell's. `None` keeps this process's.
-    path_env: Option<String>,
+    pub path_env: Option<String>,
 }
 
 impl LocalAgentLaunch {
@@ -115,6 +113,16 @@ pub(in crate::ai) enum LocalAgentError {
     /// The agent refuses to open a session until the user signs in.
     #[error("the agent requires signing in")]
     AuthRequired,
+}
+
+/// Why a prompt's turn on the local agent ended without the agent's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) enum LocalAgentFailure {
+    Start(LocalAgentError),
+    /// The agent did not finish the turn. The text says why.
+    Turn(String),
+    /// The pane's shell runs on another host, where the local agent cannot work.
+    RemoteSession,
 }
 
 /// A `session/request_permission` from the agent, as the user is asked it.
@@ -241,6 +249,13 @@ pub(in crate::ai) struct LocalAgentSession {
     pub events: async_channel::Receiver<LocalAgentEvent>,
     /// `None` when the agent could not be spawned.
     process: Option<Arc<AgentProcess>>,
+}
+
+impl LocalAgentSession {
+    /// The agent's process id, or `None` when it could not be spawned.
+    pub fn pid(&self) -> Option<u32> {
+        self.process.as_ref().map(|process| process.pid)
+    }
 }
 
 impl Drop for LocalAgentSession {
@@ -392,7 +407,8 @@ struct AgentProcess {
     pid: u32,
     /// Asks the supervisor to kill the agent; dropping every handle does too.
     kill_requests: async_channel::Sender<()>,
-    /// Set once the session's owner has dropped it, after which the controller's sinks may belong
+    /// Set once the session's owner has dropped it, after which the session leaves the
+    /// conversation alone: the owner has settled its turn, and the controller's sinks may belong
     /// to a later session.
     released: AtomicBool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -780,16 +796,19 @@ struct LocalTurnHost {
 }
 
 impl LocalTurnHost {
+    /// Runs `f` on the controller, unless the session's owner has released it by then.
     async fn update<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut BlocklistAIController, &mut ModelContext<BlocklistAIController>) -> T
         + Send
         + 'static,
     ) -> Result<T> {
+        let process = self.process.clone();
         self.controller
-            .spawn(f)
+            .spawn(move |controller, ctx| (!process.is_released()).then(|| f(controller, ctx)))
             .await
-            .map_err(|_| anyhow!("the terminal's AI controller was dropped"))
+            .map_err(|_| anyhow!("the terminal's AI controller was dropped"))?
+            .ok_or_else(|| anyhow!("the session was closed"))
     }
 
     async fn apply_event(
@@ -848,6 +867,14 @@ impl TurnHost for LocalTurnHost {
         stream_id: ResponseStreamId,
         finished: StreamFinished,
     ) -> Result<()> {
+        if let Some(stream_finished::Reason::InternalError(error)) = finished.reason {
+            let failure = LocalAgentFailure::Turn(error.message);
+            return self
+                .update(move |controller, ctx| {
+                    controller.fail_local_agent_turn(&stream_id, failure, ctx);
+                })
+                .await;
+        }
         self.apply_event(stream_id, response_event::Type::Finished(finished))
             .await
     }
@@ -905,13 +932,8 @@ impl TurnHost for LocalTurnHost {
 
     async fn turn_driver_stopped(&self) {
         self.permissions.clear(self.conversation_id);
-        let process = self.process.clone();
         let _ = self
-            .update(move |controller, _| {
-                if !process.is_released() {
-                    controller.release_external_harness_sinks();
-                }
-            })
+            .update(|controller, _| controller.release_external_harness_sinks())
             .await;
     }
 }
