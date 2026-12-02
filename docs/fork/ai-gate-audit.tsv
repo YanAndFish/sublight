@@ -1,0 +1,198 @@
+file	line	function	source	auto	verdict	note
+app/src/ai/agent_conversations_model.rs	982	fetch_ambient_agent_tasks_and_cloud_convo_metadata	if !ai_settings.is_any_ai_enabled(ctx) {	server-suspect		
+app/src/ai/conversation_details_panel.rs	872	local_continuation_info	if !AISettings::as_ref(app).is_any_ai_enabled(app) {	review		
+app/src/ai/execution_profiles/editor/mod.rs	1217	refresh_filterable_model_dropdown	let disabled_by_ai_toggle = !AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/ai/execution_profiles/editor/mod.rs	1274	refresh_coding_model_dropdown	let disabled_by_ai_toggle = !AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/ai/execution_profiles/editor/mod.rs	1409	update_all_editor_interaction_states	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/ai/execution_profiles/editor/mod.rs	1474	handle_context_window_editor_event	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/ai/execution_profiles/editor/mod.rs	1637	handle_action	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/ai/execution_profiles/editor/mod.rs	1655	handle_action	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/ai/execution_profiles/editor/ui_helpers.rs	311	render_context_window_row	if !AISettings::as_ref(app).is_any_ai_enabled(app) {	review		
+app/src/ai/execution_profiles/editor/ui_helpers.rs	781	render_command_denylist_section	let ai_disabled = !AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/app_menus.rs	1028	make_new_elements_menu_items	ai_settings.is_any_ai_enabled(ctx)	review		
+app/src/app_menus.rs	1053	make_new_elements_menu_items	let enabled = ai_settings.is_any_ai_enabled(ctx);	review		
+app/src/auth/auth_view_body.rs	1048	render	let is_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/code/footer.rs	310	sync_tab_config_skill_button	let is_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/code/local_code_editor.rs	2322	render	let is_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/code_review/code_review_view.rs	6841	header_menu_items_new	let is_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/code_review/comment_list_view.rs	314	debug_state	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	server-suspect		
+app/src/code_review/comment_list_view.rs	945	sync_send_button	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	server-suspect		
+app/src/editor/view/mod.rs	8297	render_controls	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/local_control/handlers/metadata.rs	319	surface_unavailable_reason	SurfaceDestination::AiAssistant if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) => {	server-suspect		
+app/src/local_control/handlers/metadata.rs	346	surface_unavailable_reason	|| !AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/local_control/handlers/metadata.rs	371	surface_unavailable_reason	|| !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) =>	server-suspect		
+app/src/root_view.rs	2920	handle_agent_onboarding_event	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	server-suspect		
+app/src/search/command_palette/data_sources.rs	107	reset_search_mixer	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/search/command_palette/data_sources.rs	147	reset_search_mixer	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/search/command_palette/warp_drive/data_source.rs	300	run_query	&& AISettings::as_ref(app).is_any_ai_enabled(app);	server-suspect		
+app/src/search/command_palette/zero_state.rs	90	valid_query_filters	&& AISettings::as_ref(app).is_any_ai_enabled(app)	server-suspect		
+app/src/search/command_palette/zero_state.rs	121	valid_query_filters	if AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/search/command_search/view.rs	232	reset_command_search_mixer	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/search/command_search/view.rs	256	reset_command_search_mixer	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/search/command_search/view.rs	281	reset_command_search_mixer	if FeatureFlag::AgentMode.is_enabled() && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/search/command_search/workflows/cloud_workflows_data_source.rs	38	cloud_workflows_data_source	let is_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	server-suspect		
+app/src/search/command_search/zero_state.rs	285	valid_query_filters	if FeatureFlag::AgentMode.is_enabled() && AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/settings/ai.rs	2295	is_conversation_history_available	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2311	default_session_mode	if self.is_any_ai_enabled(app) {	gate-definition		
+app/src/settings/ai.rs	2353	is_active_ai_enabled	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2389	is_voice_input_enabled	&& self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2404	is_ai_autodetection_enabled	self.is_any_ai_enabled(app) && *self.ai_autodetection_enabled_internal	gate-definition		
+app/src/settings/ai.rs	2413	is_nld_in_terminal_enabled	self.is_any_ai_enabled(app) && *self.nld_in_terminal_enabled_internal	gate-definition		
+app/src/settings/ai.rs	2417	is_memory_enabled	self.is_any_ai_enabled(app) && *self.memory_enabled	gate-definition		
+app/src/settings/ai.rs	2421	is_warp_drive_context_enabled	self.is_any_ai_enabled(app) && *self.warp_drive_context_enabled	gate-definition		
+app/src/settings/ai.rs	2425	is_file_based_mcp_enabled	if !FeatureFlag::FileBasedMcp.is_enabled() || !self.is_any_ai_enabled(app) {	gate-definition		
+app/src/settings/ai.rs	2440	is_orchestration_enabled	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2447	is_cloud_handoff_enabled	if !self.is_any_ai_enabled(app) || *self.should_force_disable_cloud_handoff {	gate-definition		
+app/src/settings/ai.rs	2566	is_command_denylist_editable	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2578	is_command_allowlist_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2590	is_directory_allowlist_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2602	is_execute_commands_permissions_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2613	is_write_to_pty_permissions_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2624	is_computer_use_permissions_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2636	is_read_files_permissions_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2648	is_code_diffs_permissions_editable	self.is_any_ai_enabled(app) && !set_by_workspace	gate-definition		
+app/src/settings/ai.rs	2652	is_ask_user_question_permissions_editable	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2657	is_mcp_permission_editable	self.is_any_ai_enabled(app)	gate-definition		
+app/src/settings/ai.rs	2665	show_code_suggestion_speedbump	self.is_any_ai_enabled(app) && *self.show_code_suggestion_speedbump	gate-definition		
+app/src/settings_view/agent_profiles_page.rs	148	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	161	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	419	new	let is_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	950	handle_context_window_editor_event	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1053	refresh_base_model_menu	let disabled_by_ai_toggle = !AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1099	refresh_coding_model_menu	let disabled_by_ai_toggle = !AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1145	refresh_autonomy_dropdown_menu	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1239	refresh_all_execution_profile_ui	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1340	refresh_code_read_autonomy_dropdown_menu	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1403	refresh_menu_dropdown	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1606	handle_action	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1621	handle_action	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1887	render_ai_list	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	1894	render_ai_list	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2284	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2308	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2340	render_profiles_section	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2401	render_models_section	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2440	render_context_window_setting	if !ai_settings.is_any_ai_enabled(app) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2564	render_permissions_section	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2730	render_execution_profile_dropdown	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2786	render_command_denylist	let ai_disabled = !ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2924	render_base_model_setting	if !ai_settings.is_any_ai_enabled(app) {	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2968	render_base_model_setting	(!ai_settings.is_any_ai_enabled(app))	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	2987	render_codebase_context_outline_generation_setting	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	3005	render_codebase_context_outline_generation_setting	styles::description_font_color(ai_settings.is_any_ai_enabled(app), app).into(),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	3051	render_mcp_permissions_zero_state	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	3084	render_mcp_permissions_zero_state	styles::description_font_color(ai_settings.is_any_ai_enabled(app), app).into(),	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	3203	render_mcp_list	(!ai_settings.is_any_ai_enabled(app))	hidden-settings-page		
+app/src/settings_view/agent_profiles_page.rs	3218	render_mcp_list	let disabled = !ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/code_indexing_page.rs	770	render	let global_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/code_indexing_page.rs	2204	render	let global_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/custom_router_view.rs	49	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/settings_view/custom_router_view.rs	90	new	let enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/settings_view/custom_router_view.rs	131	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/settings_view/execution_profile_view.rs	68	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/settings_view/execution_profile_view.rs	75	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/settings_view/execution_profile_view.rs	101	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/settings_view/features_page.rs	587	init_actions_from_parent_view	if FeatureFlag::AgentView.is_enabled() && AISettings::as_ref(app).is_any_ai_enabled(app) {	review		
+app/src/settings_view/features_page.rs	641	init_actions_from_parent_view	if FeatureFlag::AgentView.is_enabled() && AISettings::as_ref(app).is_any_ai_enabled(app) {	review		
+app/src/settings_view/features_page.rs	3727	update_default_session_mode_dropdown	let is_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/settings_view/features_page.rs	6474	should_render	AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/settings_view/features_page.rs	7304	should_render	AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/settings_view/knowledge_page.rs	221	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	239	render	styles::description_font_color(ai_settings.is_any_ai_enabled(app), app).into(),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	283	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	291	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	322	render	AISettings::as_ref(app).is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	353	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/knowledge_page.rs	361	render	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/mcp_servers/list_page.rs	1118	render_file_based_mcp_section	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	review		
+app/src/settings_view/mod.rs	2614	render	AISettings::as_ref(app).is_any_ai_enabled(app),	review		
+app/src/settings_view/privacy_page.rs	1680	should_render	if !AISettings::as_ref(app).is_any_ai_enabled(app) {	review		
+app/src/settings_view/warp_agent_page.rs	698	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	889	new	let is_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	1541	can_use_custom_inference_controls	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3311	render_global_ai_toggle	.check(AISettings::as_ref(app).is_any_ai_enabled(app))	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3384	render_active_ai_toggle	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3725	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3756	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3791	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3823	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3855	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3896	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	3958	render_natural_language_detection_section	let is_toggleable = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4120	render_voice_section	let is_toggleable = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4336	render	let is_toggleable = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4372	render	let is_toggleable = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4408	should_render	&& AISettings::as_ref(app).is_any_ai_enabled(app)	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4440	render	let is_toggleable = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4469	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4503	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4544	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4617	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4709	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	4810	render	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5052	new	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5109	new	AISettings::handle(ctx).as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5255	new	let is_any_ai_enabled = AISettings::handle(ctx).as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5853	render_warp_credit_fallback_toggle	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5861	render_warp_credit_fallback_toggle	ai_settings.is_any_ai_enabled(app),	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	5889	compute	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6163	new	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6288	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6319	new	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6363	render_aws_bedrock_section	let is_any_ai_enabled = ai_settings.is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6598	is_refresh_enabled	AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6677	render_gemini_enterprise_section	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/settings_view/warp_agent_page.rs	6887	render	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	hidden-settings-page		
+app/src/terminal/block_list_element.rs	1137	with_hovered_index	if AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/terminal/history/up_arrow.rs	145	up_arrow_suggestions_for_terminal_surface	&& AISettings::handle(app).as_ref(app).is_any_ai_enabled(app)	review		
+app/src/terminal/input.rs	7492	set_zero_state_hint_text	if toggled_on && AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/input.rs	7579	handle_ai_settings_changed_event	if !ai_settings.as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/input.rs	10714	handle_editor_event	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) && edit_origin.is_user() {	server-suspect		
+app/src/terminal/input.rs	10859	handle_editor_event	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/terminal/input.rs	10880	handle_editor_event	&& AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/terminal/input.rs	11250	handle_editor_event	&& AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/terminal/input.rs	11810	process_paste_event	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/input.rs	14092	input_enter	&& AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/terminal/input.rs	17022	keymap_context	if ai_settings.is_any_ai_enabled(app) {	review		
+app/src/terminal/input/common.rs	41	should_show_terminal_input_message_bar	&& AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/terminal/input/slash_commands/data_source/core.rs	359	base_availability	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/terminal/input/slash_commands/data_source/core.rs	519	match_skills	if !FeatureFlag::ListSkills.is_enabled() || !AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/terminal/input/slash_commands/data_source/saved_prompts.rs	46	saved_prompts_data_source	let ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/terminal/input/slash_commands/data_source/zero_state.rs	50	run_query	&& AISettings::as_ref(app).is_any_ai_enabled(app)	server-suspect		
+app/src/terminal/input/slash_commands/data_source/zero_state.rs	73	run_query	if is_cloud_mode_v2 && AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/terminal/input/slash_commands/mod.rs	482	execute_slash_command	&& !AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/terminal/local_tty/terminal_view_adaptor.rs	1573	start_sharing_session	if !crate::settings::ai::AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/settings.rs	223	should_show_zero_state_block	*self.show_terminal_zero_state_block && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	review		
+app/src/terminal/view.rs	14282	maybe_auto_open_cli_agent_rich_input	|| !ai_settings.is_any_ai_enabled(ctx)	review		
+app/src/terminal/view.rs	14381	handle_cli_agent_sessions_event	&& ai_settings.is_any_ai_enabled(ctx)	review		
+app/src/terminal/view.rs	15458	should_show_agent_mode_setup_for_directory	FeatureFlag::AgentMode.is_enabled() && AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/terminal/view.rs	17686	context_menu_items	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/view.rs	17905	context_menu_items	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/view.rs	18562	input_context_menu_items	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/terminal/view.rs	18762	rebuild_alt_screen_context_menu_items	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/terminal/view.rs	29721	keymap_context	if AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/terminal/view/shared_session/conversation_ended_tombstone_view.rs	499	render_action_buttons	let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	server-suspect		
+app/src/terminal/view/use_agent_footer/mod.rs	335	should_render_use_agent_footer	if !ai_settings.is_any_ai_enabled(app) {	review		
+app/src/terminal/view/zero_state_block.rs	125	new	should_render_nld_checkbox: ai_settings.is_any_ai_enabled(ctx),	review		
+app/src/workflows/workflow_view.rs	2421	render_button_row	if AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/workspace/header_toolbar_item.rs	72	is_supported	AISettings::as_ref(app).is_any_ai_enabled(app)	review		
+app/src/workspace/hoa_onboarding/hoa_onboarding_flow.rs	192	new	let show_oz = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/workspace/one_time_modal_model.rs	944	check_and_trigger_feature_intro_modal	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/workspace/view.rs	2516	show_session_config_modal	let show_oz = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/workspace/view.rs	3247	new	&& AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/workspace/view.rs	6974	unified_new_session_menu_items	let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	server-suspect		
+app/src/workspace/view.rs	11411	open_worktree_in_repo	let pane_type = if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	review		
+app/src/workspace/view.rs	18235	run_tab_config_skill	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	review		
+app/src/workspace/view.rs	18485	handle_command_search_event	if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {	server-suspect		
+app/src/workspace/view.rs	22522	render_settings_error_banner	.is_any_ai_enabled(app)	review		
+app/src/workspace/view.rs	25268	handle_action	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/workspace/view.rs	25289	handle_action	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/workspace/view.rs	25298	handle_action	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/workspace/view.rs	25353	handle_action	if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)	server-suspect		
+app/src/workspace/view.rs	26783	keymap_context	if AISettings::as_ref(app).is_any_ai_enabled(app) {	server-suspect		
+app/src/workspace/view.rs	28060	render	&& AISettings::as_ref(app).is_any_ai_enabled(app)	server-suspect		
+app/src/workspace/view/right_panel.rs	138	attach_terminal	let ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		
+app/src/workspace/view/right_panel.rs	1315	route_review_comments	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/workspace/view/right_panel.rs	1467	log_review_comment_send_status_for_active_tab	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/workspace/view/right_panel.rs	1673	recompute_terminal_availability	let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);	review		
+app/src/workspaces/user_workspaces/mod.rs	1645	is_codebase_context_enabled	let ai_globally_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);	review		

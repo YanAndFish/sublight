@@ -1,0 +1,57 @@
+file	line	binding	source
+app/src/settings_view/agent_profiles_page.rs	1855	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/agent_profiles_page.rs	1869	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/knowledge_page.rs	165	Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/knowledge_page.rs	175	Suggested Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/knowledge_page.rs	187	Drive as agent context	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/privacy_page.rs	2023	cloud AI conversation storage	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	148	AI	flags::IS_ANY_AI_ENABLED,
+app/src/settings_view/warp_agent_page.rs	162	Active AI	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	181	terminal command autodetection in agent input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	196	agent prompt autodetection in terminal input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	211	'#' trigger for AI command search	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	271	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	274	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	296	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	299	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	314	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
+app/src/settings_view/warp_agent_page.rs	339	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
+app/src/settings_view/warp_agent_page.rs	368	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);
+app/src/settings_view/warp_agent_page.rs	470	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	490	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	493	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	509	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	523	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	526	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/settings_view/warp_agent_page.rs	537	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	551	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/settings_view/warp_agent_page.rs	570	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/terminal/input.rs	2293	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/terminal/input.rs	2310	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),
+app/src/terminal/input.rs	2324	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/terminal/view/init.rs	771	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),
+app/src/terminal/view/init.rs	790	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),
+app/src/terminal/view/init.rs	806	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED)
+app/src/terminal/view/init.rs	823	terminal:ask_ai_assistant_last_block	id!("Terminal") & id!("TerminalView_NonEmptyBlockList") & id!(flags::IS_ANY_AI_ENABLED),
+app/src/terminal/view/init.rs	833	terminal:ask_ai_assistant	.with_context_predicate(id!("Input") & id!(flags::IS_ANY_AI_ENABLED)),
+app/src/terminal/view/init.rs	995	TOGGLE_AUTOEXECUTE_MODE_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))
+app/src/terminal/view/init.rs	1004	TOGGLE_QUEUE_NEXT_PROMPT_KEYBINDING	.with_context_predicate(id!(flags::IS_ANY_AI_ENABLED) & id!("Terminal"))
+app/src/terminal/view/init.rs	1048	workspace:init_project_rules	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);
+app/src/terminal/view/init.rs	1056	workspace:add_current_dir_as_project	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))]);
+app/src/terminal/view/init.rs	1075	CYCLE_NEXT_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),
+app/src/terminal/view/init.rs	1086	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED) & id!(flags::ACTIVE_AGENT_VIEW),
+app/src/terminal/view/init.rs	1100	CYCLE_PREVIOUS_ORCHESTRATION_CHILD_AGENT_KEYBINDING	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),
+app/src/terminal/view/init.rs	1117	cmd-meta-enter	id!("Terminal") & id!(flags::IS_ANY_AI_ENABLED),
+app/src/terminal/view/init.rs	1131	let base_context	let base_context = id!(flags::IS_ANY_AI_ENABLED)
+app/src/terminal/view/init.rs	1223	TOGGLE_HIDE_CLI_RESPONSES_KEYBINDING	id!(flags::IS_ANY_AI_ENABLED) & !id!(LONG_RUNNING_AGENT_REQUESTED_COMMAND_CONTEXT_KEY),
+app/src/workspace/mod.rs	758	NEW_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),
+app/src/workspace/mod.rs	767	NEW_AMBIENT_AGENT_TAB_BINDING_NAME	id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED) & !id!("Workspace_PaneDragging"),
+app/src/workspace/mod.rs	1370	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+app/src/workspace/mod.rs	1379	workspace:toggle_ai_assistant	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+app/src/workspace/mod.rs	1425	workspace:create_personal_ai_prompt	id!("Workspace") & id!(flags::ENABLE_WARP_DRIVE) & id!(flags::IS_ANY_AI_ENABLED),
+app/src/workspace/mod.rs	1440	workspace:create_team_ai_prompt	& id!(flags::IS_ANY_AI_ENABLED),
+app/src/workspace/mod.rs	1515	workspace:open_ai_fact_collection	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+app/src/workspace/mod.rs	1529	workspace:open_mcp_servers	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+app/src/workspace/mod.rs	1538	workspace:jump_to_latest_toast	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
+app/src/workspace/mod.rs	1563	workspace:toggle_agent_management_view	.with_context_predicate(id!("Workspace") & id!(flags::IS_ANY_AI_ENABLED))
