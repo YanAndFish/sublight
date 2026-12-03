@@ -3,9 +3,11 @@
 # Smoke-test that a Sublight build opens no network connections beyond loopback.
 #
 # Launches the app with a fresh, empty HOME, polls the sockets of the app and all of its
-# descendant processes with lsof, and fails if any socket has a non-loopback peer. Subtrees rooted
-# at the local agent program (default: opencode) talk to model providers by design: their peers are
-# listed as agent traffic and not checked. The app itself and every other descendant stay checked.
+# descendant processes with lsof, and fails if any socket has a non-loopback peer. The local agent
+# the app started (a direct child of the app that runs an agent program, default: opencode, with the
+# `acp` subcommand) talks to model providers by design: the peers of its subtree are listed as agent
+# traffic and not checked. The app itself and every other descendant stay checked, including other
+# processes with the agent program's name (an MCP server run with node, a command in a terminal).
 # After the watch window, the app's logs are searched for the offline sink address 127.0.0.1:9; a
 # hit other than the startup configuration line means some code path still tried to reach the
 # closed backend, and fails the check.
@@ -15,7 +17,7 @@
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
 #   - DNS lookups go through mDNSResponder on macOS and are not attributed to the app.
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
-#   - Anything the agent program runs (tools, MCP servers) is part of its subtree and not checked.
+#   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
@@ -24,8 +26,8 @@
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
 #   instead of a fresh one; that directory is never deleted.
-#   --agent-program names the executables whose subtrees are not checked; repeatable, and the
-#   first use replaces the default.
+#   --agent-program names the executables the app may run as its agent; repeatable, and the first
+#   use replaces the default.
 
 set -euo pipefail
 
@@ -40,6 +42,9 @@ CLEANUP_POLL_INTERVAL=0.1
 APP_HOME=""
 AGENT_PROGRAMS=(opencode)
 AGENT_PROGRAMS_SET=0
+# The app starts its agent as "<program> acp" (OPENCODE_ARGS in
+# app/src/ai/agent_sdk/driver/harness/acp/local.rs).
+AGENT_SUBCOMMAND="acp"
 # Address of the offline backend sink (warp_core::offline). A trailing digit would be another port.
 SINK_PATTERN='127\.0\.0\.1:9([^0-9]|$)'
 # The app logs its configuration at startup, sink address included (app/src/lib.rs); that line is
@@ -78,11 +83,16 @@ while (( "$#" )); do
         AGENT_PROGRAMS_SET=1
       fi
       IFS=, read -r -a names <<<"$2"
-      AGENT_PROGRAMS+=("${names[@]}")
+      for name in ${names[@]+"${names[@]}"}; do
+        if [[ -n "${name}" ]]; then
+          AGENT_PROGRAMS+=("${name}")
+        fi
+      done
       shift 2
       ;;
     -h|--help)
-      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+      # The header comment, up to the first blank line.
+      sed -n '2,/^$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -91,6 +101,11 @@ while (( "$#" )); do
       ;;
   esac
 done
+
+if (( ${#AGENT_PROGRAMS[@]} == 0 )); then
+  echo "error: --agent-program needs a program name" >&2
+  exit 2
+fi
 
 if [[ ! -f "${BINARY}" || ! -x "${BINARY}" ]]; then
   echo "error: ${BINARY} is not an executable; build it with 'cargo build --bin sublight'" >&2
@@ -110,23 +125,58 @@ if [[ -z "${APP_HOME}" ]]; then
   mkdir -p "${APP_HOME}"
 fi
 
+
+log_inode() {
+  # shellcheck disable=SC2012 # ls is the portable way to read an inode number.
+  ls -i "$1" | awk '{ print $1 }'
+}
+
+log_bytes() {
+  wc -c <"$1" | tr -d ' '
+}
+
+# The app's logs as they are before this run, one "<inode> <bytes>" line each. With a reused HOME
+# they hold earlier runs, and only what this run adds is searched afterwards.
+LOG_FILE="${APP_HOME}/Library/Logs/${LOG_FILE_NAME}"
+LOGS_BEFORE="${WORK_DIR}/logs-before"
+for file in "${LOG_FILE}"*; do
+  if [[ -f "${file}" ]]; then
+    echo "$(log_inode "${file}") $(log_bytes "${file}")"
+  fi
+done >"${LOGS_BEFORE}"
+
 HOME="${APP_HOME}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
-# Prints "<strict|agent> <pid> <command>" for the app and each descendant. A process whose
-# executable name is an agent program, and everything below it, is "agent"; the app itself never is.
+# Prints the pid of each agent the app started: a direct child of the app that runs an agent
+# program with the agent subcommand.
+agent_roots() {
+  local pid name agent
+  for pid in $(pgrep -P "${APP_PID}" 2>/dev/null || true); do
+    name="$(ps -o comm= -p "${pid}" 2>/dev/null || true)"
+    name="${name##*/}"
+    for agent in "${AGENT_PROGRAMS[@]}"; do
+      if [[ "${name}" == "${agent}" ]] && ps -o args= -p "${pid}" 2>/dev/null \
+          | grep -Eq "(^|[[:space:]])${AGENT_SUBCOMMAND}([[:space:]]|$)"; then
+        echo "${pid}"
+      fi
+    done
+  done
+}
+
+# Prints "<strict|agent> <pid> <command>" for the app and each descendant. An agent the app started,
+# and everything below it, is "agent".
 classify_tree() {
-  ps -A -o pid=,ppid=,comm= | awk -v root="${APP_PID}" -v agents="$(IFS=,; echo "${AGENT_PROGRAMS[*]}")" '
+  ps -A -o pid=,ppid=,comm= | awk -v root="${APP_PID}" -v agents="$(agent_roots | paste -sd, -)" '
     BEGIN { n = split(agents, list, ","); for (i = 1; i <= n; i++) is_agent[list[i]] = 1 }
     {
       pid = $1; ppid = $2
       comm = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", comm)
-      name = comm; sub(/.*\//, "", name)
-      command[pid] = comm; agent_root[pid] = (name in is_agent)
+      command[pid] = comm
       children[ppid] = children[ppid] " " pid
     }
     function walk(pid, kind,    k, i, kids) {
-      if (pid != root && agent_root[pid]) kind = "agent"
+      if (pid in is_agent) kind = "agent"
       print kind, pid, command[pid]
       k = split(children[pid], kids, " ")
       for (i = 1; i <= k; i++) walk(kids[i], kind)
@@ -228,20 +278,24 @@ record_peers() {
   done < <(lsof -nP -a -i -p "${pids}" -F cn 2>/dev/null)
 }
 
-# Lists log lines from this run that mention the offline sink. With a reused HOME, rotated logs of
-# earlier runs (*.old.*) are skipped.
+# Lists the log lines this run wrote that mention the offline sink. A log that was there before the
+# run is read from where it ended then, wherever rotation has moved it since.
 sink_hits() {
-  local file
-  for file in "${WORK_DIR}/stdout.log" "${WORK_DIR}/stderr.log" \
-      "${APP_HOME}/Library/Logs/${LOG_FILE_NAME}"*; do
-    [[ -f "${file}" && "${file}" != *.old.* ]] || continue
-    grep -En "${SINK_PATTERN}" "${file}" | grep -Ev "${CONFIG_DUMP_PATTERN}" | head -n 20 \
-      | sed "s|^|  ${file}:|" || true
+  local file before
+  for file in "${WORK_DIR}/stdout.log" "${WORK_DIR}/stderr.log" "${LOG_FILE}"*; do
+    [[ -f "${file}" ]] || continue
+    before="$(awk -v inode="$(log_inode "${file}")" '$1 == inode { print $2 }' "${LOGS_BEFORE}")"
+    # A log shorter than it was has been written anew.
+    if [[ -z "${before}" ]] || (( $(log_bytes "${file}") < before )); then
+      before=0
+    fi
+    tail -c "+$(( before + 1 ))" "${file}" | grep -E "${SINK_PATTERN}" \
+      | grep -Ev "${CONFIG_DUMP_PATTERN}" | head -n 20 | sed "s|^|  ${file}: |" || true
   done
 }
 
 echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${APP_HOME}"
-echo "Agent programs (subtrees not checked): ${AGENT_PROGRAMS[*]}"
+echo "Agent programs (the subtree of one the app starts is not checked): ${AGENT_PROGRAMS[*]}"
 END_TIME=$(( $(date +%s) + DURATION ))
 while (( $(date +%s) < END_TIME )); do
   if ! kill -0 "${APP_PID}" 2>/dev/null; then

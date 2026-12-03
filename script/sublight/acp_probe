@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -234,6 +235,7 @@ def main():
 
     os.makedirs(args.cwd, exist_ok=True)
     env = dict(os.environ)
+    home = None
     if args.isolated:
         home = tempfile.mkdtemp(prefix="acp-probe-home-")
         env["HOME"] = home
@@ -265,8 +267,12 @@ def main():
             session = probe.request("session/new", session_params, 60)
             session_id = (session or {}).get("result", {}).get("sessionId")
         def substitute(params):
-            replaced = params.replace("$SESSION", session_id or "").replace("$CWD", os.path.abspath(args.cwd))
-            return json.loads(replaced)
+            # The placeholders stand inside JSON strings, so their values are escaped as such.
+            def escaped(value):
+                return json.dumps(value)[1:-1]
+
+            replaced = params.replace("$SESSION", escaped(session_id or ""))
+            return json.loads(replaced.replace("$CWD", escaped(os.path.abspath(args.cwd))))
 
         for method, params in args.before:
             probe.request(method, substitute(params), 60)
@@ -313,7 +319,13 @@ def main():
                 probe.log("probe", {"exited_on_stdin_eof": False})
     finally:
         if probe.process.poll() is None:
-            probe.process.kill()
+            try:
+                os.killpg(probe.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            probe.process.wait()
+        if home is not None:
+            shutil.rmtree(home, ignore_errors=True)
     return 0
 
 
