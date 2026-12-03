@@ -665,6 +665,12 @@ impl TurnDriver {
             Ok(None) => Ok(TurnOutcome::Cancelled),
             Err(error) => Err(error),
         };
+        // A permission request read after the cancel went out would otherwise outlive the turn.
+        if matches!(turn_result, Ok(TurnOutcome::Cancelled)) {
+            self.connection
+                .cancel_pending_permission_requests(&self.session_id)
+                .await;
+        }
         let (outcome, is_error) = match &turn_result {
             Ok(outcome) => (outcome.metric_label(), false),
             Err(error) => {
@@ -875,6 +881,12 @@ impl TurnDriver {
                 Wake::Cancel(Ok(ExternalHarnessCancel)) => {
                     if cancel.by != Some(TurnCancellation::Interrupt) {
                         self.begin_interrupt(&mut cancel).await?;
+                    } else {
+                        // A permission request asked after the cancel went out, which the user
+                        // refused by interrupting again, is answered only here.
+                        self.connection
+                            .cancel_pending_permission_requests(&self.session_id)
+                            .await;
                     }
                 }
                 Wake::Cancel(Err(_)) => self.cancels = None,

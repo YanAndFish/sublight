@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use instant::Instant;
 use warp_core::offline::override_offline;
 use warp_files::FileModel;
 use warp_multi_agent_api::message::Message as MessageKind;
@@ -14,11 +15,11 @@ use super::*;
 use crate::ai::agent::{
     AIAgentExchangeId, AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput,
 };
-use crate::ai::agent_sdk::driver::harness::acp::local::PermissionSubject;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{AgentKind, SessionLink};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{
     OptionCategory, OptionChoice, OptionMenu, OptionValue, model_menu,
 };
+use crate::ai::agent_sdk::driver::harness::acp::local::{PermissionSubject, STOP_CANCEL_DEADLINE};
 use crate::ai::blocklist::CancellationRoute;
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::ai::blocklist::block::external_permission_prompt::{
@@ -98,6 +99,70 @@ impl WireLog {
                     .flatten()
             })
             .collect()
+    }
+
+    /// Every message the agent received (`"in"`) or sent (`"out"`), in order.
+    fn entries(&self) -> Vec<(String, serde_json::Value)> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                (
+                    entry["dir"].as_str().unwrap().to_owned(),
+                    entry["msg"].take(),
+                )
+            })
+            .collect()
+    }
+
+    /// Where the agent received its first `session/cancel`.
+    fn cancel_received(&self) -> Option<usize> {
+        self.entries()
+            .iter()
+            .position(|(dir, msg)| dir == "in" && msg["method"] == "session/cancel")
+    }
+
+    /// Where the agent reported `tool_call_id` with `status`.
+    fn reported(&self, tool_call_id: &str, status: &str) -> Option<usize> {
+        self.entries().iter().position(|(dir, msg)| {
+            let update = &msg["params"]["update"];
+            dir == "out" && update["toolCallId"] == tool_call_id && update["status"] == status
+        })
+    }
+
+    /// Where the agent answered the last `session/prompt` it received, and the stop reason it
+    /// gave.
+    fn last_prompt_answer(&self) -> Option<(usize, String)> {
+        let entries = self.entries();
+        let prompt_id = entries
+            .iter()
+            .rev()
+            .find(|(dir, msg)| dir == "in" && msg["method"] == "session/prompt")
+            .map(|(_, msg)| msg["id"].clone())?;
+        entries.iter().enumerate().find_map(|(index, (dir, msg))| {
+            (dir == "out" && msg["id"] == prompt_id && msg.get("method").is_none())
+                .then(|| msg["result"]["stopReason"].as_str())
+                .flatten()
+                .map(|stop_reason| (index, stop_reason.to_owned()))
+        })
+    }
+
+    /// The outcome the agent's permission request for `tool_call_id` was answered with.
+    fn permission_answer(&self, tool_call_id: &str) -> Option<serde_json::Value> {
+        let entries = self.entries();
+        let request_id = entries
+            .iter()
+            .find(|(dir, msg)| {
+                dir == "out"
+                    && msg["method"] == "session/request_permission"
+                    && msg["params"]["toolCall"]["toolCallId"] == tool_call_id
+            })
+            .map(|(_, msg)| msg["id"].clone())?;
+        entries.into_iter().find_map(|(dir, mut msg)| {
+            (dir == "in" && msg.get("method").is_none() && msg["id"] == request_id)
+                .then(|| msg["result"]["outcome"].take())
+        })
     }
 }
 
@@ -938,6 +1003,112 @@ fn a_prompt_for_another_conversation_stops_the_first_session() {
     });
 }
 
+fn exchange_count(ctx: &AppContext, id: AIConversationId) -> usize {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&id)
+        .unwrap()
+        .exchange_count()
+}
+
+#[test]
+fn a_session_let_go_mid_turn_is_killed_only_once_the_agent_has_answered_its_cancel() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--delay-ms",
+                "500",
+                "--wind-down-ms",
+                "100",
+                "--log",
+                &wire.flag(),
+            ],
+        );
+        let first = pane.prompt_new_conversation(&mut app, PROMPT);
+        let pid = pane.wait_for_agent_pid(&app).await;
+        wait_until(&app, "the agent runs its command", |_| {
+            wire.reported("call_1", "in_progress").is_some()
+        })
+        .await;
+        let exchanges = app.read(|ctx| exchange_count(ctx, first));
+
+        pane.use_agent(&mut app, &[]);
+        pane.prompt_new_conversation(&mut app, "something else");
+        wait_for_exit(&app, pid).await;
+
+        let cancel = wire.cancel_received().expect("the turn was cancelled");
+        let aborted = wire
+            .reported("call_1", "failed")
+            .expect("the agent reported its command aborted");
+        let (answered, stop_reason) = wire
+            .last_prompt_answer()
+            .expect("the agent answered the prompt before it was killed");
+        assert!(
+            cancel < aborted && aborted < answered,
+            "{:#?}",
+            wire.entries()
+        );
+        assert_eq!(stop_reason, "cancelled");
+        app.read(|ctx| {
+            assert_eq!(status(ctx, first), ConversationStatus::Cancelled);
+            assert!(
+                !transcript(ctx, first).contains(&"agent: Stopping.".to_owned()),
+                "what the agent sent once let go stays out of the conversation"
+            );
+            assert_eq!(exchange_count(ctx, first), exchanges);
+        });
+    });
+}
+
+#[test]
+fn quitting_mid_turn_kills_the_agent_once_it_has_answered_its_cancel() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--delay-ms",
+                "100",
+                "--wind-down-ms",
+                "100",
+                "--log",
+                &wire.flag(),
+            ],
+        );
+        pane.prompt_new_conversation(&mut app, PROMPT);
+        let pid = pane.wait_for_agent_pid(&app).await;
+        wait_until(&app, "the agent runs its command", |_| {
+            wire.reported("call_1", "in_progress").is_some()
+        })
+        .await;
+
+        // Blocks the foreground thread, as the app's exit does.
+        let quitting = Instant::now();
+        pane.controller.read(&app, |controller, _| {
+            controller
+                .local_agent
+                .binding
+                .as_ref()
+                .and_then(|binding| binding.session.as_ref())
+                .expect("the session is running")
+                .stop_before_quit();
+        });
+        let waited = quitting.elapsed();
+
+        assert!(!is_running(pid));
+        assert!(waited < STOP_CANCEL_DEADLINE, "quitting took {waited:?}");
+        let cancel = wire.cancel_received().expect("the turn was cancelled");
+        let (answered, stop_reason) = wire
+            .last_prompt_answer()
+            .expect("the agent answered the prompt before it was killed");
+        assert!(cancel < answered, "{:#?}", wire.entries());
+        assert_eq!(stop_reason, "cancelled");
+    });
+}
+
 #[test]
 fn deleting_the_conversation_stops_its_session() {
     App::test((), |mut app| async move {
@@ -1287,6 +1458,97 @@ fn stopping_the_turn_while_a_permission_request_waits_answers_it_cancelled() {
             pane.emitted()
                 .contains(&Emitted::FinishedReceivingOutput(id))
         );
+        assert!(is_running(pid), "the session stays up for a follow-up");
+    });
+}
+
+/// A pane whose agent asks to run `echo cleanup` once told to cancel, waiting for the answer
+/// with `wait`, and the conversation it is working on when Stop is pressed.
+async fn stop_an_agent_that_asks_on_cancel(
+    app: &mut App,
+    wire: &WireLog,
+    wait: &str,
+) -> (Pane, AIConversationId, u32) {
+    let pane = Pane::new(
+        app,
+        &[
+            "--delay-ms",
+            "500",
+            "--ask-on-cancel",
+            wait,
+            "--log",
+            &wire.flag(),
+        ],
+    );
+    let id = pane.prompt_new_conversation(app, PROMPT);
+    let pid = pane.wait_for_agent_pid(app).await;
+    wait_until(app, "the agent starts answering", |ctx| {
+        transcript(ctx, id)
+            .iter()
+            .any(|line| line.starts_with("agent: Working on:"))
+    })
+    .await;
+    pane.press_stop(app);
+    (pane, id, pid)
+}
+
+#[test]
+fn refusing_a_request_the_agent_asks_after_stop_ends_the_turn_through_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let (pane, id, pid) = stop_an_agent_that_asks_on_cancel(&mut app, &wire, "wait").await;
+
+        let prompt = pane
+            .wait_for_prompt(&app, id, is_command("echo cleanup"))
+            .await;
+        pane.press(&mut app, &prompt, "ctrl-c");
+        wait_until(&app, "the turn ends", |ctx| {
+            !is_turn_running(&status(ctx, id))
+        })
+        .await;
+
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::Cancelled);
+            assert!(failure_card(ctx, id).is_none());
+            assert!(pane.shown_prompts(ctx).is_empty());
+        });
+        assert_eq!(
+            wire.permission_answer("call_6"),
+            Some(serde_json::json!({"outcome": "cancelled"}))
+        );
+        assert!(
+            is_running(pid),
+            "the agent answered its cancel rather than being killed"
+        );
+    });
+}
+
+#[test]
+fn a_request_the_agent_asks_after_stop_is_withdrawn_when_the_turn_ends() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let (pane, id, pid) = stop_an_agent_that_asks_on_cancel(&mut app, &wire, "nowait").await;
+
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        wait_until(&app, "the late request is answered", |_| {
+            wire.permission_answer("call_6").is_some()
+        })
+        .await;
+        wait_until(&app, "the late request is withdrawn", |ctx| {
+            pane.current_request(ctx, id).is_none() && pane.shown_prompts(ctx).is_empty()
+        })
+        .await;
+
+        assert_eq!(
+            wire.permission_answer("call_6"),
+            Some(serde_json::json!({"outcome": "cancelled"}))
+        );
+        app.read(|ctx| assert_eq!(status(ctx, id), ConversationStatus::Cancelled));
         assert!(is_running(pid), "the session stays up for a follow-up");
     });
 }

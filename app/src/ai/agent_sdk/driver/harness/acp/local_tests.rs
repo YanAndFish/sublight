@@ -319,7 +319,7 @@ impl TestSession {
             std::env::temp_dir().join("local-agent-test"),
         );
         let turn_host = host.clone();
-        let session = run_session(start, attachments, &executor, move |_| {
+        let session = run_session(start, attachments, &executor, move |_, _| {
             turn_host as Arc<dyn TurnHost>
         });
         Self {
@@ -1169,7 +1169,7 @@ fn quitting_cancels_running_turns_and_kills_the_agents_before_returning() {
     session.wait_for_line("agent: Working on: ");
     let pid = session.session.pid().unwrap();
 
-    stop_local_agents_before_quit();
+    session.session.stop_before_quit();
 
     assert!(!is_running(pid));
     let cancel = wire.cancel_received().expect("the turn was cancelled");

@@ -309,6 +309,26 @@ fn a_call_that_never_got_its_input_is_dropped_when_the_turn_ends() {
 }
 
 #[test]
+fn an_id_whose_call_finished_announces_a_new_call() {
+    let mut announcer = ToolCallAnnouncer::default();
+    rewrite_all(
+        &mut announcer,
+        &[
+            shell_announced(),
+            shell_in_progress(),
+            shell_completed(),
+            edit_announced(),
+            edit_in_progress(),
+            edit_completed(),
+        ],
+    );
+
+    // With no `stopReason` in between, as when the agent answers the prompt with an error.
+    assert!(announcer.rewrite(&shell_announced()).is_empty());
+    assert!(announcer.rewrite(&edit_announced()).is_empty());
+}
+
+#[test]
 fn other_lines_pass_through_unchanged() {
     let mut announcer = ToolCallAnnouncer::default();
     let chunk = update(json!({

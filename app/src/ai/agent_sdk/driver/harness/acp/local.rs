@@ -20,17 +20,18 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use command::r#async::Command;
+use event_listener::Event;
 use futures::future::BoxFuture;
 use futures::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use futures::stream::FuturesUnordered;
-use futures::{FutureExt as _, future, pin_mut, select};
+use futures::{FutureExt as _, future, pin_mut, select, select_biased};
 use parking_lot::Mutex;
 use session_sharing_protocol::common::ParticipantId;
 use uuid::Uuid;
 use warp_cli::agent::Harness;
 use warp_core::brand::{PRODUCT_ID, PRODUCT_NAME};
 use warp_core::channel::ChannelState;
-use warp_multi_agent_api::response_event::{StreamFinished, stream_finished};
+use warp_multi_agent_api::response_event::{StreamFinished, StreamInit, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent, response_event};
 use warp_util::path::{resolve_executable, resolve_executable_in_path};
 use warpui::r#async::executor::{Background, BackgroundTask};
@@ -92,8 +93,8 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// How long an agent let go mid-turn has to answer the `session/cancel` that ends the turn
 /// before it is killed. OpenCode answered within 40 ms in every measurement (see
-/// docs/fork/opencode-acp.md). The app's exit waits this long as well.
-const STOP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
+/// docs/fork/opencode-acp.md).
+pub(in crate::ai) const STOP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The id of the message that says what became of the conversation's earlier session.
 const ATTACH_NOTICE_MESSAGE_ID: &str = "local-agent-attach-notice";
@@ -342,6 +343,12 @@ impl LocalAgentSession {
     pub fn note_turn_ended(&self) {
         let _ = self.turns_ended.try_send(());
     }
+
+    /// Stops the session's agent the way the app's exit stops every agent.
+    #[cfg(test)]
+    pub(in crate::ai) fn stop_before_quit(&self) {
+        stop_agents_before_quit(self.process.iter().cloned().collect());
+    }
 }
 
 impl Drop for LocalAgentSession {
@@ -356,11 +363,17 @@ impl Drop for LocalAgentSession {
 /// killed, about [`STOP_CANCEL_DEADLINE`] at most, so no agent is left mid-turn when the app
 /// exits. Blocks the calling thread.
 pub(crate) fn stop_local_agents_before_quit() {
-    let agents: Vec<Arc<AgentProcess>> = AGENTS
-        .lock()
-        .drain(..)
-        .filter_map(|agent| agent.upgrade())
-        .collect();
+    stop_agents_before_quit(
+        AGENTS
+            .lock()
+            .drain(..)
+            .filter_map(|agent| agent.upgrade())
+            .collect(),
+    );
+}
+
+/// [`stop_local_agents_before_quit`] for `agents` alone.
+fn stop_agents_before_quit(agents: Vec<Arc<AgentProcess>>) {
     if agents.is_empty() {
         return;
     }
@@ -397,22 +410,24 @@ pub(in crate::ai) fn start_local_agent(
         start,
         attachments,
         &ctx.background_executor(),
-        move |process| {
+        move |process, turn_state| {
             Arc::new(LocalTurnHost {
                 controller,
                 conversation_id,
                 process,
+                turn_state,
             })
         },
     )
 }
 
-/// [`start_local_agent`] apart from the app: `host` builds the turn host for the spawned agent.
+/// [`start_local_agent`] apart from the app: `host` builds the turn host for the spawned agent
+/// and the session's turn activity.
 fn run_session(
     start: LocalAgentStart,
     attachments: AttachmentResolver,
     executor: &Arc<Background>,
-    host: impl FnOnce(Arc<AgentProcess>) -> Arc<dyn TurnHost>,
+    host: impl FnOnce(Arc<AgentProcess>, Arc<TurnState>) -> Arc<dyn TurnHost>,
 ) -> LocalAgentSession {
     let (events_tx, events) = async_channel::unbounded();
     let (turns_ended, turn_ends) = async_channel::unbounded();
@@ -434,7 +449,7 @@ fn run_session(
         }
     };
     let process = agent.process.clone();
-    let host = host(process.clone());
+    let host = host(process.clone(), turn_state.clone());
     let LocalAgentStart {
         launch,
         conversation_id,
@@ -719,6 +734,8 @@ struct AgentProcess {
     /// conversation alone: the owner has settled its turn, and the controller's sinks may belong
     /// to a later session.
     released: AtomicBool,
+    /// Notified once `released` is set.
+    on_release: Event,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// Closed once the supervisor has seen the agent exit or has killed it.
     alive: async_channel::Receiver<()>,
@@ -750,12 +767,26 @@ impl AgentProcess {
 
     fn release(&self) {
         if !self.released.swap(true, Ordering::SeqCst) {
+            self.on_release.notify(usize::MAX);
             let _ = self.endings.try_send(Ending::AfterTurn);
         }
     }
 
     fn is_released(&self) -> bool {
         self.released.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_released(&self) {
+        loop {
+            if self.is_released() {
+                return;
+            }
+            let listener = self.on_release.listen();
+            if self.is_released() {
+                return;
+            }
+            listener.await;
+        }
     }
 
     fn stderr_tail(&self) -> String {
@@ -859,6 +890,7 @@ fn spawn_agent(
         pid,
         endings,
         released: AtomicBool::new(false),
+        on_release: Event::new(),
         stderr_tail,
         alive,
     });
@@ -1002,9 +1034,8 @@ async fn open_session(
     }))
 }
 
-/// `initialize`; then `session/resume` (or `session/load`) of the linked session when the agent
-/// can reopen it, falling back to a new session if it refuses, else `session/new`, either with the
-/// servers of `mcp` the agent takes; then the choices sent so far.
+/// Opens the agent's session: `link`'s when the agent can reopen it, else a new one, handed the
+/// servers of `mcp` the agent takes, with the choices sent so far applied.
 #[allow(clippy::too_many_arguments)]
 async fn handshake(
     connection: AcpConnection,
@@ -1279,38 +1310,43 @@ fn path_under(path: &str, dir: &Path) -> Option<String> {
 }
 
 /// The turn driver's view of the terminal's AI controller, reached on the foreground thread.
+/// Once the session is released it changes nothing, yet lets the turn running then drain to the
+/// agent's answer: only an answered turn leaves the agent's session idle.
 struct LocalTurnHost {
     controller: ModelSpawner<BlocklistAIController>,
     conversation_id: AIConversationId,
     process: Arc<AgentProcess>,
+    turn_state: Arc<TurnState>,
 }
 
 impl LocalTurnHost {
-    /// Runs `f` on the controller, unless the session's owner has released it by then.
+    /// Runs `f` on the controller. `None` once the session's owner has released it or the
+    /// controller is gone.
     async fn update<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut BlocklistAIController, &mut ModelContext<BlocklistAIController>) -> T
         + Send
         + 'static,
-    ) -> Result<T> {
-        // Checked before reaching the foreground thread too, which waits on the turn to end
-        // while the app quits.
+    ) -> Option<T> {
         if self.process.is_released() {
-            return Err(anyhow!("the session was closed"));
+            return None;
         }
         let process = self.process.clone();
-        self.controller
+        let applied = self
+            .controller
             .spawn(move |controller, ctx| (!process.is_released()).then(|| f(controller, ctx)))
-            .await
-            .map_err(|_| anyhow!("the terminal's AI controller was dropped"))?
-            .ok_or_else(|| anyhow!("the session was closed"))
+            .fuse();
+        // Not left waiting on the foreground thread once released: the app's exit blocks it until
+        // the turn has ended.
+        let released = self.process.wait_until_released().fuse();
+        pin_mut!(applied, released);
+        select_biased! {
+            applied = applied => applied.ok().flatten(),
+            () = released => None,
+        }
     }
 
-    async fn apply_event(
-        &self,
-        stream_id: ResponseStreamId,
-        event: response_event::Type,
-    ) -> Result<()> {
+    async fn apply_event(&self, stream_id: ResponseStreamId, event: response_event::Type) {
         self.update(move |controller, ctx| {
             controller.apply_external_harness_event(
                 &stream_id,
@@ -1320,22 +1356,44 @@ impl LocalTurnHost {
                 ctx,
             );
         })
-        .await
+        .await;
+    }
+}
+
+/// A turn no conversation shows.
+fn unshown_turn() -> ExternalHarnessTurn {
+    let request_id = Uuid::new_v4().to_string();
+    let stream_id = ResponseStreamId::for_shared_session(&StreamInit {
+        request_id: request_id.clone(),
+        ..Default::default()
+    });
+    ExternalHarnessTurn {
+        stream_id,
+        request_id,
     }
 }
 
 #[async_trait]
 impl TurnHost for LocalTurnHost {
+    /// Once the session is released, a stream the running turn asks for is one nothing shows,
+    /// and no further turn begins.
     async fn begin_turn(&self, initiator: Option<ParticipantId>) -> Result<ExternalHarnessTurn> {
         let conversation_id = self.conversation_id;
-        self.update(move |controller, ctx| {
-            if let Some(initiator) = initiator {
-                controller.set_current_response_initiator(initiator);
+        let begun = self
+            .update(move |controller, ctx| {
+                if let Some(initiator) = initiator {
+                    controller.set_current_response_initiator(initiator);
+                }
+                controller.begin_external_harness_turn(conversation_id, None, ctx)
+            })
+            .await;
+        match begun {
+            Some(turn) => {
+                turn.map_err(|error| anyhow!("could not open conversation turn: {error}"))
             }
-            controller.begin_external_harness_turn(conversation_id, None, ctx)
-        })
-        .await?
-        .map_err(|error| anyhow!("could not open conversation turn: {error}"))
+            None if self.turn_state.is_in_turn() => Ok(unshown_turn()),
+            None => Err(anyhow!("the session was closed")),
+        }
     }
 
     async fn on_prompt_submitted(&self) {}
@@ -1352,7 +1410,8 @@ impl TurnHost for LocalTurnHost {
             stream_id.clone(),
             response_event::Type::ClientActions(response_event::ClientActions { actions }),
         )
-        .await
+        .await;
+        Ok(())
     }
 
     async fn finish_turn(
@@ -1362,14 +1421,15 @@ impl TurnHost for LocalTurnHost {
     ) -> Result<()> {
         if let Some(stream_finished::Reason::InternalError(error)) = finished.reason {
             let failure = LocalAgentFailure::Turn(error.message);
-            return self
-                .update(move |controller, ctx| {
-                    controller.fail_local_agent_turn(&stream_id, failure, ctx);
-                })
-                .await;
+            self.update(move |controller, ctx| {
+                controller.fail_local_agent_turn(&stream_id, failure, ctx);
+            })
+            .await;
+            return Ok(());
         }
         self.apply_event(stream_id, response_event::Type::Finished(finished))
-            .await
+            .await;
+        Ok(())
     }
 
     async fn cancel_turn(&self, stream_id: ResponseStreamId, by: TurnCancellation) {
@@ -1410,7 +1470,6 @@ impl TurnHost for LocalTurnHost {
             controller.show_external_harness_prompt_queued(conversation_id, &prompt, ctx)
         })
         .await
-        .ok()
     }
 
     async fn hide_queued_prompt(&self, query_id: QueuedQueryId) {

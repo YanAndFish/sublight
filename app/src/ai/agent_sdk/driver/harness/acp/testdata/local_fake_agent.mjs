@@ -9,8 +9,8 @@
 // keeps its own settings, which `session/set_config_option` changes the way OpenCode does.
 //
 // Usage: node local_fake_agent.mjs [--delay-ms N] [--resume | --refuse-resume | --sessions PATH]
-//          [--crash-after N] [--auth-required] [--ignore-cancel]
-//          [--ask-permission [--concurrent-asks]] [--log PATH]
+//          [--crash-after N] [--auth-required] [--ignore-cancel] [--wind-down-ms N]
+//          [--ask-on-cancel wait|nowait] [--ask-permission [--concurrent-asks]] [--log PATH]
 //          [--echo-model] [--switch-model VALUE] [--no-model-option] [--refuse-config]
 //          [--no-http-mcp]
 //
@@ -26,6 +26,11 @@
 //   --crash-after N   exit with status 3 right after the Nth `session/update`
 //   --auth-required   fail `session/new` with ACP's auth-required error
 //   --ignore-cancel   keep running a turn after `session/cancel`
+//   --wind-down-ms N  after `session/cancel`, report the running tool call failed and send a
+//                     `Stopping.` message, N ms apart, before answering `cancelled`, as OpenCode
+//                     reports the call it aborted
+//   --ask-on-cancel W after `session/cancel`, ask permission to run `echo cleanup` (call_6) before
+//                     answering `cancelled`: with `wait` once it is answered, with `nowait` at once
 //   --ask-permission  ask before the shell and edit calls; a rejected call is reported failed and
 //                     not run. Each answer is echoed as `permission <toolCallId>: <optionId>`.
 //   --concurrent-asks with --ask-permission, a second command (`echo second`, call_5) asks while
@@ -55,12 +60,14 @@ const acceptResume = flag("--resume");
 const refuseResume = flag("--refuse-resume");
 const authRequired = flag("--auth-required");
 const ignoreCancel = flag("--ignore-cancel");
+const windDownMs = numberFlag("--wind-down-ms");
 const askPermission = flag("--ask-permission");
 const concurrentAsks = flag("--concurrent-asks");
 const valueFlag = (name) => {
   const index = args.indexOf(name);
   return index === -1 ? null : args[index + 1];
 };
+const askOnCancel = valueFlag("--ask-on-cancel");
 const logPath = valueFlag("--log");
 const sessionsPath = valueFlag("--sessions");
 const echoModel = flag("--echo-model");
@@ -185,6 +192,9 @@ function request(method, params) {
 }
 
 function update(update) {
+  if (turn !== null && update.sessionUpdate === "tool_call_update") {
+    turn.running = update.status === "in_progress" ? update.toolCallId : null;
+  }
   updatesSent += 1;
   const crash = crashAfter !== null && updatesSent >= crashAfter;
   send({ method: "session/update", params: { sessionId: session.id, update } }, crash ? () => {
@@ -360,8 +370,38 @@ async function write() {
   });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// What the agent still sends between a `session/cancel` and its answer.
+async function windDown() {
+  if (windDownMs !== null) {
+    await sleep(windDownMs);
+    if (turn.running !== null) {
+      update({
+        sessionUpdate: "tool_call_update", toolCallId: turn.running, status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Tool execution aborted" } }],
+      });
+    }
+    await sleep(windDownMs);
+    message("wind-down", "Stopping.");
+    await sleep(windDownMs);
+  }
+  if (askOnCancel !== null) {
+    const rawInput = { command: "echo cleanup", cwd: session.cwd };
+    const asked = request("session/request_permission", {
+      sessionId: session.id,
+      toolCall: {
+        toolCallId: "call_6", name: "shell", title: "echo cleanup", kind: "execute", status: "pending",
+        locations: [{ path: session.cwd }], rawInput,
+      },
+      options: PERMISSION_OPTIONS,
+    }).catch(() => null);
+    if (askOnCancel === "wait") await asked;
+  }
+}
+
 async function runTurn(prompt) {
-  turn = { cancelled: false, steers: [], wake: () => {} };
+  turn = { cancelled: false, steers: [], wake: () => {}, running: null };
   try {
     const promptText = prompt
       .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
@@ -404,6 +444,7 @@ async function runTurn(prompt) {
     };
   } catch (error) {
     if (error === CANCELLED) {
+      await windDown();
       touchSession();
       return { stopReason: "cancelled" };
     }

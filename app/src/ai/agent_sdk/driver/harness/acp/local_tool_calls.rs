@@ -43,7 +43,7 @@ pub(super) struct ToolCallAnnouncer {
     /// Announcements not yet sent, by tool call id: the agent's notification with every later
     /// update to the call merged into it.
     held: HashMap<String, Value>,
-    /// Calls announced in the current turn, whose later notifications pass through.
+    /// Calls announced and not yet finished, whose later notifications pass through.
     announced: HashSet<String>,
 }
 
@@ -102,7 +102,12 @@ impl ToolCallAnnouncer {
                 }
                 self.announce_if_complete(&id, input_arrived)
             }
-            _ => vec![line.to_owned()],
+            _ => {
+                if is_finished(update) {
+                    self.announced.remove(&id);
+                }
+                vec![line.to_owned()]
+            }
         }
     }
 
@@ -113,7 +118,8 @@ impl ToolCallAnnouncer {
             return Vec::new();
         };
         let call = &held["params"]["update"];
-        let complete = if is_finished(call) {
+        let finished = is_finished(call);
+        let complete = if finished {
             true
         } else if call.get("kind").and_then(Value::as_str) == Some("edit") {
             has_diff(call)
@@ -126,7 +132,9 @@ impl ToolCallAnnouncer {
         let Some(mut message) = self.held.remove(id) else {
             return Vec::new();
         };
-        self.announced.insert(id.to_owned());
+        if !finished {
+            self.announced.insert(id.to_owned());
+        }
         if let Some(call) = message.pointer_mut("/params/update") {
             call["sessionUpdate"] = json!("tool_call");
             add_created_file_diff(call);
