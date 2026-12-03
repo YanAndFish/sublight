@@ -7,6 +7,7 @@
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) mod external_harness;
 pub mod input_context;
+mod local_agent;
 mod pending_response_streams;
 pub mod response_stream;
 pub(super) mod shared_session;
@@ -366,6 +367,7 @@ pub struct BlocklistAIController {
     /// harness driving it instead of interrupting the terminal.
     external_harness_cancel_sink:
         Option<async_channel::Sender<external_harness::ExternalHarnessCancel>>,
+    local_agent: local_agent::LocalAgentState,
 
     /// Ambient agent task ID attached to this controller. This is a property of the controller, and not an individual
     /// conversation, because the ambient agent task driver owns the entire Warp window working on a task, and any
@@ -799,6 +801,7 @@ impl BlocklistAIController {
             native_prompt_conversation_id: None,
             external_harness_prompt_sink: None,
             external_harness_cancel_sink: None,
+            local_agent: local_agent::LocalAgentState::new(ctx),
             ambient_agent_task_id: None,
             attachments_download_dir: None,
             pending_auto_resume_handles: HashMap::new(),
@@ -1451,6 +1454,10 @@ impl BlocklistAIController {
         additional_attachments: HashMap<String, AIAgentAttachment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if local_agent::is_active() {
+            self.send_to_local_agent(None, query, &additional_attachments, is_queued_prompt, ctx);
+            return;
+        }
         let participant_id = participant_id.or_else(|| self.get_sharer_participant_id());
         let running_command = {
             let terminal_model = self.terminal_model.lock();
@@ -1651,6 +1658,15 @@ impl BlocklistAIController {
         base: Option<BaseUserQuery>,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
+        if local_agent::is_active() {
+            return self.send_to_local_agent(
+                Some(conversation_id),
+                query,
+                &additional_attachments,
+                is_queued_prompt,
+                ctx,
+            );
+        }
         let is_viewer = self
             .terminal_model
             .lock()
@@ -3375,6 +3391,12 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
+        if local_agent::is_active() {
+            log::warn!("Not sending an agent request to the server while offline");
+            return Err(anyhow!(
+                "agent requests to the server are disabled while offline"
+            ));
+        }
         let history_model = BlocklistAIHistoryModel::handle(ctx);
         let (
             conversation_id,
@@ -3735,6 +3757,9 @@ impl BlocklistAIController {
         reason: CancellationReason,
         ctx: &mut ModelContext<Self>,
     ) -> CancellationRoute {
+        if self.local_agent_keeps_turn(conversation_id, reason) {
+            return CancellationRoute::ExternalHarness;
+        }
         self.commands_interrupted_for_injection
             .remove(&conversation_id);
         // Restore the user's keyboard focus if a background computer-use session is still active
@@ -3957,6 +3982,7 @@ impl BlocklistAIController {
     ) -> bool {
         self.in_flight_response_streams
             .try_cancel_stream(response_stream_id, reason, ctx)
+            || self.cancel_local_agent_stream(response_stream_id, reason, ctx)
     }
 
     /// Forwards a response event to shared-session viewers when this controller is the sharer.

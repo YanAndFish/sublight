@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use settings::Setting as _;
 use warp_core::channel::ChannelState;
+use warp_core::offline::is_offline;
 use warpui::{AppContext, ModelContext, SingletonEntity, ViewHandle, WindowId};
 
 use crate::drive::settings::WarpDriveSettings;
@@ -316,6 +317,7 @@ pub(crate) fn surface_unavailable_reason(
             Some("Drive is disabled")
         }
         SurfaceDestination::WarpDrive => None,
+        SurfaceDestination::AiAssistant if is_offline() => Some("Not available offline"),
         SurfaceDestination::AiAssistant if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) => {
             Some("AI features are disabled")
         }

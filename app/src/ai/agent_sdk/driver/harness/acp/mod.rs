@@ -21,6 +21,7 @@ mod cli_transcript;
 mod connection;
 mod inbox;
 mod launch;
+pub(crate) mod local;
 mod manifest;
 mod mapping;
 mod mcp_projection;

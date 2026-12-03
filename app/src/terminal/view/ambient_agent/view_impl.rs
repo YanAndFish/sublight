@@ -676,6 +676,9 @@ impl TerminalView {
         initial_prompt: Option<String>,
         ctx: &mut ViewContext<Self>,
     ) {
+        if !FeatureFlag::CloudMode.is_enabled() {
+            return;
+        }
         let is_nested_cloud_mode = self.is_nested_cloud_mode(ctx);
 
         // (1) If we're currently in an empty cloud mode session (setup/composing; no

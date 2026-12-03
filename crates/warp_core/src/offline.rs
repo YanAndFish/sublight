@@ -13,8 +13,8 @@ const OFFLINE_WS_URL: &str = "ws://127.0.0.1:9/graphql/v2";
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 
-/// Features that require Warp's servers, are tied to a Warp account, or route model-provider
-/// credentials through the app.
+/// Features that require Warp's servers, are tied to a Warp account, route model-provider
+/// credentials through the app, or belong to Warp's own agent rather than the local one.
 pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     // Updates, changelog and crash reporting are served by Warp.
     FeatureFlag::Autoupdate,
@@ -106,6 +106,15 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::ManagedMcpCredentialRefresh,
     // Downloads its remote helper binary from Warp's servers.
     FeatureFlag::SshRemoteServer,
+    // Parts of Warp's own agent that the local agent does not have: its tips, resuming and
+    // rewinding its checkpoints, auto-approving its commands, and editor selections as context.
+    FeatureFlag::AgentTips,
+    FeatureFlag::AIResumeButton,
+    FeatureFlag::RevertToCheckpoints,
+    FeatureFlag::FastForwardAutoexecuteButton,
+    FeatureFlag::SelectionAsContext,
+    // Offers a Warp-branded plugin for OpenCode.
+    FeatureFlag::OpenCodeNotifications,
     // Debug-only telemetry sinks.
     FeatureFlag::WithSandboxTelemetry,
 ];

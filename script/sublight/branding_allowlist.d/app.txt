@@ -39,3 +39,9 @@ app/src/server/telemetry/events.rs	Warp|warpify|Warpif  # hidden: telemetry even
 
 # --- Text that refers to upstream Warp ---
 app/src/workspace/view/openwarp_launch_modal/view.rs	Warp|^Oz$|oz\.warp\.dev  # upstream announcement modal about Warp itself going open source; refers to upstream Warp and its Oz platform (should be disabled in the fork)
+
+# Upstream artwork the check finds by file name (check_branding BRAND_ASSET_NAMES). Raster images
+# cannot carry the generated-by header, so each is listed with why no user sees it.
+app/assets/async/png/oz_*.png  # hidden: Oz launch modal art; FeatureFlag::OzLaunchModal is in offline DISABLED_FEATURES
+app/assets/async/png/onboarding/openwarp_launch_banner.png  # hidden: open-source launch modal art; FeatureFlag::OpenWarpLaunchModal is in offline DISABLED_FEATURES
+app/assets/resources/mac/warp_install_image.png  # upstream DMG background; script/macos/bundle uses sublight_install_image.png for the oss channel

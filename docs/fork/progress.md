@@ -12,7 +12,7 @@
 | M0 仓库与构建基线 | 本地完成，CI 部分验证 | 见下文"M0" |
 | M1 改名与品牌剥离 | 代码完成，CI 部分验证；人工事项未办 | 见下文"M1" |
 | M2 切断闭源后端 | 代码已合入，部分验证 | 见下文"M2"（PR #1 及形式化验证修复 PR #6–#9 已合入） |
-| M3 OpenCode 接入 Agent 面板 | 未开始 | |
+| M3 OpenCode 接入 Agent 面板 | 代码完成，本机部分验证；PR 待合入 | 见下文"M3"（分支 `m3-local-agent`） |
 | M4 本地模型 | 未开始 | |
 | M5 发布 | 未开始 | |
 
@@ -109,6 +109,80 @@ PR 评审修正（2026-12-01）：
 - `ContextFlag::CreateSharedSession` 没有单独关闭（它的禁用函数是私有的）。会话共享已由 `CreatingSharedSessions`、`ViewingSharedSessions` 等功能开关强制关闭，并且 `session_sharing_server_url` 为 `None`。
 - debug 菜单里的 "Create anonymous user" 仍在（只有 debug 构建会显示），请求会发往 `127.0.0.1:9` 并失败。
 
+## M3 OpenCode 接入 Agent 面板
+
+做法：图形界面进程直接把用户本机的 `opencode acp` 起成子进程（管道 stdio），复用上游 `acp/` 下的协议层和回合状态机，不走上游的 CLI 驱动路径，不碰服务端接口。新逻辑都在分叉自己的文件里：
+
+- `app/src/ai/agent_sdk/driver/harness/acp/local.rs`：启动、握手、新开或续接会话、取消、退出时收尾。同目录的 `local_tool_calls.rs` 把 OpenCode 的工具调用整理成上游渲染认识的形状，`local_link.rs` 管"对话对应哪个代理会话"，`local_options.rs` 管代理通告的设置（模型等），`local_mcp.rs` 管交给代理的 MCP 服务器。
+- `app/src/ai/blocklist/controller/local_agent.rs`：控制器接缝。离线时 Agent 面板的提示在这里分流给本地代理，`send_request_input` 开头另有硬拦截，离线时绝不构造发往服务端的请求。
+- `app/src/ai/blocklist/external_permission.rs`、`block/external_permission_prompt.rs`：对话内的权限确认框。
+- `app/src/terminal/profile_model_selector/local_agent.rs`：模型芯片。
+- 上游文件里只留钩子：58 个上游 `.rs` 文件合计 +331/−82 行，每处几行（`git diff --diff-filter=M --numstat origin/main..HEAD`，不计测试、脚本、文档、图形资源和 `offline_ui.rs` 这类分叉自己的文件；2026-12-03 评审修复后重新统计）。
+- OpenCode 的线上行为都是实测后才写代码的，记录在 [opencode-acp.md](opencode-acp.md)，用 `script/sublight/acp_probe` 可以重录。放开 `is_any_ai_enabled` 之后哪些入口会露出来，由 `script/sublight/audit_ai_gates` 列出，判定结果在 [ai-gate-audit.md](ai-gate-audit.md)。
+
+与 landing-plan 第 M3 节的偏差（不注册 `manifest.rs` 适配器、不在终端会话里启动、不抽窄接口、不预检登录状态、AI 门槛只看总开关、确认框不经本地执行器）及理由见"已决定"。
+
+实机验证都是 debug 版对真实 OpenCode 2.4.2，离线、未登录，在一个临时项目目录里做的（2026-12-02）。
+
+| 验收项 / 任务 | 状态 | 依据 |
+|---|---|---|
+| 未登录下由 OpenCode 完成"读文件、改文件、跑命令"的完整回合 | 本机通过 | 实机：思考、读、改、跑、总结一轮走完，磁盘上的文件确实被改 |
+| 差异与命令块以原生样式展示 | 本机通过，有限制 | 实机：命令块运行中显示真实命令；改文件是只读差异块，没有接受/编辑按钮；新建文件显示为全新增。覆盖写入（`write` 已有文件）也显示成全新增，见已知限制 |
+| 可取消 | 本机通过（Stop 按钮）；ctrl-c **未实机** | 实机：Stop 终止了 `sleep 40`，命令块标为已中断，代理进程保留，之后可继续追问。ctrl-c 走同一条取消路径，只有单元测试（后台操作工具发不出这个键） |
+| 可追问 | 本机通过 | 实机：回合结束后追问复用同一会话；回合进行中追问被并入当前回合，并显示为独立的一块 |
+| 重启后本地历史可见 | 本机通过，有限制 | 实机：重启后对话都在列表里，内容恢复，追问能续接上下文。退出时正在进行的那一轮不在恢复出的历史里，见已知限制 |
+| 全程无 `warp.dev` 请求 | 本机通过（脚本能看到的范围内） | `check_egress --home $HOME --duration 200` 期间跑了一轮真实回合：应用及非代理子进程没有非回环连接，日志里没有请求打到 `127.0.0.1:9`。脚本的局限同 M2。代理子树（OpenCode 连模型服务商）按设计不检查 |
+| 权限确认框（对话内） | 本机通过；两条路径**未实机** | 实机：允许一次、始终允许、拒绝（按键和点击）、改文件的卡片（相对路径、`+1 −1`）、等待确认时再追问、标签页的"需要关注"指示；确认过程中本机不执行该命令。等待时按 ctrl-c、等待时点 Stop 只有单元测试 |
+| 拒绝或中途放弃的回合干净收尾 | 本机通过；三条路径**未实机** | 实机：拒绝后先发 `session/cancel` 再应答，OpenCode 把会话记为 `interrupted` 且空闲，文件未改，代理进程仍在；回合中退出应用，约 1 秒内进程全部结束，会话同样空闲。回合中关面板、切换对话、删除对话走同一段逻辑，只有单元测试 |
+| 续接：新进程接着用对话原来的会话 | 本机通过；一种情况**未实机** | 实机：重启后追问有上下文；会话没变时不提示（`Resumed(Unchanged)`）；应用关闭期间会话在别处多了一轮时提示，且代理知道那一轮；连接记录指向不存在的会话时新开并提示（`Fresh(Gone)`）；回合中退出后重启不再误报"在别处被更新"（`Resumed(Unknown)`）。换了目录的续接（`OtherDirectory`）按设计新开，没有实机走过 |
+| 模型芯片 | 本机通过；部分情况**未实机** | 实机：芯片列出 OpenCode 通告的模型，当前项打勾；默认模型当时不可用（服务商报错），换模型后同一会话下一轮成功；回合进行中换模型，下一步就用了新模型（OpenCode 的会话导出逐条核对过）；新对话显示 "default"，不带上别的对话的选择；重启续接后芯片显示会话里保存的模型。"所选模型已不再提供"和"代理拒绝修改"两种提示只有对假代理的测试 |
+| MCP 透传 | 本机通过（stdio）；http **未实机** | 实机：`~/.sublight/.mcp.json` 里配的 stdio 服务器由应用启动，并在续接会话时交给 OpenCode；OpenCode 另起了一份并调用了它的工具，结果正确；配置里的环境变量值没有出现在应用日志里。带请求头的 http 服务器、移除配置后不再传递，只有单元测试 |
+| 错误卡片 | 部分验证 | 实机只见过"回合失败"这一张（模型不可用）。未安装、需要登录、启动失败、握手失败、远程会话这五张只有对假代理和桩的测试。回合失败卡片的标题在实机后由 "The local agent stopped" 改成了 "The local agent did not finish this turn"（代理其实还在），改后的文案未再实机看过 |
+| 入口与失效界面 | 本机通过；评审后新隐藏的几处**未实机** | 实机：Agent 入口、AI 菜单、左侧对话列表（不再要求登录）可用；额度警告、点赞点踩、用量、Resume 提示、▷▷ 按钮、`/plan`、`/compact-and` 等已隐藏；状态行是 "Working…"，图标是分叉自己的标记。2026-12-03 评审后又隐藏了分叉对话的各个入口、`/add-mcp`、`/open-project-rules`、对话详情里的 "Credits used"、模型芯片里的执行配置一栏，这几处只有单元测试 |
+
+校验结果（2026-12-02，本机 macOS arm64，分支 `m3-local-agent`）：
+
+- `check_branding`、`format --check`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`cargo clippy -p warp --all-targets --tests -- -D warnings`、`cargo build --bin sublight`：通过。
+- 全量单元测试 14,165 个：14 个失败。13 个在"测试基线"清单内：`declarations_writer_*` ×5、`standby_command_bootstrap_subprocess`、`remote_*` ×4、`pane_group::tests::local_child_restoration::*` ×3。第 14 个是 `terminal::view::tests::drag_drop_image_in_cli_agent_long_running_command_pastes_via_clipboard`，它用系统剪贴板，全量运行时失败，单独重跑通过，已补进基线清单。
+- `local_child_restoration` 这次单独运行也不稳定：两次分别失败 4 个和 2 个，子集不同，都是 `assert_eventually!` 等待超时。本分支没有改 `app/src/pane_group`，判断为已知的时序问题（当时机器上还有另一个 `cargo check` 在跑）；**没有在 `origin/main` 上重跑对照**。
+- M3 新增的测试（`harness::acp::local*`、`blocklist::controller::local_agent`、`external_permission*`、`offline_ui`、`settings::ai`）全部通过。
+- `check_egress --home $HOME --duration 200`（期间一轮真实回合）：通过。子进程清单里有上游代码审查功能调用的 `gh`，见待决事项。
+- CI 未跑（分支尚未推送时的本机结果）。
+
+评审后的修复（2026-12-03）。PR #10 的评审（代码审查加四个 TLA+ 模型）提出 14 条发现和若干小项，逐条对照源码确认后处理如下：
+
+- 已修，有先失败后通过的测试（对假代理）：放开会话时回合没等到代理应答就被结束进程（1）；先 Stop 再拒绝晚到的权限请求时永久挂起（2）；对话转到另一个面板后旧面板仍绑定（3）；关面板、清屏时回合不结为取消（4）；被放开的会话留下的追问行被带进下一个会话、"Send now" 和回合结束时的自动发送把追问发两遍（5，其中自动发送这一条是修复时发现的）；取消后晚到的权限请求留下卡片（6）；连接记录的"回合未结"标记被乱序事件清掉，导致误报"在别处被更新"（7）；被替换会话的设置事件改了芯片（8）；`warp.dev.` 这类带末尾点的主机名绕过 MCP 过滤（9）；离线下可达但无效的入口（10）；权限卡片每次渲染都重算差异（11）；`check_egress` 按程序名放过非代理进程（12）；测试与规范类小项（13、14）。
+- 没有改：回合中模型选择被拒绝时的界面提示（见已知限制）；评审里"`report_link_after_turns` 的任务句柄未保存会被取消"这一条不成立（丢弃句柄只是分离任务）。#11、#12 两个单独的 issue 不在这次范围内。
+- 实机（修复后的 debug 版对真实 OpenCode）：只走了一条。续接一个旧对话，让代理跑 `sleep 40`，权限卡片上点"允许一次"，命令运行中从菜单退出应用：约 2 秒内应用和 `opencode acp` 进程都结束，日志里没有"1 秒内没等到取消应答"和"退出时还有代理没停"两条告警。
+- **未实机**：其余修复的路径只有对假代理的单元测试，包括回合中关面板、清屏、在另一个面板打开对话、被持有的追问行、先 Stop 再拒绝晚到的权限请求。实机时想关掉正在跑回合的标签页，后台操作工具点不中标签栏，没有做成。
+- 校验（本机 macOS arm64）：`check_branding`、`format --check`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`cargo clippy -p warp --all-targets --tests -- -D warnings`、`cargo build --bin sublight` 通过。全量单元测试 14,195 个：9 个失败，都在"测试基线"清单内（`declarations_writer_*` ×5、`remote_move_*` ×2、`local_child_restoration::restored_local_child_subtree_startup_gate`、`standby_command_bootstrap_subprocess`）。
+
+已知限制：
+
+- 退出应用时正在进行的那一轮，重启后不在历史里（OpenCode 的会话里有它，记为被中断）。
+- 应用崩溃或被强制结束时来不及取消，那一轮没有收尾；OpenCode 的后台服务下次启动时可能接着把它跑完（见 opencode-acp.md"未收尾的回合"）。正常退出、拒绝、Stop、关面板都会先取消。
+- 拒绝一次权限请求会结束整个回合（OpenCode 的行为）。回合进行中追加的追问如果碰上这一轮被拒绝，会丢失。
+- 代理不支持回合中并入追问时，追问由代理一侧持有，在队列里显示为一行：这一行的 "Send now" 是禁用的，删除按钮点了没有效果，撤不回来。面板放开会话时（切换或删除对话、关面板、清屏、对话被另一个面板打开），被持有的追问随会话一起丢弃。
+- 一个模型选择如果在代理应答之前面板就换了对话，会在该对话的下一个会话里重发一次；这期间用户在应用外改过的模型会被它盖掉。
+- 回合进行中的模型选择被代理拒绝时，只写日志，界面没有提示（要在上游的选择器里加约 25–30 行，没有做）。
+- 等待权限确认时按 cmd-K 清屏，对话仍绑定着并继续等待，到下一条提示才被取消。
+- 追问的回合刚开始、还没标记为进行中的那一瞬间放开会话，`session/prompt` 仍可能发给正在结束的代理（窗口很小，没有复现过）。回合正常结束时还挂着的权限请求，之后被拒绝时仍不会应答（上游回合间的取消分支没有改）。
+- 等待权限确认时，Stop 按钮和状态行不显示，出口是卡片上的选项或 ctrl-c。
+- 续接时的提示（"Note from Sublight: …"）现在是一条普通的代理消息，不是弱化样式。上游 PR warpdotdev/warp#17041（"Render ACP harness notices as inline warning rows"，2026-12-02 提出）合入并同步后可以改用它。
+- 透传的 MCP 服务器，其工具在 OpenCode 里**不经用户确认**就会运行（OpenCode 不为 MCP 调用发权限请求）。stdio 服务器会有两份进程：应用一份，OpenCode 一份。MCP 调用在界面上是一张通用的 "tool: execute" 卡片，内容是 OpenCode 生成的调用代码。
+- 只透传 MCP 配置文件里的服务器。MCP 设置页安装的服务器是 Drive 对象，离线下建不出来。应用通过 OAuth 登录的服务器、`warp.dev` 上的服务器（主机名按 DNS 的比法：不分大小写、忽略末尾的点）和 URL 里读不出主机名的服务器不透传。服务器配置里的环境变量和请求头会原样交给代理进程（只写进它的 stdin，不进日志）。
+- 模型芯片在本次启动后第一个会话打开之前不显示（清单只有代理知道）。菜单是一个一百多项的平铺列表，没有搜索和分组。推理强度和模式两个设置已建模，没有界面。`/model` 仍隐藏。
+- 权限卡片里的改动是摘要（文件名和增删行数），完整差异在工具调用完成后显示。覆盖写入已有文件显示成全新增。
+- 首条提示回显时带着 `/agent ` 前缀（上游的显示规则，代理收到的是纯文本）。
+- 代理进程拿到的是应用的环境变量加交互式 shell 的 PATH；只在 `.zshrc` 里导出的服务商密钥到不了它。用 `opencode auth login` 登录的不受影响。
+- 会话的工作目录在创建时固定；SSH 等远程面板不支持，给出提示；块引用和本地图片不随提示发送。
+- 工具调用的整理只覆盖 bash、read、edit、write 四种形状。
+- npm 安装的 OpenCode 在 `check_egress` 里显示为 `node`，需要用 `--agent-program node` 才会被当作代理子树。
+- wasm 目标很可能编译不过（没有构建过）；本分叉只做 macOS。
+- 重新构建的 debug 包用 `open` 启动时，如果"访问可移除宗卷"的授权弹不出来（例如锁屏），应用会卡在启动阶段。
+
+新增脚本：`script/sublight/acp_probe`（对真实代理录制 ACP 往来）、`script/sublight/audit_ai_gates`（列出 `is_any_ai_enabled` 的调用点并核对判定表，CI 的检查任务里运行 `--check`）。`check_egress` 新增 `--home`、`--agent-program`，并忽略启动时那行配置输出；只有应用直接启动、且带 `acp` 子命令的代理程序才算代理子树的根，日志只检查本次运行新写入的部分。
+
 ## 平台范围
 
 - **macOS**：首发与唯一确定的目标平台。
@@ -127,7 +201,8 @@ PR 评审修正（2026-12-01）：
 - `remote_server::server_model::tests::file_operations::remote_*`（每次失败的子集不同，不稳定）：读取了本机 `~/.codex/skills`
 - `ai::agent_sdk::driver::standby_bootstrap_tests::standby_command_bootstrap_subprocess`：等待云端 harness 超时（501）
 - `ai::agent_sdk::driver::tests::debug_window_controller_finish_of_unknown_turn_is_a_no_op`：依赖 30ms 定时器配合 80ms sleep 的时序，CI runner 负载高时偶发失败，本机单独运行通过。CI 的单元测试步骤因此加了 `--retries 2`
-- `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）
+- `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）。2026-12-02 复核：机器有其他编译负载时，单独运行也失败 2–4 个，每次子集不同，都是 `assert_eventually!` 超时
+- `terminal::view::tests::drag_drop_image_in_cli_agent_long_running_command_pastes_via_clipboard`：用系统剪贴板，全量运行时偶发失败，单独运行通过（2026-12-02）
 
 已知上游问题：单独构建某些包（如 `cargo test -p warp_tui`）时 `warpui` 因特性组合缺少 `get_cursor_shape` 而编译失败；按工作区构建（`--workspace`）正常。
 
@@ -139,6 +214,34 @@ PR 评审修正（2026-12-01）：
 | 是否保留 `crates/warp_tui` | 计划 8.4 |
 | 发布主体（个人或组织），影响签名证书与版权行 | 计划 8.5；版权行暂用 "Sublight contributors" |
 | macOS CI 换用其他 runner 标签（如 `macos-15`）或改为手动触发 | 本文件 M0 |
+| 把应用外产生的回合经 `session/load` 导入 Sublight 的对话（现在只提示"在别处被更新"） | M3 续接 |
+| 代理开了新会话时，是否把本地历史作为上下文重新发给它。会把内容再发给模型服务商并产生费用，必须让用户看得见，需要用户决定 | M3 续接 |
+| 删除 Sublight 对话时是否一并删除代理那边的会话（优先用 ACP 的 `session/delete`）。M3 不删 | M3 续接 |
+| 两个客户端同时使用同一个会话时的行为（未实测） | M3 续接 |
+| 透传的 MCP 服务器与 OpenCode 自己配置的服务器同名时谁生效（未实测） | M3 MCP 透传 |
+| 上游的代码审查功能会在仓库目录里运行用户自己的 `gh` 查询 PR 信息（`app/src/util/git.rs`）。不是 `warp.dev` 请求，`check_egress` 用真实 HOME 时在子进程清单里看到了它，没有抓到连接。是否保留待定 | M3 出口检查 |
+| 新图标（`>` 加一条带圆点的横线）是否采用 | M3；改方向只动 `script/sublight/generate_logo_svgs` |
+
+已决定（M3 之后的下一步，2026-12-02）：让代理使用 Sublight 自己的能力，走"MCP 加配置禁用"：Sublight 把能力做成 MCP 工具提供给代理，并通过只注入给 Sublight 所启动进程的代理配置，禁用与之重叠的内置工具。没有采用的做法：在权限层拦内置工具（OpenCode 里拒绝会结束回合，而且很多调用根本不询问）；替换代理的全部工具；Sublight 自己跑模型循环（要改凭据红线）。顺序：放在 M3 之后的一个里程碑；MCP 透传先落地作为通道（M3 已做）；然后 Sublight 自带一个 MCP 服务器，只有一个工具"在可见的终端面板里运行命令"；再按进程注入配置，只禁用 `bash`；再做渲染（隐藏 `execute` 外壳，显示原生命令块）；第二个工具等这一个实机验证后再定。已知边界：禁用内置工具只是引导，不是隔离，不能当安全边界（实测见 opencode-acp.md）。
+
+已决定（M3 评审修复，2026-12-03）：
+
+- 被放开的会话，宿主只收不显：不再开新回合，界面更新一律丢弃，但让在跑的回合走到代理对 `session/cancel` 的应答，之后才结束进程组（仍以 1 秒为限）。对话的状态由放开会话的一方（控制器）自己结为"已取消"，不等被放开的会话来报。
+- 面板放开绑定只有一条路径，切换对话、删除对话、关面板、清屏、对话转到另一个面板都走它。
+- 被替换的会话发来的事件一律丢弃，设置类事件也不例外；没落定的选择由该对话的下一个会话重发。
+- 离线时，代理持有的追问在队列里是锁定行，只由代理发送。
+- 离线时隐藏分叉对话的入口：分叉出来的对话背后没有代理会话，代理会在不知道前文的情况下作答。
+- `check_egress` 只把应用直接启动、带 `acp` 子命令的代理程序当作代理子树的根。此前按程序名匹配，应用启动的任何同名进程（及其外连）都会被放过。
+
+已决定（M3，2026-12-01 至 12-02）：
+
+- 权限请求用对话内的原生确认框，问不问由 OpenCode 自己的配置决定，Sublight 只转达用户的选择；确认框不经本地执行器。
+- 未安装 OpenCode 时 Agent 入口照常显示，提交时给安装提示卡片；离线时 `is_any_ai_enabled` 只看用户的 AI 总开关。
+- `opencode acp` 作为应用的子进程启动，不在用户的终端会话里跑；不注册 `manifest.rs` 适配器、不改 CLI 驱动路径（离线时走不到）；不预检登录状态，把代理返回的认证错误转成提示卡片（避免读取任何凭据信息）。
+- 拒绝一次权限请求即取消这一轮；关闭会话前（关面板、切换或删除对话、退出应用）先 `session/cancel` 并等它应答，最多等 1 秒再结束进程组。原因是 OpenCode 的后台服务会接着执行没有收尾的回合。
+- 对话与代理会话的对应关系记成连接记录（代理种类、会话 id、目录、状态标记），每个对话一个 JSON 文件，放在应用状态目录的 `local_agent_sessions/` 下，不加数据库字段。接上会话的结果用一个枚举表示（续接：未变、在别处变过、无法判断；新开：无记录、别的代理、别的目录、不能续接、已不存在、被拒绝），行为只看代理在 `initialize` 里通告的能力，不看代理名字；OpenCode 特有的事实作为数据挂在代理描述上。
+- 模型等设置的值由代理按会话保存，Sublight 不另存一份；没有会话时的选择只在内存里等下一个会话。
+- MCP 只透传配置文件里的服务器，按代理通告的传输能力过滤。
 
 已决定（M2，2026-12-01）：离线模式下首次启动直接进终端，引导流程到 M3 重做；AI 入口在 M2 一律隐藏，M3 再按 OpenCode 的需要打开；出口验证采用单元测试加 `lsof` 监视脚本，发布前人工用 tcpdump 或 Little Snitch 复核，不做拦截代理式的集成测试；关闭 SSH 远端辅助程序（`SshRemoteServer`），因为它从 Warp 服务器下载。
 

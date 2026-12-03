@@ -18,6 +18,7 @@ use string_offset::CharOffset;
 use vec1::Vec1;
 use warp_core::channel::{Channel, ChannelState};
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::{SessionId, safe_error, safe_info};
 use warp_editor::content::buffer::{AutoScrollBehavior, InitialBufferState, SelectionOffsets};
@@ -4122,7 +4123,7 @@ impl CodeReviewView {
             })
             .unwrap_or(false);
 
-        if should_show_init {
+        if should_show_init && !is_offline() {
             zero_state_column.add_child(
                 Container::new(ChildView::new(&self.init_project_button).finish())
                     .with_margin_top(16.)
@@ -6838,7 +6839,7 @@ impl CodeReviewView {
 
         let has_changes = matches!(self.state(), CodeReviewViewState::Loaded(loaded) if !loaded.to_diff_stats().has_no_changes());
 
-        let is_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);
+        let is_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx) && !is_offline();
         if is_ai_enabled && FeatureFlag::DiffSetAsContext.is_enabled() && has_changes {
             items.push(
                 MenuItemFields::new("Add diff set as context")

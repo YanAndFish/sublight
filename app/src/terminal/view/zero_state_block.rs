@@ -1,4 +1,5 @@
 use settings::Setting;
+use warp_core::features::FeatureFlag;
 use warp_core::ui::Icon;
 use warp_errors::report_if_error;
 use warpui::elements::{
@@ -229,6 +230,10 @@ impl View for TerminalViewZeroStateBlock {
                 app,
             ),
         ];
+        // Index 1 is the cloud agent line.
+        if !FeatureFlag::CloudMode.is_enabled() {
+            items.remove(1);
+        }
 
         if *TabSettings::as_ref(app).show_code_review_button
             && let Some(keystroke) =

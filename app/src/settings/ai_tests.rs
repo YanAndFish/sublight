@@ -1,12 +1,14 @@
 use chrono::Utc;
 use settings::schema::SettingSchemaEntry;
 use settings::{Setting, SettingSurfaces, SettingsMode};
+use warp_core::offline::override_offline;
 use warp_graphql::scalars::time::ServerTimestamp;
 use warpui::{App, SingletonEntity};
 
 use super::*;
 use crate::ai::request_usage_model::{RequestLimitInfo, RequestLimitRefreshDuration};
 use crate::auth::AuthStateProvider;
+use crate::settings::CodeSettings;
 use crate::test_util::settings::initialize_settings_for_tests;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
@@ -538,6 +540,111 @@ fn orchestration_is_enabled_when_ai_is_enabled() {
 
         AISettings::handle(&app).read(&app, |settings, ctx| {
             assert!(settings.is_orchestration_enabled(ctx));
+        });
+    });
+}
+
+#[test]
+fn offline_ai_follows_the_master_toggle_while_logged_out() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| AuthStateProvider::new_logged_out_for_test());
+        app.add_singleton_model(UserWorkspaces::default_mock);
+
+        let offline = override_offline(true);
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_any_ai_enabled(ctx));
+            assert!(settings.is_conversation_history_available(ctx));
+        });
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(false, ctx).unwrap();
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(!settings.is_any_ai_enabled(ctx));
+        });
+        drop(offline);
+
+        let _online = override_offline(false);
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(true, ctx).unwrap();
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(
+                !settings.is_any_ai_enabled(ctx),
+                "online, a logged-out user still has no AI"
+            );
+        });
+    });
+}
+
+#[test]
+fn offline_forces_server_backed_ai_gates_off() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        add_ai_enablement_dependencies_for_test(&mut app);
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings
+                .is_active_ai_enabled_internal
+                .set_value(true, ctx)
+                .unwrap();
+            settings
+                .prompt_suggestions_enabled_internal
+                .set_value(true, ctx)
+                .unwrap();
+            settings
+                .voice_input_enabled_internal
+                .set_value(true, ctx)
+                .unwrap();
+            settings.memory_enabled.set_value(true, ctx).unwrap();
+            settings
+                .warp_drive_context_enabled
+                .set_value(true, ctx)
+                .unwrap();
+            settings
+                .show_code_suggestion_speedbump
+                .set_value(true, ctx)
+                .unwrap();
+            settings
+                .default_session_mode_internal
+                .set_value(DefaultSessionMode::CloudAgent, ctx)
+                .unwrap();
+        });
+        CodeSettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings
+                .codebase_context_enabled
+                .set_value(true, ctx)
+                .unwrap();
+        });
+
+        let server_backed_gates = |app: &App| {
+            AISettings::handle(app).read(app, |settings, ctx| {
+                [
+                    settings.is_active_ai_enabled(ctx),
+                    settings.is_prompt_suggestions_enabled(ctx),
+                    settings.is_memory_enabled(ctx),
+                    settings.is_warp_drive_context_enabled(ctx),
+                    settings.is_orchestration_enabled(ctx),
+                    settings.is_run_agents_permissions_editable(ctx),
+                    settings.show_code_suggestion_speedbump(ctx),
+                    UserWorkspaces::as_ref(ctx).is_codebase_context_enabled(ctx),
+                ]
+            })
+        };
+
+        {
+            let _online = override_offline(false);
+            assert_eq!(server_backed_gates(&app), [true; 8]);
+        }
+
+        let _offline = override_offline(true);
+        assert_eq!(server_backed_gates(&app), [false; 8]);
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_any_ai_enabled(ctx));
+            assert!(!settings.is_voice_input_enabled(ctx));
+            assert_eq!(
+                settings.default_session_mode(ctx),
+                DefaultSessionMode::Terminal
+            );
         });
     });
 }

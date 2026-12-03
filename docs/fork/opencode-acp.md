@@ -1,0 +1,267 @@
+# OpenCode 的 ACP 线上行为（实测记录）
+
+M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/sublight/acp_probe` 录制，路径和模型清单做了删减。OpenCode 升级后重录一遍并更新本文件。
+
+- 录制日期：2026-12-01
+- 版本：OpenCode 2.4.2（`opencode acp`），macOS arm64
+- 重录命令见文末
+
+## 结论
+
+| 项目 | 实测结果 | 对实现的影响 |
+|---|---|---|
+| 协议版本 | 1 | 与客户端的 `PROTOCOL_VERSION` 一致 |
+| 会话续接 | `loadSession: true`，`sessionCapabilities.resume` 存在 | 重启后用 `session/resume` 续接 |
+| 回合中追问 | `_meta.steering.supported: true`；回合进行中发 `_session/steering` 立即应答 `{"outcome":"injected"}`，下一步才采纳 | `TurnDriver` 走 `_session/steering`，不必先取消；回显另起一段，见下文 |
+| MCP | `http: true`，`sse: false` | 只透传 stdio 和 http 服务器；按代理宣布的能力决定，不按代理名字 |
+| 会话带上连不上的 MCP 服务器 | `session/new` 带一个命令不存在的 stdio 服务器和一个连接被拒的 http 服务器：1.2 秒正常应答（不带时约 0.5 秒），没有通知也没有错误，随后的提示照常作答（2026-12-02） | 透传的服务器坏了不影响会话，只是在 OpenCode 里用不了 |
+| 提示能力 | `embeddedContext`、`image` | 文本附件可内嵌；图片留待后续 |
+| 认证方式 | 一项：`opencode-login`，说明为 "Run `opencode auth login` in the terminal" | 登录提示沿用这句话，应用不代办 |
+| 未登录时发提示 | **不报错**。回落到自带的免费模型正常作答 | 不做登录预检；认证错误只是边缘情况 |
+| 模型、推理强度、模式 | 都在 `session/new` 的 `configOptions` 里，类别为 `model`、`thought_level`、`mode`，每项带 `name`、`currentValue`；模型清单不分组（实测 117 项，值形如 `provider/model`） | 模型选择器读这里。客户端在代理的输出上直接解析 `configOptions`（`local_options.rs`），不改 `AcpAdvertisedSetting` |
+| 配置变化 | `config_option_update` 带完整的 `configOptions`，整张替换。录到的一次在未登录时回合开头发出（回落到免费模型）；`session/set_config_option` 之后不发 | 应答和通知都当作"代理宣布了设置"处理 |
+| 改设置 | `session/set_config_option {sessionId, configId, value}` 约 20 ms 应答 `{configOptions}`（完整清单）；换模型后推理强度的选项随之变化（7 项变 4 项）。不认识的值回 `-32602`，`"Invalid params: model not found: <value>"` | 选项按类别找 `configId`；只发会话宣布过的值 |
+| 设置归谁 | 属于会话：OpenCode 自己保存，进程退出后 `session/resume`、`session/load` 都带回会话的值，不需要先发提示。新会话总从 OpenCode 自己的默认值开始，不受别的会话改动影响 | 应用不保存设置值；没有会话时用户的选择暂存，等会话打开后、第一次提示前发出 |
+| 回合中改设置 | 立即接受，回合剩下的步骤就用新模型 | 选择随时发出，不等回合结束 |
+| stdin 关闭 | 进程以 0 退出 | 应用退出时不会留下孤儿进程 |
+| 工具调用的宣布 | 录到的四个工具（shell、read、edit、write）都先发 `tool_call`，`title` 为工具名、`rawInput` 为空（命令只带 `cwd`），下一条 `tool_call_update`（in_progress）才带输入；in_progress 有时连发两次 | 本地路径在连接前按行改写（`local_tool_calls.rs`）：宣布扣到输入已知再整条发出 |
+| 命令的权限请求 | `tool_call`（pending，无命令）→ `tool_call_update`（in_progress，带命令）→ `session/request_permission` | 请求到达时命令已知；请求体自带标题和 `rawInput.command` |
+| 修改文件的权限请求 | 请求体的 `content` 带完整差异（`oldText`、`newText`） | 确认框可以直接显示差异 |
+| 权限选项 | `once`（allow_once）、`always`（allow_always）、`reject`（reject_once） | 没有 reject_always |
+| 拒绝权限请求之后 | 该工具调用收到 `failed`（"The user declined this tool call"），随后 `session/prompt` 以 `stopReason: "cancelled"` 返回 | 拒绝即结束这一回合，对话显示为已取消；用户再发消息才继续 |
+| 回合怎样才算收尾 | 只有 `session/cancel` 和正常结束会在 OpenCode 的会话记录里写下空闲标记。选择 `reject`、回合中关闭 stdin、回合中杀进程都不会，会话停在"进行中" | 见下文"未收尾的回合会被后台服务接着执行" |
+| `session/cancel` 的应答 | 命令运行中或权限请求待答时发出，`session/prompt` 在 21–34 ms 内以 `stopReason: "cancelled"` 返回（5 次）；待答的工具调用收到 `failed` | 放手一个回合中的会话时等应答，上限 1 秒 |
+| 续接不存在的会话 | `session/resume` 回错误 `-32602`，`"Invalid params: session not found: <id>"`，`data: {sessionId}` | 任何 JSON-RPC 错误都回落到 `session/new`，覆盖这一形状 |
+| 续接成功 | 应答只有 `configOptions`，不带 `sessionId`；不改变会话的 `updatedAt` | 会话号沿用请求里的 |
+| `session/list` | 见下文"会话清单、重放与关闭" | 用 `updatedAt` 判断会话是否在应用外被续写；应用开始的回合之后还没读到清单（回合中退出、回合中丢下会话）时不作判断，因为那个回合自己可能改了 `updatedAt` |
+| `session/close` | 应答 `{}`；会话仍在库里，仍可列出、可续接；不写空闲标记 | 不能代替 `session/cancel` |
+| 修改文件（edit 工具） | 差异内容只出现在权限请求和 `completed` 通知里，宣布和 in_progress 时没有 | 映射器要能处理迟到的差异 |
+| 新建文件（write 工具） | 全程没有差异内容，`rawInput` 为 `{path, content}`；在 `edit: ask` 下也没有发权限请求 | 按现状会渲染成通用工具调用，需要归一化成差异 |
+| 读文件（read 工具） | `rawInput` 为 `{path}`（相对路径），`locations` 带绝对路径；结果是带行号的文本 | 扣到 in_progress 后宣布为读文件 |
+| 斜杠命令 | `available_commands_update` 列出 `init`、`review`、`goal`、`automation`、`compact`；提示文本以 `/compact` 开头时执行自己的压缩，回 `session_info_update`（`_meta."opencode/compaction"`） | Agent 面板保留 `/compact`，文本原样交给 OpenCode |
+| 其他通知 | `available_commands_update`、`usage_update`、`session_info_update` | 映射器丢弃，无影响 |
+
+## 样本
+
+### initialize 的应答
+
+```json
+{"protocolVersion":1,
+ "agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":false},
+   "promptCapabilities":{"embeddedContext":true,"image":true},
+   "sessionCapabilities":{"additionalDirectories":{},"close":{},"delete":{},"fork":{},"list":{},"resume":{}},
+   "_meta":{"opencode/child-session-updates":true}},
+ "authMethods":[{"description":"Run `opencode auth login` in the terminal","name":"Login with opencode","id":"opencode-login"}],
+ "_meta":{"steering":{"supported":true}},
+ "agentInfo":{"name":"OpenCode","version":"2.4.2"}}
+```
+
+### session/new 的应答（模型清单删减为两项）
+
+```json
+{"sessionId":"ses_…",
+ "configOptions":[
+  {"id":"model","name":"Model","category":"model","type":"select","currentValue":"provider/model-a",
+   "options":[{"value":"provider/model-a","name":"provider/Model A"},{"value":"provider/model-b","name":"provider/Model B"}]},
+  {"id":"effort","name":"Effort","description":"Available effort levels for this model","category":"thought_level","type":"select","currentValue":"default",
+   "options":[{"value":"minimal","name":"Minimal"},{"value":"low","name":"Low"},{"value":"medium","name":"Medium"}]},
+  {"id":"mode","name":"Session Mode","category":"mode","type":"select","currentValue":"build",
+   "options":[{"value":"build","name":"Build","description":"The default agent. Executes tools based on configured permissions."},
+              {"value":"plan","name":"Plan","description":"Read-only agent for exploring the codebase and planning work before implementation."}]}]}
+```
+
+### 命令：宣布、权限请求、完成
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"shell","kind":"execute","status":"pending","locations":[{"path":"/work"}],"rawInput":{"cwd":"/work"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress","kind":"execute","title":"echo probe","locations":[{"path":"/work"}],"rawInput":{"command":"echo probe","cwd":"/work"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_…",
+ "toolCall":{"toolCallId":"call_1","name":"shell","title":"echo probe","kind":"execute","status":"pending","locations":[{"path":"/work"}],"rawInput":{"command":"echo probe","cwd":"/work"}},
+ "options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}
+```
+
+```json
+{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","locations":[{"path":"/work"}],"content":[{"type":"content","content":{"type":"text","text":"probe\n"}}],"rawOutput":{"metadata":{"status":"completed","truncated":false,"exit":0}}}
+```
+
+### 修改文件（edit）：宣布、权限请求、完成
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit","title":"edit","kind":"edit","status":"pending","locations":[],"rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","kind":"edit","title":"edit","locations":[{"path":"/work/notes.txt"}],"rawInput":{"path":"notes.txt","oldString":"line two","newString":"line 2"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_…",
+ "toolCall":{"toolCallId":"call_2","name":"edit","title":"notes.txt","kind":"edit","status":"pending","locations":[{"path":"/work/notes.txt"}],
+  "rawInput":{"path":"notes.txt","oldString":"line two","newString":"line 2"},
+  "content":[{"type":"diff","path":"/work/notes.txt","oldText":"line one\nline two\nline three\n","newText":"line one\nline 2\nline three\n"}]},
+ "options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}
+```
+
+```json
+{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","locations":[{"path":"/work/notes.txt"}],
+ "content":[{"type":"content","content":{"type":"text","text":"Edited notes.txt (1 replacement)"}},
+            {"type":"diff","path":"/work/notes.txt","oldText":"line one\nline two\nline three\n","newText":"line one\nline 2\nline three\n"}],
+ "rawOutput":{"metadata":{"files":[{"file":"notes.txt","patch":"…","status":"modified","additions":1,"deletions":1}],"truncated":false}}}
+```
+
+### 新建文件（write）：宣布、完成
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write","title":"write","kind":"edit","status":"pending","locations":[],"rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"in_progress","kind":"edit","title":"write","locations":[{"path":"/work/probe.txt"}],"rawInput":{"path":"probe.txt","content":"hi"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"completed","locations":[{"path":"/work/probe.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Created file successfully: probe.txt"}}],"rawOutput":{"metadata":{"truncated":false}}}
+```
+
+### 读文件（read）：宣布、执行、完成（2026-12-02 录制）
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"read","title":"read","kind":"read","status":"pending","locations":[],"rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_4","status":"in_progress","kind":"read","title":"read","locations":[{"path":"/work/notes.txt"}],"rawInput":{"path":"notes.txt"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_4","status":"completed","locations":[{"path":"/work/notes.txt"}],"content":[{"type":"content","content":{"type":"text","text":"Read file notes.txt, lines 1-3\n1: line one\n2: line two\n3: line three"}}],"rawOutput":{"metadata":{"truncated":false}}}
+```
+
+### 回合中追问（`_session/steering`，2026-12-02 录制）
+
+命令宣布后、执行中发出追问。应答立刻到达，命令照常完成，OpenCode 在下一步按追问继续：
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"_session/steering","params":{"sessionId":"ses_…","prompt":[{"type":"text","text":"Also run `echo steered` afterwards."}],"_meta":{"steering":{"idleBehavior":"promptRequired"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}
+```
+
+应用一侧：回显的提问若留在进行中的交换里不会显示（AI 块只显示交换的第一条输入），所以本地路径在回显前另开一段（`TurnHost::opens_stream_for_steer`）。
+
+### `/compact`（2026-12-02 录制）
+
+```json
+{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"started","messageId":"msg_…","reason":"manual"}}}
+{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"failed","messageId":"msg_…","reason":"manual","error":{"type":"compaction.unavailable","message":"Nothing to compact yet"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{}}}
+```
+
+### 回合结束
+
+```json
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":4005,"outputTokens":51,"totalTokens":38143,"thoughtTokens":295,"cachedReadTokens":33792},"_meta":{}}}
+```
+
+## 未收尾的回合会被后台服务接着执行（2026-12-02 实测）
+
+OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命令行都会用它）启动时，会找出所有停在"进行中"的会话，插入一条 "The server restarted while you were working. Continue from where you left off" 然后接着执行。`opencode acp` 自带的 stdio 服务不做这件事，但它和后台服务共用同一个会话库。
+
+实测到的后果：探针里一次被拒绝的编辑，在约 3 分钟后后台服务重启时被执行了，没有任何人确认；另一个三小时前被杀掉的会话同时重跑了它的命令。
+
+各种结束方式之后会话记录的状态（`opencode session export <id>` 的 `info.time` 与最后一条消息）：
+
+| 结束方式 | 空闲标记 | 后台服务重启后 |
+|---|---|---|
+| 回合正常结束 | 有（`succeeded`） | 不动 |
+| 回合中发 `session/cancel`，等应答后关闭 stdin | 有（`interrupted`） | 不动 |
+| 权限请求到达时发 `session/cancel` 并应答 `cancelled` | 有（`interrupted`） | 不动 |
+| 权限请求选 `reject`（之后无论是否再发 `session/cancel`、是否正常关闭 stdin） | **无** | 接着执行，被拒绝的操作会被执行 |
+| 权限请求选 `reject` 后发 `session/close` | **无** | 接着执行 |
+| 回合中关闭 stdin（进程以 0 退出） | **无** | 接着执行 |
+| 回合中发 `session/cancel` 后立即关闭 stdin，不等应答 | **无** | 接着执行 |
+| 回合中发 `session/cancel`，等到应答后杀进程组 | 有（3 次） | 不动 |
+| 回合中杀进程 | **无** | 接着执行 |
+
+对实现的要求：
+
+- 用户选择拒绝时，不把 `reject` 发给 OpenCode，而是取消这一回合（`session/cancel`，待确认的请求应答 `cancelled`）。用户看到的结果相同：OpenCode 本来就在拒绝后结束回合。
+- 结束一个还在回合中的会话（关闭面板、切换对话、删除对话、退出应用）时，先发 `session/cancel` 并等回合返回，再关闭进程。发完立即关闭 stdin 不够，必须等到 `session/prompt` 的应答；应答之后杀进程不影响空闲标记。
+- 应用崩溃或被强制结束时无法收尾，这种情况下回合可能在后台服务下次启动时继续。
+
+## 会话清单、重放与关闭（2026-12-02 实测）
+
+`session/list` 的请求是 `{cwd?, cursor?}`，应答是 `{sessions, nextCursor}`，每条为 `{sessionId, cwd, title, updatedAt}`，`updatedAt` 是 ISO 8601 字符串：
+
+```json
+{"sessions":[{"sessionId":"ses_…","cwd":"/work","title":"Run shell command echo turn-one","updatedAt":"2026-12-02T12:13:34.407Z"}],"nextCursor":"eyJvcmRlciI6ImRlc2MiLCJkaXJlY3Rvcnki…"}
+```
+
+- 带 `cwd` 时只列这个目录的会话（14 条全部同一目录）；不带时列出库里所有目录的会话（84 条，16 个目录）。
+- 按 `updatedAt` 倒序。`nextCursor` 是 base64 的 JSON（排序、目录、锚点会话），即使后面没有更多条目也会给出；拿它再请求一次得到空列表，且不再带 `nextCursor`。
+- `updatedAt` 在会话多一个回合后变化（12:12:38.872Z → 12:13:34.407Z），换一个进程读到的值相同。只续接不发提示不改变它；第一回合结束时标题已经生成，15 秒后再读 `updatedAt` 不变。
+
+`session/load` 在应答前把整个历史作为 `session/update` 一次发完（两回合的会话，约 2 ms 内）。每回合依次是：`user_message_chunk`（整条提示）、`agent_thought_chunk`、`tool_call`（`status: "pending"`，`rawInput` 带完整命令，与实时时不同）、`tool_call_update`（`completed`，带输出）、再一段 `agent_thought_chunk`、`agent_message_chunk`（整条消息，一个块）。每条都带 `messageId`。不重放 `in_progress` 更新和权限请求。应答只有 `configOptions`。
+
+`session/close` 应答 `{}`。之后会话仍在 `session/list` 里，仍可 `session/resume`；对一个选了 `reject` 的回合，关闭后仍然没有空闲标记。
+
+## 设置的选择（2026-12-02 实测）
+
+`session/set_config_option` 的应答是完整清单，之后没有 `config_option_update`：
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"ses_…","configId":"model","value":"opencode/model-b"}}
+{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"model","currentValue":"opencode/model-b","options":["…117 项…"]},{"id":"effort","currentValue":"default","options":["…4 项…"]},{"id":"mode","currentValue":"build","options":["…"]}]}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params: model not found: nonexistent/model-x","data":{"providerId":"nonexistent","modelId":"nonexistent/model-x"}}}
+```
+
+怎么确认用的是哪个模型：`usage_update` 的 `size` 是模型的上下文长度，两个模型不同（默认模型 1048576，换上的模型 200000）。改完再发提示，`size` 是新模型的；回合中（第一个工具调用宣布时）改，回合结束时的 `size` 也是新模型的。
+
+| 做法 | 结果 |
+|---|---|
+| 新会话改模型，发提示 | 应答 `size` 为新模型；用 `session/load` 在另一个进程打开，`currentValue` 是新模型 |
+| 改模型后不发提示就关闭 stdin，另起进程 `session/resume` | `currentValue` 是改后的模型 |
+| 改过模型之后另起进程 `session/new` | `currentValue` 仍是 OpenCode 的默认模型，用户的默认设置没有被改 |
+| 回合中改模型 | 5 ms 内应答；回合以 `end_turn` 结束，结束时的 `size` 为新模型 |
+
+## MCP 工具的调用与按进程注入配置（2026-12-02 实测）
+
+标"旁路"的是同一天在另一个会话里用 `acp_probe` 的临时副本和一个只有一个假工具的 stdio MCP 服务器测的，没有在本仓库的脚本里复现；标"实机"的是 debug 版 Sublight 连真实 OpenCode 2.4.2 走出来的。
+
+| 事实 | 来源 | 对实现的要求 |
+|---|---|---|
+| `session/new` 的 `mcpServers` 里带的服务器立即可用 | 旁路 | — |
+| `session/resume` 带的 `mcpServers` 同样生效：续接后 OpenCode 另起一份服务器进程并调用了它的工具 | 实机 | 续接时与新开时传同一份清单 |
+| OpenCode 2.x 不直接调用 MCP 工具，而是经内置的 `execute` 工具运行一段代码，例如 `await tools.host.run_in_terminal({ command: "echo hi" })`。线上是 `kind: other`、标题 `execute`、`rawInput.code` 的 `tool_call` | 旁路；实机看到的卡片是 "tool: execute" | 这是 OpenCode 特有的形状，记在代理描述上。要显示成原生命令块，内容得从 Sublight 自己的 MCP 服务端取，不能靠解析这段代码 |
+| MCP 工具调用不发 `session/request_permission` | 旁路、实机各一次 | 透传给代理的服务器，其工具不经用户确认就会运行 |
+| 按进程注入配置可行：`OPENCODE_CONFIG_CONTENT`（内联 JSON）和 `OPENCODE_CONFIG`（文件路径）都会成为自带服务的进程的配置来源（`opencode debug config --standalone`），不影响用户的全局和项目配置。后台服务不看调用方的环境变量 | 旁路 | 只对 Sublight 启动的 `opencode acp` 进程生效 |
+| `{"permission":{"bash":"deny"}}` 让模型看不到 shell 工具 | 旁路 | — |
+| **禁用内置工具只是引导，不是隔离。** bash 被禁、又没有替代工具时，代理翻找自己的工具，经用户全局配置的另一个 MCP 服务器（提供"在 PTY 里运行任意命令"的工具）执行了 `/bin/sh -c "echo hi"`，没有权限请求 | 旁路 | 不能把"禁用 bash"当作安全边界 |
+
+未实测：`{"tools":{"bash":false}}` 在 2.4.2 是否有效；宿主工具长时间运行时的流式输出、取消和超时；禁用 bash 对 OpenCode 其他功能的影响；带请求头的 http 服务器（只有单元测试）。
+
+## 重录
+
+```bash
+# 握手、session/new、stdin 关闭后是否退出
+script/sublight/acp_probe --cwd /tmp/acp-probe --eof
+
+# 没有任何登录时发一条提示
+script/sublight/acp_probe --cwd /tmp/acp-probe --isolated --prompt hi
+
+# 权限请求：先在目录里放 {"permission":{"bash":"ask","edit":"ask"}} 的 opencode.json
+script/sublight/acp_probe --cwd /tmp/acp-probe --permission allow_once --prompt 'Run `echo probe`'
+
+# 回合中追问：首个工具调用宣布后发 _session/steering
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 8 && echo first`' --steer 'Also run `echo steered` afterwards.'
+
+# 收尾方式：命令运行时取消，立即关闭 stdin；或等应答后杀进程组。之后用
+# `opencode session export <id>`（在会话目录下运行）看 info.time 里有没有 idle
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 20 && echo probe`' --permission allow_once --cancel-then-eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 20 && echo probe`' --permission allow_once --cancel --kill
+
+# 续接不存在的会话；会话清单（第二页用上一页的 nextCursor）；重放；关闭
+script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_dc9600000ffeSublightProbeX --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --no-session --then session/list '{"cwd": "$CWD"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --load ses_… --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `echo probe`' --permission reject_once --then session/close '{"sessionId": "$SESSION"}' --eof
+
+# 设置：先改模型再发提示（看 usage_update 的 size）；回合中改；改后不发提示，再续接或新开看 currentValue
+script/sublight/acp_probe --cwd /tmp/acp-probe --before session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --prompt 'Reply with the single word OK.' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --prompt 'Run the shell command `sleep 4 && echo probe`, then reply with the single word DONE.' --permission allow_once --during session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --before session/set_config_option '{"sessionId": "$SESSION", "configId": "model", "value": "<另一个模型>"}' --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --resume ses_… --eof
+script/sublight/acp_probe --cwd /tmp/acp-probe --eof
+
+# 带 MCP 服务器开会话（这里是两个连不上的）
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp '[{"name": "probe-missing", "command": "/nonexistent/probe-mcp", "args": [], "env": []}, {"type": "http", "name": "probe-http", "url": "http://127.0.0.1:9/mcp", "headers": []}]' --prompt 'Reply with the single word OK.' --eof
+```
+
+未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话、`session/set_config_option` 改推理强度和模式（只测了模型）、透传的 MCP 服务器与 OpenCode 自己配置的服务器同名时谁生效。

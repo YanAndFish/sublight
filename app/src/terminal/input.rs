@@ -71,6 +71,7 @@ use warp_completer::signatures::CommandRegistry;
 use warp_completer::util::parse_current_commands_and_tokens;
 use warp_core::r#async::debounce;
 use warp_core::context_flag::ContextFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::theme::AnsiColorIdentifier;
 use warp_core::ui::theme::color::internal_colors;
 use warp_editor::editor::NavigationKey;
@@ -10857,6 +10858,7 @@ impl Input {
                 }
 
                 if AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
+                    && !is_offline()
                     && *InputSettings::as_ref(ctx).enable_ai_command_search_hash_trigger
                     && self.editor_starts_with_command_search_trigger(ctx)
                     && *edit_origin == EditOrigin::UserTyped
@@ -11807,7 +11809,7 @@ impl Input {
         let content = ctx.clipboard().read();
 
         // If AI is disabled, attachment isn't possible
-        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) || is_offline() {
             self.insert_clipboard_text_content(ctx, content);
             return;
         }
@@ -14508,7 +14510,9 @@ impl Input {
         } else {
             commands::strip_command_prefix(&prompt, commands::COMPACT_AND.name).map(Some)
         };
-        if let Some(argument) = compact_and_argument {
+        if let Some(argument) = compact_and_argument
+            && !crate::offline_ui::hides_slash_command(commands::COMPACT_AND.name)
+        {
             self.execute_queued_compact_and(conversation_id, query_id, argument, ctx);
             return;
         }

@@ -9228,6 +9228,10 @@ impl Workspace {
         profile_id: ExecutionProfileId,
         ctx: &mut ViewContext<Self>,
     ) {
+        // The local agent that answers offline reads neither profile models nor permissions.
+        if is_offline() {
+            return;
+        }
         let manager = ExecutionProfileEditorManager::handle(ctx);
 
         if let Some(locator) = manager.as_ref(ctx).find_pane(ctx.window_id(), &profile_id) {
@@ -18232,7 +18236,7 @@ impl Workspace {
     }
 
     fn run_tab_config_skill(&mut self, path: &Path, ctx: &mut ViewContext<Self>) {
-        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) || is_offline() {
             return;
         }
 
@@ -22529,6 +22533,7 @@ impl Workspace {
                     icon: Some(Icon::Agent),
                     more_info_button_action: None,
                 });
+        let secondary_button = secondary_button.filter(|_| !is_offline());
         Some(WorkspaceBannerFields {
             banner_type: WorkspaceBanner::InvalidSettings,
             severity: BannerSeverity::Warning,
@@ -24138,7 +24143,6 @@ impl Workspace {
         }
         if FeatureFlag::AgentViewConversationListView.is_enabled()
             && *AISettings::as_ref(ctx).show_conversation_history
-            && !is_offline()
         {
             views.push(ToolPanelView::ConversationListView);
         }

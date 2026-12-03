@@ -10,6 +10,7 @@ use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 #[cfg(feature = "local_fs")]
 use repo_metadata::repositories::DetectedRepositories;
+use warp_core::offline::is_offline;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::Icon;
 use warp_core::ui::appearance::Appearance;
@@ -350,7 +351,7 @@ impl CodeFooterView {
                 subscribed_server_ids: Vec::new(),
                 lsp_status_button,
                 enable_lsp_button: None,
-                tab_config_skill_button: Some(tab_config_skill_button),
+                tab_config_skill_button: (!is_offline()).then_some(tab_config_skill_button),
                 is_lsp_menu_open: false,
                 show_border: true,
             };

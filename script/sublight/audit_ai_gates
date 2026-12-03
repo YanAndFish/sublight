@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""List the code that `AISettings::is_any_ai_enabled` gates, for the M3 offline AI audit.
+
+Turning the gate on for offline use makes every call site live. Some gate features that work with
+the local agent; others need the hosted backend and must stay hidden. This script writes
+
+  * docs/fork/ai-gate-audit.tsv: one row per non-test call site of `is_any_ai_enabled(` under
+    app/src and crates/, with columns
+      file, line, function, source, auto, verdict, note
+    `function` is the innermost enclosing `fn` (best effort), `source` the trimmed line, and `auto`
+    a mechanical pre-classification (see AUTO_CLASSES). `verdict` and `note` are for a reviewer.
+  * docs/fork/ai-gate-bindings.tsv: every keymap/binding predicate that reads the
+    IS_ANY_AI_ENABLED context flag, with columns file, line, binding, source, verdict, note.
+    `binding` is the first argument of the nearest preceding binding constructor (best effort).
+
+Rerunning keeps `verdict` and `note` in both files: rows are matched on file, function (or
+binding) and trimmed source line (plus occurrence order for identical lines), never on line
+numbers, so upstream merges that move code do not wipe the review. Verdicts of rows that
+disappeared are reported on stderr.
+
+Usage:
+  ./script/sublight/audit_ai_gates          # regenerate both TSV files
+  ./script/sublight/audit_ai_gates --check  # write nothing; exit 1 if a row has no verdict
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(
+    subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+)
+AUDIT_FILE = REPO_ROOT / "docs/fork/ai-gate-audit.tsv"
+BINDINGS_FILE = REPO_ROOT / "docs/fork/ai-gate-bindings.tsv"
+OFFLINE_UI_FILE = "app/src/offline_ui.rs"
+GATE_DEFINITION_FILE = "app/src/settings/ai.rs"
+
+RUST_ROOTS = ["app/src", "crates"]
+SKIP_GLOBS = [
+    "*_tests.rs",
+    "*/tests/*",
+    "crates/integration/*",
+    "app/src/integration_testing/*",
+]
+
+CALL = re.compile(r"\bis_any_ai_enabled\s*\(")
+DEFINITION = re.compile(r"\bfn\s+is_any_ai_enabled\b")
+FLAG = re.compile(r"\bIS_ANY_AI_ENABLED\b")
+# Flag uses that are not predicates: the constant itself and views adding it to their context.
+FLAG_NON_PREDICATE = re.compile(
+    r"\bconst\s+IS_ANY_AI_ENABLED\b|\.insert\(\s*(?:flags::)?IS_ANY_AI_ENABLED"
+)
+FN_DECL = re.compile(r"\bfn\s+(\w+)")
+BINDING_CONSTRUCTOR_HEAD = re.compile(
+    r"\b(?:EditableBinding|FixedBinding|CommandBinding|MatchedBinding|ToggleSettingActionPair)"
+    r"::(?:new|custom|empty)\("
+)
+STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+PLAIN_ARGUMENT = re.compile(r"\s*([\w:]+)\s*,")
+LET_BINDING = re.compile(r"^\s*let\s+(\w+)")
+BINDING_LOOKBACK_LINES = 30
+
+# Identifiers in an enclosing function body that suggest the gated code needs the hosted backend.
+SERVER_MARKERS = [
+    "server_api",
+    "ai_client",
+    "ServerApiProvider",
+    "generate_multi_agent_output",
+    "AIRequestUsageModel",
+    "refresh_",
+    "Drive",
+    "cloud",
+]
+
+# Page files under app/src/settings_view/ for each SettingsSection, from each page's `section()`.
+SECTION_PAGES = {
+    "Account": ["main_page.rs"],
+    "BillingAndUsage": [
+        "billing_and_usage_dispatch.rs",
+        "billing_and_usage_page.rs",
+        "billing_and_usage_page_v2.rs",
+        "billing_and_usage/*",
+    ],
+    "Referrals": ["referrals_page.rs"],
+    "SharedBlocks": ["show_blocks_view.rs"],
+    "Teams": ["teams_page.rs"],
+    "WarpDrive": ["warp_drive_page.rs"],
+    "WarpAgent": ["warp_agent_page.rs"],
+    "AgentProfiles": ["agent_profiles_page.rs"],
+    "Knowledge": ["knowledge_page.rs"],
+    "CodeIndexing": ["code_indexing_page.rs"],
+    "CloudEnvironments": ["environments_page.rs", "environments_page/*"],
+    "WarpCloudAgentAPIKeys": ["platform_page.rs", "platform/*"],
+}
+
+# In precedence order; the first that applies wins.
+AUTO_CLASSES = ["gate-definition", "hidden-settings-page", "server-suspect", "review"]
+
+AUDIT_COLUMNS = ["file", "line", "function", "source", "auto", "verdict", "note"]
+BINDING_COLUMNS = ["file", "line", "binding", "source", "verdict", "note"]
+
+
+@dataclass
+class CallSite:
+    file: str
+    line: int
+    function: str
+    source: str
+    auto: str
+    verdict: str = ""
+    note: str = ""
+
+    def cells(self) -> list[str]:
+        return [self.file, str(self.line), self.function, self.source, self.auto, self.verdict,
+                self.note]
+
+
+@dataclass
+class FlagUse:
+    file: str
+    line: int
+    binding: str
+    source: str
+    verdict: str = ""
+    note: str = ""
+
+    def cells(self) -> list[str]:
+        return [self.file, str(self.line), self.binding, self.source, self.verdict, self.note]
+
+
+def git_files() -> list[str]:
+    out = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=REPO_ROOT
+    )
+    return sorted(p for p in out.decode().split("\0") if p)
+
+
+def rust_sources() -> list[str]:
+    return [
+        p for p in git_files()
+        if p.endswith(".rs")
+        and any(p.startswith(root + "/") for root in RUST_ROOTS)
+        and not any(fnmatch.fnmatch(p, g) for g in SKIP_GLOBS)
+        and (REPO_ROOT / p).is_file()
+    ]
+
+
+def mask(src: str) -> str:
+    """Blanks comments and string/char literal contents, keeping offsets and newlines."""
+    out = list(src)
+    i, n = 0, len(src)
+
+    def blank(start: int, end: int) -> None:
+        for k in range(start, min(end, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def ident_before(k: int) -> bool:
+        return k > 0 and (src[k - 1].isalnum() or src[k - 1] == "_")
+
+    while i < n:
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            blank(i, j)
+            i = j
+            continue
+        if src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+            continue
+        raw = re.match(r'b?r(#*)"', src[i : i + 260])
+        if raw and not ident_before(i):
+            start = i + raw.end()
+            end = src.find('"' + raw.group(1), start)
+            end = n if end == -1 else end
+            blank(start, end)
+            i = end + 1 + len(raw.group(1))
+            continue
+        if src[i] == '"' or (src.startswith('b"', i) and not ident_before(i)):
+            start = i + (2 if src[i] == "b" else 1)
+            j = start
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            blank(start, j)
+            i = j + 1
+            continue
+        if src[i] == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                j = src.find("'", i + 3)
+                j = n if j == -1 else j
+                blank(i + 1, j)
+                i = j + 1
+                continue
+            if i + 2 < n and src[i + 2] == "'":
+                blank(i + 1, i + 2)
+                i += 3
+                continue
+        i += 1
+    return "".join(out)
+
+
+def function_spans(masked: str) -> list[tuple[int, int, str]]:
+    """Returns (body_open, body_close, name) for every `fn` with a body."""
+    partner: dict[int, int] = {}
+    stack: list[int] = []
+    for k, c in enumerate(masked):
+        if c == "{":
+            stack.append(k)
+        elif c == "}" and stack:
+            partner[stack.pop()] = k
+    spans = []
+    for m in FN_DECL.finditer(masked):
+        brace, semi = masked.find("{", m.end()), masked.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace) or brace not in partner:
+            continue
+        spans.append((brace, partner[brace], m.group(1)))
+    return spans
+
+
+def enclosing(spans: list[tuple[int, int, str]], offset: int) -> tuple[int, int, str] | None:
+    inside = [s for s in spans if s[0] < offset < s[1]]
+    return max(inside, default=None)
+
+
+def hidden_section_globs() -> list[str]:
+    src = (REPO_ROOT / OFFLINE_UI_FILE).read_text(encoding="utf-8")
+    block = re.search(r"HIDDEN_SETTINGS_SECTIONS\s*:[^=]*=\s*&\[(.*?)\];", src, re.S)
+    if not block:
+        sys.exit(f"error: HIDDEN_SETTINGS_SECTIONS not found in {OFFLINE_UI_FILE}")
+    sections = re.findall(r"SettingsSection::(\w+)", mask(block.group(1)))
+    unmapped = [s for s in sections if s not in SECTION_PAGES]
+    if unmapped:
+        sys.exit(f"error: add {', '.join(unmapped)} to SECTION_PAGES in {sys.argv[0]}")
+    return [f"app/src/settings_view/{g}" for s in sections for g in SECTION_PAGES[s]]
+
+
+def classify(path: str, body: str, hidden_globs: list[str]) -> str:
+    if path == GATE_DEFINITION_FILE:
+        return "gate-definition"
+    if any(fnmatch.fnmatch(path, g) for g in hidden_globs):
+        return "hidden-settings-page"
+    if any(marker in body for marker in SERVER_MARKERS):
+        return "server-suspect"
+    return "review"
+
+
+def binding_name(lines: list[str], masked_lines: list[str], index: int) -> str:
+    """Names the binding a flag use belongs to: the first argument of the nearest constructor at or
+    above `index`, or the first string literal when that argument is an expression."""
+    if m := LET_BINDING.match(masked_lines[index]):
+        return f"let {m.group(1)}"
+    for k in range(index, max(index - BINDING_LOOKBACK_LINES, -1), -1):
+        head = BINDING_CONSTRUCTOR_HEAD.search(masked_lines[k])
+        if head:
+            window = " ".join(lines[k : k + 8])[head.end() :]
+            if (m := STRING_LITERAL.match(window.lstrip())) or (m := PLAIN_ARGUMENT.match(window)):
+                return m.group(1)
+            m = STRING_LITERAL.search(window)
+            return m.group(1) if m else ""
+    return ""
+
+
+def tsv_cell(text: str) -> str:
+    return text.replace("\t", " ").strip()
+
+
+def scan() -> tuple[list[CallSite], list[FlagUse]]:
+    hidden_globs = hidden_section_globs()
+    sites: list[CallSite] = []
+    uses: list[FlagUse] = []
+    for path in rust_sources():
+        src = (REPO_ROOT / path).read_text(encoding="utf-8", errors="replace")
+        if "is_any_ai_enabled" not in src and "IS_ANY_AI_ENABLED" not in src:
+            continue
+        masked = mask(src)
+        lines = src.splitlines()
+        masked_lines = masked.splitlines()
+        spans = function_spans(masked)
+
+        for m in CALL.finditer(masked):
+            lineno = masked.count("\n", 0, m.start()) + 1
+            if DEFINITION.search(masked_lines[lineno - 1]):
+                continue
+            span = enclosing(spans, m.start())
+            body = masked[span[0] : span[1]] if span else ""
+            sites.append(CallSite(
+                file=path,
+                line=lineno,
+                function=span[2] if span else "",
+                source=tsv_cell(lines[lineno - 1]),
+                auto=classify(path, body, hidden_globs),
+            ))
+
+        for index, masked_line in enumerate(masked_lines):
+            if FLAG.search(masked_line) and not FLAG_NON_PREDICATE.search(masked_line):
+                uses.append(FlagUse(path, index + 1, binding_name(lines, masked_lines, index),
+                                    tsv_cell(lines[index])))
+
+    sites.sort(key=lambda s: (s.file, s.line, s.source))
+    uses.sort(key=lambda u: (u.file, u.line))
+    return sites, uses
+
+
+def keyed(rows: list[list[str]]) -> dict[tuple[str, str, str, int], list[str]]:
+    """Keys rows (cells in AUDIT_COLUMNS or BINDING_COLUMNS order) by file, function or binding,
+    source and occurrence."""
+    seen: Counter = Counter()
+    out = {}
+    for cells in rows:
+        base = (cells[0], cells[2], cells[3])
+        out[(*base, seen[base])] = cells
+        seen[base] += 1
+    return out
+
+
+def read_tsv(path: Path, width: int) -> list[list[str]]:
+    if not path.exists():
+        return []
+    rows = []
+    for raw in path.read_text(encoding="utf-8").splitlines()[1:]:
+        cells = raw.split("\t")
+        rows.append((cells + [""] * width)[:width])
+    return rows
+
+
+def render(columns: list[str], rows: list[list[str]]) -> str:
+    return "".join("\t".join(cells) + "\n" for cells in [columns, *rows])
+
+
+def write_atomically(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def carry_reviews(rows: list[CallSite] | list[FlagUse], path: Path, columns: list[str]) -> None:
+    """Copies `verdict` and `note` from `path`'s current contents onto the matching `rows`."""
+    verdict, note = columns.index("verdict"), columns.index("note")
+    previous = keyed(read_tsv(path, len(columns)))
+    current = keyed([row.cells() for row in rows])
+    for key, row in zip(current, rows):
+        if key in previous:
+            row.verdict, row.note = previous[key][verdict], previous[key][note]
+    for key, cells in previous.items():
+        if key not in current and (cells[verdict] or cells[note]):
+            print(f"warning: row gone, review dropped: {cells[0]}:{cells[1]} "
+                  f"[{cells[verdict]}] {cells[3]}", file=sys.stderr)
+
+
+def main() -> int:
+    check = "--check" in sys.argv[1:]
+    sites, uses = scan()
+    carry_reviews(sites, AUDIT_FILE, AUDIT_COLUMNS)
+    carry_reviews(uses, BINDINGS_FILE, BINDING_COLUMNS)
+
+    audit_text = render(AUDIT_COLUMNS, [s.cells() for s in sites])
+    bindings_text = render(BINDING_COLUMNS, [u.cells() for u in uses])
+
+    if check:
+        missing = [(AUDIT_FILE, s.file, s.line, s.source) for s in sites if not s.verdict]
+        missing += [(BINDINGS_FILE, u.file, u.line, u.source) for u in uses if not u.verdict]
+        stale = [p for p, text in [(AUDIT_FILE, audit_text), (BINDINGS_FILE, bindings_text)]
+                 if not p.exists() or p.read_text(encoding="utf-8") != text]
+        for p in stale:
+            print(f"note: {p.relative_to(REPO_ROOT)} is out of date; rerun without --check")
+        for tsv, file, line, source in missing:
+            print(f"{file}:{line}: no verdict in {tsv.name}: {source}")
+        if missing:
+            print(f"\n{len(missing)} of {len(sites) + len(uses)} row(s) have no verdict.",
+                  file=sys.stderr)
+            return 1
+        print(f"All {len(sites)} call sites and {len(uses)} binding predicates have a verdict.")
+        return 0
+
+    write_atomically(AUDIT_FILE, audit_text)
+    write_atomically(BINDINGS_FILE, bindings_text)
+    counts = Counter(s.auto for s in sites)
+    for auto in AUTO_CLASSES:
+        print(f"{counts[auto]:5d} {auto}")
+    print(f"{len(sites):5d} call sites -> {AUDIT_FILE.relative_to(REPO_ROOT)}")
+    print(f"{len(uses):5d} binding predicates -> {BINDINGS_FILE.relative_to(REPO_ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

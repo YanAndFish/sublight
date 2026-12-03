@@ -596,7 +596,11 @@ impl CodeDiffView {
         ctx: &mut ViewContext<Self>,
     ) -> Self {
         let is_passive = model.request_type(ctx).is_passive_code_diff();
-        let initial_state = if action_model.as_ref(ctx).is_view_only() {
+        let initial_state = if action_model.as_ref(ctx).is_view_only()
+            || model
+                .conversation(ctx)
+                .is_some_and(|c| !c.driver().executes_tool_calls_locally())
+        {
             CodeDiffState::ViewOnly { is_complete: false }
         } else if model.is_first_action_in_output(action_id, ctx) {
             CodeDiffState::WaitingForUser

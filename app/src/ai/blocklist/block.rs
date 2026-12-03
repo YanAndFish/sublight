@@ -2,6 +2,7 @@
 pub mod cli;
 pub mod cli_controller;
 pub mod compact_agent_input;
+pub mod external_permission_prompt;
 pub(super) mod find;
 pub mod keyboard_navigable_buttons;
 pub mod model;
@@ -107,6 +108,7 @@ use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConvers
 use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::blocklist::action_model::NewConversationDecision;
 use crate::ai::blocklist::agent_view::{AgentViewController, AgentViewEntryOrigin};
+use crate::ai::blocklist::block::external_permission_prompt::ExternalPermissionPrompt;
 use crate::ai::blocklist::block::keyboard_navigable_buttons::{
     KeyboardNavigableButtonBuilder, KeyboardNavigableButtons,
 };
@@ -326,6 +328,7 @@ pub fn init(app: &mut AppContext) {
     ]);
 
     ask_user_question_view::init(app);
+    external_permission_prompt::init(app);
     code_diff_view::init(app);
     requested_command::init(app);
     run_agents_card_view::init(app);
@@ -1125,6 +1128,7 @@ pub struct AIBlock {
     terminal_view_handle: WeakViewHandle<TerminalView>,
 
     ask_user_question_view: Option<ViewHandle<AskUserQuestionView>>,
+    external_permission_prompt: ViewHandle<ExternalPermissionPrompt>,
 }
 
 struct EmbeddedCodeEditorView {
@@ -1495,6 +1499,14 @@ impl AIBlock {
         let is_passive = model.request_type(ctx).is_passive();
         let receives_live_output_updates = model.status(ctx).is_streaming();
 
+        let external_permission_prompt = ctx.add_typed_action_view(|ctx| {
+            ExternalPermissionPrompt::new(&controller, conversation_id, exchange_id, ctx)
+        });
+        ctx.subscribe_to_view(
+            &external_permission_prompt,
+            Self::on_external_permission_prompt,
+        );
+
         let mut me = Self {
             model,
             is_passive,
@@ -1574,6 +1586,7 @@ impl AIBlock {
             resolved_blocklist_image_sources: Default::default(),
             terminal_view_handle,
             ask_user_question_view: None,
+            external_permission_prompt,
         };
         me.run_secret_redaction_on_user_query(me.client_ids.conversation_id, ctx);
         me.spawn_link_detection(ctx);
@@ -2763,7 +2776,10 @@ impl AIBlock {
         let autonomy_allowed = {
             let scope = self.controller.as_ref(ctx).team_context(ctx);
             is_agent_mode_autonomy_allowed(&scope, ctx)
-        };
+        } && self
+            .model
+            .conversation(ctx)
+            .is_some_and(|c| c.driver().executes_tool_calls_locally());
 
         for (requested_command_action_id, command, is_read_only, is_risky) in
             output.actions().filter_map(|action| {
@@ -3259,8 +3275,14 @@ impl AIBlock {
             .as_ref(ctx)
             .request_file_edits_executor(ctx);
 
-        // If the diff is being viewed in a shared session (read-only mode), populate diffs from the payload.
-        if self.action_model.as_ref(ctx).is_view_only() {
+        // If the diff is being viewed in a shared session (read-only mode), or the agent that made
+        // it applied it itself, populate diffs from the payload.
+        if self.action_model.as_ref(ctx).is_view_only()
+            || self
+                .model
+                .conversation(ctx)
+                .is_some_and(|c| !c.driver().executes_tool_calls_locally())
+        {
             let active_session = self.active_session.as_ref(ctx);
             let file_diffs = convert_file_edits_to_file_diffs(
                 file_edits,
@@ -5068,6 +5090,10 @@ impl AIBlock {
     }
 
     pub fn focus_subview_if_necessary(&self, ctx: &mut ViewContext<Self>) -> bool {
+        if self.external_permission_prompt.as_ref(ctx).is_asking() {
+            ctx.focus(&self.external_permission_prompt);
+            return true;
+        }
         let mut did_focus_subview = false;
         let pending_action_id = self
             .action_model

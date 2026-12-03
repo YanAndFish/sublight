@@ -692,7 +692,8 @@ fn entry_for_conversation_parts(
             .is_some(),
             can_share: history_model.can_conversation_be_shared(&conversation_id),
             can_delete: has_local_persisted_data,
-            can_fork_locally: has_local_persisted_data,
+            can_fork_locally: has_local_persisted_data
+                && !crate::offline_ui::hides_conversation_fork(),
             can_cancel: status.is_cancellable(),
         },
     }

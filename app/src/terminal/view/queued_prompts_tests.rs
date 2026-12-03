@@ -1593,6 +1593,39 @@ fn send_now_disabled_for_all_rows_while_initial_cloud_mode_row_is_present() {
 }
 
 #[test]
+fn offline_send_now_is_disabled_for_a_follow_up_the_local_agent_holds() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let (panel, conversation_id, _) = build_panel_with_active_conversation(&mut app);
+        let append_held_follow_up = |app: &mut App| {
+            QueuedQueryModel::handle(app).update(app, |model, ctx| {
+                let held = QueuedQuery::new_shared_session_prompt(
+                    "follow up".to_owned(),
+                    session_sharing_protocol::common::ParticipantId::new(),
+                    vec![],
+                    None,
+                );
+                model.append(conversation_id, held, ctx)
+            })
+        };
+        let send_now_disabled = |app: &App, id| {
+            panel.read(app, |panel, ctx| {
+                panel.send_now_button_disabled_for_test(id, ctx)
+            })
+        };
+
+        {
+            let _online = warp_core::offline::override_offline(false);
+            let id = append_held_follow_up(&mut app);
+            assert_eq!(send_now_disabled(&app, id), Some(false));
+        }
+        let _offline = warp_core::offline::override_offline(true);
+        let id = append_held_follow_up(&mut app);
+        assert_eq!(send_now_disabled(&app, id), Some(true));
+    });
+}
+
+#[test]
 fn copying_locked_initial_cloud_mode_prompt_copies_full_prompt_to_clipboard() {
     // The locked initial cloud-mode prompt can't be edited or deleted, so its row offers a Copy
     // action instead. Firing it (the same action the Copy button dispatches) puts the full,

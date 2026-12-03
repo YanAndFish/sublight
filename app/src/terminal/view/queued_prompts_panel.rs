@@ -442,9 +442,14 @@ impl QueuedPromptsPanelView {
             let disabled_for_pending_lrc = *origin == QueuedQueryOrigin::PendingLrcAutoQueue;
             let disabled_for_cloud_setup =
                 *origin == QueuedQueryOrigin::InitialCloudMode || cloud_setup_in_progress;
+            let locked = QueuedQueryModel::as_ref(ctx)
+                .queue(conv_id)
+                .iter()
+                .any(|row| row.id() == *query_id && row.is_locked());
             let disabled = disabled_for_pending_lrc
                 || disabled_for_cloud_setup
                 || !self.can_send_prompt
+                || locked
                 || !ready;
             let tooltip = if disabled_for_pending_lrc {
                 SEND_NOW_PENDING_LRC_TOOLTIP
@@ -452,6 +457,8 @@ impl QueuedPromptsPanelView {
                 SEND_NOW_DURING_CLOUD_SETUP_TOOLTIP
             } else if !self.can_send_prompt {
                 SEND_NOW_AS_READ_ONLY_VIEWER_TOOLTIP
+            } else if locked {
+                "Sent when the agent is ready"
             } else if !ready {
                 "Downloading attachments"
             } else if lrc_subagent_in_progress {

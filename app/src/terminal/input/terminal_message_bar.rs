@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use parking_lot::FairMutex;
 use pathfinder_color::ColorU;
+use warp_core::offline::is_offline;
 use warp_core::ui::Icon;
 use warp_core::ui::theme::WarpTheme;
 use warpui::elements::{Container, Element, MouseStateHandle};
@@ -185,6 +186,7 @@ impl MessageProvider<TerminalMessageArgs<'_>> for ErroredBlockMessageProducer {
         if block.exit_code().was_successful()
             || !args.current_input.is_empty()
             || !context_block_ids.is_empty()
+            || is_offline()
         {
             return None;
         }

@@ -1,11 +1,17 @@
-//! UI surfaces that Sublight hides in offline mode because they need a Warp account or server.
-//! AI surfaces are included until the local agent backend replaces Warp's.
+//! UI surfaces that Sublight hides in offline mode because they need a Warp account or server,
+//! or Warp's own agent where the local agent answers instead.
 
 use warp_core::offline::is_offline;
+use warpui::{Action, AppContext, EntityId, View, ViewContext};
 
+use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
+use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::menu::MenuItem;
+use crate::search::ai_context_menu::view::AIContextMenuCategory;
+use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings_view::SettingsSection;
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
+use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::workspace::WorkspaceAction;
 
 const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
@@ -32,7 +38,6 @@ const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
     "cloud AI conversation storage",
     "shared block title generation",
     "Drive as agent context",
-    "AI",
     "Active AI",
     "AI credit fallback",
     "Next Command",
@@ -44,9 +49,16 @@ const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
     "codebase index",
     "auto-indexing",
     "model picker in prompt",
-    "conversation history in tools panel",
     "commit and pull request generation",
     "latest user prompt as conversation title in tab names",
+    "include agent-executed commands in history",
+];
+
+/// Enable descriptions of the command palette toggles that do not start with "Enable ".
+const HIDDEN_TOGGLE_DESCRIPTIONS: &[&str] = &[
+    "Show Agent changelog in new agent conversation view",
+    "Show \"Use Agent\" footer",
+    "Allow auto-approve to bypass command denylist",
 ];
 
 /// Shown instead of a hidden settings section.
@@ -116,10 +128,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "workspace:reset_orchestration_launch_modal_state",
     "workspace:open_agent_cli_launch_modal",
     "workspace:reset_agent_cli_launch_modal_state",
-    // AI, until the local agent backend lands.
-    "workspace:toggle_conversation_list_view",
-    "workspace:left_panel_agent_conversations",
-    "workspace:toggle_ai_assistant",
+    // Warp's own agent: server-side AI, codebase indexing, rules, orchestration and the upstream
+    // agent plugins.
     "workspace:show_hoa_onboarding_flow",
     "workspace:open_ai_fact_collection",
     "workspace:init_project_rules",
@@ -134,7 +144,45 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "terminal:agent_onboarding_flow_modality_terminal",
     "terminal:agent_onboarding_flow_universal_input_no_project",
     "terminal:agent_onboarding_flow_universal_input_project",
+    "terminal:cycle_next_orchestration_child_agent",
+    "terminal:cycle_previous_orchestration_child_agent",
+    "terminal:toggle_hide_cli_responses",
+    "input:toggle_natural_language_command_search",
 ];
+
+/// Agent-panel slash commands that need the hosted backend or Warp's own agent. Typed out in
+/// full, they reach the local agent as plain text. `/compact` stays: the local agent runs its own
+/// command of that name.
+fn hidden_slash_commands() -> [&'static str; 19] {
+    [
+        // Installs a server as a Drive object, which needs an account and which the local agent
+        // is not handed.
+        commands::ADD_MCP.name,
+        // Opens the upstream agent's rules file, which the local agent does not read.
+        commands::OPEN_PROJECT_RULES.name,
+        commands::INVOKE_SKILL.name,
+        commands::ADD_PROMPT.name,
+        commands::PROMPTS.name,
+        commands::ADD_RULE.name,
+        commands::OPEN_RULES.name,
+        // Opens the inline selector of the server's models; the local agent's models are in the
+        // model chip's menu.
+        commands::MODEL.name,
+        commands::PROFILE.name,
+        commands::FORK.name,
+        commands::FORK_AND_COMPACT.name,
+        commands::FORK_FROM.name,
+        commands::INIT.name,
+        commands::CREATE_NEW_PROJECT.name,
+        commands::USAGE.name,
+        commands::COST.name,
+        commands::COPY_DEBUGGING_ID.name,
+        // Summarizes the conversation on the server.
+        commands::COMPACT_AND.name,
+        // Plan mode is Warp's agent's; the local agent would be sent the literal text.
+        commands::PLAN.name,
+    ]
+}
 
 pub fn hides_settings_section(section: SettingsSection) -> bool {
     is_offline() && HIDDEN_SETTINGS_SECTIONS.contains(&section)
@@ -182,14 +230,41 @@ fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {
     )
 }
 
+/// Context menu entries that attach agent context the local agent does not take (it takes text
+/// only), fork a conversation into one without an agent session, save to Drive, or ask the server.
+fn is_hidden_terminal_menu_action(action: &TerminalAction) -> bool {
+    matches!(
+        action,
+        TerminalAction::ContextMenu(
+            ContextMenuAction::AskAI(_)
+                | ContextMenuAction::ForkAIConversation { .. }
+                | ContextMenuAction::ForkAIConversationFromBlock { .. }
+                | ContextMenuAction::ForkAIConversationFromExactExchange { .. }
+                | ContextMenuAction::SavePromptAsAgentModeWorkflow { .. }
+        ) | TerminalAction::InputContextMenuItem(
+            InputContextMenuAction::ShowAICommandSearch | InputContextMenuAction::AskWarpAI
+        )
+    )
+}
+
 /// Removes account, billing and community entries from the user menu.
 pub fn strip_hidden_user_menu_items(items: &mut Vec<MenuItem<WorkspaceAction>>) {
-    if !is_offline() {
-        return;
+    if is_offline() {
+        strip_menu_items(items, is_hidden_user_menu_action);
     }
+}
+
+/// Removes the entries of a terminal context menu that do nothing with the local agent.
+pub fn strip_hidden_terminal_menu_items(items: &mut Vec<MenuItem<TerminalAction>>) {
+    if is_offline() {
+        strip_menu_items(items, is_hidden_terminal_menu_action);
+    }
+}
+
+fn strip_menu_items<A: Action + Clone>(items: &mut Vec<MenuItem<A>>, is_hidden: fn(&A) -> bool) {
     items.retain(|item| {
         !matches!(item, MenuItem::Item(fields)
-            if fields.on_select_action().is_some_and(is_hidden_user_menu_action))
+            if fields.on_select_action().is_some_and(is_hidden))
     });
     // Drop separators left leading, doubled or trailing by the removals.
     let mut previous_was_separator = true;
@@ -209,9 +284,82 @@ pub fn strip_hidden_user_menu_items(items: &mut Vec<MenuItem<WorkspaceAction>>) 
 /// Whether the command palette toggle whose enable description is `enable_description` is hidden.
 pub fn hides_toggle_setting(enable_description: &str) -> bool {
     is_offline()
-        && enable_description
-            .strip_prefix("Enable ")
-            .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix))
+        && (HIDDEN_TOGGLE_DESCRIPTIONS.contains(&enable_description)
+            || enable_description
+                .strip_prefix("Enable ")
+                .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
+}
+
+/// Whether the slash command named `name` is neither listed nor run.
+pub fn hides_slash_command(name: &str) -> bool {
+    is_offline() && hidden_slash_commands().contains(&name)
+}
+
+/// Whether forking a conversation is hidden. The fork would have no agent session of its own, so
+/// the local agent would answer it without the conversation so far.
+pub fn hides_conversation_fork() -> bool {
+    is_offline()
+}
+
+/// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
+/// and context window usage belong to Warp's agent; the model list shows only the models the local
+/// agent offers the pane's conversation.
+pub fn hides_agent_toolbar_item(
+    item: &AgentToolbarItemKind,
+    terminal_view_id: EntityId,
+    ctx: &AppContext,
+) -> bool {
+    is_offline()
+        && match item {
+            AgentToolbarItemKind::ModelSelector => model_menu(terminal_view_id, ctx).is_none(),
+            AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage => true,
+            AgentToolbarItemKind::ContextChip(_)
+            | AgentToolbarItemKind::NLDToggle
+            | AgentToolbarItemKind::UsageSummary
+            | AgentToolbarItemKind::RichInput
+            | AgentToolbarItemKind::FileExplorer
+            | AgentToolbarItemKind::VoiceInput
+            | AgentToolbarItemKind::ShareSession
+            | AgentToolbarItemKind::Settings
+            | AgentToolbarItemKind::FastForwardToggle
+            | AgentToolbarItemKind::HandoffToCloud => false,
+        }
+}
+
+/// Re-renders the agent input toolbar whenever what [`hides_agent_toolbar_item`] decides may have
+/// changed.
+pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
+    let options = LocalAgentOptions::store(ctx);
+    ctx.subscribe_to_model(&options, |_, _, _, ctx| ctx.notify());
+}
+
+/// Removes the `@` menu categories that insert agent context the local agent does not take or
+/// invoke skills; files, commands and code symbols insert plain text and stay.
+pub fn retain_visible_ai_context_categories(categories: &mut Vec<AIContextMenuCategory>) {
+    if is_offline() {
+        categories.retain(|category| match category {
+            AIContextMenuCategory::Blocks
+            | AIContextMenuCategory::DiffSet
+            | AIContextMenuCategory::Conversations
+            | AIContextMenuCategory::Skills => false,
+            AIContextMenuCategory::CurrentFolderFiles
+            | AIContextMenuCategory::RepoFiles
+            | AIContextMenuCategory::Commands
+            | AIContextMenuCategory::Workflows
+            | AIContextMenuCategory::Notebooks
+            | AIContextMenuCategory::Plans
+            | AIContextMenuCategory::Diffs
+            | AIContextMenuCategory::Docs
+            | AIContextMenuCategory::Tasks
+            | AIContextMenuCategory::Rules
+            | AIContextMenuCategory::Servers
+            | AIContextMenuCategory::Terminal
+            | AIContextMenuCategory::Web
+            | AIContextMenuCategory::RecentDiff
+            | AIContextMenuCategory::RecentBlock
+            | AIContextMenuCategory::Code => true,
+        });
+    }
 }
 
 /// Filter for editable bindings; see [`warpui::AppContext::set_editable_binding_filter`].

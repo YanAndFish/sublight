@@ -12,6 +12,7 @@ use pathfinder_geometry::vector::vec2f;
 use warp_cli::agent::Harness;
 use warp_cli::skill::SkillSpec;
 use warp_core::channel::ChannelState;
+use warp_core::offline::is_offline;
 use warp_core::ui::color::coloru_with_opacity;
 use warp_graphql::queries::get_runners::Runner;
 use warpui::clipboard::ClipboardContent;
@@ -366,7 +367,7 @@ impl ConversationDetailsData {
             creator,
             executor: None,
             created_at,
-            credits: Some(conversation.credits_spent()),
+            credits: (!is_offline()).then(|| conversation.credits_spent()),
             cost_in_cents: conversation.usage_totals().total_cost_in_cents(),
             run_time,
             artifacts: conversation.artifacts().to_vec(),
@@ -869,7 +870,7 @@ impl ConversationDetailsPanel {
         &self,
         app: &AppContext,
     ) -> Option<DetailsPanelLocalContinuationInfo> {
-        if !AISettings::as_ref(app).is_any_ai_enabled(app) {
+        if !AISettings::as_ref(app).is_any_ai_enabled(app) || is_offline() {
             return None;
         }
 

@@ -600,7 +600,8 @@ impl MessageProvider<AgentMessageArgs<'_>> for ZeroStateMessageProducer {
 
         let mut items = Vec::new();
 
-        let show_resume = !active_conversation.is_entirely_passive()
+        let show_resume = FeatureFlag::AIResumeButton.is_enabled()
+            && !active_conversation.is_entirely_passive()
             && (active_conversation.status().is_cancelled()
                 || active_conversation.status().is_error());
         if show_resume {

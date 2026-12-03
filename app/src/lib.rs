@@ -2890,6 +2890,8 @@ pub(crate) fn app_callbacks(
                 manager.terminate(ctx);
             });
 
+            ai::agent_sdk::driver::harness::acp::local::stop_local_agents_before_quit();
+
             // We want to tear down the terminal server before relaunching for
             // autoupdate, to ensure we're not running any extra Warp processes
             // when we bring up the new process.  Additionally, this must occur

@@ -204,6 +204,7 @@ impl SyncDataSource for DataSource {
         if self.add_conversation_actions && query.text.trim().is_empty() {
             result.map(|mut results| {
                 if !cfg!(target_family = "wasm")
+                    && !crate::offline_ui::hides_conversation_fork()
                     && let Some(conversation) = selected_conversation_in_focused_pane(app)
                 {
                     // Only surface the fork option if the selected conversation is done.

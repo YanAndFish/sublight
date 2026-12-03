@@ -55,6 +55,10 @@ jobs:
       - name: Branding check
         run: ./script/sublight/check_branding
 
+      # Fails when a merge from upstream adds an AI gate nobody has ruled on for offline use.
+      - name: AI gate audit
+        run: ./script/sublight/audit_ai_gates --check
+
   licenses:
     name: Dependency licenses
     runs-on: ubuntu-latest
@@ -104,6 +108,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+
+      # The local agent session tests run a scripted ACP agent with Node.js.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
 
       - name: Clippy (default GUI configuration)
         run: cargo clippy -p warp --all-targets --tests -- -D warnings

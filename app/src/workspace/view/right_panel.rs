@@ -5,6 +5,7 @@ use dunce::canonicalize;
 use itertools::Itertools;
 use pathfinder_color::ColorU;
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warp_core::ui::Icon;
 use warp_errors::report_error;
 use warp_util::path::LineAndColumnArg;
@@ -135,7 +136,7 @@ impl ReviewActionTargetProvider for RightPanelReviewActionTargetProvider {
         let right_panel = self.right_panel.upgrade(app)?;
         right_panel.read(app, |panel, app| {
             let pane_group = panel.active_pane_group.as_ref()?;
-            let ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
+            let ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app) && !is_offline();
             panel
                 .find_review_terminal(pane_group, repo_path, ai_enabled, app)
                 .or_else(|| {
@@ -1312,7 +1313,7 @@ impl RightPanelView {
             return;
         };
 
-        let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);
+        let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx) && !is_offline();
         let chosen = self.find_review_terminal(pane_group, repo_path, ai_enabled, ctx);
 
         let Some(terminal_view) = chosen else {
@@ -1670,7 +1671,7 @@ impl RightPanelView {
             return;
         };
 
-        let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);
+        let ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx) && !is_offline();
         let destination = self
             .find_review_terminal(pane_group, &repo_path, ai_enabled, ctx)
             .map(|tv| {

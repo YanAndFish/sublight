@@ -1,8 +1,13 @@
+use warp_core::offline::override_offline;
+use warpui::App;
+
 use super::slash_command_is_submitted_as_prompt;
 use crate::features::FeatureFlag;
 use crate::search::slash_command_menu::static_commands::{
     Availability, SlashCommandKind, commands,
 };
+use crate::terminal::input::slash_commands::SlashCommandDataSource as _;
+use crate::terminal::input::tests::{add_window_with_bootstrapped_terminal, initialize_app};
 
 const BASELINE_AVAILABILITY: Availability = Availability::AGENT_VIEW
     .union(Availability::AI_ENABLED)
@@ -163,6 +168,51 @@ fn cloud_mode_v2_commands_are_active_only_in_cloud_mode_v2_context() {
     assert!(commands::PLAN.is_active(cloud_mode_v2_context));
     assert!(commands::MODEL.is_active(cloud_mode_v2_context));
     assert!(commands::HARNESS.is_active(cloud_mode_v2_context));
+}
+
+#[test]
+fn offline_hides_dead_slash_commands_from_the_menu_and_the_parser() {
+    App::test((), |mut app| async move {
+        let offline = override_offline(true);
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        let input = terminal.read(&app, |terminal, _| terminal.input().clone());
+        let data_source = input.read(&app, |input, _| input.slash_command_data_source.clone());
+        let dead = [&commands::USAGE, &commands::OPEN_RULES];
+
+        data_source.read(&app, |data_source, ctx| {
+            for command in dead {
+                assert!(
+                    !data_source.command_is_active(command, ctx),
+                    "{}",
+                    command.name
+                );
+                assert!(
+                    data_source.parse_slash_command(command.name).is_none(),
+                    "{} should reach the agent as plain text",
+                    command.name
+                );
+            }
+            assert!(data_source.command_is_active(&commands::CONVERSATIONS, ctx));
+            assert!(
+                data_source
+                    .parse_slash_command(commands::CONVERSATIONS.name)
+                    .is_some()
+            );
+        });
+
+        drop(offline);
+        let _online = override_offline(false);
+        data_source.read(&app, |data_source, ctx| {
+            for command in dead {
+                assert!(
+                    data_source.command_is_active(command, ctx),
+                    "{}",
+                    command.name
+                );
+            }
+        });
+    });
 }
 
 #[test]
