@@ -41,16 +41,16 @@ impl ProfileModelSelector {
         );
     }
 
-    fn local_agent_menu(&self, app: &AppContext) -> Option<OptionMenu> {
-        model_menu(self.terminal_view_id, app)
+    fn local_agent_menu(&self, ctx: &AppContext) -> Option<OptionMenu> {
+        model_menu(self.terminal_view_id, ctx)
     }
 
-    pub(super) fn shows_local_agent_models(&self, app: &AppContext) -> bool {
-        self.local_agent_menu(app).is_some()
+    pub(super) fn shows_local_agent_models(&self, ctx: &AppContext) -> bool {
+        self.local_agent_menu(ctx).is_some()
     }
 
-    pub(super) fn local_agent_model_label(&self, app: &AppContext) -> Option<String> {
-        let current = self.local_agent_menu(app)?.current;
+    pub(super) fn local_agent_model_label(&self, ctx: &AppContext) -> Option<String> {
+        let current = self.local_agent_menu(ctx)?.current;
         Some(current.map_or_else(
             || HARNESS_DEFAULT_MODEL_LABEL.to_owned(),
             |value| value.name,
@@ -118,14 +118,17 @@ impl ProfileModelSelector {
 
     /// The names the model menu lists, in order.
     #[cfg(test)]
-    pub(crate) fn model_menu_names(&self, app: &AppContext) -> Vec<String> {
+    pub(crate) fn model_menu_names(&self, ctx: &AppContext) -> Vec<String> {
         self.model_dropdown
-            .as_ref(app)
+            .as_ref(ctx)
             .items()
             .iter()
             .filter_map(|item| match item {
                 MenuItem::Item(fields) => Some(fields.label().to_owned()),
-                _ => None,
+                MenuItem::Separator
+                | MenuItem::ItemsRow { .. }
+                | MenuItem::Submenu { .. }
+                | MenuItem::Header { .. } => None,
             })
             .collect()
     }

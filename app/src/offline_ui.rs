@@ -153,8 +153,13 @@ const HIDDEN_BINDINGS: &[&str] = &[
 /// Agent-panel slash commands that need the hosted backend or Warp's own agent. Typed out in
 /// full, they reach the local agent as plain text. `/compact` stays: the local agent runs its own
 /// command of that name.
-fn hidden_slash_commands() -> [&'static str; 17] {
+fn hidden_slash_commands() -> [&'static str; 19] {
     [
+        // Installs a server as a Drive object, which needs an account and which the local agent
+        // is not handed.
+        commands::ADD_MCP.name,
+        // Opens the upstream agent's rules file, which the local agent does not read.
+        commands::OPEN_PROJECT_RULES.name,
         commands::INVOKE_SKILL.name,
         commands::ADD_PROMPT.name,
         commands::PROMPTS.name,
@@ -290,21 +295,34 @@ pub fn hides_slash_command(name: &str) -> bool {
     is_offline() && hidden_slash_commands().contains(&name)
 }
 
+/// Whether forking a conversation is hidden. The fork would have no agent session of its own, so
+/// the local agent would answer it without the conversation so far.
+pub fn hides_conversation_fork() -> bool {
+    is_offline()
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
 /// and context window usage belong to Warp's agent; the model list shows only the models the local
 /// agent offers the pane's conversation.
 pub fn hides_agent_toolbar_item(
     item: &AgentToolbarItemKind,
     terminal_view_id: EntityId,
-    app: &AppContext,
+    ctx: &AppContext,
 ) -> bool {
     is_offline()
         && match item {
-            AgentToolbarItemKind::ModelSelector => model_menu(terminal_view_id, app).is_none(),
-            other => matches!(
-                other,
-                AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage
-            ),
+            AgentToolbarItemKind::ModelSelector => model_menu(terminal_view_id, ctx).is_none(),
+            AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage => true,
+            AgentToolbarItemKind::ContextChip(_)
+            | AgentToolbarItemKind::NLDToggle
+            | AgentToolbarItemKind::UsageSummary
+            | AgentToolbarItemKind::RichInput
+            | AgentToolbarItemKind::FileExplorer
+            | AgentToolbarItemKind::VoiceInput
+            | AgentToolbarItemKind::ShareSession
+            | AgentToolbarItemKind::Settings
+            | AgentToolbarItemKind::FastForwardToggle
+            | AgentToolbarItemKind::HandoffToCloud => false,
         }
 }
 
@@ -319,14 +337,27 @@ pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
 /// invoke skills; files, commands and code symbols insert plain text and stay.
 pub fn retain_visible_ai_context_categories(categories: &mut Vec<AIContextMenuCategory>) {
     if is_offline() {
-        categories.retain(|category| {
-            !matches!(
-                category,
-                AIContextMenuCategory::Blocks
-                    | AIContextMenuCategory::DiffSet
-                    | AIContextMenuCategory::Conversations
-                    | AIContextMenuCategory::Skills
-            )
+        categories.retain(|category| match category {
+            AIContextMenuCategory::Blocks
+            | AIContextMenuCategory::DiffSet
+            | AIContextMenuCategory::Conversations
+            | AIContextMenuCategory::Skills => false,
+            AIContextMenuCategory::CurrentFolderFiles
+            | AIContextMenuCategory::RepoFiles
+            | AIContextMenuCategory::Commands
+            | AIContextMenuCategory::Workflows
+            | AIContextMenuCategory::Notebooks
+            | AIContextMenuCategory::Plans
+            | AIContextMenuCategory::Diffs
+            | AIContextMenuCategory::Docs
+            | AIContextMenuCategory::Tasks
+            | AIContextMenuCategory::Rules
+            | AIContextMenuCategory::Servers
+            | AIContextMenuCategory::Terminal
+            | AIContextMenuCategory::Web
+            | AIContextMenuCategory::RecentDiff
+            | AIContextMenuCategory::RecentBlock
+            | AIContextMenuCategory::Code => true,
         });
     }
 }

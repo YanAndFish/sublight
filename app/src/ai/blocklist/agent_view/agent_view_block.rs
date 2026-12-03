@@ -376,7 +376,10 @@ impl View for AgentViewEntryBlock {
             .with_child(Container::new(agent_icon).with_margin_right(8.).finish())
             // Expanded fills all remaining space, pushing buttons to the right.
             .with_child(Expanded::new(1., title_section.finish()).finish())
-            .with_child(Container::new(fork_button).with_margin_left(8.).finish())
+            .with_children(
+                (!crate::offline_ui::hides_conversation_fork())
+                    .then(|| Container::new(fork_button).with_margin_left(8.).finish()),
+            )
             .with_child(open_conversation_button);
 
         let origin = self.origin.clone();

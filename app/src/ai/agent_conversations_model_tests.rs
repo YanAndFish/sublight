@@ -1237,6 +1237,37 @@ fn test_local_conversation_entry_uses_charged_usage_dollar_total() {
 }
 
 #[test]
+fn offline_a_local_conversation_entry_offers_no_fork() {
+    App::test((), |mut app| async move {
+        add_entry_projection_test_models(&mut app);
+        let conversation = AIConversation::new(false, false);
+        let conversation_id = conversation.id();
+        BlocklistAIHistoryModel::handle(&app).update(&mut app, |model, ctx| {
+            model.restore_conversations(EntityId::new(), vec![conversation], ctx);
+        });
+        let mut model = create_test_model();
+        model.conversations.insert(
+            conversation_id,
+            create_test_conversation_metadata(conversation_id, "Local conversation"),
+        );
+        let can_fork = |app: &App| {
+            app.read(|ctx| {
+                model.get_entries(&all_owner_filters(), &TeamlessScopeForTest, ctx)[0]
+                    .capabilities
+                    .can_fork_locally
+            })
+        };
+
+        {
+            let _online = warp_core::offline::override_offline(false);
+            assert!(can_fork(&app));
+        }
+        let _offline = warp_core::offline::override_offline(true);
+        assert!(!can_fork(&app));
+    });
+}
+
+#[test]
 fn test_get_entries_excludes_child_agent_task() {
     App::test((), |mut app| async move {
         add_entry_projection_test_models(&mut app);

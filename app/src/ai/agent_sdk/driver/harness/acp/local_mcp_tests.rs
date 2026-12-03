@@ -77,19 +77,41 @@ fn a_url_server_is_handed_over_with_its_headers_only_to_an_agent_that_takes_http
     );
 }
 
+fn handed_names(configured: &ResolvedMCPServers) -> Vec<Value> {
+    servers_for_agent(configured, HTTP)
+        .iter()
+        .map(|server| serde_json::to_value(server).unwrap()["name"].clone())
+        .collect()
+}
+
 #[test]
 fn a_server_on_a_warp_host_is_not_handed_over() {
     let configured = configured(json!({
         "hosted": {"url": "https://app.warp.dev/mcp"},
         "apex": {"url": "https://WARP.dev/mcp"},
-        "lookalike": {"url": "https://notwarp.dev/mcp"}
+        "uppercase": {"url": "https://APP.Warp.DEV/mcp"},
+        "fqdn": {"url": "https://app.warp.dev./mcp"},
+        "apex_fqdn": {"url": "https://warp.dev./mcp"},
+        "with_user": {"url": "https://someone@app.warp.dev/mcp"},
+        "lookalike": {"url": "https://notwarp.dev/mcp"},
+        "warp_as_user": {"url": "https://warp.dev@mcp.example.com/mcp"}
     }));
 
-    let names: Vec<_> = servers_for_agent(&configured, HTTP)
-        .iter()
-        .map(|server| serde_json::to_value(server).unwrap()["name"].clone())
-        .collect();
-    assert_eq!(names, [json!("lookalike")]);
+    assert_eq!(
+        handed_names(&configured),
+        [json!("lookalike"), json!("warp_as_user")]
+    );
+}
+
+#[test]
+fn a_server_whose_url_names_no_host_is_not_handed_over() {
+    let configured = configured(json!({
+        "relative": {"url": "app.warp.dev/mcp"},
+        "not_a_url": {"url": "not a url"},
+        "plain": {"url": "https://mcp.example.com/mcp"}
+    }));
+
+    assert_eq!(handed_names(&configured), [json!("plain")]);
 }
 
 #[test]

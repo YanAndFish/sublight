@@ -37,17 +37,17 @@ use crate::code::editor::{add_color, remove_color};
 const ASKING: &str = "ExternalPermissionAsking";
 const MARGIN_BETWEEN_OPTIONS: f32 = 4.;
 
-pub fn init(app: &mut AppContext) {
+pub fn init(ctx: &mut AppContext) {
     use warpui::keymap::macros::*;
 
     for number in 1..=9 {
-        app.register_fixed_bindings([FixedBinding::new(
+        ctx.register_fixed_bindings([FixedBinding::new(
             format!("{number}"),
             ExternalPermissionPromptAction::Choose(number - 1),
             id!(ExternalPermissionPrompt::ui_name()) & id!(ASKING),
         )]);
     }
-    app.register_fixed_bindings([
+    ctx.register_fixed_bindings([
         FixedBinding::new(
             "enter",
             ExternalPermissionPromptAction::AllowOnce,
@@ -97,6 +97,27 @@ pub struct ExternalPermissionPrompt {
 struct Asking {
     id: PermissionRequestId,
     option_mouse_states: Vec<MouseStateHandle>,
+    /// The line counts of the request's edits, in order. Diffing whole files is too slow to redo
+    /// on every render.
+    edit_line_counts: Vec<LineCounts>,
+}
+
+impl Asking {
+    fn new(id: PermissionRequestId, prompt: &PermissionPrompt) -> Self {
+        let edit_line_counts = match &prompt.subject {
+            PermissionSubject::Edits(edits) => edits.iter().map(LineCounts::of).collect(),
+            PermissionSubject::Command(_) | PermissionSubject::Other => Vec::new(),
+        };
+        Self {
+            id,
+            option_mouse_states: prompt
+                .options
+                .iter()
+                .map(|_| MouseStateHandle::default())
+                .collect(),
+            edit_line_counts,
+        }
+    }
 }
 
 impl ExternalPermissionPrompt {
@@ -128,30 +149,18 @@ impl ExternalPermissionPrompt {
         me
     }
 
-    /// Whether a request is on screen here.
     pub fn is_asking(&self) -> bool {
         self.asking.is_some()
     }
 
-    /// Follows the conversation's current request.
     fn update_asking(&mut self, ctx: &mut ViewContext<Self>) {
-        let (asked_here, has_requests) = {
-            let current = self.requests.as_ref(ctx).current(self.conversation_id);
-            let has_requests = current.is_some();
-            let asked_here = current
-                .filter(|request| request.exchange_id == self.exchange_id)
-                .map(|request| (request.id, request.prompt.options.len()));
-            (asked_here, has_requests)
-        };
-        match asked_here {
-            Some((id, _)) if self.asking.as_ref().is_some_and(|asking| asking.id == id) => {}
-            Some((id, options)) => {
-                self.asking = Some(Asking {
-                    id,
-                    option_mouse_states: (0..options)
-                        .map(|_| MouseStateHandle::default())
-                        .collect(),
-                });
+        let current = self.requests.as_ref(ctx).current(self.conversation_id);
+        let has_requests = current.is_some();
+        let shown = self.asking.as_ref().map(|asking| asking.id);
+        match current.filter(|request| request.exchange_id == self.exchange_id) {
+            Some(request) if shown == Some(request.id) => {}
+            Some(request) => {
+                self.asking = Some(Asking::new(request.id, request.prompt));
                 ctx.emit(ExternalPermissionPromptEvent::Asked);
             }
             // Requests that moved to a later block are focused there instead.
@@ -186,8 +195,13 @@ impl ExternalPermissionPrompt {
         });
     }
 
-    fn render_subject(&self, prompt: &PermissionPrompt, app: &AppContext) -> Box<dyn Element> {
-        let appearance = Appearance::as_ref(app);
+    fn render_subject(
+        &self,
+        asking: &Asking,
+        prompt: &PermissionPrompt,
+        ctx: &AppContext,
+    ) -> Box<dyn Element> {
+        let appearance = Appearance::as_ref(ctx);
         let theme = appearance.theme();
         let mut column = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
@@ -230,8 +244,8 @@ impl ExternalPermissionPrompt {
             PermissionSubject::Edits(edits) => {
                 let home = dirs::home_dir();
                 let home = home.as_deref().and_then(|home| home.to_str());
-                for edit in edits {
-                    column.add_child(render_edit(edit, home, appearance));
+                for (edit, line_counts) in edits.iter().zip(&asking.edit_line_counts) {
+                    column.add_child(render_edit(edit, *line_counts, home, appearance));
                 }
             }
             PermissionSubject::Other => {}
@@ -243,7 +257,7 @@ impl ExternalPermissionPrompt {
         &self,
         asking: &Asking,
         prompt: &PermissionPrompt,
-        app: &AppContext,
+        ctx: &AppContext,
     ) -> Box<dyn Element> {
         let mut options = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         let count = prompt.options.len();
@@ -255,11 +269,11 @@ impl ExternalPermissionPrompt {
         {
             let button = build_numbered_button(
                 index + 1,
-                build_text_button_content(&choice.label, false, false, app),
+                build_text_button_content(&choice.label, false, false, ctx),
                 false,
                 false,
                 mouse_state,
-                app,
+                ctx,
             )
             .build()
             .on_click(move |ctx, _, _| {
@@ -281,10 +295,14 @@ impl ExternalPermissionPrompt {
     }
 }
 
-fn render_edit(edit: &FileEdit, home: Option<&str>, appearance: &Appearance) -> Box<dyn Element> {
+fn render_edit(
+    edit: &FileEdit,
+    line_counts: LineCounts,
+    home: Option<&str>,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
     let theme = appearance.theme();
     let font_size = appearance.monospace_font_size();
-    let (added, removed) = changed_lines(edit);
     let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
     row.add_child(
         Shrinkable::new(
@@ -300,8 +318,8 @@ fn render_edit(edit: &FileEdit, home: Option<&str>, appearance: &Appearance) -> 
         .finish(),
     );
     for (count, sign, color) in [
-        (added, '+', add_color(appearance)),
-        (removed, '-', remove_color(appearance)),
+        (line_counts.added, '+', add_color(appearance)),
+        (line_counts.removed, '-', remove_color(appearance)),
     ] {
         if count > 0 {
             row.add_child(
@@ -324,22 +342,35 @@ fn render_edit(edit: &FileEdit, home: Option<&str>, appearance: &Appearance) -> 
         .finish()
 }
 
-/// The lines an edit adds and removes.
-fn changed_lines(edit: &FileEdit) -> (usize, usize) {
-    let diff = TextDiff::from_lines(edit.old_text.as_deref().unwrap_or(""), &edit.new_text);
-    diff.iter_all_changes()
-        .fold((0, 0), |(added, removed), change| match change.tag() {
-            ChangeTag::Insert => (added + 1, removed),
-            ChangeTag::Delete => (added, removed + 1),
-            ChangeTag::Equal => (added, removed),
-        })
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LineCounts {
+    added: usize,
+    removed: usize,
 }
 
-/// The wording of a prompt: a question, and the request's own title where it adds to what the
-/// prompt shows.
+impl LineCounts {
+    fn of(edit: &FileEdit) -> Self {
+        let diff = TextDiff::from_lines(edit.old_text.as_deref().unwrap_or(""), &edit.new_text);
+        diff.iter_all_changes()
+            .fold(Self::default(), |counts, change| match change.tag() {
+                ChangeTag::Insert => Self {
+                    added: counts.added + 1,
+                    ..counts
+                },
+                ChangeTag::Delete => Self {
+                    removed: counts.removed + 1,
+                    ..counts
+                },
+                ChangeTag::Equal => counts,
+            })
+    }
+}
+
+/// The wording of a prompt.
 #[derive(Debug, PartialEq, Eq)]
 struct PromptText {
     question: String,
+    /// The request's own title, where it adds to what the prompt shows.
     detail: Option<String>,
 }
 
@@ -427,18 +458,18 @@ impl View for ExternalPermissionPrompt {
         "ExternalPermissionPrompt"
     }
 
-    fn render(&self, app: &AppContext) -> Box<dyn Element> {
+    fn render(&self, ctx: &AppContext) -> Box<dyn Element> {
         let Some((asking, request)) = self.asking.as_ref().and_then(|asking| {
             let request = self
                 .requests
-                .as_ref(app)
+                .as_ref(ctx)
                 .current(self.conversation_id)
                 .filter(|request| request.id == asking.id)?;
             Some((asking, request))
         }) else {
             return Empty::new().finish();
         };
-        let appearance = Appearance::as_ref(app);
+        let appearance = Appearance::as_ref(ctx);
         let theme = appearance.theme();
         let prompt = request.prompt;
 
@@ -446,21 +477,21 @@ impl View for ExternalPermissionPrompt {
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         body.add_child(
-            Container::new(self.render_subject(prompt, app))
+            Container::new(self.render_subject(asking, prompt, ctx))
                 .with_margin_bottom(12.)
                 .finish(),
         );
-        body.add_child(self.render_options(asking, prompt, app));
+        body.add_child(self.render_options(asking, prompt, ctx));
 
         let mut card = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         card.add_child(
-            HeaderConfig::new(PromptText::of(prompt).question, app)
+            HeaderConfig::new(PromptText::of(prompt).question, ctx)
                 .with_icon(yellow_stop_icon(appearance))
                 .with_soft_wrap_title()
                 .with_corner_radius_override(CornerRadius::with_top(Radius::Pixels(8.)))
-                .render_header(app, None),
+                .render_header(ctx, None),
         );
         card.add_child(
             Container::new(body.finish())

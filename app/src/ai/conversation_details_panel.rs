@@ -367,7 +367,7 @@ impl ConversationDetailsData {
             creator,
             executor: None,
             created_at,
-            credits: Some(conversation.credits_spent()),
+            credits: (!is_offline()).then(|| conversation.credits_spent()),
             cost_in_cents: conversation.usage_totals().total_cost_in_cents(),
             run_time,
             artifacts: conversation.artifacts().to_vec(),

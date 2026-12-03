@@ -230,7 +230,7 @@ impl View for TerminalViewZeroStateBlock {
                 app,
             ),
         ];
-        // The cloud agent line needs cloud agents.
+        // Index 1 is the cloud agent line.
         if !FeatureFlag::CloudMode.is_enabled() {
             items.remove(1);
         }

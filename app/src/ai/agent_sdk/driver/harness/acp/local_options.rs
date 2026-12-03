@@ -174,7 +174,6 @@ pub(super) fn observe_announcements(
     let stdout = BufReader::new(agent_stdout)
         .lines()
         .map_ok(move |line| {
-            // Only a line that can be an announcement is parsed.
             let options = line
                 .contains("configOptions")
                 .then(|| serde_json::from_str::<Value>(&line).ok())
@@ -375,13 +374,13 @@ impl LocalAgentOptions {
 
 /// What the model chip of the pane `terminal_view_id` offers for the pane's active conversation,
 /// or `None` when the local agent offers it no model.
-pub(crate) fn model_menu(terminal_view_id: EntityId, app: &AppContext) -> Option<OptionMenu> {
-    if !app.has_singleton_model::<LocalAgentOptions>() {
+pub(crate) fn model_menu(terminal_view_id: EntityId, ctx: &AppContext) -> Option<OptionMenu> {
+    if !ctx.has_singleton_model::<LocalAgentOptions>() {
         return None;
     }
     let conversation =
-        BlocklistAIHistoryModel::as_ref(app).active_conversation(terminal_view_id)?;
-    LocalAgentOptions::as_ref(app).state.menu(
+        BlocklistAIHistoryModel::as_ref(ctx).active_conversation(terminal_view_id)?;
+    LocalAgentOptions::as_ref(ctx).state.menu(
         conversation.id(),
         conversation.exchange_count() == 0,
         &OptionCategory::Model,

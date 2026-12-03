@@ -79,12 +79,24 @@ fn a_title_that_says_more_than_the_command_is_shown_with_it() {
 
 #[test]
 fn an_edit_titled_by_its_file_shows_only_the_file() {
-    let one = PromptText::of(&prompt(
+    let text = PromptText::of(&prompt(
         "notes.txt",
         PermissionSubject::Edits(vec![edit("/work/notes.txt", Some("a\n"), "b\n")]),
         opencode_options(),
     ));
-    let two = PromptText::of(&prompt(
+
+    assert_eq!(
+        text,
+        PromptText {
+            question: "OK to make this edit?".to_owned(),
+            detail: None,
+        }
+    );
+}
+
+#[test]
+fn edits_to_several_files_are_counted_and_keep_a_title_naming_none_of_them() {
+    let text = PromptText::of(&prompt(
         "Rename",
         PermissionSubject::Edits(vec![
             edit("/work/a.txt", Some("a\n"), "b\n"),
@@ -94,14 +106,7 @@ fn an_edit_titled_by_its_file_shows_only_the_file() {
     ));
 
     assert_eq!(
-        one,
-        PromptText {
-            question: "OK to make this edit?".to_owned(),
-            detail: None,
-        }
-    );
-    assert_eq!(
-        two,
+        text,
         PromptText {
             question: "OK to edit 2 files?".to_owned(),
             detail: Some("Rename".to_owned()),
@@ -129,16 +134,22 @@ fn any_other_request_is_described_by_its_title() {
 #[test]
 fn an_edit_counts_the_lines_it_adds_and_removes() {
     assert_eq!(
-        changed_lines(&edit(
+        LineCounts::of(&edit(
             "/work/notes.txt",
             Some("line one\nline two\nline three\n"),
             "line one\nline 2\nline three\nline four\n"
         )),
-        (2, 1)
+        LineCounts {
+            added: 2,
+            removed: 1
+        }
     );
     assert_eq!(
-        changed_lines(&edit("/work/new.txt", None, "a\nb\n")),
-        (2, 0)
+        LineCounts::of(&edit("/work/new.txt", None, "a\nb\n")),
+        LineCounts {
+            added: 2,
+            removed: 0
+        }
     );
 }
 
@@ -156,16 +167,20 @@ fn number_keys_pick_options_by_position() {
     );
 }
 
-#[test]
-fn enter_and_ctrl_c_only_make_one_time_decisions() {
-    let standing_only = prompt(
+/// A prompt offering only standing decisions.
+fn standing_only() -> PermissionPrompt {
+    prompt(
         "x",
         PermissionSubject::Other,
         vec![
             choice("always", PermissionChoiceKind::AllowAlways),
             choice("never", PermissionChoiceKind::RejectAlways),
         ],
-    );
+    )
+}
+
+#[test]
+fn enter_allows_once_and_does_nothing_without_an_allow_once_option() {
     let opencode = prompt("x", PermissionSubject::Other, opencode_options());
 
     assert_eq!(
@@ -173,17 +188,21 @@ fn enter_and_ctrl_c_only_make_one_time_decisions() {
         Some(Some("once".to_owned()))
     );
     assert_eq!(
+        chosen(&standing_only(), ExternalPermissionPromptAction::AllowOnce),
+        None
+    );
+}
+
+#[test]
+fn ctrl_c_rejects_once_and_cancels_without_a_reject_once_option() {
+    let opencode = prompt("x", PermissionSubject::Other, opencode_options());
+
+    assert_eq!(
         chosen(&opencode, ExternalPermissionPromptAction::RejectOnce),
         Some(Some("reject".to_owned()))
     );
     assert_eq!(
-        chosen(&standing_only, ExternalPermissionPromptAction::AllowOnce),
-        None,
-        "Enter does nothing without an allow-once option"
-    );
-    assert_eq!(
-        chosen(&standing_only, ExternalPermissionPromptAction::RejectOnce),
-        Some(None),
-        "ctrl-c answers cancelled without a reject-once option"
+        chosen(&standing_only(), ExternalPermissionPromptAction::RejectOnce),
+        Some(None)
     );
 }

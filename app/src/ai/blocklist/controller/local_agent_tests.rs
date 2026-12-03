@@ -20,7 +20,6 @@ use crate::ai::agent_sdk::driver::harness::acp::local::options::{
     OptionCategory, OptionChoice, OptionMenu, OptionValue, model_menu,
 };
 use crate::ai::agent_sdk::driver::harness::acp::local::{PermissionSubject, STOP_CANCEL_DEADLINE};
-use crate::ai::blocklist::CancellationRoute;
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::ai::blocklist::block::external_permission_prompt::{
     self, ExternalPermissionPrompt, ExternalPermissionPromptAction,
@@ -28,6 +27,7 @@ use crate::ai::blocklist::block::external_permission_prompt::{
 use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
 use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
+use crate::ai::blocklist::{CancellationRoute, QueuedQueryOrigin};
 use crate::editor::EditorAction;
 use crate::features::FeatureFlag;
 use crate::offline_ui;
@@ -885,6 +885,39 @@ fn a_follow_up_sent_mid_turn_joins_the_turn_instead_of_cancelling_it() {
                 "the follow-up heads a block of its own"
             );
         });
+    });
+}
+
+#[test]
+fn a_queued_compact_and_reaches_the_local_agent_as_plain_text() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &[]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+
+        let queued = "/compact-and keep going";
+        let row = QueuedQueryModel::handle(&app).update(&mut app, |queue, ctx| {
+            queue.append(
+                id,
+                QueuedQuery::new(queued.to_owned(), QueuedQueryOrigin::QueueSlashCommand),
+                ctx,
+            )
+        });
+        let input = pane
+            .terminal
+            .read(&app, |terminal, _| terminal.input().clone());
+        input.update(&mut app, |input, ctx| {
+            input.submit_queued_prompt(queued.to_owned(), id, row, ctx);
+        });
+
+        wait_until(&app, "the agent answers the queued prompt", |ctx| {
+            transcript(ctx, id).contains(&format!("agent: Working on: {queued}"))
+        })
+        .await;
     });
 }
 

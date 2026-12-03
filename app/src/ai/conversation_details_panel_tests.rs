@@ -475,6 +475,24 @@ fn test_from_conversation_falls_back_to_the_billed_snapshot() {
 }
 
 #[test]
+fn offline_a_conversation_shows_no_credits() {
+    App::test((), |mut app| async move {
+        let mut conversation = AIConversation::new(false, false);
+        conversation.set_credits_spent_for_test(3.0);
+        let credits = |app: &mut App| {
+            app.update(|ctx| ConversationDetailsData::from_conversation(&conversation, ctx).credits)
+        };
+
+        {
+            let _online = warp_core::offline::override_offline(false);
+            assert_eq!(credits(&mut app), Some(3.0));
+        }
+        let _offline = warp_core::offline::override_offline(true);
+        assert_eq!(credits(&mut app), None);
+    });
+}
+
+#[test]
 fn test_from_task_uses_server_reported_dollar_cost() {
     App::test((), |mut app| async move {
         app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));

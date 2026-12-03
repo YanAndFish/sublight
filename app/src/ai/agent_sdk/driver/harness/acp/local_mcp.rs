@@ -53,10 +53,10 @@ pub(super) struct RunningServer<'a> {
 }
 
 /// The servers the app runs for `cwd` that may be handed to the local agent.
-pub(in crate::ai) fn configured_mcp_servers(cwd: &Path, app: &AppContext) -> ResolvedMCPServers {
-    let file_based = FileBasedMCPManager::as_ref(app);
-    let running = TemplatableMCPServerManager::as_ref(app)
-        .get_active_file_based_servers(cwd, app)
+pub(in crate::ai) fn configured_mcp_servers(cwd: &Path, ctx: &AppContext) -> ResolvedMCPServers {
+    let file_based = FileBasedMCPManager::as_ref(ctx);
+    let running = TemplatableMCPServerManager::as_ref(ctx)
+        .get_active_file_based_servers(cwd, ctx)
         .into_iter()
         .filter_map(|(uuid, info)| {
             Some(RunningServer {
@@ -112,13 +112,15 @@ pub(super) fn servers_for_agent(
         .filter(|name| {
             let refusal = match &configured.configs[*name].transport_type {
                 JSONTransportType::CLIServer { .. } => None,
-                JSONTransportType::SSEServer { url, .. } if is_warp_host(url) => {
-                    Some("its host needs an account")
-                }
-                // The config does not tell a streamable HTTP server from a legacy SSE one; the
-                // app finds out only when it connects.
-                JSONTransportType::SSEServer { .. } if capabilities.http => None,
-                JSONTransportType::SSEServer { .. } => Some("the agent does not take HTTP servers"),
+                JSONTransportType::SSEServer { url, .. } => match host(url) {
+                    // Its host cannot be told apart from a Warp host.
+                    None => Some("its URL names no host"),
+                    Some(host) if is_warp_host(&host) => Some("its host needs an account"),
+                    // The config does not tell a streamable HTTP server from a legacy SSE one;
+                    // the app finds out only when it connects.
+                    Some(_) if capabilities.http => None,
+                    Some(_) => Some("the agent does not take HTTP servers"),
+                },
             };
             if let Some(refusal) = refusal {
                 log::info!("Not handing the MCP server {name:?} to the local agent: {refusal}");
@@ -129,11 +131,15 @@ pub(super) fn servers_for_agent(
         .collect()
 }
 
-fn is_warp_host(url: &str) -> bool {
-    Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| host == WARP_DOMAIN || host.ends_with(&format!(".{WARP_DOMAIN}")))
+/// The host `url` names, as DNS compares names: in lowercase, and without the trailing dot of a
+/// fully qualified name.
+fn host(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    Some(url.host_str()?.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn is_warp_host(host: &str) -> bool {
+    host == WARP_DOMAIN || host.ends_with(&format!(".{WARP_DOMAIN}"))
 }
 
 #[cfg(test)]

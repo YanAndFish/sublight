@@ -22,11 +22,10 @@ pub(in crate::ai) struct ExternalPermissionRequests {
     requests_made: u64,
 }
 
-/// Never empty.
 struct ConversationRequests {
     /// The exchange whose block shows the requests: the conversation's latest.
     exchange_id: AIAgentExchangeId,
-    /// Oldest first; only the oldest is put to the user.
+    /// Never empty, and oldest first; only the oldest is put to the user.
     pending: VecDeque<PendingPermission>,
 }
 

@@ -138,6 +138,8 @@ fn dead_slash_commands_are_hidden_offline() {
         commands::USAGE.name,
         commands::COMPACT_AND.name,
         commands::PLAN.name,
+        commands::ADD_MCP.name,
+        commands::OPEN_PROJECT_RULES.name,
     ];
     let working = [
         commands::AGENT.name,

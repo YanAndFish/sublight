@@ -3661,7 +3661,7 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
     }
 
     #[cfg(not(target_family = "wasm"))]
-    if !props.is_conversation_transcript_viewer && !is_offline() {
+    if !props.is_conversation_transcript_viewer && !crate::offline_ui::hides_conversation_fork() {
         let fork_button_tooltip = fork_button_action(
             props.model.conversation_id(app),
             props.is_cloud_agent_context,
