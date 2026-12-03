@@ -6,11 +6,13 @@
 //! own command, environment, URL and headers, to the agent process only. A server the app signed
 //! in to through OAuth and one served from a Warp host are left out: the agent cannot sign in to
 //! the first, and the second needs an account. Which transports the agent takes is what it
-//! announces at `initialize`.
+//! announces at `initialize`; a URL server goes as the transport the app found it speaks when it
+//! connected.
 
 use std::collections::HashMap;
 use std::path::Path;
 
+use mcp::ConnectedTransport;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
@@ -50,6 +52,7 @@ pub(super) struct RunningServer<'a> {
     pub installation: &'a TemplatableMCPServerInstallation,
     /// Whether the app signed in to it through OAuth, whose tokens stay with the app.
     pub signed_in: bool,
+    pub transport: ConnectedTransport,
 }
 
 /// The servers the app runs for `cwd` that may be handed to the local agent.
@@ -62,6 +65,7 @@ pub(in crate::ai) fn configured_mcp_servers(cwd: &Path, ctx: &AppContext) -> Res
             Some(RunningServer {
                 installation: file_based.get_installation_by_uuid(uuid)?,
                 signed_in: info.is_authenticated_transport(),
+                transport: info.transport(),
             })
         });
     resolve_servers(running)
@@ -94,6 +98,7 @@ pub(super) fn resolve_servers<'a>(
             resolved
                 .installation_ids
                 .insert(name.clone(), installation.uuid());
+            resolved.transports.insert(name.clone(), server.transport);
             resolved.configs.insert(name, config);
         }
     }
@@ -109,26 +114,59 @@ pub(super) fn servers_for_agent(
     names.sort();
     names
         .into_iter()
-        .filter(|name| {
-            let refusal = match &configured.configs[*name].transport_type {
+        .filter_map(|name| {
+            let config = &configured.configs[name];
+            let transport = AcpTransport::of(config, configured.transports.get(name).copied());
+            let host_refusal = match &config.transport_type {
                 JSONTransportType::CLIServer { .. } => None,
                 JSONTransportType::SSEServer { url, .. } => match host(url) {
                     // Its host cannot be told apart from a Warp host.
                     None => Some("its URL names no host"),
                     Some(host) if is_warp_host(&host) => Some("its host needs an account"),
-                    // The config does not tell a streamable HTTP server from a legacy SSE one;
-                    // the app finds out only when it connects.
-                    Some(_) if capabilities.http => None,
-                    Some(_) => Some("the agent does not take HTTP servers"),
+                    Some(_) => None,
                 },
             };
+            let refusal = host_refusal.or(match transport {
+                AcpTransport::Stdio => None,
+                AcpTransport::Http if capabilities.http => None,
+                AcpTransport::Http => Some("the agent does not take HTTP servers"),
+                AcpTransport::Sse if capabilities.sse => None,
+                AcpTransport::Sse => Some("the agent does not take SSE servers"),
+            });
             if let Some(refusal) = refusal {
                 log::info!("Not handing the MCP server {name:?} to the local agent: {refusal}");
+                return None;
             }
-            refusal.is_none()
+            let mut server = mcp_server_for_acp(name, config);
+            if let (McpServer::Remote { kind, .. }, AcpTransport::Sse) = (&mut server, transport) {
+                *kind = "sse";
+            }
+            Some(server)
         })
-        .map(|name| mcp_server_for_acp(name, &configured.configs[name]))
         .collect()
+}
+
+/// The ACP transport a server is handed over.
+#[derive(Clone, Copy)]
+enum AcpTransport {
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl AcpTransport {
+    /// A URL server's config does not tell Streamable HTTP from legacy SSE; `connected`, what the
+    /// app found when it connected, does.
+    fn of(config: &JSONMCPServer, connected: Option<ConnectedTransport>) -> Self {
+        match (&config.transport_type, connected) {
+            (JSONTransportType::CLIServer { .. }, _) => Self::Stdio,
+            (JSONTransportType::SSEServer { .. }, Some(ConnectedTransport::LegacySse)) => Self::Sse,
+            (
+                JSONTransportType::SSEServer { .. },
+                Some(ConnectedTransport::StreamableHttp | ConnectedTransport::Stdio) | None,
+            ) => Self::Http,
+        }
+    }
 }
 
 /// The host `url` names, as DNS compares names: in lowercase, and without the trailing dot of a
