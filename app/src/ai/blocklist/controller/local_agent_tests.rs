@@ -28,9 +28,12 @@ use crate::ai::blocklist::block::external_permission_prompt::{
 use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
 use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
+use crate::editor::EditorAction;
+use crate::features::FeatureFlag;
 use crate::offline_ui;
 use crate::terminal::TerminalView;
 use crate::terminal::profile_model_selector::{ProfileModelSelector, ProfileModelSelectorAction};
+use crate::terminal::view::queued_prompts_panel::QueuedPromptsPanelAction;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 const FAKE_AGENT: &str = concat!(
@@ -114,6 +117,21 @@ impl WireLog {
                 )
             })
             .collect()
+    }
+
+    /// How many times `text` reached the agent in a prompt.
+    fn times_prompted(&self, text: &str) -> usize {
+        self.entries()
+            .iter()
+            .filter(|(dir, msg)| dir == "in" && msg["method"] == "session/prompt")
+            .flat_map(|(_, msg)| msg["params"]["prompt"].as_array().cloned())
+            .flatten()
+            .filter(|block| {
+                block["text"]
+                    .as_str()
+                    .is_some_and(|sent| sent.contains(text))
+            })
+            .count()
     }
 
     /// Where the agent received its first `session/cancel`.
@@ -244,6 +262,13 @@ struct Pane {
     terminal: ViewHandle<TerminalView>,
     controller: ModelHandle<BlocklistAIController>,
     emitted: Rc<RefCell<Vec<Emitted>>>,
+    links_dir: PathBuf,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.links_dir);
+    }
 }
 
 impl Pane {
@@ -253,17 +278,23 @@ impl Pane {
         // The diff of an edit the agent made is drawn from its payload by the code views.
         app.add_singleton_model(FileModel::new);
         app.update(external_permission_prompt::init);
+        Self::another(app, flags)
+    }
+
+    /// A pane in a window of its own, in an app a first pane has set up.
+    fn another(app: &mut App, flags: &[&str]) -> Self {
         let terminal = add_window_with_terminal(app, None);
         let controller = terminal.read(app, |view, _| view.ai_controller().clone());
+        let links_dir =
+            std::env::temp_dir().join(format!("local-agent-links-{}", uuid::Uuid::new_v4()));
         controller.update(app, |controller, _| {
-            controller.local_agent.links = SessionLinks::at(
-                std::env::temp_dir().join(format!("local-agent-links-{}", uuid::Uuid::new_v4())),
-            );
+            controller.local_agent.links = SessionLinks::at(links_dir.clone());
         });
         let pane = Self {
             terminal,
             controller,
             emitted: Rc::default(),
+            links_dir,
         };
         pane.use_agent(app, flags);
         let emitted = pane.emitted.clone();
@@ -400,6 +431,62 @@ impl Pane {
         status_bar.update(app, |status_bar, ctx| status_bar.handle_ctrl_c(ctx));
     }
 
+    /// Presses ctrl-c in the pane's input.
+    fn press_ctrl_c_in_input(&self, app: &mut App) {
+        let editor = self.terminal.read(app, |terminal, ctx| {
+            terminal.input().as_ref(ctx).editor().clone()
+        });
+        editor.update(app, |editor, ctx| {
+            editor.handle_action(&EditorAction::CtrlC, ctx)
+        });
+    }
+
+    /// Opens the conversation `id` in this pane, the way opening it from the conversation list
+    /// does while another pane shows it: a copy is restored here and made the pane's active one.
+    fn open_conversation(&self, app: &mut App, id: AIConversationId) {
+        let surface = app.read(|ctx| self.surface(ctx));
+        app.update(|ctx| {
+            let history = BlocklistAIHistoryModel::handle(ctx);
+            let conversation = history.as_ref(ctx).conversation(&id).unwrap().clone();
+            history.update(ctx, |history, ctx| {
+                history.restore_conversations(surface, vec![conversation], ctx);
+                history.set_active_conversation_id(id, surface, ctx);
+            });
+        });
+    }
+
+    /// The rows the queue shows for the conversation, as their prompts.
+    fn queued(&self, ctx: &AppContext, id: AIConversationId) -> Vec<String> {
+        QueuedQueryModel::as_ref(ctx)
+            .queue(id)
+            .iter()
+            .map(|row| row.text().to_owned())
+            .collect()
+    }
+
+    /// Clicks the "Send now" button of the queued row showing `prompt`.
+    fn send_now(&self, app: &mut App, id: AIConversationId, prompt: &str) {
+        let row = app.read(|ctx| {
+            QueuedQueryModel::as_ref(ctx)
+                .queue(id)
+                .iter()
+                .find(|row| row.text() == prompt)
+                .map(|row| row.id())
+                .expect("the row is queued")
+        });
+        let panel = self.terminal.read(app, |terminal, ctx| {
+            terminal
+                .input()
+                .as_ref(ctx)
+                .queued_prompts_panel()
+                .cloned()
+                .expect("the queued prompts panel is enabled")
+        });
+        panel.update(app, |panel, ctx| {
+            panel.handle_action(&QueuedPromptsPanelAction::SendNow(row), ctx);
+        });
+    }
+
     /// The permission prompts on screen in the pane.
     fn shown_prompts(&self, ctx: &AppContext) -> Vec<ViewHandle<ExternalPermissionPrompt>> {
         ctx.views_of_type::<ExternalPermissionPrompt>(self.terminal.window_id(ctx))
@@ -508,6 +595,16 @@ impl Pane {
             .as_ref(ctx)
             .state()
             .menu(id, false, &OptionCategory::Model)
+    }
+
+    fn has_unsettled_choice(&self, ctx: &AppContext, id: AIConversationId) -> bool {
+        self.controller
+            .as_ref(ctx)
+            .local_agent
+            .options
+            .as_ref(ctx)
+            .state()
+            .has_unsettled_choice(id)
     }
 
     fn shows_model_chip(&self, ctx: &AppContext) -> bool {
@@ -1133,6 +1230,261 @@ fn deleting_the_conversation_stops_its_session() {
     });
 }
 
+/// Asserts that the agent was told to cancel its turn, and answered, before it was killed.
+fn assert_turn_cancelled_before_the_kill(wire: &WireLog) {
+    let cancel = wire.cancel_received().expect("the turn was cancelled");
+    let (answered, stop_reason) = wire
+        .last_prompt_answer()
+        .expect("the agent answered the prompt before it was killed");
+    assert!(cancel < answered, "{:#?}", wire.entries());
+    assert_eq!(stop_reason, "cancelled");
+}
+
+/// Lets the pane's conversations go with `clear` while its agent runs a command, as closing the
+/// pane or clearing its blocks does, and checks what becomes of the turn.
+async fn clear_the_pane_mid_turn(
+    app: &mut App,
+    clear: fn(&mut BlocklistAIHistoryModel, EntityId, &mut ModelContext<BlocklistAIHistoryModel>),
+) {
+    let wire = WireLog::new();
+    let pane = Pane::new(
+        app,
+        &[
+            "--delay-ms",
+            "300",
+            "--wind-down-ms",
+            "50",
+            "--log",
+            &wire.flag(),
+        ],
+    );
+    let id = pane.prompt_new_conversation(app, PROMPT);
+    let pid = pane.wait_for_agent_pid(app).await;
+    wait_until(app, "the agent runs its command", |_| {
+        wire.reported("call_1", "in_progress").is_some()
+    })
+    .await;
+
+    let surface = app.read(|ctx| pane.surface(ctx));
+    app.update(|ctx| {
+        BlocklistAIHistoryModel::handle(ctx)
+            .update(ctx, |history, ctx| clear(history, surface, ctx));
+    });
+
+    app.read(|ctx| {
+        assert_eq!(status(ctx, id), ConversationStatus::Cancelled);
+        assert_eq!(
+            exchange_cancel_reasons(ctx, id),
+            [CancellationReason::ManuallyCancelled]
+        );
+    });
+    assert!(
+        pane.emitted()
+            .contains(&Emitted::FinishedReceivingOutput(id))
+    );
+    wait_for_exit(app, pid).await;
+    assert_turn_cancelled_before_the_kill(&wire);
+    assert_eq!(pane.agent_pid(app), None);
+}
+
+#[test]
+fn closing_the_pane_mid_turn_ends_the_turn_cancelled_and_stops_the_agent_cleanly() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        clear_the_pane_mid_turn(&mut app, |history, surface, ctx| {
+            history.clear_conversations_for_closed_terminal_surface(surface, ctx);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn clearing_the_pane_mid_turn_ends_the_turn_cancelled_and_stops_the_agent_cleanly() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        clear_the_pane_mid_turn(&mut app, |history, surface, ctx| {
+            history.clear_conversations_for_terminal_surface(surface, ctx);
+        })
+        .await;
+    });
+}
+
+fn finished_outputs(pane: &Pane, id: AIConversationId) -> usize {
+    pane.emitted()
+        .iter()
+        .filter(|emitted| **emitted == Emitted::FinishedReceivingOutput(id))
+        .count()
+}
+
+#[test]
+fn opening_the_conversation_in_another_pane_mid_turn_hands_it_over() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let first_wire = WireLog::new();
+        let first = Pane::new(&mut app, &["--ask-permission", "--log", &first_wire.flag()]);
+        let id = first.prompt_new_conversation(&mut app, PROMPT);
+        first
+            .wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        let first_pid = first.wait_for_agent_pid(&app).await;
+        let second = Pane::another(&mut app, &[]);
+
+        second.open_conversation(&mut app, id);
+
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::Cancelled);
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
+            );
+            assert_eq!(first.current_request(ctx, id), None);
+            assert!(first.shown_prompts(ctx).is_empty());
+        });
+        assert_eq!(finished_outputs(&first, id), 1);
+        wait_for_exit(&app, first_pid).await;
+        assert_eq!(
+            first_wire.permission_answer("call_1"),
+            Some(serde_json::json!({"outcome": "cancelled"}))
+        );
+        assert_turn_cancelled_before_the_kill(&first_wire);
+
+        second.prompt(&mut app, id, "and then");
+        wait_until(&app, "the second pane's agent answers", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+                && turn_of(ctx, id, "and then").last().map(String::as_str) == Some("agent: Done.")
+        })
+        .await;
+
+        let second_pid = second.wait_for_agent_pid(&app).await;
+        assert_ne!(second_pid, first_pid);
+        assert_eq!(first.agent_pid(&app), None);
+        assert_eq!(
+            finished_outputs(&first, id),
+            1,
+            "the first pane leaves the second pane's turn alone"
+        );
+        assert_eq!(finished_outputs(&second, id), 1);
+        app.read(|ctx| assert_eq!(second.current_request(ctx, id), None));
+    });
+}
+
+/// A pane whose agent holds the follow-up `and sort them` until the turn it is running for
+/// `PROMPT` ends: the agent takes no steered prompt, and keeps on with its turn when told to
+/// cancel it for the follow-up.
+async fn hold_a_follow_up(app: &mut App, wire: &WireLog) -> (Pane, AIConversationId) {
+    let pane = Pane::new(
+        app,
+        &[
+            "--delay-ms",
+            "100",
+            "--no-steering",
+            "--ignore-cancel",
+            "--log",
+            &wire.flag(),
+        ],
+    );
+    let id = pane.prompt_new_conversation(app, PROMPT);
+    wait_until(app, "the agent starts answering", |ctx| {
+        transcript(ctx, id)
+            .iter()
+            .any(|line| line.starts_with("agent: Working on:"))
+    })
+    .await;
+    pane.prompt(app, id, "and sort them");
+    wait_until(app, "the agent holds the follow-up", |ctx| {
+        pane.queued(ctx, id) == ["and sort them"]
+    })
+    .await;
+    (pane, id)
+}
+
+#[test]
+fn a_follow_up_held_by_a_session_that_is_let_go_goes_with_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let (pane, id) = hold_a_follow_up(&mut app, &wire).await;
+
+        pane.use_agent(&mut app, &[]);
+        pane.prompt_new_conversation(&mut app, "something else");
+
+        app.read(|ctx| assert_eq!(pane.queued(ctx, id), Vec::<String>::new()));
+        pane.prompt(&mut app, id, "try again");
+        wait_until(&app, "the conversation's new session answers", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        pane.prompt(&mut app, id, "and then");
+        wait_until(&app, "the next prompt is answered", |ctx| {
+            let transcript = transcript(ctx, id);
+            status(ctx, id) == ConversationStatus::Success
+                && transcript.contains(&"user: and then".to_owned())
+                && transcript.last().map(String::as_str) == Some("agent: Done.")
+        })
+        .await;
+
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert_eq!(
+                count(&transcript, "user: and sort them"),
+                0,
+                "{transcript:#?}"
+            );
+            assert_eq!(count(&transcript, "agent: Done."), 2, "{transcript:#?}");
+        });
+    });
+}
+
+/// Waits for the turn that runs the held follow-up, and checks it reached the agent once.
+async fn assert_the_held_follow_up_is_sent_once(
+    app: &App,
+    pane: &Pane,
+    id: AIConversationId,
+    wire: &WireLog,
+) {
+    wait_until(app, "the held follow-up is answered", |ctx| {
+        count(&transcript(ctx, id), "agent: Done.") == 2
+            && status(ctx, id) == ConversationStatus::Success
+    })
+    .await;
+    assert_eq!(wire.times_prompted("and sort them"), 1);
+    app.read(|ctx| {
+        let transcript = transcript(ctx, id);
+        assert_eq!(
+            count(&transcript, "user: and sort them"),
+            1,
+            "{transcript:#?}"
+        );
+        assert_eq!(pane.queued(ctx, id), Vec::<String>::new());
+    });
+}
+
+#[test]
+fn a_follow_up_the_agent_holds_is_sent_once_when_the_turn_ends() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let (pane, id) = hold_a_follow_up(&mut app, &wire).await;
+
+        assert_the_held_follow_up_is_sent_once(&app, &pane, id, &wire).await;
+    });
+}
+
+#[test]
+fn send_now_on_a_follow_up_the_agent_holds_leaves_it_to_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let wire = WireLog::new();
+        let (pane, id) = hold_a_follow_up(&mut app, &wire).await;
+
+        pane.send_now(&mut app, id, "and sort them");
+
+        app.read(|ctx| assert_eq!(pane.queued(ctx, id), ["and sort them"]));
+        assert_the_held_follow_up_is_sent_once(&app, &pane, id, &wire).await;
+    });
+}
+
 #[test]
 fn an_agent_that_requires_signing_in_ends_the_turn_with_the_sign_in_card() {
     App::test((), |mut app| async move {
@@ -1458,6 +1810,39 @@ fn stopping_the_turn_while_a_permission_request_waits_answers_it_cancelled() {
             pane.emitted()
                 .contains(&Emitted::FinishedReceivingOutput(id))
         );
+        assert!(is_running(pid), "the session stays up for a follow-up");
+    });
+}
+
+#[test]
+fn ctrl_c_in_the_input_stops_a_turn_waiting_on_a_permission_request() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(&mut app, &["--ask-permission"]);
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        pane.wait_for_prompt(&app, id, is_command("echo probe"))
+            .await;
+        let pid = pane.wait_for_agent_pid(&app).await;
+        app.read(|ctx| assert_eq!(status(ctx, id), blocked_on("echo probe")));
+
+        pane.press_ctrl_c_in_input(&mut app);
+
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        app.read(|ctx| {
+            let transcript = transcript(ctx, id);
+            assert!(
+                transcript.contains(&"agent: permission call_1: cancelled".to_owned()),
+                "{transcript:#?}"
+            );
+            assert_eq!(
+                exchange_cancel_reasons(ctx, id),
+                [CancellationReason::ManuallyCancelled]
+            );
+            assert_eq!(pane.current_request(ctx, id), None);
+        });
         assert!(is_running(pid), "the session stays up for a follow-up");
     });
 }
@@ -1838,6 +2223,68 @@ fn a_model_picked_before_a_conversations_first_prompt_runs_its_first_turn() {
 }
 
 #[test]
+fn a_choice_settled_by_a_replaced_session_goes_to_the_conversations_next_session() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--echo-model", "--log", &wire.flag()]);
+        let first = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first conversation is answered", |ctx| {
+            status(ctx, first) == ConversationStatus::Success
+        })
+        .await;
+        let second = pane.open_new_conversation(&mut app);
+        pane.pick_model(&mut app, "provider/model-b");
+        pane.prompt(&mut app, second, "first of the second");
+        let replaced = pane.controller.read(&app, |controller, _| {
+            controller.local_agent.binding.as_ref().unwrap().generation
+        });
+
+        // The pane moves on before the session's report of the choice is handled.
+        pane.prompt(&mut app, first, "back to the first");
+        pane.controller.update(&mut app, |controller, ctx| {
+            controller.on_local_agent_event(
+                replaced,
+                second,
+                LocalAgentEvent::ChoiceSettled {
+                    choice: fake_model("provider/model-b"),
+                    outcome: ChoiceOutcome::Applied,
+                },
+                ctx,
+            );
+        });
+
+        app.read(|ctx| {
+            assert_eq!(
+                pane.model_chip_of(ctx, second)
+                    .and_then(|chip| chip.current)
+                    .map(|value| value.value)
+                    .as_deref(),
+                Some("provider/model-b")
+            );
+        });
+        wait_until(&app, "the first conversation is answered again", |ctx| {
+            status(ctx, first) == ConversationStatus::Success
+        })
+        .await;
+        pane.prompt(&mut app, second, "again");
+        wait_until(&app, "the second conversation is answered", |ctx| {
+            status(ctx, second) == ConversationStatus::Success
+        })
+        .await;
+
+        app.read(|ctx| {
+            let turn = turn_of(ctx, second, "again");
+            assert!(
+                turn.contains(&"agent: model: provider/model-b".to_owned()),
+                "{turn:#?}"
+            );
+        });
+        assert_eq!(wire.settings_received(), ["provider/model-b"]);
+    });
+}
+
+#[test]
 fn a_model_the_agent_switches_to_on_its_own_shows_in_the_chip() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
@@ -1887,9 +2334,12 @@ fn a_resumed_session_shows_the_model_the_agent_kept_without_it_being_sent_again(
         let id = pane.prompt_new_conversation(&mut app, PROMPT);
         let link = pane.wait_for_link(&app, id, &sessions).await;
         pane.pick_model(&mut app, "provider/model-b");
+        // A choice whose outcome the pane has not heard when it moves on is sent to the
+        // conversation's next session again.
         wait_until(&app, "the agent took the model", |ctx| {
             pane.current_model(ctx).as_deref() == Some("provider/model-b")
                 && wire.settings_received() == ["provider/model-b"]
+                && !pane.has_unsettled_choice(ctx, id)
         })
         .await;
 

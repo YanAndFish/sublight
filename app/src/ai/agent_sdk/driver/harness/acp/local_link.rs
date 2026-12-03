@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use warp_core::brand::PRODUCT_NAME;
 
 use super::super::connection::AcpConnection;
@@ -49,6 +50,39 @@ pub(in crate::ai) struct SessionLink {
     /// means something else did.
     #[serde(default)]
     pub turn_open: bool,
+}
+
+impl SessionLink {
+    /// The link while a turn of this app may be changing the session.
+    pub fn with_turn_open(self) -> Self {
+        Self {
+            turn_open: true,
+            ..self
+        }
+    }
+}
+
+/// Numbers the turns of this app that ended in a session, so that a listing of the session can be
+/// matched to the latest of them.
+#[derive(Debug, Default)]
+pub(in crate::ai) struct EndedTurns(u64);
+
+impl EndedTurns {
+    /// Counts a turn that ended. Returns its number.
+    pub fn count(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+
+    /// `link` as the agent listed it once the turn numbered `after_turn` had ended. A turn that
+    /// ended since, or one running now, may have changed the session after the listing, so only
+    /// a listing that follows the latest turn, with none running, closes the turn.
+    pub fn listed(&self, link: SessionLink, after_turn: u64, turn_running: bool) -> SessionLink {
+        SessionLink {
+            turn_open: turn_running || after_turn != self.0,
+            ..link
+        }
+    }
 }
 
 /// What became of a conversation's link when an agent process took the conversation on.
@@ -172,13 +206,23 @@ pub(in crate::ai) fn session_to_reopen<'a>(
     let link = link.ok_or(FreshReason::NoLink)?;
     if link.agent != *agent {
         Err(FreshReason::OtherAgent)
-    } else if link.cwd != cwd {
+    } else if !is_same_directory(&link.cwd, cwd) {
         Err(FreshReason::OtherDirectory)
     } else if !can_reopen {
         Err(FreshReason::CannotReopen)
     } else {
         Ok(link)
     }
+}
+
+/// Whether `a` and `b` name one directory, through symbolic links such as macOS's `/tmp`. Paths
+/// that cannot both be resolved are compared as written.
+fn is_same_directory(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (a.canonicalize(), b.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// What came of asking the agent to reopen `link`'s session, given what `session/list` said about
@@ -272,7 +316,8 @@ impl SessionLinks {
     pub fn save(&self, conversation_id: AIConversationId, link: &SessionLink) {
         let path = self.path(conversation_id);
         let written = std::fs::create_dir_all(&self.dir).and_then(|()| {
-            let partial = path.with_extension("json.partial");
+            // Unique to this save, so another save of the link cannot write into it.
+            let partial = path.with_extension(format!("json.{}.partial", Uuid::new_v4()));
             std::fs::write(&partial, serde_json::to_vec(link)?)?;
             std::fs::rename(&partial, &path)
         });

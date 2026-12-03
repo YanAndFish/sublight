@@ -236,6 +236,8 @@ impl QueuedQuery {
             self.origin,
             QueuedQueryOrigin::InitialCloudMode | QueuedQueryOrigin::PendingLrcAutoQueue
         )
+            // Offline, such a row shows a follow-up the local agent holds and sends itself.
+            || (self.shared_session_prompt().is_some() && warp_core::offline::is_offline())
     }
 }
 

@@ -12,7 +12,7 @@
 //          [--crash-after N] [--auth-required] [--ignore-cancel] [--wind-down-ms N]
 //          [--ask-on-cancel wait|nowait] [--ask-permission [--concurrent-asks]] [--log PATH]
 //          [--echo-model] [--switch-model VALUE] [--no-model-option] [--refuse-config]
-//          [--no-http-mcp]
+//          [--no-http-mcp] [--no-steering]
 //
 //   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
 //   --resume          advertise and accept `session/resume` of any session
@@ -44,6 +44,7 @@
 //   --refuse-config   refuse every `session/set_config_option` the way OpenCode refuses a value
 //                     it does not have
 //   --no-http-mcp     announce that it takes no HTTP MCP servers
+//   --no-steering     announce no steering, so a follow-up sent mid-turn waits for the turn to end
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -75,6 +76,7 @@ const switchModel = valueFlag("--switch-model");
 const noModelOption = flag("--no-model-option");
 const refuseConfig = flag("--refuse-config");
 const httpMcp = !flag("--no-http-mcp");
+const steering = !flag("--no-steering");
 
 const readSessions = () => (existsSync(sessionsPath) ? JSON.parse(readFileSync(sessionsPath, "utf8")) : {});
 const writeSessions = (sessions) => writeFileSync(sessionsPath, JSON.stringify(sessions));
@@ -487,7 +489,7 @@ async function handleRequest(message) {
           _meta: { "opencode/child-session-updates": true },
         },
         authMethods: [{ description: "Run `opencode auth login` in the terminal", name: "Login with opencode", id: "opencode-login" }],
-        _meta: { steering: { supported: true } },
+        _meta: { steering: { supported: steering } },
         agentInfo: { name: "OpenCode", version: "2.4.2" },
       };
     }

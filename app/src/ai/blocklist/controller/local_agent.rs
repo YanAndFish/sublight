@@ -23,7 +23,7 @@ use crate::ai::agent::{
     ChatGPTSubscriptionErrorActionKind, RenderableAIError,
 };
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
-use crate::ai::agent_sdk::driver::harness::acp::local::link::{SessionLink, SessionLinks};
+use crate::ai::agent_sdk::driver::harness::acp::local::link::{EndedTurns, SessionLinks};
 use crate::ai::agent_sdk::driver::harness::acp::local::mcp::configured_mcp_servers;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, OptionsState};
 use crate::ai::agent_sdk::driver::harness::acp::local::{
@@ -37,10 +37,11 @@ use crate::ai::blocklist::external_permission::{
 use crate::ai::blocklist::history_model::{
     BlocklistAIHistoryEvent, BlocklistAIHistoryModel, ConversationStatusUpdate,
 };
+use crate::ai::blocklist::{QueuedQuery, QueuedQueryModel};
 use crate::terminal::local_shell::LocalShellState;
 use crate::workspaces::user_workspaces::ResolvedTeamScope;
 
-/// Where the card for a missing agent sends the user to install it.
+/// The installation guide of the agent the app runs.
 const INSTALL_GUIDE_URL: &str = "https://opencode.ai/docs";
 
 /// What the user runs in a terminal to sign the agent in. The app never runs it.
@@ -79,6 +80,7 @@ struct Binding {
     generation: u64,
     /// `None` while the agent is being launched, and once it has stopped.
     session: Option<LocalAgentSession>,
+    ended_turns: EndedTurns,
 }
 
 impl LocalAgentState {
@@ -276,7 +278,11 @@ impl BlocklistAIController {
             .and_then(|task| task.source())
             .map(|_| conversation.get_root_task_id().to_string());
 
-        self.take_over_local_agent(conversation_id, ctx);
+        let reason = CancellationReason::FollowUpSubmitted {
+            is_for_same_conversation: self.bound_local_agent_conversation()
+                == Some(conversation_id),
+        };
+        self.release_local_agent(reason, ctx);
         self.native_prompt_conversation_id = Some(conversation_id);
         let turn = match self.begin_external_harness_turn(conversation_id, None, ctx) {
             Ok(turn) => turn,
@@ -306,6 +312,7 @@ impl BlocklistAIController {
             last_stream: stream_id.clone(),
             generation,
             session: None,
+            ended_turns: EndedTurns::default(),
         });
 
         if SessionContext::from_session(self.active_session.as_ref(ctx), ctx).is_remote() {
@@ -317,6 +324,8 @@ impl BlocklistAIController {
         self.set_external_harness_prompt_sink(prompt_sink, ctx);
         self.set_external_harness_cancel_sink(cancel_sink);
         let link = self.local_agent.links.load(conversation_id);
+        // The session is handed the link as it was: the turn opening now has not changed it yet.
+        self.mark_local_agent_turn_open(conversation_id);
         let (choice_sink, choices) = async_channel::unbounded();
         let fresh = link.is_none();
         self.change_local_agent_options(ctx, |options| {
@@ -348,32 +357,34 @@ impl BlocklistAIController {
         Some(stream_id)
     }
 
-    /// Clears the pane for a turn on `conversation_id`: the session running so far is stopped,
-    /// and a turn it was running ends cancelled, as when a prompt cuts a turn short.
-    fn take_over_local_agent(
-        &mut self,
-        conversation_id: AIConversationId,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        let Some(previous) = self.local_agent.binding.take() else {
+    /// Stops the pane's session and forgets its conversation. A session let go no longer changes
+    /// the conversation, so its running turn is ended here, cancelled for `reason`, and the rows
+    /// it showed for the follow-ups it held are removed: those follow-ups go with the session.
+    fn release_local_agent(&mut self, reason: CancellationReason, ctx: &mut ModelContext<Self>) {
+        let Some(binding) = self.local_agent.binding.take() else {
             return;
         };
+        let conversation_id = binding.conversation_id;
+        self.native_prompt_conversation_id = None;
         self.release_external_harness_sinks();
-        self.clear_local_agent_permissions(previous.conversation_id, ctx);
-        self.change_local_agent_options(ctx, |options| {
-            options.end_session(previous.conversation_id);
+        self.clear_local_agent_permissions(conversation_id, ctx);
+        self.change_local_agent_options(ctx, |options| options.end_session(conversation_id));
+        QueuedQueryModel::handle(ctx).update(ctx, |queue, ctx| {
+            let shown: Vec<_> = queue
+                .queue(conversation_id)
+                .iter()
+                .filter(|row| row.shared_session_prompt().is_some())
+                .map(QueuedQuery::id)
+                .collect();
+            for query_id in shown {
+                queue.remove_fired_row(conversation_id, query_id, ctx);
+            }
         });
-        let is_running = BlocklistAIHistoryModel::as_ref(ctx)
-            .conversation(&previous.conversation_id)
-            .is_some_and(|conversation| is_turn_running(conversation.status()));
-        if is_running {
-            let reason = CancellationReason::FollowUpSubmitted {
-                is_for_same_conversation: previous.conversation_id == conversation_id,
-            };
-            self.cancel_external_harness_turn(&previous.last_stream, reason, ctx);
+        if is_turn_running_in(conversation_id, ctx) {
+            self.cancel_external_harness_turn(&binding.last_stream, reason, ctx);
             ctx.emit(BlocklistAIControllerEvent::FinishedReceivingOutput {
-                stream_id: previous.last_stream,
-                conversation_id: previous.conversation_id,
+                stream_id: binding.last_stream,
+                conversation_id,
             });
         }
     }
@@ -391,7 +402,6 @@ impl BlocklistAIController {
         configured_mcp_servers(&self.local_agent_cwd(ctx), ctx)
     }
 
-    /// The pane's working directory, where the next session works.
     fn local_agent_cwd(&self, ctx: &AppContext) -> PathBuf {
         self.active_session
             .as_ref(ctx)
@@ -446,8 +456,9 @@ impl BlocklistAIController {
     }
 
     /// Handles an event of the session numbered `generation`, started for `conversation_id`.
-    /// What the session reports of its settings stays its conversation's after the pane has
-    /// moved on; the rest is dropped then.
+    /// Every event of a session the pane has moved on from is dropped, its settings included: a
+    /// choice such a session settled stays chosen, and the conversation's next session is sent
+    /// it again.
     fn on_local_agent_event(
         &mut self,
         generation: u64,
@@ -455,18 +466,21 @@ impl BlocklistAIController {
         event: LocalAgentEvent,
         ctx: &mut ModelContext<Self>,
     ) {
-        let binding = self
+        let Some(binding) = self
             .local_agent
             .binding
             .as_mut()
-            .filter(|binding| binding.generation == generation);
-        match (event, binding) {
-            (LocalAgentEvent::Options(options), _) => {
+            .filter(|binding| binding.generation == generation)
+        else {
+            return;
+        };
+        match event {
+            LocalAgentEvent::Options(options) => {
                 self.change_local_agent_options(ctx, |state| {
                     state.announce(conversation_id, options);
                 });
             }
-            (LocalAgentEvent::ChoiceSettled { choice, outcome }, _) => {
+            LocalAgentEvent::ChoiceSettled { choice, outcome } => {
                 match &outcome {
                     ChoiceOutcome::Applied => {}
                     ChoiceOutcome::NotOffered => log::warn!(
@@ -484,75 +498,61 @@ impl BlocklistAIController {
                     state.settle(conversation_id, &choice);
                 });
             }
-            (
-                LocalAgentEvent::SessionOpened {
-                    link,
-                    outcome,
-                    options,
-                },
-                Some(binding),
-            ) => {
+            LocalAgentEvent::SessionOpened {
+                link,
+                outcome,
+                options,
+            } => {
                 let pid = binding.session.as_ref().and_then(LocalAgentSession::pid);
                 log::info!(
                     "The local agent (pid {pid:?}) opened session {} ({outcome:?})",
                     link.session_id
                 );
-                self.save_local_agent_link(conversation_id, link, ctx);
+                // The session was opened for a prompt, whose turn no listing has followed yet.
+                self.local_agent
+                    .links
+                    .save(conversation_id, &link.with_turn_open());
                 if let Some(options) = options {
                     self.change_local_agent_options(ctx, |state| {
                         state.announce(conversation_id, options);
                     });
                 }
             }
-            (LocalAgentEvent::Linked(link), Some(_)) => {
-                self.save_local_agent_link(conversation_id, link, ctx);
+            LocalAgentEvent::Linked { link, after_turn } => {
+                let link = binding.ended_turns.listed(
+                    link,
+                    after_turn,
+                    is_turn_running_in(conversation_id, ctx),
+                );
+                self.local_agent.links.save(conversation_id, &link);
             }
-            (LocalAgentEvent::Failed(error), Some(binding)) => {
+            LocalAgentEvent::Failed(error) => {
                 let stream_id = binding.last_stream.clone();
                 binding.session = None;
                 self.release_external_harness_sinks();
                 self.change_local_agent_options(ctx, |state| state.end_session(conversation_id));
                 self.fail_local_agent_turn(&stream_id, LocalAgentFailure::Start(error), ctx);
             }
-            (LocalAgentEvent::Stopped, Some(binding)) => {
+            LocalAgentEvent::Stopped => {
                 binding.session = None;
                 self.release_external_harness_sinks();
                 self.change_local_agent_options(ctx, |state| state.end_session(conversation_id));
             }
-            (
-                LocalAgentEvent::SessionOpened { .. }
-                | LocalAgentEvent::Linked(_)
-                | LocalAgentEvent::Failed(_)
-                | LocalAgentEvent::Stopped,
-                None,
-            ) => {}
         }
-    }
-
-    /// Saves `link` for the conversation, marked with whether a turn of it is running.
-    fn save_local_agent_link(
-        &self,
-        conversation_id: AIConversationId,
-        mut link: SessionLink,
-        ctx: &AppContext,
-    ) {
-        link.turn_open = BlocklistAIHistoryModel::as_ref(ctx)
-            .conversation(&conversation_id)
-            .is_some_and(|conversation| is_turn_running(conversation.status()));
-        self.local_agent.links.save(conversation_id, &link);
     }
 
     /// Marks the conversation's link with a turn that started, until the agent's listing after
     /// the turn clears it.
     fn mark_local_agent_turn_open(&self, conversation_id: AIConversationId) {
-        if let Some(mut link) = self
+        if let Some(link) = self
             .local_agent
             .links
             .load(conversation_id)
             .filter(|link| !link.turn_open)
         {
-            link.turn_open = true;
-            self.local_agent.links.save(conversation_id, &link);
+            self.local_agent
+                .links
+                .save(conversation_id, &link.with_turn_open());
         }
     }
 
@@ -591,6 +591,7 @@ impl BlocklistAIController {
         {
             self.mark_local_agent_turn_open(*conversation_id);
         }
+        let surface = self.terminal_surface_id;
         let Some(binding) = &mut self.local_agent.binding else {
             return;
         };
@@ -621,8 +622,9 @@ impl BlocklistAIController {
                 && is_turn_running(prev_status)
                 && !is_turn_running(new_status) =>
             {
+                let turn = binding.ended_turns.count();
                 if let Some(session) = &binding.session {
-                    session.note_turn_ended();
+                    session.note_turn_ended(turn);
                 }
                 ctx.emit(BlocklistAIControllerEvent::FinishedReceivingOutput {
                     stream_id: binding.last_stream.clone(),
@@ -641,25 +643,26 @@ impl BlocklistAIController {
             }
             | BlocklistAIHistoryEvent::RemoveConversation {
                 conversation_id, ..
-            } if *conversation_id == bound => self.unbind_local_agent(ctx),
+            } if *conversation_id == bound => {
+                self.release_local_agent(CancellationReason::ManuallyCancelled, ctx);
+            }
             BlocklistAIHistoryEvent::ClearedConversationsForTerminalSurface {
                 cleared_conversation_ids,
                 ..
-            } if cleared_conversation_ids.contains(&bound) => self.unbind_local_agent(ctx),
+            } if cleared_conversation_ids.contains(&bound) => {
+                self.release_local_agent(CancellationReason::ManuallyCancelled, ctx);
+            }
+            // The pane the conversation moved to shows none of this pane's permission requests,
+            // and runs the conversation's next turn on a session of its own.
+            BlocklistAIHistoryEvent::ConversationTransferredBetweenTerminalSurfaces {
+                conversation_id,
+                previous_terminal_surface_id,
+                ..
+            } if *conversation_id == bound && *previous_terminal_surface_id == surface => {
+                self.release_local_agent(CancellationReason::ManuallyCancelled, ctx);
+            }
             _ => {}
         }
-    }
-
-    /// Stops the pane's session and forgets its conversation.
-    fn unbind_local_agent(&mut self, ctx: &mut ModelContext<Self>) {
-        if let Some(binding) = self.local_agent.binding.take() {
-            self.clear_local_agent_permissions(binding.conversation_id, ctx);
-            self.change_local_agent_options(ctx, |options| {
-                options.end_session(binding.conversation_id);
-            });
-        }
-        self.native_prompt_conversation_id = None;
-        self.release_external_harness_sinks();
     }
 
     /// Puts a permission request of the session numbered `generation` to the user, in the block
@@ -754,6 +757,12 @@ impl BlocklistAIController {
 /// it go on.
 fn is_turn_running(status: &ConversationStatus) -> bool {
     status.is_in_progress() || status.is_blocked()
+}
+
+fn is_turn_running_in(conversation_id: AIConversationId, ctx: &AppContext) -> bool {
+    BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&conversation_id)
+        .is_some_and(|conversation| is_turn_running(conversation.status()))
 }
 
 /// The card a failed turn ends with: a title, a sentence or two, and at most two actions.

@@ -304,8 +304,9 @@ pub(in crate::ai) enum LocalAgentEvent {
         choice: OptionChoice,
         outcome: ChoiceOutcome,
     },
-    /// The session's link, after a turn that ended updated the session.
-    Linked(SessionLink),
+    /// The session's link as the agent listed it after the conversation's turn numbered
+    /// `after_turn`, the latest one noted then, had ended.
+    Linked { link: SessionLink, after_turn: u64 },
     /// The session never opened. Nothing follows.
     Failed(LocalAgentError),
     /// The turn driver stopped: the agent exited, or the follow-up sink closed between turns.
@@ -329,7 +330,7 @@ pub(in crate::ai) struct LocalAgentSession {
     pub events: async_channel::Receiver<LocalAgentEvent>,
     /// `None` when the agent could not be spawned.
     process: Option<Arc<AgentProcess>>,
-    turns_ended: async_channel::Sender<()>,
+    turns_ended: async_channel::Sender<u64>,
 }
 
 impl LocalAgentSession {
@@ -338,10 +339,10 @@ impl LocalAgentSession {
         self.process.as_ref().map(|process| process.pid)
     }
 
-    /// Tells the session that a turn of its conversation ended, so that it reports the session's
-    /// link once the agent's record of the session reflects the turn.
-    pub fn note_turn_ended(&self) {
-        let _ = self.turns_ended.try_send(());
+    /// Tells the session that the turn of its conversation numbered `turn` ended, so that it
+    /// reports the session's link once the agent's record of the session reflects the turn.
+    pub fn note_turn_ended(&self, turn: u64) {
+        let _ = self.turns_ended.try_send(turn);
     }
 
     /// Stops the session's agent the way the app's exit stops every agent.
@@ -602,11 +603,13 @@ fn run_session(
 async fn report_link_after_turns(
     connection: Arc<AcpConnection>,
     mut link: SessionLink,
-    turn_ends: async_channel::Receiver<()>,
+    turn_ends: async_channel::Receiver<u64>,
     events: async_channel::Sender<LocalAgentEvent>,
 ) {
-    while turn_ends.recv().await.is_ok() {
-        while turn_ends.try_recv().is_ok() {}
+    while let Ok(mut after_turn) = turn_ends.recv().await {
+        while let Ok(later) = turn_ends.try_recv() {
+            after_turn = later;
+        }
         let Listing::Listed {
             updated_at: Some(updated_at),
         } = link::list_session(&connection, &link.session_id, &link.cwd).await
@@ -615,7 +618,10 @@ async fn report_link_after_turns(
         };
         link.updated_at = Some(updated_at);
         if events
-            .send(LocalAgentEvent::Linked(link.clone()))
+            .send(LocalAgentEvent::Linked {
+                link: link.clone(),
+                after_turn,
+            })
             .await
             .is_err()
         {

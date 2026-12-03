@@ -327,9 +327,17 @@ impl OptionsState {
     pub fn forget(&mut self, conversation_id: AIConversationId) {
         self.conversations.remove(&conversation_id);
     }
+
+    /// Whether the conversation has a choice the agent has neither applied nor turned down.
+    #[cfg(test)]
+    pub fn has_unsettled_choice(&self, conversation_id: AIConversationId) -> bool {
+        self.conversations
+            .get(&conversation_id)
+            .is_some_and(|conversation| !conversation.chosen.is_empty())
+    }
 }
 
-/// [`OptionsState`] for the whole app: the panes' controllers write it, the model chips read it.
+/// The app's one [`OptionsState`], shared by every pane.
 #[derive(Default)]
 pub(crate) struct LocalAgentOptions {
     state: OptionsState,
