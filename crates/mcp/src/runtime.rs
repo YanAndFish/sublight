@@ -29,7 +29,7 @@ use tokio::io::AsyncBufReadExt as _;
 use uuid::Uuid;
 use warp_errors::report_error;
 
-use super::TemplatableMCPServerInfo;
+use super::{ConnectedTransport, TemplatableMCPServerInfo};
 use crate::refreshable_headers::{RefreshableHeaderClient, RefreshableHeaders};
 
 type ReqwestHttpTransport = rmcp::transport::StreamableHttpClientTransport<reqwest::Client>;
@@ -224,6 +224,7 @@ pub async fn spawn_server(
     logger.log("[note] Attention! There may be sensitive information (such as API keys) in these logs. Make sure to redact any secrets before sharing with others.".to_string());
 
     let mut is_authenticated_transport = false;
+    let mut connected_transport = ConnectedTransport::Stdio;
     let service = match transport_type {
         TransportType::CLIServer(cli_server) => {
             logger.log("[info] MCP: Using stdio transport".to_string());
@@ -366,6 +367,7 @@ pub async fn spawn_server(
                 // TODO: these need headers also?
                 Ok(Transport::Http(Some(client), protocol)) => {
                     is_authenticated_transport = true;
+                    connected_transport = ConnectedTransport::StreamableHttp;
 
                     logger.log("[info] MCP: Using Streaming HTTP transport".to_string());
                     let transport = rmcp::transport::StreamableHttpClientTransport::with_client(
@@ -385,6 +387,7 @@ pub async fn spawn_server(
                         .await?)
                 }
                 Ok(Transport::Http(None, protocol)) => {
+                    connected_transport = ConnectedTransport::StreamableHttp;
                     logger.log("[info] MCP: Using Streaming HTTP transport".to_string());
                     if let Some(refreshable_headers) = refreshable_headers {
                         let client = RefreshableHeaderClient::new(
@@ -412,6 +415,7 @@ pub async fn spawn_server(
                 }
                 Ok(Transport::Sse(Some(client))) => {
                     is_authenticated_transport = true;
+                    connected_transport = ConnectedTransport::LegacySse;
 
                     logger.log("[info] MCP: Using (legacy) SSE transport (due to preflight failing with a 404)".to_string());
                     let transport = crate::sse_transport::SseClientTransport::start_with_client(
@@ -434,6 +438,7 @@ pub async fn spawn_server(
                         .await?)
                 }
                 Ok(Transport::Sse(None)) => {
+                    connected_transport = ConnectedTransport::LegacySse;
                     logger.log("[info] MCP: Using (legacy) SSE transport (due to preflight failing with a 404)".to_string());
                     let transport = crate::sse_transport::SseClientTransport::start_with_client(
                         build_client_with_headers(&headers)?,
@@ -482,6 +487,7 @@ pub async fn spawn_server(
         warp_id,
         description,
         is_authenticated_transport,
+        transport: connected_transport,
     })
 }
 

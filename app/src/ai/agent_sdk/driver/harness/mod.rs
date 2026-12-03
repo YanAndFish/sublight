@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use mcp::ConnectedTransport;
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
 use warp_cli::agent::{Harness, HarnessTransport};
@@ -168,6 +169,8 @@ pub(crate) struct ResolvedMCPServers {
     pub(crate) installation_ids: HashMap<String, Uuid>,
     /// Settings that only matter to some harnesses, keyed by server name.
     pub(crate) harness_settings: HashMap<String, HarnessMcpSettings>,
+    /// The transport the app connected to each server over, for servers the app runs itself.
+    pub(crate) transports: HashMap<String, ConnectedTransport>,
 }
 
 impl ResolvedMCPServers {

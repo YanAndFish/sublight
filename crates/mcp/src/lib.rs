@@ -11,6 +11,16 @@ pub mod tool_call;
 
 use uuid::Uuid;
 
+/// The transport the app connected to an MCP server over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectedTransport {
+    Stdio,
+    StreamableHttp,
+    /// The HTTP+SSE transport of protocol revisions before 2025-03-26, which a URL server falls
+    /// back to when it does not take Streamable HTTP.
+    LegacySse,
+}
+
 /// Information about a single connected MCP server.
 pub struct TemplatableMCPServerInfo {
     name: String,
@@ -31,6 +41,7 @@ pub struct TemplatableMCPServerInfo {
     /// to provide a "log out" button.
     #[allow(dead_code)]
     is_authenticated_transport: bool,
+    transport: ConnectedTransport,
 }
 
 impl TemplatableMCPServerInfo {
@@ -59,6 +70,10 @@ impl TemplatableMCPServerInfo {
     }
     pub fn is_authenticated_transport(&self) -> bool {
         self.is_authenticated_transport
+    }
+
+    pub fn transport(&self) -> ConnectedTransport {
+        self.transport
     }
 
     pub fn peer(&self) -> rmcp::Peer<rmcp::RoleClient> {

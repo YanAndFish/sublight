@@ -15,11 +15,19 @@ fn installation(json: &Value) -> TemplatableMCPServerInstallation {
         .expect("the config makes an installation")
 }
 
-fn running(installation: &TemplatableMCPServerInstallation) -> RunningServer<'_> {
+fn running_over(
+    installation: &TemplatableMCPServerInstallation,
+    transport: ConnectedTransport,
+) -> RunningServer<'_> {
     RunningServer {
         installation,
         signed_in: false,
+        transport,
     }
+}
+
+fn running(installation: &TemplatableMCPServerInstallation) -> RunningServer<'_> {
+    running_over(installation, ConnectedTransport::StreamableHttp)
 }
 
 fn configured(servers: Value) -> ResolvedMCPServers {
@@ -39,6 +47,11 @@ fn handed(configured: &ResolvedMCPServers, capabilities: McpCapabilities) -> Val
 const HTTP: McpCapabilities = McpCapabilities {
     http: true,
     sse: false,
+};
+
+const SSE: McpCapabilities = McpCapabilities {
+    http: false,
+    sse: true,
 };
 
 #[test]
@@ -65,16 +78,30 @@ fn a_url_server_is_handed_over_with_its_headers_only_to_an_agent_that_takes_http
         json!([{"type": "http", "name": "search", "url": "https://mcp.example.com/mcp",
                 "headers": [{"name": "Authorization", "value": "Bearer t"}]}])
     );
+    assert_eq!(handed(&configured, SSE), json!([]));
+}
+
+#[test]
+fn a_url_server_that_speaks_legacy_sse_is_handed_over_as_sse_only_to_an_agent_that_takes_sse() {
+    let legacy = installation(&json!({
+        "legacy": {"url": "https://mcp.example.com/sse", "headers": {"Authorization": "Bearer t"}}
+    }));
+    let configured = resolve_servers([running_over(&legacy, ConnectedTransport::LegacySse)]);
+    let as_sse = json!([{"type": "sse", "name": "legacy", "url": "https://mcp.example.com/sse",
+                         "headers": [{"name": "Authorization", "value": "Bearer t"}]}]);
+
+    assert_eq!(handed(&configured, SSE), as_sse);
     assert_eq!(
         handed(
             &configured,
             McpCapabilities {
-                http: false,
+                http: true,
                 sse: true
             }
         ),
-        json!([])
+        as_sse
     );
+    assert_eq!(handed(&configured, HTTP), json!([]));
 }
 
 fn handed_names(configured: &ResolvedMCPServers) -> Vec<Value> {
@@ -123,6 +150,7 @@ fn a_server_the_app_signed_in_to_is_not_handed_over() {
         RunningServer {
             installation: &signed_in,
             signed_in: true,
+            transport: ConnectedTransport::StreamableHttp,
         },
         running(&plain),
     ]);
