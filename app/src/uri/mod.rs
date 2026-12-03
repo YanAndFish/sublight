@@ -56,7 +56,7 @@ use crate::workspace::{
     active_terminal_in_window,
 };
 use crate::{
-    ChannelState, OpenPath, quake_mode_window_id, quake_mode_window_is_open, safe_info,
+    ChannelState, OpenPath, offline_ui, quake_mode_window_id, quake_mode_window_is_open, safe_info,
     send_telemetry_from_app_ctx,
 };
 
@@ -408,6 +408,9 @@ impl UriHost {
                     .map(|s| s.to_string());
 
                 match settings_sub_page.as_deref() {
+                    Some(sub_page) if ignores_settings_subpage(sub_page) => {
+                        log::info!("Ignoring the settings/{sub_page} link: its page is hidden");
+                    }
                     Some("teams") => {
                         let invite_email = query_string.get("invite").map(|s| s.to_string());
                         let args = OpenTeamsSettingsModalArgs { invite_email };
@@ -442,8 +445,8 @@ impl UriHost {
                     Some("mcp") => {
                         // warp://settings/mcp?autoinstall=<name> auto-installs a gallery MCP server.
                         // The value is matched case-insensitively against gallery titles.
-                        let autoinstall = query_string.get("autoinstall").map(|v| v.to_string());
-                        let args = OpenMCPSettingsArgs { autoinstall };
+                        let args =
+                            mcp_settings_args(query_string.get("autoinstall").map(|v| v.as_ref()));
                         dispatch_action_in_new_or_existing_window(
                             primary_window_id,
                             "root_view:open_mcp_settings_in_existing_window",
@@ -978,7 +981,7 @@ impl Action {
             "/open-repo" => Ok(Self::OpenRepo),
             "/cloud_agent_setup" if !is_offline() => Ok(Self::CloudAgentSetup),
             "/new_cloud_agent_conversation" if !is_offline() => Ok(Self::NewCloudAgentConversation),
-            "/new_agent_conversation" if !is_offline() => Ok(Self::NewAgentConversation),
+            "/new_agent_conversation" => Ok(Self::NewAgentConversation),
             "/create_environment" if !is_offline() => {
                 let repos = url
                     .query_pairs()
@@ -1699,6 +1702,25 @@ fn dispatch_action_in_new_or_existing_window<T: 'static>(
         );
     } else {
         ctx.dispatch_global_action(new_window_action, args);
+    }
+}
+
+/// Whether a `settings/{subpage}` link is ignored because its page is hidden. These links do more
+/// than open the page (an invite modal, a GitHub sign-in notice); a plain page link needs no check,
+/// since the settings view opens a visible page in place of a hidden one.
+fn ignores_settings_subpage(subpage: &str) -> bool {
+    let section = match subpage {
+        "teams" => SettingsSection::Teams,
+        "environments" => SettingsSection::CloudEnvironments,
+        _ => return false,
+    };
+    offline_ui::hides_settings_section(section)
+}
+
+/// The MCP gallery comes from the server, so offline there is nothing to auto-install from.
+fn mcp_settings_args(autoinstall: Option<&str>) -> OpenMCPSettingsArgs {
+    OpenMCPSettingsArgs {
+        autoinstall: autoinstall.filter(|_| !is_offline()).map(str::to_owned),
     }
 }
 
