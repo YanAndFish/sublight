@@ -1148,7 +1148,6 @@ fn test_action_parse_rejects_cloud_and_ai_actions_offline() {
     for path in [
         "/cloud_agent_setup",
         "/new_cloud_agent_conversation",
-        "/new_agent_conversation",
         "/create_environment?repo=foo",
         "/focus_cloud_mode",
         "/auto_handoff_to_cloud",
@@ -1210,4 +1209,41 @@ fn test_local_uris_and_actions_still_work_offline() {
         Action::parse(&open_repo).unwrap(),
         Action::OpenRepo
     ));
+
+    // Offline, a new agent conversation is one with the local agent.
+    let new_agent = Url::parse(&format!("{scheme}://action/new_agent_conversation")).unwrap();
+    assert!(matches!(
+        Action::parse(&new_agent).unwrap(),
+        Action::NewAgentConversation
+    ));
+}
+
+#[test]
+fn test_settings_links_to_pages_hidden_offline_are_ignored_offline_only() {
+    for sub_page in ["teams", "environments"] {
+        let offline = override_offline(true);
+        assert!(ignores_settings_subpage(sub_page), "{sub_page} offline");
+        drop(offline);
+        let _online = override_offline(false);
+        assert!(!ignores_settings_subpage(sub_page), "{sub_page} online");
+    }
+
+    let _offline = override_offline(true);
+    for sub_page in ["mcp", "appearance", "billing_and_usage", "unknown"] {
+        assert!(!ignores_settings_subpage(sub_page), "{sub_page} offline");
+    }
+}
+
+#[test]
+fn test_mcp_settings_link_auto_installs_only_online() {
+    let online = override_offline(false);
+    assert_eq!(
+        mcp_settings_args(Some("GitHub")).autoinstall.as_deref(),
+        Some("GitHub")
+    );
+    drop(online);
+
+    let _offline = override_offline(true);
+    assert_eq!(mcp_settings_args(Some("GitHub")).autoinstall, None);
+    assert_eq!(mcp_settings_args(None).autoinstall, None);
 }
