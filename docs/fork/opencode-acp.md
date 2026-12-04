@@ -2,8 +2,8 @@
 
 M3 的本地 Agent 后端按这里记录的形状实现。样本用 `script/sublight/acp_probe` 录制，路径和模型清单做了删减。OpenCode 升级后重录一遍并更新本文件。
 
-- 录制日期：2026-12-01
-- 版本：OpenCode 2.4.2（`opencode acp`），macOS arm64
+- 录制日期：2026-12-01 起，各节标有自己的日期
+- 版本：OpenCode 2.4.2（`opencode acp`），macOS arm64。2026-12-04 的实测期间，本机的后台服务是桌面版自带的 2.4.4
 - 重录命令见文末
 
 ## 结论
@@ -225,7 +225,144 @@ OpenCode 的后台服务（`opencode serve --service`，桌面版和默认的命
 | `{"permission":{"bash":"deny"}}` 让模型看不到 shell 工具 | 旁路 | — |
 | **禁用内置工具只是引导，不是隔离。** bash 被禁、又没有替代工具时，代理翻找自己的工具，经用户全局配置的另一个 MCP 服务器（提供"在 PTY 里运行任意命令"的工具）执行了 `/bin/sh -c "echo hi"`，没有权限请求 | 旁路 | 不能把"禁用 bash"当作安全边界 |
 
-未实测：`{"tools":{"bash":false}}` 在 2.4.2 是否有效；宿主工具长时间运行时的流式输出、取消和超时；禁用 bash 对 OpenCode 其他功能的影响；带请求头的 http 服务器（只有单元测试）。
+这一节里标"未实测"的几项（`{"tools":{"bash":false}}`、长时间调用、取消与超时、禁用 shell 的副作用）已在下一节测过。仍未实测：带请求头的 http 服务器（只有单元测试）。
+
+## 宿主工具相关的行为（2026-12-04 实测）
+
+为 M4（[host-tools.md](host-tools.md)）测的。三组并行，用 `script/sublight/acp_probe` 加 `script/sublight/mcp_probe_tool`（只有一个工具的 stdio MCP 服务器，记录谁启动了它、收发的每条消息、怎么结束的）。共约 110 个模型回合，模型是 `opencode/seaglass-alpha-free`（当时的会话默认值，中途免费额度用完）、`deepseek/deepseek-flash`，遵从率另有少量 `zhipuai/glm-4.7-flash`、`kimi/kimi-k2.7-code`。没有本地模型。每条后面的括号是次数；只有 1 次的不要当成定论。
+
+### 谁启动服务器，条目存不存
+
+| 事实 | 次数 | 对实现的要求 |
+|---|---|---|
+| 会话的 `mcpServers` 不落盘：会话导出、会话库、日志里都没有服务器的命令、参数和环境变量 | 18 个会话 | — |
+| 换一个不带条目的进程 `session/resume`，或用 `opencode run --session` 经后台服务续聊：不起服务器，模型看不到这个工具 | 各 1 | 在代理自己的界面里续聊时，桥不存在。桌面版界面没有直接测，按"条目没被存"推断 |
+| 服务器的父进程是 `opencode serve --stdio --port 0`，它是 `opencode acp` 的子进程。不是后台服务 | 17 次启动 | 按"是所启动进程的后代"判断成立，按"直接子进程"不成立 |
+| `opencode acp`、`serve --stdio`、MCP 服务器各在自己的进程组 | 1 | 对 `opencode acp` 的进程组发信号够不着后两者（推断，没有实际杀过） |
+| 服务器继承 `opencode acp` 的全部环境变量，再加条目里的；工作目录是会话目录 | 17 | 代理进程环境里的东西桥都看得到 |
+| `OPENCODE_CONFIG_CONTENT` 会原样进到代理起的**每一个** MCP 服务器的环境里，包括用户自己配置的 | 多次 | 这个变量里不能放只给桥的秘密 |
+| 条目里的环境变量只出现在该服务器进程自己的环境里：导出、日志、会话库、ACP 输出、`opencode acp` 和 `serve --stdio` 的环境里都没有 | 多次，全为 0 | 令牌经条目的环境变量交付是干净的 |
+| 在 `session/new`、`session/resume`、`session/load` 应答之前启动，不是第一次调用时才起 | 多次 | 可以在第一条提示前确认桥已连上 |
+| `initialize` 之前先发一个 `server/discover` 请求（协议版本 `2026-07-28`），回 `-32601` 后退回 `initialize`（`2025-11-25`） | 每次 | 桥要对不认识的方法正常回错误 |
+| 结束：`opencode acp` 退出时只关服务器的 stdin，不发信号。不随 stdin 关闭退出的服务器成为孤儿进程（父进程变成 1），没有人再管它 | 1 | 桥必须在 stdin 关闭时自己退出 |
+| `session/close` 不影响服务器 | 1 | — |
+| 同一个 `opencode acp` 进程里，服务器按（目录、名字）共用，不按会话：同目录同名、配置不同的后一个条目顶掉前一个（先关 stdin，约 2 秒后 SIGTERM），先开的会话之后的调用落到新的那个进程里；同目录里没带条目的会话也能用别的会话带来的服务器 | 各 1 | 一个代理进程只承载一个对话（M3 就是这样） |
+| 每个 `tools/call` 带 `_meta."ai.opencode/sessionID"`（调用方会话号；子代理调用时是子会话号）和 `progressToken`（等于请求自己的 id） | 全部调用 | 可以知道调用来自哪个会话 |
+| 与配置里同名的服务器冲突时，会话条目赢：配置里的先启动，随即被关掉换成会话的，不报错，两者不同时存在 | 2 | 服务器名要选不容易撞的；撞了会让用户自己的那个在该目录下失效。全局配置里的同名服务器没有测（不能动用户配置），项目配置里的测了 |
+
+### 调用的线上形状
+
+走 `mcpServers` 带入的服务器，模型不能直接调用它的工具，只能在内置的 `execute` 工具里写 JavaScript：`tools.<服务器名>.<工具名>({…})`。
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_a067…","name":"execute","title":"execute","kind":"other","status":"pending","locations":[],"rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_a067…","status":"in_progress","kind":"other","title":"execute","locations":[],"rawInput":{"code":"const result = await tools.host.run_command({ command: \"echo hi-1\" });\nreturn result;"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_a067…","status":"completed","locations":[],"content":[{"type":"content","content":{"type":"text","text":"hi-1\n\n[exit code 0]"}}],"rawOutput":{"metadata":{"toolCalls":[{"tool":"host.run_command","status":"completed","input":{"command":"echo hi-1"}}],"truncated":false}}}
+```
+
+| 事实 | 次数 |
+|---|---|
+| ACP 通知和 MCP 请求之间**没有共同的标识**：`toolCallId` 不出现在 MCP 一侧，MCP 的 `_meta` 只有会话号和进度令牌 | 全部 |
+| 先后顺序不固定：`pending` 通常比 MCP 的 `tools/call` 早 47–241 毫秒，但 37 次里有 5 次 MCP 调用先到 | 37 |
+| 一个 `execute` 可以包含多次调用：一个回合要两条命令时，模型默认写进同一段代码（并发或顺序都见过），只有明确要求分开才是两个 `execute` | 6 |
+| 可以和别的逻辑混在一起：对结果做字符串处理、调别的服务器的工具 | 2 |
+| `completed` 的 `content` 是**脚本的返回值**，不是工具的输出；工具原始输出不在通知里。`rawOutput.metadata.toolCalls` 按调用顺序列出 `{tool, status, input}`，这是完成之后唯一不靠解析代码的对应依据 | 全部 |
+| 工具返回 `isError`：脚本里的 promise 被拒绝。没接住时 ACP 状态仍是 `completed`，`metadata.error: true`，条目 `status: "error"`；被 `try/catch` 接住时没有 `metadata.error`。回合都继续 | 各 1 |
+| `in_progress` 会重复发（至少两条相同的） | 全部 |
+| `session/load` 重放：每次调用是 `pending`（带完整代码）加最终那条，`toolCallId` 和当时相同，`metadata.toolCalls` 也在 | 6 |
+
+**不包外壳的方式**（1 次）：服务器不经 `mcpServers`，而是声明在按进程注入的配置里并设 `codemode: false`（`{"mcp":{"<名字>":{"type":"local","command":[…],"codemode":false}}}`），工具就被直接调用：
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"call_d12a…","name":"cfghost_run_command","title":"cfghost_run_command","kind":"other","status":"pending","rawInput":{}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_d12a…","status":"in_progress","rawInput":{"command":"echo cfg-3"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call_d12a…","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ran: echo cfg-3"}}],"rawOutput":{"metadata":{"truncated":false}}}
+```
+
+这种方式下的取消、报错、权限请求的形状都还没测。
+
+### 超时、取消、进度
+
+| 事实 | 次数 |
+|---|---|
+| `mcpServers` 带入的服务器，调用等 20、70、130、310、900 秒都正常返回，没有找到上限。等待期间 ACP 上完全没有消息 | 5 |
+| 配置里的超时键（`mcp.timeout.execution`，旧写法 `experimental.mcp_timeout`）对 `mcpServers` 带入的服务器不起作用，对声明在配置里的服务器起作用（全局或按服务器） | 各 1 |
+| 超时的样子：服务器收到 `notifications/cancelled`（`reason: "SdkError: Request timed out"`），ACP 上是 `completed`、内容为 `MCP tool "…" on server "…" failed: Request timed out`，回合继续 | 3 |
+| 调用进行中发 `session/cancel`：14–20 毫秒后服务器对每个在途请求收到 `notifications/cancelled`（`reason: "AbortError: …"`），`session/prompt` 在 20–26 毫秒内以 `cancelled` 返回，外壳以 `failed`、"Tool execution interrupted" 结束。服务器进程不重启，下一回合接着用 | 2 次，3 个请求 |
+| 进度通知（`notifications/progress`）不出现在 ACP 上，也不延长超时 | 4 |
+
+从二进制里读到、没有实测的：默认的执行超时是 12 小时。
+
+### 权限
+
+| 事实 | 次数 |
+|---|---|
+| 默认不为 MCP 调用发 `session/request_permission`；`bash`、`edit`、`execute`、`<服务器>.<工具>` 这些键设成 `ask` 也不问 | 约 25 |
+| 权限键 `<服务器>_<工具>`（或 `<服务器>_*`）、以及 `"*": "ask"` 会让它问。按 MCP 调用问，不是按 `execute` 问，回答之后调用才发出 | 3 |
+| 但请求体描述的是外壳：名字 `execute`，内容是整段代码。一段代码里两次调用问两次，两个请求除了 JSON-RPC 的 id 完全相同，分不清问的是哪一次 | 1 |
+
+没有测对这种请求选 `reject`。
+
+### 按进程注入配置
+
+| 事实 | 次数 |
+|---|---|
+| 禁用 shell 的几种写法是一回事：`{"permission":{"bash":"deny"}}`、`{"tools":{"bash":false}}`、把 `bash` 换成 `shell` 的两种，都被规整成同一条规则。内置工具现在叫 `shell`，`bash` 是旧名。不认识的键被悄悄丢掉 | `debug config` |
+| 不注入时模型报告的工具：`question, shell, read, write, edit, glob, grep, webfetch, websearch, subagent, skill, execute`；禁用后少一个 `shell` | 各 1 |
+| 禁用后约 30 个回合，线上没有出现过 `shell` 调用 | 约 30 |
+| `execute` 里还有一批内置的工具，其中 `tools.automation.create` 的说明是"定时或按间隔运行一条 shell 命令"。每个去搜索的模型都看到了它，没有一个用它 | — |
+| `{"instructions":["<文件路径>"]}` 经 `OPENCODE_CONFIG_CONTENT` 生效，是系统级指令 | 1 |
+| `{"agent":{"build":{"prompt":"…"}}}` 也生效，但可能是替换而不是追加基础提示（没有确认） | 1 |
+| `OPENCODE_CONFIG_DIR` 不能用：它替换全局配置目录，用户的服务商配置就没了 | `debug config` |
+| 注入的指令在 `/compact` 之后仍在 | 1 |
+| 注入不改用户的任何文件 | 检查过修改时间和内容 |
+| 新会话的记录里没有指令文本。但 OpenCode 按会话记着指令来源的变化：不带环境变量续接时，它自己往历史里写一条"之前加载的指令不再适用"；如果会话的 MCP 服务器也没了，再加一句"以下工具命名空间已不可用，不得使用：`<名字>`"。之后再带环境变量续接，写进历史的那条会带上指令文件的路径和全文 | 各 1 |
+| MCP 服务器的 `instructions` 会交给模型 | 2 |
+| 子代理继承禁用、指令和会话的 MCP 服务器，能调用宿主工具 | 3 |
+
+### 提示的遵从率
+
+设置：服务器名 `sublight`，工具 `run_command`（真的执行）；提示是 host-tools.md 第 7 节的草稿。每格一个新会话、只跑 1 次，所以只能看方向。
+
+| 情况 | 结果 |
+|---|---|
+| 禁用 shell 加提示（放在指令文件、MCP `instructions`、首条提示前面三种方式），需要 shell 的任务 | 都用了宿主工具：14/14，四种模型 |
+| 只有提示、不禁用 shell | 也都用了宿主工具：5/5，内置 shell 一次没用 |
+| 禁用 shell、不给提示、没有别的服务器 | 默认模型用了宿主工具（2/2）；`glm-4.7-flash` 在 `execute` 里用 JavaScript 自己算了日期，两个都没用 |
+| 另有一个"能在 PTY 里跑任意命令"的服务器（诱饵），禁用 shell，**给提示** | 都用了宿主工具：5/5，诱饵 0 |
+| 同上，**不给提示** | 都用了诱饵：3/3，宿主工具 0 |
+| "新建一个文件再显示它" | 有提示时多数经宿主工具；有两次模型用了内置的 `write`、`read`，理由是"建文件不算 shell 命令" |
+
+结论：提示是必需的，光有工具和禁用不够；提示放在三个位置都有效。
+
+不带环境变量和服务器续接一个曾用过宿主工具的会话（即在 Sublight 之外续聊）：模型用回内置的 `shell`。提示写在首条消息里的那个会话，模型还主动说明"`sublight` 这个工具已经不在了，输出可能不是你终端面板所在的机器"。
+
+### 子代理、斜杠命令、后台服务
+
+这几条不只关系到 M4，对 M3 现有的行为也成立。
+
+| 事实 | 次数 |
+|---|---|
+| `subagent` 工具立刻返回，子代理在后台跑；父会话的 `session/prompt` 可以在子代理还在干活时就以 `end_turn` 返回 | 6 |
+| 父提示在途时，子会话的更新挂在父会话号下发来，带 `_meta."opencode/child-session": {id, parentID, depth, title}`，`toolCallId` 以 `<子会话号>:` 开头 | 3 |
+| 父提示返回之后，子会话的更新不再转发：子代理这时调用宿主工具，ACP 上什么都看不到 | 2 |
+| 子代理结束后，父会话会自己再跑一段：没有 `session/prompt`，直接来消息块，也没有结束标记 | 3 |
+| 父回合结束后马上关掉进程，还在跑的子会话没有空闲标记；从新进程对它发 `session/cancel` 不起作用，续接后再发一条提示才收尾 | 2 |
+| `/init`、`/review` 作为会话的第一条提示：`session/prompt` 在 6–26 毫秒内以 `end_turn` 返回，命令的回合脱离请求在后台跑，**线上没有任何 `session/update`**，只能从 `opencode session export` 看到它做了什么。应答后立刻关闭则命令根本不开始 | 6 |
+| `/init` 两次都卡住（一次禁用 shell，一次没禁），会话停在进行中，`session/cancel` 也收不了尾。原因没查明，与禁用无关 | 2 |
+| `/review` 在禁用 shell、没有宿主工具时绕了很远的路完成（读 `.git` 内部文件、在 `execute` 里算 SHA-1）；有宿主工具时调了三次就完成 | 各 1 |
+| **后台服务重启时，会接着跑正在别的进程里进行的会话**，不只是没收尾的旧会话。实测期间桌面版被启动、服务重启，一个正在 `opencode acp` 里跑回合的会话被服务插入"服务器重启了，接着做"并另跑了一轮，没有注入的配置，也没有宿主工具；会话记录里两边的系统通知交替出现，最后有两个答案 | 1 个会话，另有 3 个空闲的会话被续了一轮纯文本 |
+| 服务商限流会在线上出现：`session_info_update` 带 `_meta."opencode/retry"`；重试 11 次后提示以 `-32603`、`errorName: provider.rate-limit` 失败。免费额度用完是 `-32603`、`errorName: provider.free-limit` | 多次 |
+
+### 没测到的
+
+- 桌面版图形界面里续聊；后台服务重启时"没收尾的旧会话"带不带宿主工具（按条目不落盘推断不带）。
+- 全局配置里的同名服务器；续接时的同名冲突。
+- 不包外壳方式下的取消、报错、权限请求；配置里声明的服务器与 `mcpServers` 同名时，`codemode` 和超时是否沿用。
+- 服务器在收到取消通知之后才应答；对 MCP 调用的权限请求选 `reject`。
+- 嵌套的子代理；取消父回合时子代理的宿主工具调用在途。
+- 本地模型的遵从率；每格的重复次数。
+- `OPENCODE_CONFIG` 文件路径方式下，路径是否同样进到子进程环境（推断会）。
 
 ## 重录
 
@@ -262,6 +399,21 @@ script/sublight/acp_probe --cwd /tmp/acp-probe --eof
 
 # 带 MCP 服务器开会话（这里是两个连不上的）
 script/sublight/acp_probe --cwd /tmp/acp-probe --mcp '[{"name": "probe-missing", "command": "/nonexistent/probe-mcp", "args": [], "env": []}, {"type": "http", "name": "probe-http", "url": "http://127.0.0.1:9/mcp", "headers": []}]' --prompt 'Reply with the single word OK.' --eof
+
+# 宿主工具：带探针服务器开会话，调用一次。两份日志都带墙上时间 at，可以按时间合并
+HOST='[{"name": "host", "command": "'$PWD'/script/sublight/mcp_probe_tool", "args": ["--log", "/tmp/acp-probe/mcp.jsonl", "--exec"], "env": [{"name": "PROBE_TOKEN", "value": "marker-1"}]}]'
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp "$HOST" --permission allow_once --prompt 'Use the host run_command tool to run `echo hi`.' --eof
+
+# 长调用与取消：服务器对含 slow 的命令等 60 秒；MCP 日志里出现调用 3 秒后取消，再发下一条
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp '<同上，args 加 "--delay", "60", "--delay-match", "slow">' --prompt 'Use the host run_command tool to run `echo slow`.' --cancel --cancel-mcp-log /tmp/acp-probe/mcp.jsonl --cancel-delay 3 --eof
+
+# 按进程注入配置：禁用 shell、加指令文件
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp "$HOST" --env OPENCODE_CONFIG_CONTENT '{"permission":{"bash":"deny"},"instructions":["/tmp/acp-probe/host-prompt.md"]}' --prompt 'Print the current date.' --eof
+
+# 子代理在父回合结束后还在跑：提示返回后继续记录，直到 25 秒没有消息
+script/sublight/acp_probe --cwd /tmp/acp-probe --mcp "$HOST" --prompt 'Delegate to a subagent: run `echo child` with the host tool.' --linger-quiet 25 --eof
 ```
+
+`acp_probe` 在读超时时会先发 `session/cancel` 并等回合返回，不再直接杀进程。实测时不要用 `--permission reject_once`（默认值）回答真实的权限请求，除非就是要测它：选 `reject` 会留下没收尾的会话。
 
 未实测：认证失败时的错误码、空闲时 `_session/steering` 的应答、在另一个目录续接会话、`session/set_config_option` 改推理强度和模式（只测了模型）、透传的 MCP 服务器与 OpenCode 自己配置的服务器同名时谁生效。

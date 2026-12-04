@@ -7,6 +7,7 @@ Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户�
 - 合规红线（C1–C7）：[compliance.md](compliance.md)
 - 依赖许可证核对：[dependency-licenses.md](dependency-licenses.md)
 - 品牌与改名：[branding.md](branding.md)
+- 宿主工具（M4 设计）：[host-tools.md](host-tools.md)；代理的实测行为：[opencode-acp.md](opencode-acp.md)
 - 给 AI 代理的规则：仓库根目录的 [CLAUDE.md](../../CLAUDE.md)（引入上游 `AGENTS.md` 并覆盖其中不适用的部分）；`AGENTS.md` 顶部有一行指向它
 
 ## 仓库与分支

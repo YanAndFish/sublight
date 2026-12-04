@@ -37,14 +37,14 @@ import time
 
 
 class Probe:
-    def __init__(self, command, cwd, env, permission):
+    def __init__(self, command, cwd, env, permission, stderr=None):
         self.process = subprocess.Popen(
             command,
             cwd=cwd,
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=open(stderr, "ab") if stderr else subprocess.DEVNULL,
             # A process group of its own, as the app gives it, so --kill reaches its children.
             start_new_session=True,
         )
@@ -53,10 +53,13 @@ class Probe:
         self.next_id = 1
         self.permission = permission
         self.answered_permission = False
+        # The prompt in flight, so a read that times out can end the turn with session/cancel.
+        self.turn = None
 
     def log(self, direction, message):
         t = round(time.time() - self.started, 3)
-        print(json.dumps({"t": t, "dir": direction, "msg": message}, ensure_ascii=False), flush=True)
+        print(json.dumps({"t": t, "at": round(time.time(), 3), "dir": direction, "msg": message},
+                         ensure_ascii=False), flush=True)
 
     def send(self, message):
         self.log("client", message)
@@ -66,6 +69,8 @@ class Probe:
     def request(self, method, params, timeout):
         request_id = self.next_id
         self.next_id += 1
+        if method == "session/prompt":
+            self.turn = (params["sessionId"], request_id)
         self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         return self.read_until(lambda m: m.get("id") == request_id and "method" not in m, timeout)
 
@@ -74,6 +79,7 @@ class Probe:
         first tool call, so the turn is known to be running. Reads until the prompt's answer."""
         prompt_id = self.next_id
         self.next_id += 1
+        self.turn = (session_id, prompt_id)
         self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
         steered = False
@@ -98,6 +104,7 @@ class Probe:
         answer is logged as it arrives."""
         prompt_id = self.next_id
         self.next_id += 1
+        self.turn = (session_id, prompt_id)
         self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
         sent = False
@@ -113,13 +120,15 @@ class Probe:
 
         return self.read_until(done, timeout)
 
-    def prompt_and_cancel(self, session_id, prompt, timeout, close_stdin=False, cancel=True):
+    def prompt_and_cancel(self, session_id, prompt, timeout, close_stdin=False, cancel=True,
+                          cancel_delay=2.0, mcp_log=None):
         """Sends the prompt, then `session/cancel` once the agent has started its first tool call
         (after any permission request for it was answered). Reads until the prompt's answer, or
         until the agent closes its stdout. With `close_stdin`, also closes the agent's stdin at
         that point, right after the cancel; without `cancel`, instead of it."""
         prompt_id = self.next_id
         self.next_id += 1
+        self.turn = (session_id, prompt_id)
         self.send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}})
         cancelled = False
@@ -135,7 +144,19 @@ class Probe:
             running = self.answered_permission if waits_for_answer else started and update.get("rawInput")
             if not cancelled and running:
                 cancelled = True
-                time.sleep(2)
+                self.log("probe", {"cancel_trigger": update.get("toolCallId"), "title": update.get("title")})
+                if mcp_log:
+                    # Wait until the MCP server has logged a tools/call, so the call is in flight.
+                    waited_until = time.time() + 60
+                    while time.time() < waited_until:
+                        try:
+                            if '"method": "tools/call"' in open(mcp_log, encoding="utf-8").read():
+                                break
+                        except FileNotFoundError:
+                            pass
+                        time.sleep(0.1)
+                    self.log("probe", {"mcp_call_seen": time.time() < waited_until})
+                time.sleep(cancel_delay)
                 if cancel:
                     self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
                 if close_stdin:
@@ -169,7 +190,14 @@ class Probe:
             message = self.read_message(deadline)
             if message is None:
                 self.log("probe", {"timeout_or_eof": True})
+                if self.turn is not None and self.process.poll() is None:
+                    session_id, prompt_id = self.turn
+                    self.turn = None
+                    self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+                    return self.read_until(lambda m: m.get("id") == prompt_id and "method" not in m, 120)
                 return None
+            if self.turn is not None and message.get("id") == self.turn[1] and "method" not in message:
+                self.turn = None
             self.log("agent", message)
             if "method" in message and "id" in message:
                 self.answer(message)
@@ -231,6 +259,17 @@ def main():
     parser.add_argument("--isolated", action="store_true", help="run with an empty HOME (no login)")
     parser.add_argument("--eof", action="store_true", help="close stdin and report whether it exits")
     parser.add_argument("--timeout", type=float, default=120, help="seconds to wait for the prompt")
+    parser.add_argument("--linger-quiet", type=float, default=0, metavar="SECONDS",
+                        help="after the prompt returns, keep recording until the agent has sent "
+                             "nothing for this long (for background sub-agents)")
+    parser.add_argument("--linger-max", type=float, default=300, help="upper bound for --linger-quiet")
+    parser.add_argument("--stderr", metavar="FILE", help="append the agent's stderr to this file")
+    parser.add_argument("--env", nargs=2, action="append", default=[], metavar=("NAME", "VALUE"),
+                        help="set this environment variable for the agent; repeatable")
+    parser.add_argument("--cancel-delay", type=float, default=2.0,
+                        help="seconds between the cancel trigger and session/cancel")
+    parser.add_argument("--cancel-mcp-log", metavar="FILE",
+                        help="with --cancel: also wait until this mcp_probe_tool log shows a tools/call")
     args = parser.parse_args()
 
     os.makedirs(args.cwd, exist_ok=True)
@@ -242,7 +281,9 @@ def main():
         for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
             env.pop(name, None)
 
-    probe = Probe(args.agent, args.cwd, env, args.permission)
+    for name, value in args.env:
+        env[name] = value
+    probe = Probe(args.agent, args.cwd, env, args.permission, args.stderr)
     try:
         probe.request(
             "initialize",
@@ -289,6 +330,8 @@ def main():
                 args.timeout,
                 close_stdin=args.eof_mid_turn or args.cancel_then_eof,
                 cancel=args.cancel or args.cancel_then_eof,
+                cancel_delay=args.cancel_delay,
+                mcp_log=args.cancel_mcp_log,
             )
         elif args.prompt and session_id:
             probe.request(
@@ -296,11 +339,23 @@ def main():
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": args.prompt}]},
                 args.timeout,
             )
+        if args.linger_quiet:
+            # Keep reading after the prompt's answer until the agent has been silent this long.
+            limit = time.time() + args.linger_max
+            while time.time() < limit:
+                before = time.time()
+                message = probe.read_message(before + args.linger_quiet)
+                if message is None:
+                    break
+                probe.log("agent", message)
+                if "method" in message and "id" in message:
+                    probe.answer(message)
+            probe.log("probe", {"lingered": True})
         if args.cancel_after_turn and session_id:
             probe.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
             probe.read_until(lambda m: False, 3)
         for method, params in args.then:
-            probe.request(method, substitute(params), 60)
+            probe.request(method, substitute(params), args.timeout if method == "session/prompt" else 60)
         if args.eof_mid_turn or args.cancel_then_eof:
             try:
                 code = probe.process.wait(timeout=15)

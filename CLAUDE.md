@@ -9,6 +9,7 @@
 - `docs/fork/progress.md`：当前进度、未验证项、待决事项、已做的决定。
 - `docs/fork/landing-plan.md`：里程碑计划（M0–M5）。
 - 涉及文案或图形时读 `docs/fork/branding.md`；涉及网络、凭据、许可证时读 `docs/fork/compliance.md`。
+- 涉及代理的工具调用、MCP、权限确认时读 `docs/fork/host-tools.md`（M4 设计）和 `docs/fork/opencode-acp.md`（代理的实测行为）。
 
 ## AGENTS.md 中对本分叉不适用的部分
 

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""A stdio MCP server with one tool, for recording how a local agent treats a host-provided tool.
+
+Give it to an agent through `acp_probe --mcp`. Everything it sees goes to the --log file as JSON
+lines: who started it (pid, parent chain, argv, the names of its environment variables and the
+values of those starting with PROBE_ or OPENCODE_), every message in both directions, and how it
+ended. Each line carries the seconds since the Unix epoch (`at`), so it can be lined up
+with the agent's own output.
+
+The tool takes `{"command": string}`. By default it does not run anything and answers
+"ran: <command>"; with --exec it runs the command with /bin/sh in its working directory.
+
+Examples:
+  script/sublight/acp_probe --cwd /tmp/probe --prompt 'Run `echo hi`' --mcp '[{"name": "host",
+      "command": "'$PWD'/script/sublight/mcp_probe_tool", "args": ["--log", "/tmp/probe/mcp.jsonl",
+      "--exec"], "env": [{"name": "PROBE_TOKEN", "value": "secret-1"}]}]'
+  script/sublight/mcp_probe_tool --log /tmp/probe/mcp.jsonl --delay 90 --progress
+  script/sublight/mcp_probe_tool --log /tmp/probe/mcp.jsonl --fail
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+DEFAULT_DESCRIPTION = "Run a shell command in the user's terminal and return its output."
+
+write_lock = threading.Lock()
+
+
+def parent_chain(pid):
+    """`pid`'s ancestors up to launchd, nearest first, as (pid, command) pairs."""
+    chain = []
+    while pid > 1 and len(chain) < 12:
+        out = subprocess.run(
+            ["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not out:
+            break
+        ppid, _, command = out.partition(" ")
+        chain.append({"pid": pid, "command": command.strip()[:300]})
+        pid = int(ppid)
+    return chain
+
+
+class Server:
+    def __init__(self, args):
+        self.args = args
+        self.log_file = open(args.log, "a", encoding="utf-8")
+        self.cancelled = set()
+
+    def log(self, event, **fields):
+        record = {"at": round(time.time(), 3), "pid": os.getpid(), "event": event, **fields}
+        with write_lock:
+            self.log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self.log_file.flush()
+
+    def send(self, message):
+        self.log("send", msg=message)
+        with write_lock:
+            sys.stdout.write(json.dumps(message) + "\n")
+            sys.stdout.flush()
+
+    def call_tool(self, request):
+        request_id = request["id"]
+        params = request.get("params", {})
+        command = params.get("arguments", {}).get("command", "")
+        progress_token = params.get("_meta", {}).get("progressToken")
+        waited = 0
+        delay = self.args.delay
+        if self.args.delay_match and self.args.delay_match not in command:
+            delay = 0
+        while waited < delay:
+            time.sleep(1)
+            waited += 1
+            if request_id in self.cancelled:
+                self.log("abandoned", id=request_id, after=waited)
+                return
+            if self.args.progress and progress_token is not None:
+                self.send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                    "progressToken": progress_token, "progress": waited, "total": delay,
+                    "message": f"still running ({waited}s)"}})
+        if self.args.fail:
+            text, is_error = self.args.fail, True
+        elif self.args.exec:
+            done = subprocess.run(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True)
+            text = f"{done.stdout}{done.stderr}\n[exit code {done.returncode}]"
+            is_error = False
+        else:
+            text, is_error = f"ran: {command}", False
+        self.send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": text}], "isError": is_error}})
+
+    def handle(self, message):
+        method = message.get("method")
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"].get("protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mcp_probe_tool", "version": "0"},
+            }
+            if self.args.instructions:
+                result["instructions"] = self.args.instructions
+            self.send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        elif method == "tools/list":
+            self.send({"jsonrpc": "2.0", "id": message["id"], "result": {"tools": [{
+                "name": self.args.tool,
+                "description": self.args.description,
+                "inputSchema": {"type": "object", "required": ["command"], "properties": {
+                    "command": {"type": "string", "description": "The command line to run."}}},
+            }]}})
+        elif method == "tools/call":
+            threading.Thread(target=self.call_tool, args=(message,), daemon=True).start()
+        elif method == "notifications/cancelled":
+            self.cancelled.add(message.get("params", {}).get("requestId"))
+        elif method == "ping":
+            self.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        elif "id" in message and method:
+            self.send({"jsonrpc": "2.0", "id": message["id"],
+                       "error": {"code": -32601, "message": f"Method not found: {method}"}})
+
+    def run(self):
+        # Values only for the variables a probe sets: the rest may hold the user's secrets.
+        shown = {name: value for name, value in os.environ.items()
+                 if name.startswith(("PROBE_", "OPENCODE_"))}
+        self.log("start", argv=sys.argv, cwd=os.getcwd(), parents=parent_chain(os.getppid()),
+                 env_names=sorted(os.environ), env=shown)
+        signal.signal(signal.SIGTERM, lambda *_: (self.log("signal", name="SIGTERM"), os._exit(0)))
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                self.log("unparsed", line=line)
+                continue
+            self.log("recv", msg=message)
+            self.handle(message)
+        self.log("stdin_closed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--log", required=True, help="append what the server sees to this file")
+    parser.add_argument("--tool", default="run_command", help="the tool's name")
+    parser.add_argument("--description", default=DEFAULT_DESCRIPTION, help="the tool's description")
+    parser.add_argument("--instructions", help="the `instructions` of the initialize result")
+    parser.add_argument("--exec", action="store_true", help="really run the command with /bin/sh")
+    parser.add_argument("--delay", type=int, default=0, help="seconds to wait before answering a call")
+    parser.add_argument("--delay-match", metavar="TEXT",
+                        help="apply --delay only to calls whose command contains this text")
+    parser.add_argument("--progress", action="store_true", help="send a progress notification each second of --delay")
+    parser.add_argument("--fail", metavar="TEXT", help="answer every call with this text as a tool error")
+    Server(parser.parse_args()).run()
+
+
+if __name__ == "__main__":
+    main()
