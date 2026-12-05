@@ -23,6 +23,7 @@ use crate::ai::agent::PassiveSuggestionTrigger;
 use crate::ai::agent::api::RequestParams;
 use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, controller_harness};
 use crate::ai::custom_endpoints;
+use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::{LLMId, LLMPreferences};
 use crate::auth::AuthStateProvider;
 use crate::settings::{AISettings, CustomEndpoints, init_and_register_user_preferences};
@@ -165,15 +166,21 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         let _offline = override_offline(true);
         let pane = logged_out_pane(&mut app);
 
-        assert_eq!(agent_mode_choices(&app), ["auto"]);
-        assert!(
-            request_params(&mut app, &pane)
-                .custom_model_providers
-                .is_none()
+        assert_eq!(
+            agent_mode_choices(&app),
+            ["auto"],
+            "without a custom model the server default is the only choice"
         );
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), "auto");
+        assert!(params.custom_model_providers.is_none());
 
         add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
-        assert_eq!(agent_mode_choices(&app), ["auto", CONFIG_KEY]);
+        assert_eq!(
+            agent_mode_choices(&app),
+            [CONFIG_KEY],
+            "the server choices are left out once a custom model exists"
+        );
         app.read(|ctx| {
             let info = LLMPreferences::as_ref(ctx)
                 .custom_llm_info_for_id(&LLMId::from(CONFIG_KEY))
@@ -185,8 +192,8 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         let params = request_params(&mut app, &pane);
         assert_eq!(
             params.model.as_str(),
-            "auto",
-            "adding an endpoint does not select it"
+            CONFIG_KEY,
+            "with nothing selected the first custom model is the base model"
         );
         assert!(
             params.custom_model_providers.is_some(),
@@ -198,9 +205,10 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         assert_eq!(params.model.as_str(), CONFIG_KEY);
         assert_eq!(
             params.coding_model.as_str(),
-            "auto",
-            "only the base model follows the pane's choice"
+            CONFIG_KEY,
+            "no server model is usable offline, so the coding model falls back to the custom one"
         );
+        assert_eq!(params.cli_agent_model.as_str(), CONFIG_KEY);
         assert!(
             params.api_keys.is_none(),
             "no provider keys are sent offline"
@@ -230,13 +238,53 @@ fn offline_an_endpoint_without_a_given_config_key_gets_a_generated_one_as_its_mo
         let _pane = logged_out_pane(&mut app);
         add_endpoint(&mut app, ENDPOINT_URL, "").expect("a valid endpoint is saved");
         let choices = agent_mode_choices(&app);
-        let [_, generated] = choices.as_slice() else {
-            panic!("expected auto and the custom model: {choices:?}");
+        let [generated] = choices.as_slice() else {
+            panic!("expected only the custom model: {choices:?}");
         };
         assert!(
             uuid::Uuid::parse_str(generated).is_ok(),
             "{generated} is a UUID"
         );
+    });
+}
+
+#[test]
+fn offline_an_explicit_server_model_selection_gives_way_to_the_first_custom_model() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+
+        select_model(&mut app, &pane, "auto");
+        assert_eq!(request_params(&mut app, &pane).model.as_str(), CONFIG_KEY);
+    });
+}
+
+/// Reconciliation runs on every key or endpoint change and clears a stored choice that names a
+/// server model, since none is usable offline.
+#[test]
+fn offline_a_profile_that_names_a_server_model_is_reset_when_the_endpoints_change() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let terminal_id = pane.terminal_id();
+        let profile_base_model = |app: &App| {
+            app.read(|ctx| {
+                AIExecutionProfilesModel::as_ref(ctx)
+                    .active_profile(Some(terminal_id), ctx)
+                    .data()
+                    .base_model
+                    .clone()
+            })
+        };
+        LLMPreferences::handle(&app).update(&mut app, |prefs, ctx| {
+            prefs.update_active_profile_base_model(&LLMId::from("auto"), Some(terminal_id), ctx);
+        });
+        assert_eq!(profile_base_model(&app), Some(LLMId::from("auto")));
+
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        assert_eq!(profile_base_model(&app), None);
+        assert_eq!(request_params(&mut app, &pane).model.as_str(), CONFIG_KEY);
     });
 }
 

@@ -345,7 +345,12 @@ impl DisableReason {
 /// since `has_team_first_party_key` requires managed BYOK/BYOE (enterprise) while
 /// `RequiresUpgrade` is a free-plan reason. That invariant is product shape, not something the
 /// types or the server contract enforce; it stops holding if enterprise gains such a tier.
+///
+/// Offline no server model is usable: no request reaches the server that runs them.
 fn is_usable_llm(info: &LLMInfo, app: &AppContext) -> bool {
+    if is_offline() {
+        return false;
+    }
     let has_byok_key = is_using_api_key_for_provider(&info.provider, app);
     info.disable_reason
         .as_ref()
@@ -1091,16 +1096,24 @@ impl LLMPreferences {
         self.get_base_llm_choices_for_agent_mode_for_team_uid(scope.team_uid(), app)
     }
 
+    /// Offline the server's choices are left out once a custom model exists, since none of them
+    /// can be used (see [`is_usable_llm`]).
     pub fn get_base_llm_choices_for_agent_mode_for_team_uid<'a>(
         &'a self,
         team_uid: Option<ServerId>,
         app: &'a AppContext,
     ) -> impl Iterator<Item = &'a LLMInfo> + use<'a> {
         let routers_enabled = FeatureFlag::CustomModelRouters.is_enabled();
-        UserWorkspaces::as_ref(app)
-            .feature_model_choice_for_team_uid(team_uid)
-            .agent_mode
-            .choices
+        let server_choices: &[LLMInfo] =
+            if is_offline() && !self.custom_llm_choices(app).as_slice().is_empty() {
+                &[]
+            } else {
+                &UserWorkspaces::as_ref(app)
+                    .feature_model_choice_for_team_uid(team_uid)
+                    .agent_mode
+                    .choices
+            };
+        server_choices
             .iter()
             // Gate cloud/team routers behind the same flag as local routers so
             // the entire custom-router feature is controlled by one flag.
