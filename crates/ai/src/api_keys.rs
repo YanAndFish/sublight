@@ -327,6 +327,39 @@ impl CustomEndpointDefinitions {
             None
         }
     }
+
+    /// Keeps each stored entry that is valid and whose model config keys no earlier entry uses,
+    /// so one bad entry does not take the others down with it. Dropped entries are logged by id
+    /// only: their URL and fields may hold anything the user typed.
+    fn from_stored_entries(entries: impl IntoIterator<Item = (String, serde_json::Value)>) -> Self {
+        let mut definitions = IndexMap::new();
+        let mut config_keys = HashSet::new();
+        for (raw_id, value) in entries {
+            let Some(id) = CustomEndpointId::parse(raw_id) else {
+                log::warn!("Ignoring a custom endpoint with an invalid id");
+                continue;
+            };
+            let Ok(definition) = serde_json::from_value::<CustomEndpointDefinition>(value) else {
+                log::warn!("Ignoring custom endpoint {id}: unreadable definition");
+                continue;
+            };
+            if !definition.is_valid() {
+                log::warn!("Ignoring custom endpoint {id}: invalid name, URL or models");
+                continue;
+            }
+            let mut entry_keys = HashSet::new();
+            if !definition.models.iter().all(|model| {
+                !config_keys.contains(&model.config_key)
+                    && entry_keys.insert(model.config_key.clone())
+            }) {
+                log::warn!("Ignoring custom endpoint {id}: a model config key is already in use");
+                continue;
+            }
+            config_keys.extend(entry_keys);
+            definitions.insert(id, definition);
+        }
+        Self(definitions)
+    }
 }
 
 impl<'de> Deserialize<'de> for CustomEndpointDefinitions {
@@ -334,20 +367,16 @@ impl<'de> Deserialize<'de> for CustomEndpointDefinitions {
     where
         D: Deserializer<'de>,
     {
-        let definitions =
-            IndexMap::<CustomEndpointId, CustomEndpointDefinition>::deserialize(deserializer)?;
-        Self::validated(definitions)
-            .ok_or_else(|| serde::de::Error::custom("invalid custom endpoint definitions"))
+        IndexMap::<String, serde_json::Value>::deserialize(deserializer)
+            .map(Self::from_stored_entries)
     }
 }
 
 impl settings_value::SettingsValue for CustomEndpointDefinitions {
     fn from_file_value(value: &serde_json::Value) -> Option<Self> {
-        let definitions = serde_json::from_value::<
-            IndexMap<CustomEndpointId, CustomEndpointDefinition>,
-        >(value.clone())
-        .ok()?;
-        Self::validated(definitions)
+        value
+            .as_object()
+            .map(|entries| Self::from_stored_entries(entries.clone()))
     }
 
     fn file_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema
@@ -368,26 +397,39 @@ impl schemars::JsonSchema for CustomEndpointDefinitions {
     }
 }
 
+/// Plain HTTP is accepted only for hosts on this computer or a private network, where local model
+/// servers usually run without TLS.
 pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
     let parsed = Url::parse(value).map_err(|_| "Invalid URL")?;
-    if parsed.scheme() != "https" {
-        return Err("URL must use HTTPS");
-    }
     let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
         return Err("URL must include a host");
     };
-    if is_restricted_host(host) {
-        return Err("URL must not use a local or private host");
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_restricted_host(host) => Ok(()),
+        _ => Err("URL must use HTTPS unless it points to this computer or a private network"),
     }
-    Ok(())
 }
 
+/// Local model servers usually take no API key; endpoints elsewhere always need one.
+pub fn custom_endpoint_allows_empty_key(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| url.host_str().is_some_and(is_restricted_host))
+}
+
+/// Whether an endpoint can be offered as a model and carried by a request.
+pub fn custom_endpoint_is_usable(url: &str, api_key: &str) -> bool {
+    !url.trim().is_empty() && (!api_key.trim().is_empty() || custom_endpoint_allows_empty_key(url))
+}
+
+/// Whether `host` is this computer or on a private network.
 fn is_restricted_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_restricted_ip)
+    host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(is_restricted_ip)
 }
 
 fn is_restricted_ip(ip: IpAddr) -> bool {
@@ -1120,8 +1162,8 @@ impl ApiKeyManager {
     /// to map a `ModelConfig.{base,coding,cli_agent,computer_use_agent}` selection back to a
     /// user-provided endpoint, so it MUST be the same UUID we store locally.
     ///
-    /// Returns `None` when custom models should not be included or no endpoint has both a
-    /// non-empty URL and API key.
+    /// Returns `None` when custom models should not be included or no endpoint is usable (see
+    /// [`custom_endpoint_is_usable`]).
     pub fn custom_model_providers_for_request(
         &self,
         include_custom_models: bool,
@@ -1134,7 +1176,7 @@ impl ApiKeyManager {
             .custom_endpoints
             .resolved
             .iter()
-            .filter(|endpoint| !endpoint.url.trim().is_empty() && !endpoint.api_key.is_empty())
+            .filter(|endpoint| custom_endpoint_is_usable(&endpoint.url, &endpoint.api_key))
             .map(
                 |endpoint| api::request::settings::custom_model_providers::CustomModelProvider {
                     base_url: endpoint.url.clone(),

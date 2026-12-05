@@ -1,4 +1,6 @@
-use ::ai::api_keys::{CustomEndpoint, CustomEndpointSchema, validate_custom_endpoint_url};
+use ::ai::api_keys::{
+    CustomEndpoint, CustomEndpointSchema, custom_endpoint_is_usable, validate_custom_endpoint_url,
+};
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
     Border, ChildView, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox, Container,
@@ -1084,8 +1086,7 @@ fn validate_url(url: &str) -> Result<(), &'static str> {
 
 fn is_endpoint_form_valid(name: &str, url: &str, api_key: &str, has_models: bool) -> bool {
     !name.trim().is_empty()
-        && !url.trim().is_empty()
-        && !api_key.trim().is_empty()
+        && custom_endpoint_is_usable(url, api_key)
         && has_models
         && validate_url(url).is_ok()
 }

@@ -347,31 +347,18 @@ fn validate_url_accepts_https_with_host() {
 }
 
 #[test]
-fn validate_url_rejects_http() {
-    assert_eq!(
-        validate_url("http://api.example.com/v1"),
-        Err("URL must use HTTPS")
-    );
-    assert_eq!(
-        validate_url("http://example.com"),
-        Err("URL must use HTTPS")
-    );
+fn validate_url_rejects_http_to_public_hosts() {
+    assert!(validate_url("http://api.example.com/v1").is_err());
+    assert!(validate_url("http://example.com").is_err());
+    assert!(validate_url("http://8.8.8.8/v1").is_err());
 }
 
 #[test]
 fn validate_url_rejects_ftp_and_other_schemes() {
-    assert_eq!(
-        validate_url("ftp://files.example.com"),
-        Err("URL must use HTTPS")
-    );
-    assert_eq!(
-        validate_url("file:///etc/passwd"),
-        Err("URL must use HTTPS")
-    );
-    assert_eq!(
-        validate_url("ws://socket.example.com"),
-        Err("URL must use HTTPS")
-    );
+    assert!(validate_url("ftp://files.example.com").is_err());
+    assert!(validate_url("file:///etc/passwd").is_err());
+    assert!(validate_url("ws://socket.example.com").is_err());
+    assert!(validate_url("ws://localhost:8080").is_err());
 }
 
 #[test]
@@ -396,20 +383,27 @@ fn validate_url_allows_whitespace_only() {
 }
 
 #[test]
-fn validate_url_rejects_localhost_and_private_ips() {
-    let error = Err("URL must not use a local or private host");
-    assert_eq!(validate_url("https://localhost:8080"), error);
-    assert_eq!(validate_url("https://127.0.0.1/v1"), error);
-    assert_eq!(validate_url("https://0.0.0.0/v1"), error);
-    assert_eq!(validate_url("https://10.0.0.1/v1"), error);
-    assert_eq!(validate_url("https://172.16.0.1/v1"), error);
-    assert_eq!(validate_url("https://192.168.0.1/v1"), error);
-    assert_eq!(validate_url("https://169.254.0.1/v1"), error);
-    assert_eq!(validate_url("https://[::1]/v1"), error);
-    assert_eq!(validate_url("https://[::]/v1"), error);
-    assert_eq!(validate_url("https://[fc00::1]/v1"), error);
-    assert_eq!(validate_url("https://[fe80::1]/v1"), error);
-    assert_eq!(validate_url("https://[::ffff:192.168.0.1]/v1"), error);
+fn validate_url_accepts_http_and_https_to_this_computer_and_private_networks() {
+    for host in [
+        "localhost:8080",
+        "lmstudio.localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.0.1",
+        "169.254.0.1",
+        "[::1]",
+        "[::]",
+        "[fc00::1]",
+        "[fe80::1]",
+        "[::ffff:192.168.0.1]",
+    ] {
+        for scheme in ["https", "http"] {
+            let url = format!("{scheme}://{host}/v1");
+            assert!(validate_url(&url).is_ok(), "{url}");
+        }
+    }
 }
 
 #[test]
@@ -434,6 +428,34 @@ fn endpoint_form_valid_accepts_complete_valid_form() {
         "Endpoint",
         "https://api.example.com/v1",
         "key",
+        true
+    ));
+}
+
+#[test]
+fn endpoint_form_valid_needs_a_key_only_for_endpoints_off_this_computer_and_private_networks() {
+    assert!(is_endpoint_form_valid(
+        "Endpoint",
+        "http://localhost:11434/v1",
+        "",
+        true
+    ));
+    assert!(is_endpoint_form_valid(
+        "Endpoint",
+        "https://192.168.1.2/v1",
+        "",
+        true
+    ));
+    assert!(!is_endpoint_form_valid(
+        "Endpoint",
+        "https://api.example.com/v1",
+        "",
+        true
+    ));
+    assert!(!is_endpoint_form_valid(
+        "Endpoint",
+        "https://api.example.com/v1",
+        "   ",
         true
     ));
 }

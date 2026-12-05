@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use ai::api_keys::{
-    ApiKeyManager, ApiKeyManagerEvent, ChatGPTConnectionStatus, CustomEndpoint, CustomEndpointModel,
+    ApiKeyManager, ApiKeyManagerEvent, ChatGPTConnectionStatus, CustomEndpoint,
+    CustomEndpointModel, custom_endpoint_is_usable,
 };
 pub use ai::{LLMId, LLMProvider};
 use parking_lot::FairMutex;
@@ -2376,12 +2377,13 @@ fn get_new_agent_mode_choices(
 /// a `ModelConfig.{base,coding,cli_agent,computer_use_agent}` selection back to the
 /// user-provided endpoint.
 ///
-/// Endpoints with empty URL or API key, and models with empty name or config_key, are
-/// skipped — they shouldn't surface in the picker until the user finishes configuring them.
+/// Unusable endpoints (see [`custom_endpoint_is_usable`]) and models with empty name or
+/// config_key are skipped — they shouldn't surface in the picker until the user finishes
+/// configuring them.
 fn build_custom_llm_infos(endpoints: &[CustomEndpoint]) -> Vec<LLMInfo> {
     endpoints
         .iter()
-        .filter(|ep| !ep.url.trim().is_empty() && !ep.api_key.is_empty())
+        .filter(|ep| custom_endpoint_is_usable(&ep.url, &ep.api_key))
         .flat_map(|endpoint| {
             endpoint
                 .models
