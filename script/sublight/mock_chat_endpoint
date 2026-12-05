@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""A scripted, keyless OpenAI Chat Completions endpoint on loopback, for development and UI checks.
+
+Serves `POST /v1/chat/completions` (streaming only) and `GET /v1/models` on 127.0.0.1. The request's
+`model` field picks the scenario, so one running server serves all of them; `--list` prints them.
+Responses use HTTP/1.1 chunked encoding, as real endpoints do, so a dropped connection (no final
+chunk) is distinguishable from a clean end of body.
+
+One line per request goes to stderr: time, model, message count, whether an Authorization header
+was present (never its value), and whether the client disconnected early.
+
+Examples:
+  script/sublight/mock_chat_endpoint --port 8765
+  script/sublight/mock_chat_endpoint --dump-dir /tmp/requests
+  curl -N http://127.0.0.1:8765/v1/chat/completions \\
+      -d '{"model": "echo", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CHUNK_DELAY = 0.05
+TOKENS_PER_CHUNK = 3
+
+MARKDOWN_ANSWER = """Here is the fix.
+
+```rust path=/tmp/sublight-mock/src/main.rs start=12
+fn main() {
+    println!("hello from the mock");
+}
+```
+
+| Scenario | Status |
+| --- | --- |
+| echo | streams |
+| slow | one token per second |
+
+The panic comes from /tmp/sublight-mock/src/lib.rs:42, see `parse_config`.
+"""
+
+ERRORS = {
+    "error-401": (401, "Incorrect API key provided.", "invalid_request_error", "invalid_api_key"),
+    "error-404": (404, "The model `error-404` does not exist or you do not have access to it.",
+                  "invalid_request_error", "model_not_found"),
+    "error-429": (429, "Rate limit reached for requests.", "requests", "rate_limit_exceeded"),
+    "error-500": (500, "The server had an error while processing your request.", "server_error", None),
+    "overflow": (400, "This model's maximum context length is 8192 tokens. However, your messages "
+                      "resulted in 1048576 tokens. Please reduce the length of the messages.",
+                 "invalid_request_error", "context_length_exceeded"),
+}
+ERRORS["error-500-forever"] = ERRORS["error-500"]
+
+# model -> how many consecutive attempts at the same request fail before one succeeds.
+TRANSIENT_FAILURES = {"error-429": 1, "error-500": 2}
+
+SCENARIOS = {
+    "echo": "streams a reply derived from the last user message, then usage and [DONE]",
+    "reasoning": "streams reasoning_content deltas, then the echo reply",
+    "slow": "one token per second for ten minutes (for Stop)",
+    "no-done": "echo without the final [DONE] line",
+    "no-finish": "echo whose chunks carry no finish_reason ([DONE] is still sent)",
+    "drop": "closes the connection mid-stream, without the final HTTP chunk",
+    "error-401": "401 invalid_api_key",
+    "error-404": "404 model_not_found",
+    "error-429": "429 with retry-after: 1; a retry of the same request succeeds",
+    "error-500": "500 twice for the same request, then success",
+    "error-500-forever": "500 on every attempt",
+    "stream-error": "200 whose stream carries an error object after a few content chunks",
+    "overflow": "400 context_length_exceeded",
+    "markdown": "a canned answer with a path=/start= code block, a table and a file:line path",
+}
+
+
+class Disconnected(Exception):
+    pass
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def last_user_text(messages):
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            return text_of(message.get("content"))
+    return ""
+
+
+def tokens(text):
+    words = text.split(" ")
+    return [word + " " for word in words[:-1]] + [words[-1]] if words else []
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, dump_dir):
+        super().__init__(address, Handler)
+        self.dump_dir = dump_dir
+        self.lock = threading.Lock()
+        self.sequence = 0
+        # (model, digest of the messages) -> attempts so far, so a retry of one request is told
+        # apart from the next turn.
+        self.attempts = {}
+
+    def next_sequence(self):
+        with self.lock:
+            self.sequence += 1
+            return self.sequence
+
+    def attempt(self, model, messages):
+        digest = hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
+        with self.lock:
+            count = self.attempts.get((model, digest), 0)
+            self.attempts[(model, digest)] = count + 1
+            return count
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "sublight-mock"
+
+    def log_message(self, format, *args):
+        pass
+
+    def log_request_line(self, model, messages, outcome):
+        stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        auth = "yes" if self.headers.get("Authorization") else "no"
+        print(f"{stamp} model={model} messages={messages} authorization={auth} {outcome}",
+              file=sys.stderr, flush=True)
+
+    def send_json(self, status, body, headers=()):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_error_body(self, status, message, kind, code, headers=()):
+        self.send_json(status, {"error": {"message": message, "type": kind, "param": None, "code": code}},
+                       headers)
+
+    def do_GET(self):
+        if self.path.rstrip("/") != "/v1/models":
+            self.send_error_body(404, f"Unknown path {self.path}", "invalid_request_error", None)
+            return
+        data = [{"id": name, "object": "model", "created": 0, "owned_by": "sublight-mock"}
+                for name in SCENARIOS]
+        self.send_json(200, {"object": "list", "data": data})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.rstrip("/") != "/v1/chat/completions":
+            self.send_error_body(404, f"Unknown path {self.path}", "invalid_request_error", None)
+            return
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            self.send_error_body(400, "The body is not JSON.", "invalid_request_error", None)
+            return
+        model = request.get("model")
+        messages = request.get("messages") if isinstance(request.get("messages"), list) else []
+        sequence = self.server.next_sequence()
+        if self.server.dump_dir:
+            name = f"{sequence:04d}-{str(model).replace('/', '_')}.json"
+            with open(os.path.join(self.server.dump_dir, name), "wb") as dump:
+                dump.write(raw)
+        outcome = self.respond(model, request, messages, sequence)
+        self.log_request_line(model, len(messages), outcome)
+
+    def respond(self, model, request, messages, sequence):
+        """Answers the request and returns what happened, for the log line."""
+        if model not in SCENARIOS:
+            self.send_error_body(404, f"The model `{model}` does not exist or you do not have access to it.",
+                                 "invalid_request_error", "model_not_found")
+            return "404 unknown model"
+        if not request.get("stream"):
+            self.send_error_body(400, "This mock only streams; send \"stream\": true.",
+                                 "invalid_request_error", None)
+            return "400 not streaming"
+        if model in ERRORS:
+            attempt = self.server.attempt(model, messages)
+            if model not in TRANSIENT_FAILURES or attempt % (TRANSIENT_FAILURES[model] + 1) != TRANSIENT_FAILURES[model]:
+                status, message, kind, code = ERRORS[model]
+                headers = [("retry-after", "1")] if model == "error-429" else []
+                self.send_error_body(status, message, kind, code, headers)
+                return f"{status} (attempt {attempt + 1})"
+        try:
+            return self.stream(model, request, messages, f"chatcmpl-mock-{sequence}")
+        except Disconnected as error:
+            self.close_connection = True
+            return f"client disconnected early after {error}"
+
+    def stream(self, model, request, messages, completion_id):
+        """Streams the scenario's answer and returns what happened, for the log line."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        sent = 0
+
+        def chunk(delta, finish_reason=None, **extra):
+            body = {"id": completion_id, "object": "chat.completion.chunk", "created": int(time.time()),
+                    "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                    **extra}
+            event(body)
+
+        def event(body):
+            nonlocal sent
+            line = "data: " + (body if isinstance(body, str) else json.dumps(body)) + "\n\n"
+            data = line.encode()
+            try:
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                raise Disconnected(f"{sent} events")
+            sent += 1
+
+        def stream_tokens(pieces, field="content", delay=CHUNK_DELAY, per_chunk=TOKENS_PER_CHUNK):
+            for start in range(0, len(pieces), per_chunk):
+                chunk({field: "".join(pieces[start:start + per_chunk])})
+                time.sleep(delay)
+
+        user = last_user_text(messages)
+        reply = MARKDOWN_ANSWER if model == "markdown" else f"You said: {user}" if user else "You said nothing."
+        include_usage = (request.get("stream_options") or {}).get("include_usage")
+        chunk({"role": "assistant", "content": ""})
+
+        if model == "slow":
+            for n in range(1, 601):
+                chunk({"content": f"tick {n} "})
+                time.sleep(1)
+        elif model == "drop":
+            stream_tokens(tokens(reply)[:6])
+            # Close without the final chunk, so the body is cut short at the HTTP level.
+            self.close_connection = True
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return f"200, dropped the connection on purpose after {sent} events"
+        elif model == "stream-error":
+            stream_tokens(tokens(reply)[:6])
+            event({"error": {"message": "The model stopped while generating.", "type": "server_error",
+                             "param": None, "code": "stream_error"}})
+            event("[DONE]")
+            self.wfile.write(b"0\r\n\r\n")
+            return "200 streamed an error object"
+        else:
+            if model == "reasoning":
+                stream_tokens(tokens(f"The user wrote {len(user)} characters. I will repeat them back."),
+                              field="reasoning_content")
+            stream_tokens(tokens(reply))
+        if model != "no-finish":
+            chunk({}, "stop")
+        if include_usage:
+            prompt_tokens = sum(len(text_of(m.get("content")).split()) for m in messages if isinstance(m, dict))
+            completion_tokens = len(reply.split())
+            event({"id": completion_id, "object": "chat.completion.chunk", "created": int(time.time()),
+                   "model": model, "choices": [],
+                   "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                             "total_tokens": prompt_tokens + completion_tokens}})
+        if model != "no-done":
+            event("[DONE]")
+        self.wfile.write(b"0\r\n\r\n")
+        return "200 streamed"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: 0, pick a free one)")
+    parser.add_argument("--dump-dir", metavar="DIR",
+                        help="write each request body to DIR/<sequence>-<model>.json, as received")
+    parser.add_argument("--list", action="store_true", help="print the scenario model names and exit")
+    args = parser.parse_args()
+
+    if args.list:
+        for name, description in SCENARIOS.items():
+            print(f"{name:18} {description}")
+        return 0
+    if args.dump_dir:
+        os.makedirs(args.dump_dir, exist_ok=True)
+    server = Server(("127.0.0.1", args.port), args.dump_dir)
+    print(f"listening on http://127.0.0.1:{server.server_address[1]}/v1", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
