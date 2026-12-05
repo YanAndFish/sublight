@@ -6,8 +6,11 @@
 //! session changed since the conversation's last turn here needs `session/list`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use warp_core::brand::PRODUCT_NAME;
@@ -312,6 +315,17 @@ impl SessionLinks {
             .ok()
     }
 
+    /// Whether a link was saved for the conversation, readable or not. Only the first call for a
+    /// conversation reads the disk; saves and removals through any `SessionLinks` keep the answer
+    /// current.
+    pub fn has_link(&self, conversation_id: AIConversationId) -> bool {
+        let path = self.path(conversation_id);
+        *LINK_EXISTS
+            .lock()
+            .entry(path)
+            .or_insert_with_key(|path| path.is_file())
+    }
+
     /// Replaces the conversation's link. A reader sees the old link or the new one, never part.
     pub fn save(&self, conversation_id: AIConversationId, link: &SessionLink) {
         let path = self.path(conversation_id);
@@ -321,18 +335,26 @@ impl SessionLinks {
             std::fs::write(&partial, serde_json::to_vec(link)?)?;
             std::fs::rename(&partial, &path)
         });
-        if let Err(error) = written {
-            log::warn!("Could not save the local agent session link {path:?}: {error}");
+        match written {
+            Ok(()) => {
+                LINK_EXISTS.lock().insert(path, true);
+            }
+            Err(error) => {
+                log::warn!("Could not save the local agent session link {path:?}: {error}");
+                LINK_EXISTS.lock().remove(&path);
+            }
         }
     }
 
     pub fn forget(&self, conversation_id: AIConversationId) {
         let path = self.path(conversation_id);
         match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 log::warn!("Could not remove the local agent session link {path:?}: {error}");
+                LINK_EXISTS.lock().remove(&path);
+            }
+            Ok(()) | Err(_) => {
+                LINK_EXISTS.lock().insert(path, false);
             }
         }
     }
@@ -341,6 +363,11 @@ impl SessionLinks {
         self.dir.join(format!("{conversation_id}.json"))
     }
 }
+
+/// Whether each link file exists, by path. Process-wide because every pane holds its own
+/// `SessionLinks` on the same directory. A failed save or removal drops its path, so the next
+/// [`SessionLinks::has_link`] reads the disk again.
+static LINK_EXISTS: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 #[path = "local_link_tests.rs"]
