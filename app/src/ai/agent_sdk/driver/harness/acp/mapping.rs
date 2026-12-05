@@ -367,6 +367,16 @@ impl AcpTurnMapper {
         self.open_message = None;
     }
 
+    pub(super) fn has_unfinished_tool_calls(&self) -> bool {
+        self.tool_calls.values().any(|state| !state.has_result)
+    }
+
+    pub(super) fn is_finished_tool_call(&self, tool_call_id: &str) -> bool {
+        self.tool_calls
+            .get(tool_call_id)
+            .is_some_and(|state| state.has_result)
+    }
+
     /// Actions that open the conversation: create the root task and echo the user's prompt,
     /// mirroring what the MAA server streams first.
     pub(super) fn initial_actions(

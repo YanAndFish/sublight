@@ -230,6 +230,10 @@ impl TurnHost for RecordingHost {
     async fn turn_driver_stopped(&self) {
         self.record(HostEvent::Stopped);
     }
+
+    fn unsolicited_update_quiet_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_millis(150))
+    }
 }
 
 /// Answers every permission request with `answer`'s choice and records what it was asked.
@@ -1470,6 +1474,78 @@ fn a_setting_the_agent_changes_on_its_own_is_reported() {
         unreachable!()
     };
     assert_eq!(current_model(&options), "provider/model-b");
+}
+
+#[test]
+fn unsolicited_between_turn_updates_appear_and_settle() {
+    let session = TestSession::start(
+        fake_agent(&["--unsolicited-after-ms", "150"]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+
+    within(session.host.wait_for(|events| {
+        let finished = events
+            .iter()
+            .filter(|event| matches!(event, HostEvent::Finished("done")))
+            .count();
+        finished >= 2
+            && transcript(events)
+                .iter()
+                .any(|line| line == "agent: Subagent result: child-18")
+    }));
+    let lines = session.host.transcript();
+    assert!(
+        lines.iter().any(|line| line.contains("Subagent finished.")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&"agent: Subagent result: child-18".to_owned()),
+        "{lines:#?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_session_during_unsolicited_updates_cancels_before_killing() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&[
+            "--unsolicited-after-ms",
+            "150",
+            "--unsolicited-stream-ms",
+            "50",
+            "--log",
+            &wire.flag(),
+        ]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+    session.wait_for_line("agent: Subagent result: child-18");
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    let dropped = instant::Instant::now();
+    drop(session);
+    within(exited(pid));
+    let waited = dropped.elapsed();
+    drop(executor);
+
+    assert!(
+        wire.cancel_received().is_some(),
+        "releasing during unsolicited activity sends session/cancel: {:#?}",
+        wire.messages()
+    );
+    assert!(
+        waited < STOP_CANCEL_DEADLINE,
+        "settled cancel drain before STOP_CANCEL_DEADLINE, took {waited:?}"
+    );
 }
 
 fn follow_up(text: &str) -> ExternalHarnessPrompt {
