@@ -120,6 +120,11 @@ pub(super) trait TurnHost: Send + Sync {
     fn opens_stream_for_steer(&self) -> bool {
         false
     }
+    /// How long unsolicited `session/update` notifications received between turns stay open
+    /// without another update before their stream finishes, or `None` to ignore them.
+    fn unsolicited_update_quiet_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Where the turn driver reports what it did, so the state machine can be driven against a
@@ -519,10 +524,23 @@ impl TurnDriver {
                     self.host.mark_conversation_cancelled().await;
                 }
                 Wake::Cancel(Err(_)) => self.cancels = None,
-                Wake::Notification(Ok(notification)) => log::debug!(
-                    "Ignoring ACP notification {} received between turns",
-                    notification.method
-                ),
+                Wake::Notification(Ok(notification)) => {
+                    if let Some(quiet_timeout) = self.host.unsolicited_update_quiet_timeout() {
+                        turn_result = self
+                            .handle_between_turns_notification(
+                                mapper,
+                                notification,
+                                quiet_timeout,
+                                turn_result,
+                            )
+                            .await;
+                    } else {
+                        log::debug!(
+                            "Ignoring ACP notification {} received between turns",
+                            notification.method
+                        );
+                    }
+                }
                 // The agent closed its side, typically because the driver closed ours.
                 Wake::Notification(Err(_)) => break,
                 Wake::LateSteer((_, result)) => self.note_late_steer(result),
@@ -1420,6 +1438,9 @@ pub(super) fn stream_finished_for(stop_reason: StopReason) -> StreamFinished {
         ..Default::default()
     }
 }
+
+#[path = "local_unsolicited.rs"]
+mod unsolicited;
 
 #[cfg(test)]
 #[path = "turn_driver_tests.rs"]

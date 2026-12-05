@@ -317,6 +317,7 @@ struct RecordingHost {
     /// The next `apply_actions` fails, as when the conversation has gone.
     fail_next_apply: Mutex<bool>,
     actions: Mutex<Vec<(ResponseStreamId, Vec<ClientAction>)>>,
+    unsolicited_quiet_timeout: Mutex<Option<Duration>>,
 }
 
 impl RecordingHost {
@@ -333,6 +334,7 @@ impl RecordingHost {
             task_state: Mutex::new("in_progress"),
             fail_next_apply: Mutex::new(false),
             actions: Mutex::default(),
+            unsolicited_quiet_timeout: Mutex::new(None),
         }
     }
 
@@ -557,6 +559,10 @@ impl TurnHost for RecordingHost {
 
     async fn turn_driver_stopped(&self) {
         self.record(HostEvent::Stopped);
+    }
+
+    fn unsolicited_update_quiet_timeout(&self) -> Option<Duration> {
+        *self.unsolicited_quiet_timeout.lock()
     }
 }
 
@@ -3058,4 +3064,422 @@ fn follow_ups_a_prompt_could_not_carry_are_steered_into_its_turn() {
     )));
     assert!(host.queued_rows.lock().is_empty());
     assert!(!state.is_settling());
+}
+
+fn start_unsolicited(
+    quiet_timeout: Duration,
+) -> (TurnDriver, AcpTurnMapper, Fixture, Arc<ManualTimers>) {
+    let (driver, mapper, fixture, timers) = start_manual();
+    *fixture.host.unsolicited_quiet_timeout.lock() = Some(quiet_timeout);
+    (driver, mapper, fixture, timers)
+}
+
+fn reasoning_texts_on(host: &RecordingHost, stream: &ResponseStreamId) -> Vec<String> {
+    let mut texts = Vec::new();
+    for (on, actions) in host.actions.lock().iter() {
+        if on != stream {
+            continue;
+        }
+        for action in actions {
+            match &action.action {
+                Some(Action::AddMessagesToTask(add)) => {
+                    for message in &add.messages {
+                        if let Some(MessageKind::AgentReasoning(reasoning)) = &message.message {
+                            texts.push(reasoning.reasoning.clone());
+                        }
+                    }
+                }
+                Some(Action::AppendToMessageContent(append)) => {
+                    if let Some(MessageKind::AgentReasoning(reasoning)) = append
+                        .message
+                        .as_ref()
+                        .and_then(|message| message.message.as_ref())
+                    {
+                        texts.push(reasoning.reasoning.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    texts
+}
+
+#[test]
+fn unsolicited_thought_and_message_between_turns_open_stream_and_settle_after_quiet_timeout() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.send_chunk("launched subagent").await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+        assert!(!fixture.state.is_in_turn());
+
+        // Non-displayable and other-session notifications stay idle without opening a stream.
+        for ignored in [
+            json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": { "sessionId": SESSION, "update": { "sessionUpdate": "usage_update" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": "other-session",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "wrong session" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "" }
+                    }
+                }
+            }),
+        ] {
+            fixture.agent.send(ignored).await;
+        }
+        fixture.agent.read_barrier().await;
+        assert_eq!(fixture.host.streams().len(), 1);
+        assert!(!fixture.state.is_in_turn());
+
+        // Unsolicited thought and message chunks open a stream and reset the quiet timer.
+        fixture
+            .agent
+            .send(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "subagent done" }
+                    }
+                }
+            }))
+            .await;
+        let first_timer = timers.take(quiet).await;
+        assert!(fixture.state.is_in_turn());
+
+        fixture.agent.send_chunk("Subagent result: ok").await;
+        let second_timer = timers.take(quiet).await;
+        drop(first_timer);
+        let _ = second_timer.send(());
+        fixture.host.wait_for_finished(2).await;
+        fixture.state.wait_until_idle().await;
+        fixture.unbind()
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(streams.len(), 2, "{:?}", host.events());
+    assert_eq!(host.texts_on(&streams[0]), vec!["launched subagent"]);
+    assert_eq!(
+        reasoning_texts_on(&host, &streams[1]),
+        vec!["subagent done"]
+    );
+    assert_eq!(host.texts_on(&streams[1]), vec!["Subagent result: ok"]);
+    assert!(!state.is_in_turn());
+    assert!(!state.is_settling());
+}
+
+#[test]
+fn unsolicited_tool_call_pauses_quiet_timeout_until_it_finishes() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+
+        fixture
+            .agent
+            .send(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_after",
+                        "title": "echo after",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "rawInput": { "command": "echo after" }
+                    }
+                }
+            }))
+            .await;
+        fixture
+            .host
+            .wait_for(|events| {
+                events
+                    .iter()
+                    .filter(|event| matches!(event, HostEvent::BeginTurn { .. }))
+                    .count()
+                    == 2
+            })
+            .await;
+        fixture.agent.read_barrier().await;
+        assert!(fixture.state.is_in_turn());
+        assert_eq!(
+            timers.requested(),
+            Vec::<Duration>::new(),
+            "quiet timer must stay paused while an unsolicited tool call is unfinished"
+        );
+
+        fixture
+            .agent
+            .send(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_after",
+                        "status": "completed",
+                        "content": [{ "type": "content", "content": { "type": "text", "text": "after\n" } }]
+                    }
+                }
+            }))
+            .await;
+        let first_quiet = timers.take(quiet).await;
+        fixture.agent.send_chunk("finished tool").await;
+        let final_quiet = timers.take(quiet).await;
+        drop(first_quiet);
+        let _ = final_quiet.send(());
+        fixture.host.wait_for_finished(3).await;
+        fixture.state.wait_until_idle().await;
+        fixture.unbind()
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(streams.len(), 3, "{:?}", host.events());
+    assert_eq!(host.texts_on(&streams[2]), vec!["finished tool"]);
+    assert!(!state.is_in_turn());
+}
+
+#[test]
+fn interrupt_during_unsolicited_updates_cancels_drains_late_chunks_and_settles_cancelled() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+
+        fixture.agent.send_chunk("part 1").await;
+        let _quiet_timer = timers.take(quiet).await;
+        assert!(fixture.state.is_in_turn());
+
+        fixture.send_interrupt().await;
+        fixture.agent.expect_cancel().await;
+        let first_drain = timers.take(unsolicited::UNSOLICITED_CANCEL_DRAIN).await;
+
+        // A late chunk arriving during cancel drain stays in the cancelled stream.
+        fixture.agent.send_chunk("part 2").await;
+        let second_drain = timers.take(unsolicited::UNSOLICITED_CANCEL_DRAIN).await;
+        drop(first_drain);
+        let _ = second_drain.send(());
+
+        fixture
+            .host
+            .wait_for(|events| {
+                matches!(
+                    events.last(),
+                    Some(HostEvent::Cancelled {
+                        by: TurnCancellation::Interrupt,
+                        ..
+                    })
+                )
+            })
+            .await;
+        fixture.state.wait_until_idle().await;
+        fixture.unbind()
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(
+        streams.len(),
+        2,
+        "late chunk must not open a third stream: {:?}",
+        host.events()
+    );
+    assert_eq!(host.texts_on(&streams[1]), vec!["part 1", "part 2"]);
+    assert!(!state.is_in_turn());
+    assert!(!state.is_settling());
+}
+
+#[test]
+fn follow_up_during_unsolicited_text_settles_stream_and_runs_prompt_without_interruption_note() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+
+        fixture.agent.send_chunk("subagent summary").await;
+        let _quiet_timer = timers.take(quiet).await;
+
+        fixture.send_follow_up("next step").await;
+        let second = fixture.agent.next_prompt().await;
+        assert_eq!(prompt_text(&second), "next step");
+        fixture.agent.send_chunk("working on next step").await;
+        fixture.agent.respond(&second, "end_turn").await;
+        fixture.host.wait_for_finished(3).await;
+        fixture.unbind()
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(streams.len(), 3, "{:?}", host.events());
+    assert_eq!(host.texts_on(&streams[1]), vec!["subagent summary"]);
+    assert_eq!(
+        host.texts_on(&streams[2]),
+        vec!["next step", "working on next step"]
+    );
+    assert!(
+        host.events().iter().any(|event| matches!(
+            event,
+            HostEvent::Finished {
+                stream,
+                reason: "done",
+                settling: true,
+            } if stream == &streams[1]
+        )),
+        "{:?}",
+        host.events()
+    );
+    assert!(!state.is_in_turn());
+    assert!(!state.is_settling());
+}
+
+#[test]
+fn follow_up_during_unsolicited_tool_call_cancels_unsolicited_run_then_sends_prompt() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+
+        fixture
+            .agent
+            .send(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": SESSION,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_busy",
+                        "title": "sleep 30",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "rawInput": { "command": "sleep 30" }
+                    }
+                }
+            }))
+            .await;
+        fixture
+            .host
+            .wait_for(|events| {
+                events
+                    .iter()
+                    .filter(|event| matches!(event, HostEvent::BeginTurn { .. }))
+                    .count()
+                    == 2
+            })
+            .await;
+
+        fixture.send_follow_up("stop and do Y").await;
+        fixture.agent.expect_cancel().await;
+        let drain = timers.take(unsolicited::UNSOLICITED_CANCEL_DRAIN).await;
+        let _ = drain.send(());
+
+        let second = fixture.agent.next_prompt().await;
+        assert_eq!(
+            prompt_text(&second),
+            format!("{STEER_INTERRUPTION_NOTE}\n\nstop and do Y")
+        );
+        fixture.agent.send_chunk("doing Y").await;
+        fixture.agent.respond(&second, "end_turn").await;
+        // Turn 1 finished (1), tool call cancel boundary finished stream 2 (2),
+        // unsolicited turn cancelled stream 3 (3), follow-up turn finished stream 4 (4).
+        fixture
+            .host
+            .wait_for(|events| ended_count(events) == 4)
+            .await;
+        fixture.unbind()
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(streams.len(), 4, "{:?}", host.events());
+    assert_eq!(host.texts_on(&streams[3]), vec!["stop and do Y", "doing Y"]);
+
+    assert!(
+        host.events().iter().any(|event| matches!(
+            event,
+            HostEvent::Cancelled {
+                by: TurnCancellation::FollowUp,
+                settling: true,
+                ..
+            }
+        )),
+        "{:?}",
+        host.events()
+    );
+    assert!(host.queued_rows.lock().is_empty());
+    assert!(!state.is_in_turn());
+    assert!(!state.is_settling());
+}
+
+#[test]
+fn agent_disconnect_during_unsolicited_updates_settles_stream_cleanly() {
+    let quiet = Duration::from_secs(2);
+    let (driver, mut mapper, mut fixture, timers) = start_unsolicited(quiet);
+    let script = async {
+        let first = fixture.agent.next_prompt().await;
+        fixture.agent.respond(&first, "end_turn").await;
+        fixture.host.wait_for_finished(1).await;
+
+        fixture.agent.send_chunk("partial subagent output").await;
+        let _quiet_timer = timers.take(quiet).await;
+        assert!(fixture.state.is_in_turn());
+
+        let Fixture {
+            agent,
+            host,
+            state,
+            follow_ups,
+            cancels,
+            ..
+        } = fixture;
+        drop(agent);
+        host.wait_for_finished(2).await;
+        state.wait_until_idle().await;
+        drop((follow_ups, cancels));
+        (host, state)
+    };
+    let ((host, state), ()) = block_on(join(script, driver.run(&mut mapper)));
+
+    let streams = host.streams();
+    assert_eq!(streams.len(), 2, "{:?}", host.events());
+    assert_eq!(host.texts_on(&streams[1]), vec!["partial subagent output"]);
+    assert!(!state.is_in_turn());
+    assert!(host.events().contains(&HostEvent::Stopped));
 }

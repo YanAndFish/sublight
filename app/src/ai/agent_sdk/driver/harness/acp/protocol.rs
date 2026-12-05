@@ -399,6 +399,8 @@ pub(super) enum StopReason {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionUpdateParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub update: SessionUpdate,
 }
 

@@ -45,6 +45,10 @@
 //                     it does not have
 //   --no-http-mcp     announce that it takes no HTTP MCP servers
 //   --no-steering     announce no steering, so a follow-up sent mid-turn waits for the turn to end
+//   --unsolicited-after-ms N   N ms after the first prompt ends, emit unsolicited thought and
+//                     message chunks with no owning `session/prompt`
+//   --unsolicited-stream-ms N  with --unsolicited-after-ms, keep emitting unsolicited chunks every
+//                     N ms until `session/cancel` stops the unsolicited run
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -77,6 +81,8 @@ const noModelOption = flag("--no-model-option");
 const refuseConfig = flag("--refuse-config");
 const httpMcp = !flag("--no-http-mcp");
 const steering = !flag("--no-steering");
+const unsolicitedAfterMs = numberFlag("--unsolicited-after-ms");
+const unsolicitedStreamMs = numberFlag("--unsolicited-stream-ms");
 
 const readSessions = () => (existsSync(sessionsPath) ? JSON.parse(readFileSync(sessionsPath, "utf8")) : {});
 const writeSessions = (sessions) => writeFileSync(sessionsPath, JSON.stringify(sessions));
@@ -171,6 +177,8 @@ const pending = new Map();
 let nextSession = 1;
 let session = null;
 let turn = null;
+let unsolicited = null;
+let unsolicitedScheduled = false;
 let updatesSent = 0;
 let steersAnswered = 0;
 // Set once `--crash-after` is reached: nothing more goes out while the process exits.
@@ -208,6 +216,38 @@ function update(update) {
 
 function message(messageId, text) {
   update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+}
+
+function thought(messageId, text) {
+  update({ sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text } });
+}
+
+function scheduleUnsolicited() {
+  if (unsolicitedAfterMs === null || unsolicitedScheduled) return;
+  unsolicitedScheduled = true;
+  setTimeout(async () => {
+    if (session === null) return;
+    unsolicited = { cancelled: false, wake: () => {} };
+    try {
+      thought("unsolicited-thought", "Subagent finished.");
+      message("unsolicited-msg", "Subagent result: child-18");
+      touchSession();
+      if (unsolicitedStreamMs !== null) {
+        let count = 1;
+        while (!unsolicited.cancelled) {
+          await new Promise((resolve) => {
+            unsolicited.wake = resolve;
+            setTimeout(resolve, unsolicitedStreamMs);
+          });
+          if (unsolicited.cancelled) break;
+          message("unsolicited-msg", ` chunk-${count++}`);
+        }
+        touchSession();
+      }
+    } finally {
+      unsolicited = null;
+    }
+  }, unsolicitedAfterMs);
 }
 
 // Waits between steps, delivering steered prompts and stopping a cancelled turn.
@@ -403,6 +443,10 @@ async function windDown() {
 }
 
 async function runTurn(prompt) {
+  if (unsolicited !== null) {
+    unsolicited.cancelled = true;
+    unsolicited.wake();
+  }
   turn = { cancelled: false, steers: [], wake: () => {}, running: null };
   try {
     const promptText = prompt
@@ -439,6 +483,7 @@ async function runTurn(prompt) {
     message("msg_2", "Done.");
     update({ sessionUpdate: "usage_update", used: 4005, size: 200000 });
     touchSession();
+    scheduleUnsolicited();
     return {
       stopReason: "end_turn",
       usage: { inputTokens: 4005, outputTokens: 51, totalTokens: 38143, thoughtTokens: 295, cachedReadTokens: 33792 },
@@ -557,6 +602,9 @@ reader.on("line", async (line) => {
     if (turn !== null && !ignoreCancel) {
       turn.cancelled = true;
       turn.wake();
+    } else if (unsolicited !== null && !ignoreCancel) {
+      unsolicited.cancelled = true;
+      unsolicited.wake();
     }
   }
 });

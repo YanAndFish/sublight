@@ -2474,3 +2474,175 @@ fn an_agent_that_takes_no_http_servers_is_handed_the_command_servers_only() {
         });
     });
 }
+
+#[test]
+fn unsolicited_updates_between_turns_appear_in_the_agent_panel_and_settle_to_success() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let sessions = AgentSessions::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--unsolicited-after-ms",
+                "1000",
+                "--sessions",
+                &sessions.flag(),
+            ],
+        );
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn finishes", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        let exchanges_after_first_turn = app.read(|ctx| {
+            BlocklistAIHistoryModel::as_ref(ctx)
+                .conversation(&id)
+                .unwrap()
+                .root_task_exchanges()
+                .count()
+        });
+        wait_until(&app, "the unsolicited turn settles to success", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+                && transcript(ctx, id)
+                    .iter()
+                    .any(|line| line == "agent: Subagent result: child-18")
+        })
+        .await;
+        app.read(|ctx| {
+            let exchanges = BlocklistAIHistoryModel::as_ref(ctx)
+                .conversation(&id)
+                .unwrap()
+                .root_task_exchanges()
+                .count();
+            assert!(
+                exchanges > exchanges_after_first_turn,
+                "unsolicited updates opened a new exchange after the first turn"
+            );
+        });
+        // The settled unsolicited turn also refreshes the session's recorded updatedAt.
+        pane.wait_for_link(&app, id, &sessions).await;
+    });
+}
+
+#[test]
+fn pressing_stop_during_unsolicited_updates_cancels_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--unsolicited-after-ms",
+                "1000",
+                "--unsolicited-stream-ms",
+                "150",
+                "--log",
+                &wire.flag(),
+            ],
+        );
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn finishes", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        wait_until(&app, "unsolicited output starts streaming", |ctx| {
+            status(ctx, id) == ConversationStatus::InProgress
+                && transcript(ctx, id)
+                    .iter()
+                    .any(|line| line.starts_with("agent: Subagent result: child-18"))
+        })
+        .await;
+
+        pane.press_stop(&mut app);
+        wait_until(&app, "the unsolicited run is cancelled", |ctx| {
+            status(ctx, id) == ConversationStatus::Cancelled
+        })
+        .await;
+        assert!(wire.cancel_received().is_some());
+    });
+}
+
+#[test]
+fn a_follow_up_during_unsolicited_updates_preserves_them_and_runs_the_next_turn() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--unsolicited-after-ms",
+                "1000",
+                "--unsolicited-stream-ms",
+                "150",
+            ],
+        );
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn finishes", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        wait_until(&app, "unsolicited output is active", |ctx| {
+            status(ctx, id) == ConversationStatus::InProgress
+                && transcript(ctx, id)
+                    .iter()
+                    .any(|line| line.starts_with("agent: Subagent result: child-18"))
+        })
+        .await;
+
+        pane.follow_up(&mut app, id, "summarize that").await;
+        app.read(|ctx| {
+            let lines = transcript(ctx, id);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("agent: Subagent result: child-18")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines.contains(&"user: summarize that".to_owned()),
+                "{lines:#?}"
+            );
+        });
+    });
+}
+
+#[test]
+fn releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(
+            &mut app,
+            &[
+                "--unsolicited-after-ms",
+                "1000",
+                "--unsolicited-stream-ms",
+                "150",
+                "--log",
+                &wire.flag(),
+            ],
+        );
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn finishes", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        wait_until(&app, "unsolicited output is active", |ctx| {
+            status(ctx, id) == ConversationStatus::InProgress
+                && transcript(ctx, id)
+                    .iter()
+                    .any(|line| line.starts_with("agent: Subagent result: child-18"))
+        })
+        .await;
+
+        pane.use_agent(&mut app, &[]);
+        pane.serve_another_conversation(&mut app, id).await;
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::Cancelled);
+        });
+        assert!(wire.cancel_received().is_some());
+    });
+}

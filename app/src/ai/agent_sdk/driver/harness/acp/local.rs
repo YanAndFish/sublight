@@ -96,6 +96,9 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// docs/fork/opencode-acp.md).
 pub(in crate::ai) const STOP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
 
+/// How long unsolicited between-turn updates stay open without another update before settling.
+pub(in crate::ai) const UNSOLICITED_UPDATE_QUIET_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The id of the message that says what became of the conversation's earlier session.
 const ATTACH_NOTICE_MESSAGE_ID: &str = "local-agent-attach-notice";
 
@@ -1497,6 +1500,10 @@ impl TurnHost for LocalTurnHost {
     /// in the running exchange would not show at all.
     fn opens_stream_for_steer(&self) -> bool {
         true
+    }
+
+    fn unsolicited_update_quiet_timeout(&self) -> Option<Duration> {
+        Some(UNSOLICITED_UPDATE_QUIET_TIMEOUT)
     }
 }
 
