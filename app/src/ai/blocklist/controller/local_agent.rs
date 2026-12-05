@@ -9,6 +9,7 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use session_sharing_protocol::common::ParticipantId;
+use warp_core::brand::PRODUCT_NAME;
 use warp_multi_agent_api::{ResponseEvent, response_event};
 use warpui::{AppContext, ModelContext, ModelHandle, SingletonEntity as _};
 
@@ -46,6 +47,23 @@ const INSTALL_GUIDE_URL: &str = "https://opencode.ai/docs";
 
 /// What the user runs in a terminal to sign the agent in. The app never runs it.
 const SIGN_IN_COMMAND: &str = "opencode auth login";
+
+/// Built-in slash commands that OpenCode runs detached from the ACP prompt turn (returning
+/// `end_turn` immediately with no `session/update`s, or failing without output), leaving the
+/// Agent panel empty and the session unclosed. `/compact` is excluded because it reports its
+/// progress over ACP.
+const DETACHED_SLASH_COMMANDS: &[&str] = &["/init", "/review", "/goal", "/automation"];
+
+/// Returns the matching detached slash command (e.g. `"/review"`) if `query` invokes one.
+/// OpenCode trims leading whitespace, matches command names case-sensitively, and splits the
+/// command from its arguments on whitespace, so paths like `/init/foo` pass through.
+fn detached_slash_command(query: &str) -> Option<&'static str> {
+    let token = query.split_whitespace().next()?;
+    DETACHED_SLASH_COMMANDS
+        .iter()
+        .copied()
+        .find(|&command| command == token)
+}
 
 /// Whether Agent-panel prompts go to the local agent instead of the server.
 pub(super) fn is_active() -> bool {
@@ -131,10 +149,16 @@ impl BlocklistAIController {
         {
             log::warn!("The local agent is sent the prompt's text without its attached context");
         }
-        let Some(stream_id) = conversation_id
-            .and_then(|conversation_id| self.send_follow_up_to_local_agent(conversation_id, &query))
-            .or_else(|| self.start_local_agent_turn(conversation_id, query, ctx))
-        else {
+        let Some(stream_id) = (match detached_slash_command(&query) {
+            Some(command) => {
+                self.reject_detached_slash_command(conversation_id, query, command, ctx)
+            }
+            None => conversation_id
+                .and_then(|conversation_id| {
+                    self.send_follow_up_to_local_agent(conversation_id, &query)
+                })
+                .or_else(|| self.start_local_agent_turn(conversation_id, query, ctx)),
+        }) else {
             return false;
         };
         if !is_queued_prompt {
@@ -252,6 +276,91 @@ impl BlocklistAIController {
             .try_send(prompt)
             .ok()?;
         Some(binding.last_stream.clone())
+    }
+
+    /// Echoes `query` into `conversation_id` (or a new conversation) and ends the turn immediately
+    /// with an error card, without starting or messaging the local agent. An idle session bound to
+    /// `conversation_id` is kept alive for the next prompt; a running turn or another
+    /// conversation's session is released first.
+    fn reject_detached_slash_command(
+        &mut self,
+        conversation_id: Option<AIConversationId>,
+        query: String,
+        command: &str,
+        ctx: &mut ModelContext<Self>,
+    ) -> Option<ResponseStreamId> {
+        let conversation_id = match conversation_id {
+            Some(conversation_id) => conversation_id,
+            None => self.start_new_conversation_for_request(ctx).id(),
+        };
+        let Some(conversation) =
+            BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)
+        else {
+            log::warn!("No conversation {conversation_id:?} for the local agent's prompt");
+            return None;
+        };
+        let root_task_id = conversation
+            .get_root_task()
+            .and_then(|task| task.source())
+            .map(|_| conversation.get_root_task_id().to_string());
+
+        let keep_live_session = self.local_agent.binding.as_ref().is_some_and(|binding| {
+            binding.conversation_id == conversation_id && binding.session.is_some()
+        }) && !is_turn_running_in(conversation_id, ctx);
+
+        if !keep_live_session {
+            let reason = CancellationReason::FollowUpSubmitted {
+                is_for_same_conversation: self.bound_local_agent_conversation()
+                    == Some(conversation_id),
+            };
+            self.release_local_agent(reason, ctx);
+            self.native_prompt_conversation_id = Some(conversation_id);
+        }
+
+        let turn = match self.begin_external_harness_turn(conversation_id, None, ctx) {
+            Ok(turn) => turn,
+            Err(error) => {
+                log::warn!("Could not open a turn for the local agent: {error}");
+                return None;
+            }
+        };
+        let mut opening = LocalAgentOpening::new(
+            root_task_id,
+            &turn.request_id,
+            &query,
+            &ResolvedMCPServers::default(),
+        );
+        self.apply_external_harness_event(
+            &turn.stream_id,
+            ResponseEvent {
+                r#type: Some(response_event::Type::ClientActions(
+                    response_event::ClientActions {
+                        actions: std::mem::take(&mut opening.actions),
+                    },
+                )),
+            },
+            ctx,
+        );
+        let stream_id = turn.stream_id;
+        if !keep_live_session {
+            self.local_agent.sessions_started += 1;
+            let generation = self.local_agent.sessions_started;
+            self.local_agent.binding = Some(Binding {
+                conversation_id,
+                last_stream: stream_id.clone(),
+                generation,
+                session: None,
+                ended_turns: EndedTurns::default(),
+            });
+        }
+        self.fail_local_agent_turn(
+            &stream_id,
+            LocalAgentFailure::UnsupportedSlashCommand {
+                command: command.to_owned(),
+            },
+            ctx,
+        );
+        Some(stream_id)
     }
 
     /// Opens a turn for `query` on `conversation_id`, or on a new conversation for `None`, shows
@@ -810,6 +919,15 @@ fn error_card(failure: LocalAgentFailure) -> RenderableAIError {
             "The local agent runs on this computer, so it cannot work in a session on another \
              host. Use it from a local session."
                 .to_owned(),
+            Vec::new(),
+        ),
+        LocalAgentFailure::UnsupportedSlashCommand { command } => (
+            "Slash command not supported",
+            format!(
+                "`{command}` is not supported in {PRODUCT_NAME}'s Agent panel because the local \
+                 agent does not stream its output over ACP. Ask the local agent in plain language \
+                 instead, or run `{command}` in its own CLI."
+            ),
             Vec::new(),
         ),
     };

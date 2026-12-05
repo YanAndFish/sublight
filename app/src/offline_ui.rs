@@ -150,9 +150,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "input:toggle_natural_language_command_search",
 ];
 
-/// Agent-panel slash commands that need the hosted backend or Warp's own agent. Typed out in
-/// full, they reach the local agent as plain text. `/compact` stays: the local agent runs its own
-/// command of that name.
+/// Agent-panel slash commands that need the hosted backend or Warp's own agent. `/compact` stays:
+/// the local agent runs its own command of that name.
 fn hidden_slash_commands() -> [&'static str; 19] {
     [
         // Installs a server as a Drive object, which needs an account and which the local agent

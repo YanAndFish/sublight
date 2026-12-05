@@ -160,6 +160,10 @@ pub(in crate::ai) enum LocalAgentFailure {
     Turn(String),
     /// The pane's shell runs on another host, where the local agent cannot work.
     RemoteSession,
+    /// A slash command the local agent runs detached without streaming ACP updates back.
+    UnsupportedSlashCommand {
+        command: String,
+    },
 }
 
 /// A `session/request_permission` from the agent, as the user is asked it.
