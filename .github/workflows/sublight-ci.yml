@@ -115,7 +115,7 @@ jobs:
           node-version: '22'
 
       - name: Clippy (default GUI configuration)
-        run: cargo clippy -p warp --all-targets --tests -- -D warnings
+        run: cargo clippy -p warp -p sublight_harness --all-targets --tests -- -D warnings
 
       - name: Build the Sublight app binary
         run: cargo build --locked --bin sublight
