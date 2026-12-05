@@ -440,10 +440,44 @@ fn stored_definitions_keep_the_valid_entries_and_drop_the_rest() {
     let from_file =
         CustomEndpointDefinitions::from_file_value(&stored).expect("an object of entries loads");
     assert_eq!(kept_ids(&from_file), expected);
+    assert_eq!(from_file.ignored_entries(), 5);
 
     let from_serde: CustomEndpointDefinitions =
         serde_json::from_str(&stored.to_string()).expect("an object of entries deserializes");
     assert_eq!(from_serde, from_file);
+}
+
+#[test]
+fn changing_loaded_definitions_forgets_the_ignored_entries_count() {
+    let stored = serde_json::json!({
+        "endpoint-kept": stored_entry("https://api.example.com/v1", "key-kept"),
+        "endpoint-other": stored_entry("https://other.example.com/v1", "key-other"),
+        "endpoint-public-http": stored_entry("http://api.example.com/v1", "key-public-http"),
+    });
+    let loaded = CustomEndpointDefinitions::from_file_value(&stored).expect("the entries load");
+    assert_eq!(loaded.ignored_entries(), 1);
+    assert_eq!(
+        CustomEndpointDefinitions::from_file_value(&loaded.to_file_value())
+            .expect("the written value loads")
+            .ignored_entries(),
+        0,
+        "the ignored entry is not written back"
+    );
+
+    let mut removed = loaded.clone();
+    let id = removed.id_at(0).cloned().expect("an entry was kept");
+    removed.remove(&id);
+    assert_eq!(removed.ignored_entries(), 0);
+
+    let mut inserted = loaded;
+    inserted
+        .insert(
+            CustomEndpointId::generated(),
+            serde_json::from_value(stored_entry("https://new.example.com/v1", "key-new"))
+                .expect("the entry reads"),
+        )
+        .expect("a valid entry is accepted");
+    assert_eq!(inserted.ignored_entries(), 0);
 }
 
 #[test]

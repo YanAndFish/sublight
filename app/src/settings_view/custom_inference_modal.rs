@@ -22,6 +22,7 @@ use crate::editor::{
     TextOptions,
 };
 use crate::modal::{Modal, ModalViewState};
+use crate::offline_ui;
 use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::dropdown::DropdownEvent;
@@ -188,22 +189,7 @@ impl CustomEndpointModal {
             // after all form content and appears on top.
             dropdown.set_render_popup_externally(true, ctx);
             dropdown.set_match_menu_width_to_top_bar(true, ctx);
-            dropdown.set_items(
-                [
-                    CustomEndpointSchema::OpenaiChatCompletions,
-                    CustomEndpointSchema::OpenaiResponses,
-                    CustomEndpointSchema::AnthropicMessages,
-                ]
-                .into_iter()
-                .map(|schema| {
-                    DropdownItem::new(
-                        schema.display_name(),
-                        CustomEndpointModalAction::SetSchema(schema),
-                    )
-                })
-                .collect(),
-                ctx,
-            );
+            dropdown.set_items(schema_items(schema), ctx);
             dropdown
         });
         // Re-render the modal body when the schema dropdown opens or closes so
@@ -361,6 +347,10 @@ impl CustomEndpointModal {
             editor.set_buffer_text(endpoint.map(|e| e.api_key.as_str()).unwrap_or(""), ctx);
         });
         self.schema_dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_items(
+                schema_items(endpoint.map(|endpoint| endpoint.schema).unwrap_or_default()),
+                ctx,
+            );
             dropdown.set_selected_by_name(
                 endpoint
                     .map(|endpoint| endpoint.schema)
@@ -1075,6 +1065,18 @@ impl View for CustomEndpointModal {
         }
         outer_stack.finish()
     }
+}
+
+fn schema_items(current: CustomEndpointSchema) -> Vec<DropdownItem<CustomEndpointModalAction>> {
+    offline_ui::offered_endpoint_schemas(current)
+        .into_iter()
+        .map(|schema| {
+            DropdownItem::new(
+                schema.display_name(),
+                CustomEndpointModalAction::SetSchema(schema),
+            )
+        })
+        .collect()
 }
 
 fn validate_url(url: &str) -> Result<(), &'static str> {

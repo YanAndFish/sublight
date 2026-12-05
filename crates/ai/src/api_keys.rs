@@ -254,7 +254,12 @@ impl CustomEndpointDefinition {
 /// Complete ordered collection of custom endpoint definitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct CustomEndpointDefinitions(IndexMap<CustomEndpointId, CustomEndpointDefinition>);
+pub struct CustomEndpointDefinitions(
+    IndexMap<CustomEndpointId, CustomEndpointDefinition>,
+    /// Stored entries left out when this value was read; see [`Self::ignored_entries`].
+    #[serde(skip)]
+    usize,
+);
 
 impl CustomEndpointDefinitions {
     pub fn definitions(
@@ -284,6 +289,7 @@ impl CustomEndpointDefinitions {
     }
 
     pub fn remove(&mut self, id: &CustomEndpointId) -> Option<CustomEndpointDefinition> {
+        self.1 = 0;
         self.0.shift_remove(id)
     }
 
@@ -293,6 +299,12 @@ impl CustomEndpointDefinitions {
 
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// How many entries of the stored settings this value was read from were left out as
+    /// invalid. Zero once the value is changed, since writing it back drops those entries.
+    pub fn ignored_entries(&self) -> usize {
+        self.1
     }
 
     pub fn from_legacy(
@@ -322,7 +334,7 @@ impl CustomEndpointDefinitions {
                 .flat_map(|definition| &definition.models)
                 .all(|model| config_keys.insert(model.config_key.clone()))
         {
-            Some(Self(definitions))
+            Some(Self(definitions, 0))
         } else {
             None
         }
@@ -334,7 +346,9 @@ impl CustomEndpointDefinitions {
     fn from_stored_entries(entries: impl IntoIterator<Item = (String, serde_json::Value)>) -> Self {
         let mut definitions = IndexMap::new();
         let mut config_keys = HashSet::new();
+        let mut stored = 0;
         for (raw_id, value) in entries {
+            stored += 1;
             let Some(id) = CustomEndpointId::parse(raw_id) else {
                 log::warn!("Ignoring a custom endpoint with an invalid id");
                 continue;
@@ -358,7 +372,8 @@ impl CustomEndpointDefinitions {
             config_keys.extend(entry_keys);
             definitions.insert(id, definition);
         }
-        Self(definitions)
+        let ignored = stored - definitions.len();
+        Self(definitions, ignored)
     }
 }
 

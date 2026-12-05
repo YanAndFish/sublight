@@ -395,6 +395,7 @@ impl UriHost {
                 // - warp://settings/platform - opens platform settings page
                 // - warp://settings/appearance - opens appearance settings page (themes, fonts, etc.)
                 // - warp://settings/warp_agent - opens the Warp Agent settings page (inference / API keys)
+                // - warp://settings/agent_models - opens the agent engine and model endpoints page
                 let query_string: HashMap<_, _> = url.query_pairs().collect();
                 // A bare `warp://settings` (or a trailing slash) yields an empty path
                 // segment; treat that as "no sub-page" so the query-param routing below
@@ -1730,6 +1731,7 @@ fn settings_section_for_simple_subpage(subpage: &str) -> Option<SettingsSection>
         "platform" => Some(SettingsSection::WarpCloudAgentAPIKeys),
         "appearance" => Some(SettingsSection::Appearance),
         "warp_agent" => Some(SettingsSection::WarpAgent),
+        "agent_models" => Some(SettingsSection::AgentModels),
         _ => None,
     }
 }

@@ -1,6 +1,7 @@
 //! UI surfaces that Sublight hides in offline mode because they need a Warp account or server,
 //! or Warp's own agent where the local agent answers instead.
 
+use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, View, ViewContext};
 
@@ -187,17 +188,31 @@ pub fn hides_settings_section(section: SettingsSection) -> bool {
     is_offline() && HIDDEN_SETTINGS_SECTIONS.contains(&section)
 }
 
+/// The section shown in place of `section`. Offline, the models page stands in for the agent
+/// page: it holds the endpoints and keys the agent page held, so it takes its place in the
+/// sidebar and receives its links.
+fn stand_in(section: SettingsSection) -> SettingsSection {
+    match section {
+        SettingsSection::WarpAgent if is_offline() => SettingsSection::AgentModels,
+        section => section,
+    }
+}
+
 /// Removes hidden sections, and umbrellas left without subpages, from the settings sidebar.
 /// Navigation, search and keyboard cycling all walk the sidebar items, so filtering them once
 /// keeps hidden pages unreachable from every path.
 pub fn retain_visible_nav_items(nav_items: &mut Vec<SettingsNavItem>) {
     nav_items.retain_mut(|item| match item {
-        SettingsNavItem::Page(section) => !hides_settings_section(*section),
+        SettingsNavItem::Page(section) => {
+            *section = stand_in(*section);
+            !hides_settings_section(*section)
+        }
         SettingsNavItem::Umbrella(umbrella) => {
             let visible_subpages: Vec<_> = umbrella
                 .subpages
                 .iter()
                 .copied()
+                .map(stand_in)
                 .filter(|section| !hides_settings_section(*section))
                 .collect();
             // Rebuild so the per-subpage mouse states stay aligned with `subpages`.
@@ -207,13 +222,32 @@ pub fn retain_visible_nav_items(nav_items: &mut Vec<SettingsNavItem>) {
     });
 }
 
-/// Returns `section`, or a visible fallback when `section` is hidden.
+/// Returns the section that stands in for `section`, or a visible fallback when that is hidden.
 pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
+    let section = stand_in(section);
     if hides_settings_section(section) {
         FALLBACK_SETTINGS_SECTION
     } else {
         section
     }
+}
+
+/// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
+/// in-process agent speaks only Chat Completions, so another protocol is listed only to keep it
+/// on an endpoint that already uses it.
+pub fn offered_endpoint_schemas(current: CustomEndpointSchema) -> Vec<CustomEndpointSchema> {
+    [
+        CustomEndpointSchema::OpenaiChatCompletions,
+        CustomEndpointSchema::OpenaiResponses,
+        CustomEndpointSchema::AnthropicMessages,
+    ]
+    .into_iter()
+    .filter(|schema| {
+        !is_offline()
+            || *schema == CustomEndpointSchema::OpenaiChatCompletions
+            || *schema == current
+    })
+    .collect()
 }
 
 fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {

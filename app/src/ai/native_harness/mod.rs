@@ -52,8 +52,13 @@ fn harness_env() -> HarnessEnv {
             Some(version) => format!("{PRODUCT_NAME}/{version}"),
             None => PRODUCT_NAME.to_owned(),
         },
-        settings_url: None,
+        settings_url: Some(settings_url()),
     }
+}
+
+/// The link to the settings page where the user picks the engine and manages model endpoints.
+pub(crate) fn settings_url() -> String {
+    format!("{}://settings/agent_models", ChannelState::url_scheme())
 }
 
 struct SystemClock;

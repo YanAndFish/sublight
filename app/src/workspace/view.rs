@@ -23778,6 +23778,9 @@ impl Workspace {
             context.set.insert(flags::USE_AGENT_FOOTER_FLAG);
         }
 
+        let engine_flag = crate::settings_view::agent_engine_context_flag(ai_settings.agent_engine);
+        context.set.insert(engine_flag);
+
         match ai_settings.thinking_display_mode {
             crate::settings::ThinkingDisplayMode::ShowAndCollapse => {
                 context

@@ -293,10 +293,96 @@ fn nav_items_drop_hidden_sections_and_empty_umbrellas_offline() {
     let SettingsNavItem::Umbrella(agents) = &nav_items[0] else {
         panic!("expected the Agents umbrella first");
     };
-    assert_eq!(agents.subpages, [SettingsSection::AgentMCPServers]);
-    assert_eq!(agents.subpage_button_states.len(), 1);
+    assert_eq!(
+        agents.subpages,
+        [
+            SettingsSection::AgentModels,
+            SettingsSection::AgentMCPServers
+        ]
+    );
+    assert_eq!(agents.subpage_button_states.len(), 2);
     assert!(matches!(
         nav_items[1],
         SettingsNavItem::Page(SettingsSection::Appearance)
     ));
+}
+
+fn agents_umbrella() -> Vec<SettingsNavItem> {
+    vec![SettingsNavItem::Umbrella(SettingsUmbrella::new(
+        "Agents",
+        vec![
+            SettingsSection::WarpAgent,
+            SettingsSection::AgentProfiles,
+            SettingsSection::AgentMCPServers,
+            SettingsSection::Knowledge,
+            SettingsSection::ThirdPartyCLIAgents,
+        ],
+    ))]
+}
+
+fn agents_subpages(nav_items: &[SettingsNavItem]) -> Vec<SettingsSection> {
+    let [SettingsNavItem::Umbrella(agents)] = nav_items else {
+        panic!("expected only the Agents umbrella");
+    };
+    agents.subpages.clone()
+}
+
+#[test]
+fn the_models_page_takes_the_agent_page_place_offline() {
+    {
+        let _online = override_offline(false);
+        let mut nav_items = agents_umbrella();
+        retain_visible_nav_items(&mut nav_items);
+        assert_eq!(
+            agents_subpages(&nav_items),
+            agents_subpages(&agents_umbrella())
+        );
+        assert_eq!(
+            visible_settings_section(SettingsSection::WarpAgent),
+            SettingsSection::WarpAgent
+        );
+    }
+
+    let _offline = override_offline(true);
+    let mut nav_items = agents_umbrella();
+    retain_visible_nav_items(&mut nav_items);
+    assert_eq!(
+        agents_subpages(&nav_items),
+        [
+            SettingsSection::AgentModels,
+            SettingsSection::AgentMCPServers,
+            SettingsSection::ThirdPartyCLIAgents,
+        ]
+    );
+    assert_eq!(
+        visible_settings_section(SettingsSection::WarpAgent),
+        SettingsSection::AgentModels
+    );
+    assert_eq!(
+        visible_settings_section(SettingsSection::AgentModels),
+        SettingsSection::AgentModels
+    );
+}
+
+#[test]
+fn the_endpoint_form_offers_chat_completions_offline_and_keeps_another_protocol() {
+    use ai::api_keys::CustomEndpointSchema::{
+        AnthropicMessages, OpenaiChatCompletions, OpenaiResponses,
+    };
+    {
+        let _online = override_offline(false);
+        assert_eq!(
+            offered_endpoint_schemas(OpenaiChatCompletions),
+            [OpenaiChatCompletions, OpenaiResponses, AnthropicMessages]
+        );
+    }
+    let _offline = override_offline(true);
+    assert_eq!(
+        offered_endpoint_schemas(OpenaiChatCompletions),
+        [OpenaiChatCompletions]
+    );
+    assert_eq!(
+        offered_endpoint_schemas(AnthropicMessages),
+        [OpenaiChatCompletions, AnthropicMessages]
+    );
 }
