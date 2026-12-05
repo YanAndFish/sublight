@@ -18,16 +18,25 @@
 #   - DNS lookups go through mDNSResponder on macOS and are not attributed to the app.
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
 #   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
+#   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
 # Usage: ./script/sublight/check_egress [--duration <seconds>] [--home <dir>]
-#                                      [--agent-program <name>[,<name>...]] [<sublight binary>]
+#                                      [--agent-program <name>[,<name>...]]
+#                                      [--allow-peer <ip|cidr>[:port]] [<sublight binary>]
+#        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
 #   instead of a fresh one; that directory is never deleted.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
+#   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
+#   harness turn connects to from the app process) as allowed endpoint traffic instead of failing
+#   on them; repeatable. lsof runs with -n, so give numeric addresses, not hostnames (resolve the
+#   endpoint's host first, e.g. with `dig +short`). Bracket an IPv6 address or prefix to add a
+#   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443.
+#   --self-test checks the --allow-peer matcher against a table of cases and exits.
 
 set -euo pipefail
 
@@ -52,6 +61,84 @@ SINK_PATTERN='127\.0\.0\.1:9([^0-9]|$)'
 CONFIG_DUMP_PATTERN='Starting .* with channel state ChannelState \{'
 # warp_core::brand::LOG_FILE_NAME; the GUI writes it to $HOME/Library/Logs when stdout is not a tty.
 LOG_FILE_NAME="sublight.log"
+ALLOW_PEERS=()
+
+# Matches peers against --allow-peer specs. With specs as arguments, reads "<peer> (<command>)" lines
+# and prints each with "allowed " or "denied " in front; with --self-test, checks its own table.
+# A spec that does not parse exits 2.
+read -r -d '' PEER_MATCHER <<'PY' || true
+import ipaddress, re, sys
+
+def parse_spec(spec):
+    bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", spec)
+    if bracketed:
+        network, port = bracketed.groups()
+    elif spec.count(":") == 1:
+        network, port = spec.split(":")
+    else:
+        network, port = spec, None
+    if port is not None and not 0 < int(port) < 65536:
+        raise ValueError(f"bad port {port}")
+    return ipaddress.ip_network(network, strict=False), int(port) if port else None
+
+def parse_peer(peer):
+    found = re.fullmatch(r"\[([^\]]+)\]:(\d+|\*)", peer) or re.fullmatch(r"([^:\[\]]+):(\d+|\*)", peer)
+    try:
+        address = ipaddress.ip_address(found.group(1).split("%")[0])
+    except (AttributeError, ValueError):
+        return None, None
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address, None if found.group(2) == "*" else int(found.group(2))
+
+def allowed(specs, peer):
+    address, port = parse_peer(peer)
+    return address is not None and any(
+        address.version == network.version and address in network and (want is None or want == port)
+        for network, want in specs)
+
+def self_test():
+    cases = [
+        ("203.0.113.7", "203.0.113.7:443", True),
+        ("203.0.113.7", "203.0.113.8:443", False),
+        ("203.0.113.7:443", "203.0.113.7:443", True),
+        ("203.0.113.7:443", "203.0.113.7:80", False),
+        ("203.0.113.0/24", "203.0.113.200:8443", True),
+        ("203.0.113.0/24:443", "203.0.114.1:443", False),
+        ("203.0.113.0/24", "[::ffff:203.0.113.9]:443", True),
+        ("2001:db8::1", "[2001:db8::1]:443", True),
+        ("2001:db8::/32", "[2001:db8:ffff::5]:443", True),
+        ("2001:db8::/32", "[2001:db9::5]:443", False),
+        ("[2001:db8::1]:443", "[2001:db8::1]:443", True),
+        ("[2001:db8::1]:443", "[2001:db8::1]:8443", False),
+        ("[2001:db8::/32]:443", "[2001:db8::7%en0]:443", True),
+        ("2001:db8::/32", "203.0.113.7:443", False),
+        ("203.0.113.7", "api.example.com:443", False),
+    ]
+    failures = 0
+    for spec, peer, expected in cases:
+        result = allowed([parse_spec(spec)], peer)
+        failures += result != expected
+        print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} {peer:28} -> {result}")
+    for spec in ("api.example.com", "203.0.113.7:99999", "300.1.1.1"):
+        try:
+            parse_spec(spec)
+            failures += 1
+            print(f"FAIL {spec:22} accepted")
+        except ValueError:
+            print(f"ok   {spec:22} rejected")
+    sys.exit(1 if failures else 0)
+
+if sys.argv[1:] == ["--self-test"]:
+    self_test()
+try:
+    specs = [parse_spec(spec) for spec in sys.argv[1:]]
+except ValueError as error:
+    sys.exit(f"error: --allow-peer needs an address or prefix, optionally with a port: {error}")
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    print(("allowed " if allowed(specs, line.split(" ", 1)[0]) else "denied ") + line)
+PY
 
 # Arguments are parsed before any directory change so relative paths resolve against the caller's
 # working directory.
@@ -90,6 +177,18 @@ while (( "$#" )); do
       done
       shift 2
       ;;
+    --allow-peer)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --allow-peer needs <ip|cidr>[:port], e.g. 203.0.113.0/24:443 or [2001:db8::1]:443" >&2
+        exit 2
+      fi
+      python3 -c "${PEER_MATCHER}" "$2" </dev/null || exit 2
+      ALLOW_PEERS+=("$2")
+      shift 2
+      ;;
+    --self-test)
+      exec python3 -c "${PEER_MATCHER}" --self-test
+      ;;
     -h|--help)
       # The header comment, up to the first blank line.
       sed -n '2,/^$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -118,8 +217,9 @@ cd "${REPO_ROOT}"
 WORK_DIR="$(mktemp -d -t sublight-egress)"
 HITS_FILE="${WORK_DIR}/hits"
 AGENT_HITS_FILE="${WORK_DIR}/agent-hits"
+ALLOWED_HITS_FILE="${WORK_DIR}/allowed-hits"
 PROCESSES_FILE="${WORK_DIR}/processes"
-touch "${HITS_FILE}" "${AGENT_HITS_FILE}" "${PROCESSES_FILE}"
+touch "${HITS_FILE}" "${AGENT_HITS_FILE}" "${ALLOWED_HITS_FILE}" "${PROCESSES_FILE}"
 if [[ -z "${APP_HOME}" ]]; then
   APP_HOME="${WORK_DIR}/home"
   mkdir -p "${APP_HOME}"
@@ -296,6 +396,9 @@ sink_hits() {
 
 echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${APP_HOME}"
 echo "Agent programs (the subtree of one the app starts is not checked): ${AGENT_PROGRAMS[*]}"
+if (( ${#ALLOW_PEERS[@]} > 0 )); then
+  echo "Allowed endpoint peers (listed, not checked): ${ALLOW_PEERS[*]}"
+fi
 END_TIME=$(( $(date +%s) + DURATION ))
 while (( $(date +%s) < END_TIME )); do
   if ! kill -0 "${APP_PID}" 2>/dev/null; then
@@ -310,6 +413,11 @@ while (( $(date +%s) < END_TIME )); do
   sleep "${POLL_INTERVAL}"
 done
 SINK_HITS="$(sink_hits)"
+if (( ${#ALLOW_PEERS[@]} > 0 )) && [[ -s "${HITS_FILE}" ]]; then
+  MATCHED="$(sort -u "${HITS_FILE}" | python3 -c "${PEER_MATCHER}" "${ALLOW_PEERS[@]}")"
+  sed -n 's/^allowed //p' <<<"${MATCHED}" >"${ALLOWED_HITS_FILE}"
+  sed -n 's/^denied //p' <<<"${MATCHED}" >"${HITS_FILE}"
+fi
 
 echo "Processes observed (review for network tools):"
 sort -u "${PROCESSES_FILE}" | sed 's/^/  /'
@@ -317,6 +425,11 @@ sort -u "${PROCESSES_FILE}" | sed 's/^/  /'
 if [[ -s "${AGENT_HITS_FILE}" ]]; then
   echo "Agent traffic, not checked:"
   sort -u "${AGENT_HITS_FILE}" | sed 's/^/  /'
+fi
+
+if [[ -s "${ALLOWED_HITS_FILE}" ]]; then
+  echo "Allowed endpoint traffic, not checked:"
+  sed 's/^/  /' "${ALLOWED_HITS_FILE}"
 fi
 
 FAILED=0
