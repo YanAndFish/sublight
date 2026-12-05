@@ -1082,7 +1082,3 @@ impl Entity for ResponseStream {
 #[cfg(test)]
 #[path = "response_stream_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "response_stream_native_harness_tests.rs"]
-mod native_harness_tests;

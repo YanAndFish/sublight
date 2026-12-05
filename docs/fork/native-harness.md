@@ -1,9 +1,9 @@
 # Sublight 自为 harness（M4 设计）
 
 - 编写日期：2026-12-04
-- 状态：**设计草案，harness 的代码未动工**。第 0 步的技术验证做了一部分（2026-12-05）：V1–V5 用单元测试验过，结果见 7.1、7.2 节；**应用没有实机跑过，没有对任何模型端点发过请求**，V6–V10 和所有界面上的表现都还没验。为验 V3 改了一处产品代码（离线时放开自定义端点的登录门槛，7.2 节），留在工作区里。下文的事实分四种，逐条标注：
+- 状态：**设计草案，harness 的代码未动工**。第 0 步的技术验证做了一部分（2026-12-05）：V1–V5 用单元测试验过，结果见 7.1、7.2 节；**应用没有实机跑过，没有对任何模型端点发过请求**，V6–V10 和所有界面上的表现都还没验。为验 V3 改了一处产品代码（离线时放开自定义端点的登录门槛，7.2 节）。下文的事实分四种，逐条标注：
   - 【读码】在源码或协议定义里读到的，给出位置。其中由子代理读出的，要紧的几条已回到源码抽查。
-  - 【测试】用单元测试验过：按固定剧本把事件喂给客户端真实的处理代码（不调模型、不联网、不起界面），断言结果。测试名见 7.1、7.2 节。它证明的是数据模型、落盘和下一个请求的内容，不证明界面上看起来对。
+  - 【测试】用单元测试验过：按固定剧本把事件喂给客户端真实的处理代码（不调模型、不联网、不起界面），断言结果。测试名见 7.1、7.2 节。它证明的是数据模型、落盘和下一个请求的内容，不证明界面上看起来对。其中一部分测试验证完就移除了，结论照旧，文件在提交历史里。
   - 【推断】从读到的代码推出来的，没有直接证据。
   - 【未验证】需要实机跑起来才知道的。
 - 取代：[host-tools.md](host-tools.md)（已搁置）。外部代理的实测档案仍在 [opencode-acp.md](opencode-acp.md)。
@@ -215,14 +215,19 @@ V1、V3、V5 最便宜，也最能决定方案立不立得住，应该最先做�
 
 ### 7.1 第 0 步的结果：V1、V2、V5（2026-12-05，单元测试）
 
-做法：新增 4 个测试文件共 28 个测试，按固定剧本把事件喂给 Native 驱动下客户端真实的处理路径（`ResponseStream` → `BlocklistAIController::handle_response_stream_event` → `BlocklistAIHistoryModel::apply_client_actions` → `AIConversation::apply_client_action`），响应流是假的，不联网。没有改产品代码，上游文件里只在 4 处各加了一组测试模块的引用。
+做法：4 个测试文件共 28 个测试，按固定剧本把事件喂给 Native 驱动下客户端真实的处理路径（`ResponseStream` → `BlocklistAIController::handle_response_stream_event` → `BlocklistAIHistoryModel::apply_client_actions` → `AIConversation::apply_client_action`），响应流是假的，不联网。没有改产品代码。
 
-- `app/src/ai/blocklist/controller_native_harness_tests.rs`（16 个）：事件契约、落盘与恢复、子任务序列
-- `app/src/ai/blocklist/controller/response_stream_native_harness_tests.rs`（4 个）：流不以 `StreamFinished` 结尾时的三种情况
-- `app/src/ai/blocklist/permissions_native_harness_tests.rs`（4 个）：命令的自动执行判定
-- `app/src/ai/agent/api/native_harness_request_input_tests.rs`（4 个）：命令结果、快照、运行中追问在请求里的形状
+留在仓库里的两个（harness 要依赖、上游自己的测试又没有从这个角度钉住的行为；同步上游后它们失败，就是契约变了）：
 
-运行：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace --no-fail-fast -E 'not package(integration) and test(native_harness)'`（过滤条件还会带上一个同名的上游测试）。
+- `app/src/ai/blocklist/controller_native_harness_tests.rs`（16 个）：事件契约、落盘与恢复、子任务序列。以后写 harness 时，这里的固定剧本就是它该发的事件
+- `app/src/ai/blocklist/permissions_native_harness_tests.rs`（4 个）：命令的自动执行判定。U6 的安全前提靠它钉住
+
+验证完就移除的两个（回答的是一次性的问题，上游已有相近的测试；文件在提交 `b8522bbf` 里）：
+
+- `app/src/ai/blocklist/controller/response_stream_native_harness_tests.rs`（4 个）：流不以 `StreamFinished` 结尾时的三种情况。上游的 `response_stream_tests.rs` 已覆盖重发与续接的判定
+- `app/src/ai/agent/api/native_harness_request_input_tests.rs`（4 个）：命令结果、快照、运行中追问在请求里的形状。上游的 `convert_to_tests.rs` 已覆盖转换
+
+运行留下的测试：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace --no-fail-fast -E 'not package(integration) and test(native_harness)'`（过滤条件还会带上一个同名的上游测试）。
 
 **这些测试没有覆盖的**：测试跑在非离线模式下（单元测试的默认），不是 Sublight 实际运行的离线模式；没有界面；默认的允许清单和拒绝清单在单元测试里是空的；判定函数之后的询问弹窗没有走到。所以"实机上看起来对"仍是【未验证】。
 
@@ -253,12 +258,12 @@ V1、V3、V5 最便宜，也最能决定方案立不立得住，应该最先做�
 
 ### 7.2 第 0 步的结果：V3、V4（2026-12-05，单元测试）
 
-做法：新增 2 个测试文件共 12 个测试，在离线、未登录的状态下跑（`override_offline(true)`，清掉登录用户）。钥匙串用测试里的内存替身，没有碰系统钥匙串；密钥和地址是假的，不发请求。
+做法：2 个测试文件共 12 个测试，在离线、未登录的状态下跑（`override_offline(true)`，清掉登录用户）。钥匙串用测试里的内存替身，没有碰系统钥匙串；密钥和地址是假的，不发请求。
 
-- `app/src/ai/blocklist/controller_native_harness_custom_endpoint_tests.rs`（10 个）：端点门槛、模型列表、请求内容、地址校验、设置往返、离线时的拦截
-- `app/src/ai/execution_profiles/profiles_native_harness_tests.rs`（2 个）：默认配置的内容；新建、编辑、切换、重新构造
+- `app/src/ai/blocklist/controller_native_harness_custom_endpoint_tests.rs`（10 个，留在仓库里）：端点门槛、模型列表、请求内容、地址校验、设置往返、离线时的拦截。它覆盖下面那处产品代码改动，以及"离线时带密钥的请求出不去"
+- `app/src/ai/execution_profiles/profiles_native_harness_tests.rs`（2 个，验证完已移除，文件在提交 `b8522bbf` 里）：默认配置的内容；新建、编辑、切换、重新构造。上游的 `profiles_tests.rs` 已覆盖未登录时的默认配置和编辑落盘
 
-**为此改了一处产品代码**，留在工作区：`app/src/workspaces/user_workspaces/billing_workspace_settings.rs` 的 `is_byo_endpoint_enabled`，离线时跳过"未登录即 false"的判断，后面的工作区策略检查保留。写法与本分叉已有的 `AISettings::is_any_ai_enabled` 的离线分支一致。它本身不带来任何外发，现在的界面上也没有可见的变化（入口都被藏着）。门关着的基线是用"在线、未登录"测的，走的是改动前离线时走的同一个分支；改动前的代码没有单独实测。
+**为此改了一处产品代码**：`app/src/workspaces/user_workspaces/billing_workspace_settings.rs` 的 `is_byo_endpoint_enabled`，离线时跳过"未登录即 false"的判断，后面的工作区策略检查保留。写法与本分叉已有的 `AISettings::is_any_ai_enabled` 的离线分支一致。它本身不带来任何外发，现在的界面上也没有可见的变化（入口都被藏着）。门关着的基线是用"在线、未登录"测的，走的是改动前离线时走的同一个分支；改动前的代码没有单独实测。
 
 **结论对后面步骤的影响：**
 

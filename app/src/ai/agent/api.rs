@@ -111,10 +111,6 @@ mod tests;
 #[cfg(test)]
 #[path = "api/injected_attribution_tests.rs"]
 mod injected_attribution_tests;
-
-#[cfg(test)]
-#[path = "api/native_harness_request_input_tests.rs"]
-mod native_harness_request_input_tests;
 impl From<ServerConversationToken> for String {
     fn from(value: ServerConversationToken) -> Self {
         value.0
