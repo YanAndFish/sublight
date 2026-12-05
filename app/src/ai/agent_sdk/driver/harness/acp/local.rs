@@ -23,9 +23,13 @@ use command::r#async::Command;
 use event_listener::Event;
 use futures::future::BoxFuture;
 use futures::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
-use futures::stream::FuturesUnordered;
+use futures::lock::Mutex as AsyncMutex;
+use futures::stream::{FuturesUnordered, TryStreamExt as _};
 use futures::{FutureExt as _, future, pin_mut, select, select_biased};
+use instant::Instant;
 use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
 use session_sharing_protocol::common::ParticipantId;
 use uuid::Uuid;
 use warp_cli::agent::Harness;
@@ -81,6 +85,7 @@ mod tool_calls;
 
 const OPENCODE_PROGRAM: &str = "opencode";
 const OPENCODE_ARGS: &[&str] = &["acp"];
+const METHOD_SESSION_CLOSE: &str = "session/close";
 
 /// ACP's error code for a session the agent refuses to open until the user signs in.
 const AUTH_REQUIRED: i64 = -32000;
@@ -327,9 +332,9 @@ pub(in crate::ai) enum ChoiceOutcome {
     Refused(String),
 }
 
-/// A running local agent. Dropping it cancels the turn the agent is running, if any, and kills
-/// the agent once the turn has ended or [`STOP_CANCEL_DEADLINE`] has passed, without waiting for
-/// either.
+/// A running local agent. Dropping it cancels the turn the agent is running, if any, closes any
+/// tracked background child sessions, and kills the agent once they settle or
+/// [`STOP_CANCEL_DEADLINE`] has passed, without waiting for either.
 pub(in crate::ai) struct LocalAgentSession {
     pub events: async_channel::Receiver<LocalAgentEvent>,
     /// `None` when the agent could not be spawned.
@@ -438,9 +443,11 @@ fn run_session(
     let (turns_ended, turn_ends) = async_channel::unbounded();
     let (interrupts, driver_cancels) = async_channel::unbounded();
     let turn_state = Arc::<TurnState>::default();
+    let child_sessions = Arc::<ChildSessions>::default();
     let turn_control = TurnControl {
         state: turn_state.clone(),
         interrupts: interrupts.clone(),
+        child_sessions: child_sessions.clone(),
     };
     let agent = match spawn_agent(&start.launch, turn_control, executor) {
         Ok(agent) => agent,
@@ -498,6 +505,9 @@ fn run_session(
                     return;
                 }
             };
+            if opened.closes_sessions {
+                child_sessions.attach(opened.connection.clone(), opened.session_id.clone());
+            }
             // The opening reports the settings the agent announced while the session opened.
             while opened.announcements.received.try_recv().is_ok() {}
             let options = opened.announcements.latest.lock().clone();
@@ -516,7 +526,7 @@ fn run_session(
                     })
                     .await;
             }
-            // Both stop with the session.
+            // All stop with the session.
             let _forwarding = task_executor.spawn(forward_announcements(
                 opened.announcements.received.clone(),
                 options.clone(),
@@ -528,6 +538,13 @@ fn run_session(
                 opened.announcements.latest.clone(),
                 choices,
                 events_tx.clone(),
+            ));
+            let (driver_follow_ups, follow_ups_for_driver) = async_channel::unbounded();
+            let _follow_ups = task_executor.spawn(forward_follow_ups(
+                follow_ups,
+                driver_follow_ups,
+                turn_state.clone(),
+                child_sessions,
             ));
             if opened.lists_sessions {
                 task_executor
@@ -565,7 +582,7 @@ fn run_session(
             let driver = TurnDriver {
                 connection: opened.connection,
                 notifications: opened.notifications,
-                follow_ups: Some(follow_ups),
+                follow_ups: Some(follow_ups_for_driver),
                 cancels: Some(driver_cancels),
                 host,
                 telemetry: Arc::new(NoTelemetry),
@@ -755,18 +772,164 @@ struct AgentProcess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
     Now,
-    /// Once the turn the agent is running, if any, has been cancelled, or after
-    /// [`STOP_CANCEL_DEADLINE`]. Killed mid-turn, OpenCode leaves the turn to be carried on
-    /// later by its background service, without the user.
+    /// Once the turn the agent is running, if any, has been cancelled and any tracked background
+    /// child sessions have been closed, or after [`STOP_CANCEL_DEADLINE`]. Killed mid-turn or
+    /// with running child sessions, OpenCode leaves those sessions to be carried on later by its
+    /// background service, without the user.
     AfterTurn,
 }
 
-/// Ends the turn the agent is running through the session's turn driver.
+/// Ends the turn and background child sessions the agent is running before teardown.
 struct TurnControl {
     state: Arc<TurnState>,
     /// Handled like the user's interrupts: `session/cancel`, then every permission request still
     /// waiting answered `cancelled`.
     interrupts: async_channel::Sender<ExternalHarnessCancel>,
+    child_sessions: Arc<ChildSessions>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloseSessionParams<'a> {
+    session_id: &'a str,
+}
+
+/// Tracks background child sessions reported on the agent's stdout so they can be settled with
+/// `session/close` before the agent is closed or killed.
+#[derive(Default)]
+struct ChildSessions {
+    /// Child session ids in discovery order, deduplicated.
+    ids: Mutex<Vec<String>>,
+    /// Set once the session opens on an agent advertising `sessionCapabilities.close`.
+    target: Mutex<Option<CloseTarget>>,
+    /// Serializes settling across the supervisor and the follow-up forwarder so it runs once and
+    /// concurrent callers wait for it before closing stdin or killing the agent.
+    settled: AsyncMutex<bool>,
+}
+
+struct CloseTarget {
+    connection: Arc<AcpConnection>,
+    parent_session_id: String,
+}
+
+impl ChildSessions {
+    fn record(&self, child_id: &str) {
+        if child_id.is_empty() {
+            return;
+        }
+        let mut ids = self.ids.lock();
+        if !ids.iter().any(|known| known == child_id) {
+            ids.push(child_id.to_owned());
+        }
+    }
+
+    fn attach(&self, connection: Arc<AcpConnection>, parent_session_id: String) {
+        *self.target.lock() = Some(CloseTarget {
+            connection,
+            parent_session_id,
+        });
+    }
+
+    /// Closes every tracked child session (newest first) and then the parent session, within
+    /// `deadline`. Idempotent: a concurrent caller waits until the first finishes.
+    async fn settle(&self, deadline: Duration) {
+        let mut settled = self.settled.lock().await;
+        if *settled {
+            return;
+        }
+        let children = self.ids.lock().clone();
+        let target = self
+            .target
+            .lock()
+            .as_ref()
+            .map(|target| (target.connection.clone(), target.parent_session_id.clone()));
+        let Some((connection, parent_session_id)) = target else {
+            return;
+        };
+        let child_ids: Vec<String> = children
+            .into_iter()
+            .rev()
+            .filter(|id| id != &parent_session_id)
+            .collect();
+        if child_ids.is_empty() {
+            return;
+        }
+        *settled = true;
+        let close_all = async {
+            // Close children before the parent so no child finishes mid-teardown and triggers a
+            // detached continuation round on the parent after it was closed.
+            future::join_all(child_ids.iter().map(|id| close_session(&connection, id))).await;
+            close_session(&connection, &parent_session_id).await;
+        }
+        .fuse();
+        let timeout = Timer::after(deadline).fuse();
+        pin_mut!(close_all, timeout);
+        select! {
+            _ = close_all => {}
+            _ = timeout => log::warn!(
+                "The local agent did not close its child sessions within {deadline:?}"
+            ),
+        }
+    }
+}
+
+async fn close_session(connection: &AcpConnection, session_id: &str) {
+    if let Err(error) = connection
+        .request::<_, Value>(METHOD_SESSION_CLOSE, CloseSessionParams { session_id })
+        .await
+    {
+        log::debug!("Closing local agent session {session_id} failed: {error:#}");
+    }
+}
+
+/// Child session ids announced in a `session/update` notification, from OpenCode's
+/// `_meta."opencode/child-session"` tag or a tool call's `rawOutput.metadata.sessionID`.
+fn child_session_ids_in(message: &Value) -> Vec<&str> {
+    if message.get("method").and_then(Value::as_str) != Some(protocol::METHOD_SESSION_UPDATE) {
+        return Vec::new();
+    }
+    let parent = message.pointer("/params/sessionId").and_then(Value::as_str);
+    let candidates = [
+        message
+            .pointer("/params/update/_meta/opencode~1child-session/id")
+            .and_then(Value::as_str),
+        message
+            .pointer("/params/_meta/opencode~1child-session/id")
+            .and_then(Value::as_str),
+        message
+            .pointer("/params/update/rawOutput/metadata/sessionID")
+            .and_then(Value::as_str),
+    ];
+    let mut ids = Vec::new();
+    for id in candidates.into_iter().flatten() {
+        if !id.is_empty() && Some(id) != parent && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// `agent_stdout` unchanged, with every child session id it announces recorded in `child_sessions`
+/// before the message that announces it is delivered.
+fn observe_child_sessions(
+    agent_stdout: impl AsyncRead + Send + Unpin + 'static,
+    child_sessions: Arc<ChildSessions>,
+) -> impl AsyncRead + Send + Unpin + 'static {
+    BufReader::new(agent_stdout)
+        .lines()
+        .map_ok(move |line| {
+            if (line.contains("child-session") || line.contains("sessionID"))
+                && let Ok(message) = serde_json::from_str::<Value>(&line)
+            {
+                for child_id in child_session_ids_in(&message) {
+                    child_sessions.record(child_id);
+                }
+            }
+            let mut bytes = line.into_bytes();
+            bytes.push(b'\n');
+            bytes
+        })
+        .into_async_read()
 }
 
 impl AgentProcess {
@@ -854,6 +1017,7 @@ fn spawn_agent(
         ));
     };
     let pid = child.id();
+    let stdout = observe_child_sessions(stdout, turn.child_sessions.clone());
     let (endings, ending_requests) = async_channel::bounded(1);
     let (alive_while_supervised, alive) = async_channel::bounded::<()>(1);
     executor
@@ -869,18 +1033,35 @@ fn spawn_agent(
                     }
                     ending = ending_requests.recv().fuse() => ending.unwrap_or(Ending::Now),
                 };
-                if ending == Ending::AfterTurn && turn.state.is_in_turn() {
-                    let _ = turn.interrupts.try_send(ExternalHarnessCancel);
-                    select! {
-                        status = exited => {
-                            log::info!("The local agent exited: {status:?}");
-                            return false;
+                if ending == Ending::AfterTurn {
+                    let deadline = Instant::now() + STOP_CANCEL_DEADLINE;
+                    if turn.state.is_in_turn() {
+                        let _ = turn.interrupts.try_send(ExternalHarnessCancel);
+                        select! {
+                            status = exited => {
+                                log::info!("The local agent exited: {status:?}");
+                                return false;
+                            }
+                            _ = turn.state.wait_until_idle().fuse() => {}
+                            _ = Timer::after(STOP_CANCEL_DEADLINE).fuse() => log::warn!(
+                                "The local agent did not end its turn within \
+                                 {STOP_CANCEL_DEADLINE:?} of session/cancel"
+                            ),
                         }
-                        _ = turn.state.wait_until_idle().fuse() => {}
-                        _ = Timer::after(STOP_CANCEL_DEADLINE).fuse() => log::warn!(
-                            "The local agent did not end its turn within \
-                             {STOP_CANCEL_DEADLINE:?} of session/cancel"
-                        ),
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        select! {
+                            status = exited => {
+                                log::info!("The local agent exited: {status:?}");
+                                return false;
+                            }
+                            _ = turn.child_sessions.settle(remaining).fuse() => {}
+                            _ = Timer::after(remaining).fuse() => log::warn!(
+                                "The local agent did not close its child sessions within \
+                                 {STOP_CANCEL_DEADLINE:?}"
+                            ),
+                        }
                     }
                 }
                 true
@@ -928,6 +1109,24 @@ async fn forward_interrupts(
     }
 }
 
+/// Passes follow-ups on to the turn driver, holding its channel open on close until any active
+/// turn ends and tracked child sessions are closed so `TurnDriver` does not close the agent's
+/// stdin before `session/close` goes out.
+async fn forward_follow_ups(
+    from: async_channel::Receiver<ExternalHarnessPrompt>,
+    to: async_channel::Sender<ExternalHarnessPrompt>,
+    turn_state: Arc<TurnState>,
+    child_sessions: Arc<ChildSessions>,
+) {
+    while let Ok(prompt) = from.recv().await {
+        if to.send(prompt).await.is_err() {
+            return;
+        }
+    }
+    turn_state.wait_until_idle().await;
+    child_sessions.settle(STOP_CANCEL_DEADLINE).await;
+}
+
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
     use nix::sys::signal::{Signal, killpg};
@@ -967,6 +1166,8 @@ struct OpenedSession {
     outcome: AttachOutcome,
     /// Whether the agent lists its sessions through `session/list`.
     lists_sessions: bool,
+    /// Whether the agent accepts `session/close`.
+    closes_sessions: bool,
     steering_supported: bool,
     prompt_capabilities: PromptCapabilities,
     announcements: Announcements,
@@ -1080,10 +1281,14 @@ async fn handshake(
         )
         .await
         .context("initialize failed")?;
-    // `InitializeResponse` leaves out `session/list`, which only the local agent uses.
+    // `InitializeResponse` leaves out `session/list` and `session/close`, which only the local
+    // agent uses.
     let lists_sessions = initialize
         .pointer("/agentCapabilities/sessionCapabilities/list")
         .is_some_and(|list| !list.is_null());
+    let closes_sessions = initialize
+        .pointer("/agentCapabilities/sessionCapabilities/close")
+        .is_some_and(|close| !close.is_null());
     let initialize: InitializeResponse =
         serde_json::from_value(initialize).context("initialize failed")?;
     if initialize.protocol_version != PROTOCOL_VERSION {
@@ -1166,6 +1371,7 @@ async fn handshake(
         session_id: session.session_id,
         outcome,
         lists_sessions,
+        closes_sessions,
         steering_supported: initialize.supports_steering(),
         prompt_capabilities: initialize.agent_capabilities.prompt_capabilities,
         announcements,
