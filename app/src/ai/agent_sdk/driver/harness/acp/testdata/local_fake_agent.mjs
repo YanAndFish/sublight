@@ -12,7 +12,8 @@
 //          [--crash-after N] [--auth-required] [--ignore-cancel] [--wind-down-ms N]
 //          [--ask-on-cancel wait|nowait] [--ask-permission [--concurrent-asks]] [--log PATH]
 //          [--echo-model] [--switch-model VALUE] [--no-model-option] [--refuse-config]
-//          [--no-http-mcp] [--no-steering]
+//          [--no-http-mcp] [--no-steering] [--spawn-child ID] [--child-meta ID]
+//          [--no-close] [--ignore-close]
 //
 //   --delay-ms N      pause N ms between steps (default 0); a cancel cuts the pause short
 //   --resume          advertise and accept `session/resume` of any session
@@ -45,6 +46,10 @@
 //                     it does not have
 //   --no-http-mcp     announce that it takes no HTTP MCP servers
 //   --no-steering     announce no steering, so a follow-up sent mid-turn waits for the turn to end
+//   --spawn-child ID  announce a completed `subagent` tool call returning `rawOutput.metadata.sessionID`
+//   --child-meta ID   announce a child update carrying `_meta."opencode/child-session".id`
+//   --no-close        omit `close` from `sessionCapabilities`
+//   --ignore-close    never answer `session/close`
 //   --unsolicited-after-ms N   N ms after the first prompt ends, emit unsolicited thought and
 //                     message chunks with no owning `session/prompt`
 //   --unsolicited-stream-ms N  with --unsolicited-after-ms, keep emitting unsolicited chunks every
@@ -81,6 +86,10 @@ const noModelOption = flag("--no-model-option");
 const refuseConfig = flag("--refuse-config");
 const httpMcp = !flag("--no-http-mcp");
 const steering = !flag("--no-steering");
+const spawnChild = valueFlag("--spawn-child");
+const childMeta = valueFlag("--child-meta");
+const supportsClose = !flag("--no-close");
+const ignoreClose = flag("--ignore-close");
 const unsolicitedAfterMs = numberFlag("--unsolicited-after-ms");
 const unsolicitedStreamMs = numberFlag("--unsolicited-stream-ms");
 
@@ -464,6 +473,26 @@ async function runTurn(prompt) {
       if (session.resumed) message("resumed", `Resumed ${session.id}`);
       message("mcp", `mcpServers: ${JSON.stringify(session.mcpServers)}`);
     }
+    if (spawnChild !== null) {
+      const toolCallId = "call_subagent_1";
+      update({
+        sessionUpdate: "tool_call", toolCallId, name: "subagent", title: "subagent", kind: "think",
+        status: "pending", locations: [], rawInput: {},
+      });
+      update({
+        sessionUpdate: "tool_call_update", toolCallId, status: "completed", locations: [],
+        content: [{ type: "content", content: { type: "text", text: `The subagent is working in the background (sessionID: ${spawnChild}).` } }],
+        rawOutput: { metadata: { sessionID: spawnChild, status: "running", truncated: false } },
+      });
+    }
+    if (childMeta !== null) {
+      update({
+        sessionUpdate: "tool_call", toolCallId: `${childMeta}:call_child_1`, name: "shell",
+        title: "Background task: echo child", kind: "execute", status: "completed",
+        locations: [{ path: session.cwd }], rawInput: { command: "echo child", cwd: session.cwd },
+        _meta: { "opencode/child-session": { id: childMeta, parentID: session.id, depth: 1, title: "Background task" } },
+      });
+    }
     message("msg_1", "Working on: ");
     await step();
     message("msg_1", promptText);
@@ -527,7 +556,8 @@ async function handleRequest(message) {
           mcpCapabilities: { http: httpMcp, sse: false },
           promptCapabilities: { embeddedContext: true, image: true },
           sessionCapabilities: {
-            additionalDirectories: {}, close: {}, delete: {}, fork: {},
+            additionalDirectories: {}, delete: {}, fork: {},
+            ...(supportsClose ? { close: {} } : {}),
             ...(sessionsPath !== null ? { list: {} } : {}),
             ...(reopens ? { resume: {} } : {}),
           },
@@ -558,6 +588,9 @@ async function handleRequest(message) {
     }
     case "session/set_config_option":
       return setOption(params.configId, params.value);
+    case "session/close":
+      if (ignoreClose) return new Promise(() => {});
+      return {};
     case "session/prompt":
       return runTurn(params.prompt ?? []);
     case "_session/steering": {

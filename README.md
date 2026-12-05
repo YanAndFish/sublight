@@ -19,10 +19,10 @@ Early development. The roadmap lives in [docs/fork/landing-plan.md](docs/fork/la
 | M1 | Rename and rebrand | merged; formal trademark search and manual visual sign-off pending, see [compliance](docs/fork/compliance.md) |
 | M2 | Disconnect the closed-source backend: no sign-in, no requests to Warp's servers | merged (partially verified); manual packet capture and offline walkthrough pending |
 | M3 | Drive the native agent panel with a locally installed OpenCode over ACP | implemented (partially verified): checked live on macOS against OpenCode 2.4.2; some paths are covered by unit tests only |
-| M4 | Host tools: the agent's commands run in the terminal pane it is attached to (SSH panes included), approved and shown by Sublight — design in [host-tools.md](docs/fork/host-tools.md) | planned; the agent behaviour it depends on has been measured |
+| M4 | A harness of its own: Sublight runs the agent loop itself against a model endpoint you configure (your own API key or a local endpoint), with commands, file edits and approvals handled by the client's native tools — design in [native-harness.md](docs/fork/native-harness.md) | planned; design draft from reading the code, a few of its assumptions checked with unit tests, nothing built yet |
 | M5 | First release (macOS), with documentation for local models | planned |
 
-The goal is an AI-native terminal that does not depend on a vendor backend to drive its agent, not a terminal cut off from the network. Upstream runs the agent loop on its servers; Sublight runs it locally, first by driving the agent CLI installed on your machine and later with a harness of its own. Which model answers, local or hosted, is up to your agent's configuration.
+The goal is an AI-native terminal that does not depend on a vendor backend to drive its agent, not a terminal cut off from the network. Upstream runs the agent loop on its servers; Sublight runs it locally, either by driving the agent CLI installed on your machine (available now) or with a harness of its own (planned, M4). Which model answers, local or hosted, is up to you: the endpoint you configure, or your agent's configuration.
 
 Sublight opens directly into a local terminal with offline mode enabled by default. "Offline" here means no connection to upstream's servers: sign-in, telemetry, cloud sync, cloud AI, and server-backed CLI subcommands and `sublight://` URI routes are disabled. Pre-release system-level packet capture and full manual offline checks are still pending — see [docs/fork/progress.md](docs/fork/progress.md).
 

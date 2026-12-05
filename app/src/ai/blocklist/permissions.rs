@@ -1275,3 +1275,7 @@ pub(crate) fn is_agent_mode_autonomy_allowed<S: TeamScope + ?Sized>(
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "permissions_native_harness_tests.rs"]
+mod native_harness_tests;

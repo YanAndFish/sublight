@@ -2476,6 +2476,166 @@ fn an_agent_that_takes_no_http_servers_is_handed_the_command_servers_only() {
 }
 
 #[test]
+fn detached_slash_command_parser_matches_only_detached_commands() {
+    for (input, expected) in [
+        ("/init", Some("/init")),
+        ("/review", Some("/review")),
+        ("/review HEAD", Some("/review")),
+        ("  /review", Some("/review")),
+        ("\t/review\tfoo", Some("/review")),
+        ("/review\nfoo", Some("/review")),
+        ("/goal", Some("/goal")),
+        ("/goal ship the fix", Some("/goal")),
+        ("/automation", Some("/automation")),
+        ("/automation list", Some("/automation")),
+        ("/compact", None),
+        ("/compact focus on tests", None),
+        ("/init/foo", None),
+        ("/usr/bin/env", None),
+        ("/review-notes", None),
+        ("/REVIEW", None),
+        ("please run /review", None),
+        ("", None),
+        ("   ", None),
+    ] {
+        assert_eq!(
+            detached_slash_command(input),
+            expected,
+            "unexpected match for {input:?}"
+        );
+    }
+}
+
+#[test]
+fn detached_slash_commands_fail_with_a_card_without_starting_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--log", &wire.flag()]);
+
+        for (query, command) in [
+            ("/init", "/init"),
+            ("/review", "/review"),
+            ("  /review HEAD", "/review"),
+            ("/goal fix flaky tests", "/goal"),
+            ("/automation list", "/automation"),
+        ] {
+            let id = pane.prompt_new_conversation(&mut app, query);
+
+            app.read(|ctx| {
+                assert_eq!(status(ctx, id), ConversationStatus::Error);
+                assert_eq!(transcript(ctx, id), [format!("user: {query}")]);
+                let (title, message, actions) =
+                    failure_card(ctx, id).expect("the turn ends with a card");
+                assert_eq!(title, "Slash command not supported");
+                assert!(message.contains(command), "{message}");
+                assert!(message.contains(PRODUCT_NAME), "{message}");
+                assert!(actions.is_empty());
+            });
+            assert_eq!(pane.agent_pid(&app), None);
+        }
+        assert!(wire.methods_received().is_empty());
+        wait_until(&app, "the rejected turns announce finished output", |_| {
+            pane.emitted()
+                .iter()
+                .filter(|event| matches!(event, Emitted::FinishedReceivingOutput(_)))
+                .count()
+                == 5
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_detached_slash_command_follow_up_shows_a_card_without_reaching_or_restarting_the_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--log", &wire.flag()]);
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        wait_until(&app, "the first turn ends", |ctx| {
+            status(ctx, id) == ConversationStatus::Success
+        })
+        .await;
+        let pid = pane.agent_pid(&app).expect("the agent is running");
+
+        pane.prompt(&mut app, id, "/review HEAD");
+
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::Error);
+            let (_, message, _) = failure_card(ctx, id).expect("the turn ends with a card");
+            assert!(message.contains("/review"), "{message}");
+            assert!(transcript(ctx, id).contains(&"user: /review HEAD".to_owned()));
+        });
+        assert_eq!(
+            pane.agent_pid(&app),
+            Some(pid),
+            "the idle agent stays alive"
+        );
+        assert_eq!(wire.times_prompted("/review"), 0);
+
+        pane.follow_up(&mut app, id, "review my uncommitted diff")
+            .await;
+        assert_eq!(pane.agent_pid(&app), Some(pid));
+        assert_eq!(wire.times_prompted("review my uncommitted diff"), 1);
+        assert_eq!(wire.times_prompted("/review"), 0);
+    });
+}
+
+#[test]
+fn compact_and_path_like_prompts_still_reach_the_local_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--log", &wire.flag()]);
+
+        for query in ["/compact", "/init/foo", "/usr/bin/env"] {
+            let id = pane.prompt_new_conversation(&mut app, query);
+            wait_until(&app, "the prompt is answered", |ctx| {
+                status(ctx, id) == ConversationStatus::Success
+            })
+            .await;
+            app.read(|ctx| assert!(failure_card(ctx, id).is_none()));
+            assert_eq!(
+                wire.times_prompted(query),
+                1,
+                "{query:?} should reach agent"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_detached_slash_command_mid_turn_cancels_cleanly_without_sending_the_command() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let wire = WireLog::new();
+        let pane = Pane::new(&mut app, &["--delay-ms", "100", "--log", &wire.flag()]);
+
+        let id = pane.prompt_new_conversation(&mut app, PROMPT);
+        let pid = pane.wait_for_agent_pid(&app).await;
+        wait_until(&app, "the agent starts answering", |ctx| {
+            transcript(ctx, id)
+                .iter()
+                .any(|line| line.starts_with("agent: Working on:"))
+        })
+        .await;
+
+        pane.prompt(&mut app, id, "/init");
+
+        app.read(|ctx| {
+            assert_eq!(status(ctx, id), ConversationStatus::Error);
+            let (_, message, _) = failure_card(ctx, id).expect("the turn ends with a card");
+            assert!(message.contains("/init"), "{message}");
+        });
+        wait_for_exit(&app, pid).await;
+        assert_eq!(wire.times_prompted("/init"), 0);
+        assert!(wire.cancel_received().is_some());
+    });
+}
+
+#[test]
 fn unsolicited_updates_between_turns_appear_in_the_agent_panel_and_settle_to_success() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);

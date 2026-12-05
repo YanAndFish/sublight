@@ -1255,6 +1255,15 @@ impl WireLog {
             .iter()
             .position(|(dir, msg)| dir == "in" && msg["method"] == method)
     }
+
+    /// The session ids for which the agent received `session/close`, in order.
+    fn closed_sessions(&self) -> Vec<String> {
+        self.messages()
+            .iter()
+            .filter(|(dir, msg)| dir == "in" && msg["method"] == "session/close")
+            .map(|(_, msg)| msg["params"]["sessionId"].as_str().unwrap().to_owned())
+            .collect()
+    }
 }
 
 #[test]
@@ -1547,4 +1556,239 @@ fn follow_up(text: &str) -> ExternalHarnessPrompt {
         base: None,
         accepted: None,
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_session_between_turns_closes_background_child_sessions() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--spawn-child", "ses_child_1", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    let (link, _) = session.expect_opened_with();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    drop(session);
+    within(exited(pid));
+    drop(executor);
+
+    assert_eq!(wire.cancel_received(), None);
+    assert_eq!(
+        wire.closed_sessions(),
+        vec!["ses_child_1".to_owned(), link.session_id]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_session_between_turns_closes_child_sessions_seen_via_meta() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--child-meta", "ses_child_meta", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    let (link, _) = session.expect_opened_with();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    drop(session);
+    within(exited(pid));
+    drop(executor);
+
+    assert_eq!(wire.cancel_received(), None);
+    assert_eq!(
+        wire.closed_sessions(),
+        vec!["ses_child_meta".to_owned(), link.session_id]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_session_mid_turn_cancels_the_turn_and_closes_child_sessions() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&[
+            "--delay-ms",
+            "200",
+            "--spawn-child",
+            "ses_child_1",
+            "--log",
+            &wire.flag(),
+        ]),
+        None,
+        answering_nothing(),
+    );
+    let (link, _) = session.expect_opened_with();
+    session.wait_for_line("agent: Working on: ");
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    drop(session);
+    within(exited(pid));
+    drop(executor);
+
+    let cancel = wire.cancel_received().expect("the turn was cancelled");
+    let (answer, stop_reason) = wire.prompt_answered().expect("the agent ended the turn");
+    let close = wire
+        .position_received("session/close")
+        .expect("child sessions were closed");
+    assert!(cancel < answer);
+    assert!(answer < close);
+    assert_eq!(stop_reason, "cancelled");
+    assert_eq!(
+        wire.closed_sessions(),
+        vec!["ses_child_1".to_owned(), link.session_id]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_closes_background_child_sessions_before_returning() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&["--spawn-child", "ses_child_1", "--log", &wire.flag()]),
+        None,
+        answering_nothing(),
+    );
+    let (link, _) = session.expect_opened_with();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    session.session.stop_before_quit();
+
+    assert!(!is_running(pid));
+    assert_eq!(
+        wire.closed_sessions(),
+        vec!["ses_child_1".to_owned(), link.session_id]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_that_ignores_close_is_killed_after_the_deadline() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&[
+            "--spawn-child",
+            "ses_child_1",
+            "--ignore-close",
+            "--log",
+            &wire.flag(),
+        ]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    let dropped = instant::Instant::now();
+    drop(session);
+    within(exited(pid));
+    let waited = dropped.elapsed();
+    drop(executor);
+
+    assert_eq!(wire.closed_sessions(), vec!["ses_child_1".to_owned()]);
+    assert!(
+        waited >= STOP_CANCEL_DEADLINE && waited < STOP_CANCEL_DEADLINE * 5,
+        "killed after {waited:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_without_close_capability_is_not_sent_session_close() {
+    let wire = WireLog::new();
+    let session = TestSession::start(
+        fake_agent(&[
+            "--spawn-child",
+            "ses_child_1",
+            "--no-close",
+            "--log",
+            &wire.flag(),
+        ]),
+        None,
+        answering_nothing(),
+    );
+    session.expect_opened();
+    session.wait_for_turn_end();
+    let pid = session.session.pid().unwrap();
+
+    let TestSession {
+        session, executor, ..
+    } = session;
+    drop(session);
+    within(exited(pid));
+    drop(executor);
+
+    assert_eq!(wire.closed_sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn child_session_ids_are_extracted_from_updates_and_deduplicated() {
+    let from_raw_output = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_parent",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "status": "completed",
+                "rawOutput": { "metadata": { "sessionID": "ses_child_1", "status": "running" } }
+            }
+        }
+    });
+    assert_eq!(child_session_ids_in(&from_raw_output), vec!["ses_child_1"]);
+
+    let from_update_meta = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_parent",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "_meta": { "opencode/child-session": { "id": "ses_child_2", "parentID": "ses_parent" } }
+            }
+        }
+    });
+    assert_eq!(child_session_ids_in(&from_update_meta), vec!["ses_child_2"]);
+
+    let duplicates_and_parent = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_parent",
+            "_meta": { "opencode/child-session": { "id": "ses_child_3" } },
+            "update": {
+                "_meta": { "opencode/child-session": { "id": "ses_parent" } },
+                "rawOutput": { "metadata": { "sessionID": "ses_child_3" } }
+            }
+        }
+    });
+    assert_eq!(
+        child_session_ids_in(&duplicates_and_parent),
+        vec!["ses_child_3"]
+    );
+
+    let non_update = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": { "sessionId": "ses_child_1" }
+    });
+    assert!(child_session_ids_in(&non_update).is_empty());
 }
