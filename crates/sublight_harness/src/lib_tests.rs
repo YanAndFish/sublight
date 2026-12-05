@@ -13,7 +13,8 @@ use api::message::Message as Kind;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
 use api::request::settings::custom_model_providers::CustomEndpointSchema;
-use api::response_event::stream_finished::Reason;
+use api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind as ActionKind;
+use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 
 fn first_request(query: &str) -> api::Request {
     request(
@@ -25,6 +26,19 @@ fn first_request(query: &str) -> api::Request {
 
 fn secs(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
+}
+
+fn action_names(card: &ChatGptSubscriptionError) -> Vec<&'static str> {
+    card.actions
+        .iter()
+        .map(|action| match action.kind {
+            Some(ActionKind::OpenUrl(_)) => "open_settings",
+            Some(ActionKind::Retry(_)) => "retry",
+            Some(ActionKind::ContinueWithWarpCredits(_)) => "continue_with_credits",
+            Some(ActionKind::CopyText(_)) => "copy_text",
+            None => "none",
+        })
+        .collect()
 }
 
 /// The text of every `AgentOutput` the events add or append, concatenated.
@@ -770,10 +784,10 @@ fn a_refused_first_request_still_creates_the_root_and_keeps_the_query() {
     );
     let card = card(&events);
     assert_eq!(card.code, "no_endpoint");
+    assert_eq!(action_names(card), ["open_settings", "retry"]);
     assert!(matches!(
         card.actions[0].kind,
-        Some(api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind::OpenUrl(ref open))
-            if open.url == "app://settings/models"
+        Some(ActionKind::OpenUrl(ref open)) if open.url == "app://settings/models"
     ));
     let mut store = Store::default();
     store.apply(&events);
@@ -804,7 +818,18 @@ fn cards_offer_settings_only_when_the_app_can_open_them() {
 
     let card = card(&events);
     assert_eq!(card.code, "unauthorized");
-    assert!(card.actions.is_empty());
+    assert_eq!(action_names(card), ["retry"]);
+}
+
+#[test]
+fn cards_the_user_fixes_in_settings_offer_settings_then_retry() {
+    let harness = Harness::new(vec![Canned::status(401, "")]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unauthorized");
+    assert_eq!(action_names(card), ["open_settings", "retry"]);
 }
 
 #[test]
@@ -813,14 +838,7 @@ fn retryable_cards_offer_a_retry() {
 
     let events = harness.run(first_request("hi"));
 
-    assert!(card(&events).actions.iter().any(|action| matches!(
-        action.kind,
-        Some(
-            api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind::Retry(
-                _
-            )
-        )
-    )));
+    assert!(action_names(card(&events)).contains(&"retry"));
 }
 
 #[test]

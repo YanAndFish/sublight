@@ -23,9 +23,10 @@ pub(crate) fn system_prompt(values: &PromptValues) -> String {
     })
 }
 
-/// Fills `{{slot}}` placeholders. A section (a heading and the lines up to the next heading, or
-/// the lines before the first heading) is left out when any of its slots has no value or an
-/// empty one.
+/// Fills `{{slot}}` placeholders. `value` returns `None` for a slot it does not know, which stays
+/// in the text as written: the prompt shows the model literal double braces. A section (a heading
+/// and the lines up to the next heading, or the lines before the first heading) is left out when
+/// any of its known slots is empty.
 fn render<'a>(template: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
     let mut sections: Vec<Vec<&str>> = Vec::new();
     for line in template.lines() {
@@ -51,11 +52,16 @@ fn render_section<'a>(section: &str, value: &impl Fn(&str) -> Option<&'a str>) -
         let Some(len) = rest[start..].find("}}") else {
             break;
         };
-        let slot = rest[start + 2..start + len].trim();
-        let filled = value(slot).filter(|filled| !filled.is_empty())?;
-        rendered.push_str(&rest[..start]);
-        rendered.push_str(filled);
-        rest = &rest[start + len + 2..];
+        let end = start + len + 2;
+        match value(rest[start + 2..start + len].trim()) {
+            Some("") => return None,
+            Some(filled) => {
+                rendered.push_str(&rest[..start]);
+                rendered.push_str(filled);
+            }
+            None => rendered.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
     }
     rendered.push_str(rest);
     Some(rendered)
@@ -98,7 +104,9 @@ pub(crate) fn environment_message(context: &api::InputContext) -> Option<String>
         return None;
     }
     Some(format!(
-        "<environment>\n{}\n</environment>",
+        "Context about my environment, in case it is useful:\n<environment>\n{}\n</environment>\n\n\
+         <system-reminder>Only bring up this environment context when it is directly relevant to \
+         what I ask.</system-reminder>",
         lines.join("\n")
     ))
 }

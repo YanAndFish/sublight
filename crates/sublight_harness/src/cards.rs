@@ -96,7 +96,8 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  endpoint in settings."
             ),
         )
-        .settings(settings_url),
+        .settings(settings_url)
+        .retry(),
         Failure::Unauthorized { status } => Card::new(
             "unauthorized",
             "The endpoint needs an API key",
@@ -105,7 +106,8 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  this endpoint in settings."
             ),
         )
-        .settings(settings_url),
+        .settings(settings_url)
+        .retry(),
         Failure::ModelNotFound => Card::new(
             "model_not_found",
             "Model not found",
@@ -114,7 +116,8 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  or pick another model."
             ),
         )
-        .settings(settings_url),
+        .settings(settings_url)
+        .retry(),
         Failure::EndpointNotFound => Card::new(
             "endpoint_not_found",
             "Model endpoint not found",
@@ -124,7 +127,8 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  model name {model} is right."
             ),
         )
-        .settings(settings_url),
+        .settings(settings_url)
+        .retry(),
         Failure::Rejected { status } => Card::new(
             "rejected",
             "The request was rejected",
@@ -239,6 +243,7 @@ pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&Stri
         ),
     }
     .settings(settings_url)
+    .retry()
 }
 
 pub(crate) fn unsupported_input(kind: &str) -> Card {

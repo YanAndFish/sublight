@@ -6,8 +6,10 @@ use super::{
     PromptValues, environment_message, ignored_context, query_message, render, system_prompt,
 };
 
+const KNOWN_SLOTS: [&str; 2] = ["{{product_name}}", "{{model_name}}"];
+
 #[test]
-fn the_system_prompt_fills_every_slot() {
+fn the_system_prompt_fills_every_known_slot() {
     let prompt = system_prompt(&PromptValues {
         product_name: "Acme Term",
         model_name: "qwen3-coder",
@@ -15,29 +17,55 @@ fn the_system_prompt_fills_every_slot() {
 
     assert!(prompt.contains("Acme Term"));
     assert!(prompt.contains("qwen3-coder"));
-    assert!(!prompt.contains("{{"));
+    for slot in KNOWN_SLOTS {
+        assert!(!prompt.contains(slot), "{slot} left unfilled");
+    }
+    assert!(prompt.contains("{{secret_name}}"));
 }
 
 #[test]
-fn a_slot_without_a_value_drops_its_section() {
-    let prompt = system_prompt(&PromptValues {
-        product_name: "",
+fn an_empty_model_name_drops_only_the_model_section() {
+    let values = PromptValues {
+        product_name: "Acme Term",
         model_name: "qwen3-coder",
+    };
+    let with_model = system_prompt(&values);
+    let without_model = system_prompt(&PromptValues {
+        model_name: "",
+        ..values
     });
 
-    assert!(!prompt.contains("{{"));
-    assert!(!prompt.contains("# Product"));
-    assert!(prompt.contains("qwen3-coder"));
+    let headings = |prompt: &str| prompt.lines().filter(|line| line.starts_with('#')).count();
+    assert_eq!(headings(&without_model), headings(&with_model) - 1);
+    assert!(!without_model.contains("qwen3-coder"));
+    assert!(without_model.contains("Acme Term"));
+    assert!(without_model.contains("{{secret_name}}"));
+    for slot in KNOWN_SLOTS {
+        assert!(!without_model.contains(slot), "{slot} left unfilled");
+    }
 }
 
 #[test]
 fn sections_are_split_at_headings() {
     let template = "Intro {{a}}.\n\n# One\nUses {{b}} and {{a}}.\n\n# Two\nPlain.\n";
-    let values = HashMap::from([("a", "A")]);
+    let values = HashMap::from([("a", "A"), ("b", "")]);
 
     let rendered = render(template, |slot| values.get(slot).copied());
 
     assert_eq!(rendered, "Intro A.\n\n# Two\nPlain.");
+}
+
+#[test]
+fn unknown_slots_stay_as_written() {
+    let template = "Write {{secret_name}}, as in {{ FOO_API_KEY }}, for {{a}}.";
+    let values = HashMap::from([("a", "A")]);
+
+    let rendered = render(template, |slot| values.get(slot).copied());
+
+    assert_eq!(
+        rendered,
+        "Write {{secret_name}}, as in {{ FOO_API_KEY }}, for A."
+    );
 }
 
 #[test]
@@ -66,8 +94,15 @@ fn the_environment_comes_from_the_stored_context() {
 
     assert_eq!(
         environment_message(&context).unwrap(),
-        "<environment>\nWorking directory: /work\nShell: fish\nCurrent time: \
-         1970-01-02T00:00:00Z\n</environment>"
+        "Context about my environment, in case it is useful:\n\
+         <environment>\n\
+         Working directory: /work\n\
+         Shell: fish\n\
+         Current time: 1970-01-02T00:00:00Z\n\
+         </environment>\n\
+         \n\
+         <system-reminder>Only bring up this environment context when it is directly relevant \
+         to what I ask.</system-reminder>"
     );
     assert_eq!(environment_message(&api::InputContext::default()), None);
 }
