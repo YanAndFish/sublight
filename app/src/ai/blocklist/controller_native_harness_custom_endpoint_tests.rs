@@ -48,7 +48,7 @@ fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
 }
 
 /// A pane whose user has no account, as in Sublight.
-fn logged_out_pane(app: &mut App) -> ControllerHarness {
+pub(super) fn logged_out_pane(app: &mut App) -> ControllerHarness {
     let harness = controller_harness(app);
     app.read(|ctx| {
         let auth = AuthStateProvider::as_ref(ctx).get();
@@ -85,7 +85,7 @@ fn agent_mode_choices(app: &App) -> Vec<String> {
     })
 }
 
-fn select_model(app: &mut App, harness: &ControllerHarness, id: &str) {
+pub(super) fn select_model(app: &mut App, harness: &ControllerHarness, id: &str) {
     let terminal_id = harness.terminal_id();
     LLMPreferences::handle(&*app).update(app, |prefs, ctx| {
         prefs.update_preferred_agent_mode_llm(

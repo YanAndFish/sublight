@@ -3,8 +3,10 @@
 //! controller the way a server response arrives, then reading back what the next request would
 //! carry, what is persisted and what a restore rebuilds.
 //!
-//! No test here sends a request: streams are test doubles, and every tool call the canned
-//! responses queue waits for approval instead of running and reporting back.
+//! Streams are test doubles, and every tool call the canned responses queue waits for approval
+//! instead of running and reporting back. The one test without doubles,
+//! `harness_answers_persist_restore_and_extend_the_same_model_input`, sends its requests through
+//! the harness to a scripted endpoint on loopback.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,11 +14,15 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
+use futures::StreamExt as _;
+use futures::channel::oneshot;
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
+use warp_core::offline::override_offline;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskServerData,
@@ -28,12 +34,13 @@ use warp_multi_agent_api::{ClientAction, ResponseEvent};
 use warpui::{App, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use crate::GlobalResourceHandlesProvider;
+use crate::ai::agent::api::generate_multi_agent_output;
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, FinishedAIAgentOutput, RequestCommandOutputResult, RunningCommand,
-    UserQueryMode,
+    AIAgentOutputStatus, FinishedAIAgentOutput, PassiveSuggestionTrigger,
+    RequestCommandOutputResult, RunningCommand, UserQueryMode,
 };
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
@@ -44,12 +51,18 @@ use crate::ai::blocklist::{
     BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RequestInput, ResponseStream,
     ResponseStreamId,
 };
+use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
     AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
 };
+use crate::server::server_api::ServerApiProvider;
+use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::model::block::BlockId;
+use crate::workspaces::user_workspaces::TeamlessScopeForTest;
+
+use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
 const ROOT: &str = "root-1";
@@ -1994,4 +2007,173 @@ fn query_during_command() -> AIAgentInput {
         });
     }
     input
+}
+
+const LOCAL_MODEL: &str = "local-model";
+const LOCAL_MODEL_ID: &str = "00000000-0000-4000-8000-0000000010ca";
+
+/// A Chat Completions stream answering `parts` as text.
+fn chat_answer(parts: &[&str]) -> Vec<u8> {
+    parts
+        .iter()
+        .map(
+            |part| serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": part } }] }),
+        )
+        .chain([serde_json::json!({
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        })])
+        .map(|payload| format!("data: {payload}\n\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Sends `query` on the conversation through the agent request path while offline, and applies
+/// the events the harness answers with the way the controller applies a server response.
+async fn harness_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    query: &str,
+) {
+    let mut params = harness.update_controller(app, |controller, ctx| {
+        controller
+            .build_passive_suggestions_request_params(
+                Some(conversation_id),
+                PassiveSuggestionTrigger::FilesChanged,
+                vec![],
+                ctx,
+            )
+            .expect("the request params build")
+            .1
+    });
+    params.input = vec![user_query_input(query)];
+    let (_cancel, cancellation_rx) = oneshot::channel();
+    let events = generate_multi_agent_output(
+        ServerApiProvider::new_for_test().get(),
+        params,
+        RequestTeamScope::from_scope(&TeamlessScopeForTest),
+        cancellation_rx,
+    )
+    .await
+    .expect("the request converts")
+    .map(|event| event.expect("the harness reports failures in its events"))
+    .collect::<Vec<_>>()
+    .await;
+
+    let root = optimistic_root_id(app, conversation_id);
+    let (_, stream) = start_request(
+        app,
+        harness,
+        conversation_id,
+        vec![(root, vec![user_query_input(query)])],
+    );
+    emit(app, &stream, events);
+    end_stream(app, &stream);
+    settle(app, |app| {
+        conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+    })
+    .await;
+}
+
+/// `send_request_input` still refuses agent requests offline, so the requests are built with the
+/// controller's own request builder and sent through the request path here.
+#[test]
+fn harness_answers_persist_restore_and_extend_the_same_model_input() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let mut endpoint = mockito::Server::new();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_answer(&["Hello", ", world"]),
+                    _ => chat_answer(&["Again"]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "say hello").await;
+
+        let token = with_conversation(&app, conversation_id, |conversation| {
+            conversation.server_conversation_token().cloned()
+        })
+        .expect("the harness gave the conversation a token");
+        assert!(sublight_harness::is_harness_conversation(token.as_str()));
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, &root)),
+            vec!["user_query:say hello", "output:Hello, world"]
+        );
+        let persisted = persistence.latest(&mut app, conversation_id).await;
+        assert_eq!(
+            AgentConversationSummary::from_tasks(persisted.tasks.iter()).initial_query,
+            "say hello"
+        );
+        let restored = restore(persisted);
+        assert_eq!(restored.server_conversation_token(), Some(&token));
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+
+        let terminal_id = harness.terminal_id();
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                history.restore_conversations(terminal_id, vec![restored], ctx);
+            });
+        });
+        harness_turn(&mut app, &harness, conversation_id, "again").await;
+
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, &root)),
+            vec![
+                "user_query:say hello",
+                "output:Hello, world",
+                "user_query:again",
+                "output:Again"
+            ]
+        );
+        let bodies = bodies.lock().unwrap();
+        let [first, second] = bodies.as_slice() else {
+            panic!("expected two model calls, got {}", bodies.len());
+        };
+        let first = first["messages"]
+            .as_array()
+            .expect("the first call has messages");
+        let second = second["messages"]
+            .as_array()
+            .expect("the second call has messages");
+        assert!(
+            second.starts_with(first),
+            "the second model input extends the first:\n{first:#?}\n{second:#?}"
+        );
+        assert_eq!(second.len(), first.len() + 2, "{second:#?}");
+    });
 }
