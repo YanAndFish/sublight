@@ -71,3 +71,4 @@ __pycache__/
 .note/
 .claude/scheduled_tasks.lock
 docs/fork/results
+docs/fork/captured-prompts
