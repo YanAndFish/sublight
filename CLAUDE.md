@@ -9,7 +9,7 @@
 - `docs/fork/progress.md`：当前进度、未验证项、待决事项、已做的决定。
 - `docs/fork/landing-plan.md`：里程碑计划（M0–M5）。
 - 涉及文案或图形时读 `docs/fork/branding.md`；涉及网络、凭据、许可证时读 `docs/fork/compliance.md`。
-- 涉及代理的工具调用、MCP、权限确认时读 `docs/fork/host-tools.md`（M4 设计）和 `docs/fork/opencode-acp.md`（代理的实测行为）。
+- 涉及 Agent 的模型循环、模型端点与密钥、工具调用、权限确认时读 `docs/fork/native-harness.md`（M4 设计：Sublight 自为 harness，含未决事项与待验证的假设）。涉及外部代理（OpenCode，M3）时读 `docs/fork/opencode-acp.md`（代理的实测行为）。`docs/fork/host-tools.md` 是已搁置的设计，只作档案。
 
 ## AGENTS.md 中对本分叉不适用的部分
 
@@ -37,7 +37,7 @@
 ## 合规红线（详见 docs/fork/compliance.md）
 
 - 不新增任何对 `*.warp.dev`、Firebase、RudderStack、Sentry 的请求。
-- 应用不读取、存储、转发 OpenCode 或模型服务商的凭据；登录由用户在终端里运行 `opencode auth login`。
+- 应用不读取、提取、借用其他代理工具（OpenCode、Claude Code、Codex 等）的凭据、令牌或登录态，不做订阅类 OAuth 登录；外部代理的登录由用户在终端里运行 `opencode auth login`。自为 harness 只使用用户在 Sublight 设置里自己填的 API Key 或端点：存系统钥匙串，只发往该端点，不进日志，不从环境变量或别处找密钥。
 - 不修改 OpenCode 二进制；产品名和功能名不含 "OpenCode"。
 - 只在本仓库（GitHub Releases）分发，不做 Homebrew 等其他渠道；不注册域名、不建站，Bundle ID 前缀固定为 `io.github.yanandfish`。
 

@@ -4,6 +4,7 @@
 //! two-layer model and the team-scoped policies that layer on top.
 
 use warp_core::features::FeatureFlag;
+use warp_core::offline::is_offline;
 use warpui::{AppContext, SingletonEntity};
 
 use super::UserWorkspaces;
@@ -179,12 +180,14 @@ impl UserWorkspaces {
     }
 
     /// Whether custom inference endpoints are enabled for the current user.
-    /// Anonymous or logged-out users are not allowed to use custom inference.
+    /// Anonymous or logged-out users are not allowed to use custom inference, except offline:
+    /// there is no account to sign in to, and the endpoints are the user's own.
     /// Controlled by the BYO_ENDPOINT billing policy.
     pub fn is_byo_endpoint_enabled(&self, app: &AppContext) -> bool {
-        if AuthStateProvider::as_ref(app)
-            .get()
-            .is_anonymous_or_logged_out()
+        if !is_offline()
+            && AuthStateProvider::as_ref(app)
+                .get()
+                .is_anonymous_or_logged_out()
         {
             return false;
         }

@@ -1,0 +1,447 @@
+//! What a user-configured custom endpoint reaches while offline and logged out: the model list,
+//! the model a pane resolves to, and the endpoint registry a request carries. Also pins where
+//! that registry can and cannot leave the process: agent requests to the server stop at
+//! `send_request_input`, and passive suggestions are off offline.
+//!
+//! No test here sends a request. Keys are obviously fake, and the keychain is a test double.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use ai::api_keys::{
+    ApiKeyManager, CustomEndpointDefinitions, CustomEndpointParams, CustomEndpointSchema,
+    validate_custom_endpoint_url,
+};
+use settings::Setting as _;
+use settings_value::SettingsValue as _;
+use warp_core::offline::override_offline;
+use warp_multi_agent_api::request::settings::custom_model_providers::CustomEndpointSchema as WireSchema;
+use warpui::{App, SingletonEntity as _};
+use warpui_extras::secure_storage;
+
+use crate::ai::agent::PassiveSuggestionTrigger;
+use crate::ai::agent::api::RequestParams;
+use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, controller_harness};
+use crate::ai::custom_endpoints;
+use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::auth::AuthStateProvider;
+use crate::settings::{AISettings, CustomEndpoints, init_and_register_user_preferences};
+use crate::workspaces::user_workspaces::{TeamlessScopeForTest, UserWorkspaces};
+
+const FAKE_KEY: &str = "sk-fake-native-harness-test-key";
+const ENDPOINT_URL: &str = "https://models.example.invalid/v1";
+const MODEL_NAME: &str = "fake-model";
+const CONFIG_KEY: &str = "00000000-0000-4000-8000-00000000c0de";
+const LOCAL_URL: &str = "http://localhost:11434/v1";
+
+fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
+    CustomEndpointParams {
+        name: "Fake endpoint".to_owned(),
+        url: url.to_owned(),
+        api_key: FAKE_KEY.to_owned(),
+        models: vec![(MODEL_NAME.to_owned(), None, Some(config_key.to_owned()))],
+        schema: CustomEndpointSchema::AnthropicMessages,
+    }
+}
+
+/// A pane whose user has no account, as in Sublight.
+fn logged_out_pane(app: &mut App) -> ControllerHarness {
+    let harness = controller_harness(app);
+    app.read(|ctx| {
+        let auth = AuthStateProvider::as_ref(ctx).get();
+        auth.set_user(None);
+        auth.set_credentials(None);
+        assert!(auth.is_anonymous_or_logged_out());
+    });
+    harness
+}
+
+fn add_endpoint(app: &mut App, url: &str, config_key: &str) -> anyhow::Result<usize> {
+    app.update(|ctx| custom_endpoints::add(endpoint_params(url, config_key), ctx))
+}
+
+fn agent_mode_choices(app: &App) -> Vec<String> {
+    app.read(|ctx| {
+        LLMPreferences::as_ref(ctx)
+            .get_base_llm_choices_for_agent_mode(&TeamlessScopeForTest, ctx)
+            .map(|llm| llm.id.to_string())
+            .collect()
+    })
+}
+
+fn select_model(app: &mut App, harness: &ControllerHarness, id: &str) {
+    let terminal_id = harness.terminal_id();
+    LLMPreferences::handle(&*app).update(app, |prefs, ctx| {
+        prefs.update_preferred_agent_mode_llm(
+            &TeamlessScopeForTest,
+            &LLMId::from(id),
+            terminal_id,
+            ctx,
+        );
+    });
+}
+
+fn request_params(app: &mut App, harness: &ControllerHarness) -> RequestParams {
+    harness.update_controller(app, |controller, ctx| {
+        controller
+            .build_passive_suggestions_request_params(
+                None,
+                PassiveSuggestionTrigger::FilesChanged,
+                vec![],
+                ctx,
+            )
+            .expect("the request params build")
+            .1
+    })
+}
+
+fn byo_gates(app: &App) -> (bool, bool) {
+    app.read(|ctx| {
+        let workspaces = UserWorkspaces::as_ref(ctx);
+        (
+            workspaces.is_byo_endpoint_enabled(ctx),
+            workspaces.is_byo_api_key_enabled(ctx),
+        )
+    })
+}
+
+/// The closed gate is the logged-out branch Sublight took before going offline opened it.
+#[test]
+fn logged_out_online_the_gate_hides_the_endpoint_and_strips_it_from_requests() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let pane = logged_out_pane(&mut app);
+        assert_eq!(byo_gates(&app), (false, false));
+
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        app.read(|ctx| {
+            assert_eq!(
+                ApiKeyManager::as_ref(ctx).custom_endpoints().len(),
+                1,
+                "the endpoint is stored even with the gate closed"
+            );
+        });
+
+        assert_eq!(agent_mode_choices(&app), ["auto"]);
+        select_model(&mut app, &pane, CONFIG_KEY);
+        let params = request_params(&mut app, &pane);
+        assert_eq!(
+            params.model.as_str(),
+            "auto",
+            "a selected custom model falls back"
+        );
+        assert!(params.custom_model_providers.is_none());
+        assert!(params.api_keys.is_none());
+    });
+}
+
+#[test]
+fn offline_the_gate_opens_for_endpoints_only() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _pane = logged_out_pane(&mut app);
+        assert_eq!(byo_gates(&app), (true, false));
+    });
+}
+
+#[test]
+fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+
+        assert_eq!(agent_mode_choices(&app), ["auto"]);
+        assert!(
+            request_params(&mut app, &pane)
+                .custom_model_providers
+                .is_none()
+        );
+
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        assert_eq!(agent_mode_choices(&app), ["auto", CONFIG_KEY]);
+        app.read(|ctx| {
+            let info = LLMPreferences::as_ref(ctx)
+                .custom_llm_info_for_id(&LLMId::from(CONFIG_KEY))
+                .expect("the custom model resolves");
+            assert_eq!(info.display_name, MODEL_NAME);
+            assert_eq!(info.description.as_deref(), Some("Custom · Fake endpoint"));
+        });
+
+        let params = request_params(&mut app, &pane);
+        assert_eq!(
+            params.model.as_str(),
+            "auto",
+            "adding an endpoint does not select it"
+        );
+        assert!(
+            params.custom_model_providers.is_some(),
+            "the registry rides along with every request once the gate is open"
+        );
+
+        select_model(&mut app, &pane, CONFIG_KEY);
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), CONFIG_KEY);
+        assert_eq!(
+            params.coding_model.as_str(),
+            "auto",
+            "only the base model follows the pane's choice"
+        );
+        assert!(
+            params.api_keys.is_none(),
+            "no provider keys are sent offline"
+        );
+        let providers = params
+            .custom_model_providers
+            .expect("the request carries the endpoint")
+            .providers;
+        let [provider] = providers.as_slice() else {
+            panic!("expected one provider, got {}", providers.len());
+        };
+        assert_eq!(provider.base_url, ENDPOINT_URL);
+        assert_eq!(provider.api_key, FAKE_KEY);
+        assert_eq!(provider.schema, WireSchema::AnthropicMessages as i32);
+        let [model] = provider.models.as_slice() else {
+            panic!("expected one model, got {}", provider.models.len());
+        };
+        assert_eq!(model.slug, MODEL_NAME);
+        assert_eq!(model.config_key, CONFIG_KEY);
+    });
+}
+
+#[test]
+fn offline_an_endpoint_without_a_given_config_key_gets_a_generated_one_as_its_model_id() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, "").expect("a valid endpoint is saved");
+        let choices = agent_mode_choices(&app);
+        let [_, generated] = choices.as_slice() else {
+            panic!("expected auto and the custom model: {choices:?}");
+        };
+        assert!(
+            uuid::Uuid::parse_str(generated).is_ok(),
+            "{generated} is a UUID"
+        );
+    });
+}
+
+#[test]
+fn a_local_http_endpoint_is_rejected_when_added_and_the_valid_one_stays() {
+    assert_eq!(
+        validate_custom_endpoint_url(LOCAL_URL),
+        Err("URL must use HTTPS")
+    );
+    assert_eq!(
+        validate_custom_endpoint_url("https://localhost:11434/v1"),
+        Err("URL must not use a local or private host")
+    );
+    assert_eq!(
+        validate_custom_endpoint_url("https://192.168.1.2/v1"),
+        Err("URL must not use a local or private host")
+    );
+    assert_eq!(validate_custom_endpoint_url(ENDPOINT_URL), Ok(()));
+
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        let error = add_endpoint(&mut app, LOCAL_URL, "00000000-0000-4000-8000-0000000010ca")
+            .expect_err("a local http endpoint is refused");
+        assert_eq!(error.to_string(), "invalid custom endpoint definition");
+
+        app.read(|ctx| {
+            assert_eq!(AISettings::as_ref(ctx).custom_endpoints.value().len(), 1);
+        });
+        assert_eq!(agent_mode_choices(&app), ["auto", CONFIG_KEY]);
+        let providers = request_params(&mut app, &pane)
+            .custom_model_providers
+            .expect("the valid endpoint is still sent")
+            .providers;
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].base_url, ENDPOINT_URL);
+    });
+}
+
+fn definitions_file_value(urls: &[(&str, &str)]) -> serde_json::Value {
+    let definitions: serde_json::Map<_, _> = urls
+        .iter()
+        .enumerate()
+        .map(|(index, (url, config_key))| {
+            (
+                format!("endpoint-{index}"),
+                serde_json::json!({
+                    "name": format!("Endpoint {index}"),
+                    "base_url": url,
+                    "schema": "openai_chat_completions",
+                    "models": [{ "name": MODEL_NAME, "config_key": config_key }],
+                }),
+            )
+        })
+        .collect();
+    serde_json::Value::Object(definitions)
+}
+
+#[test]
+fn one_invalid_endpoint_in_the_settings_file_discards_the_whole_collection() {
+    let valid_only = definitions_file_value(&[(ENDPOINT_URL, CONFIG_KEY)]);
+    let with_local = definitions_file_value(&[
+        (ENDPOINT_URL, CONFIG_KEY),
+        (LOCAL_URL, "00000000-0000-4000-8000-0000000010ca"),
+    ]);
+
+    assert_eq!(
+        CustomEndpointDefinitions::from_file_value(&valid_only).map(|d| d.len()),
+        Some(1)
+    );
+    assert!(CustomEndpointDefinitions::from_file_value(&with_local).is_none());
+    assert!(serde_json::from_value::<CustomEndpointDefinitions>(with_local).is_err());
+}
+
+/// A settings file the loader rejects for `custom_endpoints` invalidates the definitions; this is
+/// what the endpoint settings model does on that error.
+#[test]
+fn offline_invalidated_definitions_leave_no_custom_model_and_no_endpoint_in_requests() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        select_model(&mut app, &pane, CONFIG_KEY);
+
+        ApiKeyManager::handle(&app).update(&mut app, |manager, ctx| {
+            manager.invalidate_custom_endpoint_definitions(ctx);
+        });
+
+        app.read(|ctx| {
+            let manager = ApiKeyManager::as_ref(ctx);
+            assert!(!manager.custom_endpoint_settings_valid());
+            assert!(manager.custom_endpoints().is_empty());
+        });
+        assert_eq!(agent_mode_choices(&app), ["auto"]);
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), "auto");
+        assert!(params.custom_model_providers.is_none());
+    });
+}
+
+#[test]
+fn offline_agent_requests_to_the_server_stop_before_request_params_are_built() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+
+        let result = pane.update_controller(&mut app, |controller, ctx| {
+            controller.send_unit_test_suggestions_request(
+                "block output".to_owned(),
+                PassiveSuggestionTrigger::FilesChanged,
+                ctx,
+            )
+        });
+        let error = result.expect_err("the request is refused offline");
+        assert_eq!(
+            error.to_string(),
+            "agent requests to the server are disabled while offline"
+        );
+    });
+}
+
+#[test]
+fn offline_passive_suggestions_are_off() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _pane = logged_out_pane(&mut app);
+        app.read(|ctx| {
+            let settings = AISettings::as_ref(ctx);
+            assert!(settings.is_any_ai_enabled(ctx));
+            assert!(!settings.is_active_ai_enabled(ctx));
+            assert!(!settings.is_prompt_suggestions_enabled(ctx));
+            assert!(!settings.is_code_suggestions_enabled(ctx));
+        });
+    });
+}
+
+/// A keychain that keeps what is written, so a second manager can read it back.
+#[derive(Clone, Default)]
+struct InMemoryKeychain(Rc<RefCell<HashMap<String, String>>>);
+
+impl secure_storage::SecureStorage for InMemoryKeychain {
+    fn write_value(&self, key: &str, value: &str) -> Result<(), secure_storage::Error> {
+        self.0.borrow_mut().insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn read_value(&self, key: &str) -> Result<String, secure_storage::Error> {
+        self.0
+            .borrow()
+            .get(key)
+            .cloned()
+            .ok_or(secure_storage::Error::NotFound)
+    }
+
+    fn remove_value(&self, key: &str) -> Result<(), secure_storage::Error> {
+        self.0.borrow_mut().remove(key);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_added_endpoint_round_trips_through_settings_and_keychain_without_its_key_in_settings() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        app.update(init_and_register_user_preferences);
+        app.add_singleton_model(AISettings::new_with_defaults);
+        let keychain = InMemoryKeychain::default();
+        let registered = keychain.clone();
+        app.add_singleton_model(move |_| -> secure_storage::Model { Box::new(registered) });
+        app.add_singleton_model(ApiKeyManager::new);
+
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+
+        let stored = app.read(|ctx| {
+            let in_memory = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+            let stored = CustomEndpoints::read_from_preferences(
+                CustomEndpoints::preferences_for_setting(ctx),
+            )
+            .expect("the definitions are written to the preferences store");
+            assert_eq!(stored, in_memory);
+            stored
+        });
+        let file_value = stored.to_file_value();
+        assert!(
+            !file_value.to_string().contains(FAKE_KEY),
+            "the settings file holds no key: {file_value}"
+        );
+        assert!(file_value.to_string().contains(ENDPOINT_URL));
+        let reloaded = CustomEndpointDefinitions::from_file_value(&file_value)
+            .expect("the file value reads back");
+        assert_eq!(reloaded, stored);
+        assert!(
+            keychain
+                .0
+                .borrow()
+                .values()
+                .any(|value| value.contains(FAKE_KEY)),
+            "the key is in the keychain"
+        );
+
+        let restarted = app.add_model(ApiKeyManager::new);
+        restarted.update(&mut app, |manager, ctx| {
+            manager.set_custom_endpoint_definitions(reloaded, ctx);
+        });
+        restarted.read(&app, |manager, _| {
+            let [endpoint] = manager.custom_endpoints() else {
+                panic!("expected one endpoint");
+            };
+            assert_eq!(endpoint.url, ENDPOINT_URL);
+            assert_eq!(endpoint.api_key, FAKE_KEY);
+            assert_eq!(endpoint.schema, CustomEndpointSchema::AnthropicMessages);
+            assert_eq!(endpoint.models[0].config_key, CONFIG_KEY);
+            let providers = manager
+                .custom_model_providers_for_request(true)
+                .expect("the restarted manager builds the registry")
+                .providers;
+            assert_eq!(providers[0].api_key, FAKE_KEY);
+        });
+    });
+}

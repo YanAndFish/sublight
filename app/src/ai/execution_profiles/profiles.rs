@@ -2507,3 +2507,7 @@ impl SingletonEntity for AIExecutionProfilesModel {}
 #[cfg(test)]
 #[path = "profiles_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "profiles_native_harness_tests.rs"]
+mod native_harness_tests;
