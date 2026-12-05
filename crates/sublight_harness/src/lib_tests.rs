@@ -1,0 +1,1027 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::executor::block_on;
+use serde_json::{Value, json};
+use warp_multi_agent_api as api;
+
+use super::*;
+use crate::test_support::*;
+use api::client_action::Action;
+use api::message::Message as Kind;
+use api::request::input::Type as InputType;
+use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use api::request::settings::custom_model_providers::CustomEndpointSchema;
+use api::response_event::stream_finished::Reason;
+
+fn first_request(query: &str) -> api::Request {
+    request(
+        vec![],
+        "",
+        query_input(query, Some(context("/repo", 1_700_000_000))),
+    )
+}
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// The text of every `AgentOutput` the events add or append, concatenated.
+fn streamed_text(events: &[api::ResponseEvent]) -> String {
+    actions(events)
+        .into_iter()
+        .filter_map(|action| {
+            let message = match action {
+                Action::AddMessagesToTask(add) => add.messages.first()?,
+                Action::AppendToMessageContent(append) => append.message.as_ref()?,
+                _ => return None,
+            };
+            match &message.message {
+                Some(Kind::AgentOutput(output)) => Some(output.text.clone()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn chat_messages_sent(harness: &Harness, index: usize) -> Vec<Value> {
+    harness.transport.bodies()[index]["messages"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer() {
+    let harness = Harness::new(vec![answer(&["Hel", "lo"])]);
+    let request = first_request("say hello");
+    let sent_context = request.input.as_ref().unwrap().context.clone();
+
+    let events = harness.run(request);
+
+    assert_eq!(
+        shape(&events),
+        [
+            "init",
+            "create_task",
+            "add_messages",
+            "add_messages",
+            "append",
+            "finished"
+        ]
+    );
+    let init = init(&events);
+    assert_eq!(root_creations(&events), 1);
+    let Action::CreateTask(create) = actions(&events)[0] else {
+        panic!("the root task comes first");
+    };
+    let root = create.task.as_ref().unwrap().id.clone();
+
+    let added = added_messages(&events);
+    let Some(Kind::UserQuery(query)) = &added[0].message else {
+        panic!("the query is written back before the output");
+    };
+    assert_eq!(query.query, "say hello");
+    assert_eq!(query.context, sent_context);
+    for message in &added {
+        assert_eq!(message.task_id, root);
+        assert_eq!(message.request_id, init.request_id);
+        assert_eq!(
+            message.timestamp,
+            Some(prost_types::Timestamp::from(harness.clock.now()))
+        );
+    }
+    assert_ne!(added[0].id, added[1].id);
+    assert_eq!(streamed_text(&events), "Hello");
+
+    let finished = finished(&events);
+    assert!(matches!(finished.reason, Some(Reason::Done(_))));
+    assert_eq!(finished.token_usage.len(), 1);
+    assert_eq!(finished.token_usage[0].model_id, MODEL);
+    assert_eq!(finished.token_usage[0].total_input, 11);
+    assert_eq!(finished.token_usage[0].output, 7);
+
+    let mut store = Store::default();
+    store.apply(&events);
+    let messages = &store.root().messages;
+    assert_eq!(messages.len(), 2);
+    assert!(matches!(
+        &messages[1].message,
+        Some(Kind::AgentOutput(output)) if output.text == "Hello"
+    ));
+}
+
+#[test]
+fn a_follow_up_request_never_creates_the_root_again() {
+    let harness = Harness::new(vec![answer(&["one"]), answer(&["two"])]);
+    let mut store = Store::default();
+    store.apply(&harness.run(first_request("first")));
+    let root = store.root().id.clone();
+
+    let events = harness.run(store.request(query_input("second", None)));
+
+    assert_eq!(root_creations(&events), 0);
+    assert!(
+        added_messages(&events)
+            .iter()
+            .all(|message| message.task_id == root)
+    );
+    store.apply(&events);
+    assert_eq!(store.root().messages.len(), 4);
+}
+
+#[test]
+fn each_request_extends_the_previous_model_input_and_a_restore_rebuilds_it() {
+    let harness = Harness::new(vec![
+        Canned::sse(&[
+            reasoning("reasoning_content", "thinking it over"),
+            text("Hi"),
+            text(" there"),
+            finish("stop"),
+        ]),
+        answer(&["Second answer"]),
+        answer(&["Third answer"]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(request(
+        vec![],
+        "",
+        query_input("one", Some(context("/first", 100))),
+    )));
+    store.apply(&harness.run(store.request(query_input("two", Some(context("/second", 200))))));
+    let restored = store.restored();
+    harness.run(restored.request(resume_input()));
+
+    let first = chat_messages_sent(&harness, 0);
+    let second = chat_messages_sent(&harness, 1);
+    let third = chat_messages_sent(&harness, 2);
+    assert_eq!(second[..first.len()], first[..]);
+    assert_eq!(third[..second.len()], second[..]);
+    assert_eq!(
+        second[first.len()],
+        json!({ "role": "assistant", "content": "Hi there" })
+    );
+    assert_eq!(
+        third[second.len()..],
+        [json!({ "role": "assistant", "content": "Second answer" })]
+    );
+
+    let environment = first[1]["content"].as_str().unwrap();
+    assert!(environment.contains("Working directory: /first"));
+    assert!(environment.contains("Current time: 1970-01-01T00:01:40Z"));
+    assert!(
+        !serde_json::to_string(&third)
+            .unwrap()
+            .contains("thinking it over")
+    );
+}
+
+#[test]
+fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
+    let user_query = UserInputKind::UserQuery(api::request::input::UserQuery {
+        query: "hello".to_owned(),
+        ..Default::default()
+    });
+    let typed = |input_type| api::request::Input {
+        context: None,
+        r#type: Some(input_type),
+    };
+    let cases = [
+        (
+            "tool_call_result",
+            inputs(
+                vec![UserInputKind::ToolCallResult(Default::default())],
+                None,
+            ),
+        ),
+        (
+            "cli_agent_user_query",
+            inputs(
+                vec![UserInputKind::CliAgentUserQuery(Default::default())],
+                None,
+            ),
+        ),
+        (
+            "passive_suggestion_result",
+            inputs(
+                vec![UserInputKind::PassiveSuggestionResult(Default::default())],
+                None,
+            ),
+        ),
+        (
+            "tool_call_result",
+            inputs(
+                vec![
+                    user_query,
+                    UserInputKind::ToolCallResult(Default::default()),
+                ],
+                None,
+            ),
+        ),
+        ("empty_user_inputs", inputs(Vec::new(), None)),
+        (
+            "summarize_conversation",
+            typed(InputType::SummarizeConversation(Default::default())),
+        ),
+        (
+            "init_project_rules",
+            typed(InputType::InitProjectRules(Default::default())),
+        ),
+        (
+            "code_review",
+            typed(InputType::CodeReview(Default::default())),
+        ),
+        (
+            "invoke_skill",
+            typed(InputType::InvokeSkill(Default::default())),
+        ),
+        (
+            "generate_passive_suggestions",
+            typed(InputType::GeneratePassiveSuggestions(Default::default())),
+        ),
+        (
+            "missing_input",
+            api::request::Input {
+                context: None,
+                r#type: None,
+            },
+        ),
+    ];
+    let existing_root = api::Task {
+        id: "root".to_owned(),
+        ..Default::default()
+    };
+    for (kind, input) in cases {
+        for (tasks, root_creations_expected) in [(vec![], 1), (vec![existing_root.clone()], 0)] {
+            let harness = Harness::new(Vec::new());
+
+            let events = harness.run(request(tasks, "", input.clone()));
+
+            assert_eq!(card(&events).code, format!("unsupported_input.{kind}"));
+            assert_eq!(root_creations(&events), root_creations_expected);
+            assert!(added_messages(&events).is_empty(), "{kind}");
+            assert!(harness.transport.requests().is_empty(), "{kind}");
+        }
+    }
+}
+
+#[test]
+fn resume_calls_the_model_on_the_stored_history_without_writing_anything_back() {
+    let harness = Harness::new(vec![
+        Canned::Error(TransportError::ConnectionRefused),
+        answer(&["Recovered"]),
+    ]);
+    let mut store = Store::default();
+    let failed = harness.run(first_request("are you there?"));
+    assert_eq!(card(&failed).code, "connection_refused");
+    store.apply(&failed);
+
+    let events = harness.run(store.request(resume_input()));
+
+    assert_eq!(root_creations(&events), 0);
+    assert!(
+        added_messages(&events)
+            .iter()
+            .all(|message| matches!(message.message, Some(Kind::AgentOutput(_))))
+    );
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(sent.len(), 3, "system, environment and the stored query");
+    assert_eq!(
+        sent[2],
+        json!({ "role": "user", "content": "are you there?" })
+    );
+    assert_eq!(streamed_text(&events), "Recovered");
+}
+
+#[test]
+fn every_failure_ends_with_a_card_and_is_tried_once() {
+    let cases = [
+        (
+            Canned::Error(TransportError::ConnectionRefused),
+            "connection_refused",
+        ),
+        (
+            Canned::Error(TransportError::HostNotFound),
+            "host_not_found",
+        ),
+        (
+            Canned::Error(TransportError::ConnectFailed),
+            "connect_failed",
+        ),
+        (
+            Canned::status(
+                401,
+                r#"{"error":{"message":"Incorrect API key provided: sk-ab***yz"}}"#,
+            ),
+            "unauthorized",
+        ),
+        (Canned::status(403, "forbidden"), "unauthorized"),
+        (
+            Canned::status(
+                404,
+                r#"{"error":{"message":"The model `gpt-x` does not exist","code":"model_not_found"}}"#,
+            ),
+            "model_not_found",
+        ),
+        (
+            Canned::status(400, r#"{"error":"model 'gpt-x' not found"}"#),
+            "model_not_found",
+        ),
+        (
+            Canned::status(404, "<html>Not Found</html>"),
+            "endpoint_not_found",
+        ),
+        (
+            Canned::status(400, r#"{"error":{"message":"bad request"}}"#),
+            "rejected",
+        ),
+        (Canned::status(422, "{}"), "rejected"),
+        (
+            Canned::sse(&[text("partial"), finish("content_filter")]),
+            "content_filtered",
+        ),
+        (
+            Canned::ok(vec![Ok(Bytes::from_static(b"<html>hello</html>"))]),
+            "not_a_stream",
+        ),
+    ];
+    for (canned, code) in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        let card = card(&events);
+        assert_eq!(card.code, code);
+        assert!(!card.title.is_empty() && !card.message.is_empty(), "{code}");
+        assert_eq!(harness.transport.requests().len(), 1, "{code}");
+        assert!(harness.clock.sleeps().is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn a_context_overflow_ends_with_its_own_reason() {
+    let cases = [
+        Canned::status(
+            400,
+            r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
+        ),
+        Canned::status(
+            413,
+            r#"{"error":{"message":"prompt is too long: 210000 tokens"}}"#,
+        ),
+        Canned::sse(&[json!({
+            "error": { "message": "This model's maximum context length is 8192 tokens", "code": 400 }
+        })]),
+    ];
+    for canned in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert!(matches!(
+            finished(&events).reason,
+            Some(Reason::ContextWindowExceeded(_))
+        ));
+        assert_eq!(harness.transport.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_rate_limit_is_not_mistaken_for_a_context_overflow() {
+    let harness = Harness::new(vec![
+        Canned::status(
+            429,
+            r#"{"error":{"message":"too many tokens per minute"}}"#
+        );
+        4
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "rate_limited");
+}
+
+#[test]
+fn transient_failures_before_output_are_retried_three_times_with_backoff() {
+    let cases = [
+        (Canned::status(503, "overloaded"), "unavailable"),
+        (Canned::status(500, ""), "unavailable"),
+        (Canned::status(408, ""), "unavailable"),
+        (Canned::status(409, ""), "unavailable"),
+        (Canned::status(429, ""), "rate_limited"),
+        (Canned::Error(TransportError::Timeout), "timeout"),
+        (Canned::ok(vec![Err(TransportError::Read)]), "read_failed"),
+        (
+            Canned::sse(&[json!({ "choices": [{ "delta": { "role": "assistant" } }] })]),
+            "incomplete",
+        ),
+        (
+            Canned::sse(&[json!({ "error": { "message": "upstream hiccup" } })]),
+            "stream_error",
+        ),
+    ];
+    for (canned, code) in cases {
+        let harness = Harness::new(vec![canned; 4]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, code);
+        assert_eq!(harness.transport.requests().len(), 4, "{code}");
+        assert_eq!(
+            harness.clock.sleeps(),
+            [secs(2), secs(4), secs(8)],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn timeouts_come_from_the_clock() {
+    let harness = Harness::new(vec![Canned::Hang; 4]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "timeout");
+    assert_eq!(
+        harness.clock.sleeps(),
+        [
+            secs(300),
+            secs(2),
+            secs(300),
+            secs(4),
+            secs(300),
+            secs(8),
+            secs(300)
+        ]
+    );
+
+    let silent_body = Canned::ok(Vec::new()).hanging();
+    let harness = Harness::new(vec![silent_body, answer(&["late"])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    assert_eq!(harness.clock.sleeps(), [secs(900), secs(2)]);
+}
+
+#[test]
+fn a_retry_waits_at_least_as_long_as_the_server_asks_up_to_a_minute() {
+    let in_thirty_seconds =
+        chrono::DateTime::<chrono::Utc>::from(FakeClock::new().now() + Duration::from_secs(30))
+            .to_rfc2822();
+    let cases = [
+        (
+            Canned::status(429, "").with_header("Retry-After", "7"),
+            secs(7),
+        ),
+        (
+            Canned::status(503, "").with_header("retry-after-ms", "2500"),
+            Duration::from_millis(2500),
+        ),
+        (
+            Canned::status(429, "").with_header("retry-after", "120"),
+            secs(60),
+        ),
+        (
+            Canned::status(429, "").with_header("retry-after", &in_thirty_seconds),
+            secs(30),
+        ),
+        (
+            Canned::status(429, "").with_header("retry-after", "1"),
+            secs(2),
+        ),
+    ];
+    for (canned, expected) in cases {
+        let harness = Harness::new(vec![canned, answer(&["ok"])]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert!(is_done(&events));
+        assert_eq!(harness.clock.sleeps(), [expected]);
+    }
+}
+
+#[test]
+fn a_retry_that_succeeds_streams_the_answer_once() {
+    let harness = Harness::new(vec![
+        Canned::status(503, ""),
+        Canned::Error(TransportError::Read),
+        answer(&["finally"]),
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "finally");
+    assert_eq!(harness.clock.sleeps(), [secs(2), secs(4)]);
+}
+
+#[test]
+fn a_failure_after_output_started_is_reported_without_a_retry() {
+    let partial = || Ok(sse_bytes(&[text("partial")]));
+    let cases = [
+        (
+            Canned::ok(vec![partial(), Err(TransportError::Read)]),
+            "read_failed",
+            Vec::new(),
+        ),
+        (Canned::ok(vec![partial()]), "incomplete", Vec::new()),
+        (
+            Canned::ok(vec![
+                partial(),
+                Ok(sse_bytes(&[json!({ "error": { "message": "boom" } })])),
+            ]),
+            "stream_error",
+            Vec::new(),
+        ),
+        (
+            Canned::ok(vec![partial()]).hanging(),
+            "timeout",
+            vec![secs(900)],
+        ),
+        (
+            Canned::sse(&[reasoning("reasoning", "hmm")]),
+            "incomplete",
+            Vec::new(),
+        ),
+    ];
+    for (canned, code, sleeps) in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, code);
+        assert_eq!(harness.transport.requests().len(), 1, "{code}");
+        assert_eq!(harness.clock.sleeps(), sleeps, "{code}");
+        let mut store = Store::default();
+        store.apply(&events);
+    }
+}
+
+#[test]
+fn the_request_body_is_a_plain_streaming_chat_completion() {
+    let harness = Harness::new(vec![answer(&["ok"])]);
+
+    harness.run(first_request("hi"));
+
+    let request = &harness.transport.requests()[0];
+    assert_eq!(
+        request.url.as_str(),
+        "http://127.0.0.1:8123/v1/chat/completions"
+    );
+    let body = &harness.transport.bodies()[0];
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["messages", "model", "stream", "stream_options"]);
+    assert_eq!(body["model"], MODEL);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+    assert_eq!(body["messages"][0]["role"], "system");
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.expose().to_owned())
+    };
+    assert_eq!(header("User-Agent").as_deref(), Some("test-agent/1.0"));
+    assert_eq!(header("Authorization"), None);
+}
+
+#[test]
+fn the_completions_path_joins_any_base_address() {
+    let cases = [
+        (
+            "http://localhost:11434/v1",
+            "http://localhost:11434/v1/chat/completions",
+        ),
+        (
+            "http://localhost:11434/v1/",
+            "http://localhost:11434/v1/chat/completions",
+        ),
+        (
+            "https://api.example.com",
+            "https://api.example.com/chat/completions",
+        ),
+        (
+            "https://api.example.com/openai/v1?api-version=1",
+            "https://api.example.com/openai/v1/chat/completions?api-version=1",
+        ),
+    ];
+    for (base_url, expected) in cases {
+        let harness = Harness::new(vec![answer(&["ok"])]);
+        let provider = provider(
+            base_url,
+            "",
+            CustomEndpointSchema::OpenaiChatCompletions,
+            &[(MODEL, CONFIG_KEY)],
+        );
+
+        harness.run(request_to(provider, vec![], "", query_input("hi", None)));
+
+        assert_eq!(harness.transport.requests()[0].url.as_str(), expected);
+    }
+}
+
+#[test]
+fn a_key_is_sent_as_a_sensitive_bearer_token() {
+    let harness = Harness::new(vec![answer(&["ok"])]);
+    let provider = provider(
+        BASE_URL,
+        "  sk-test-key \n",
+        CustomEndpointSchema::OpenaiChatCompletions,
+        &[(MODEL, CONFIG_KEY)],
+    );
+
+    harness.run(request_to(provider, vec![], "", query_input("hi", None)));
+
+    let request = &harness.transport.requests()[0];
+    let authorization = request
+        .headers
+        .iter()
+        .find(|(name, _)| *name == "Authorization")
+        .map(|(_, value)| value)
+        .expect("a key is sent");
+    assert!(matches!(authorization, HeaderValue::Sensitive(_)));
+    assert_eq!(authorization.expose(), "Bearer sk-test-key");
+}
+
+#[test]
+fn neither_the_key_nor_the_address_leaks_into_events_or_debug_output() {
+    const KEY: &str = "sk-secret-123";
+    let base_url = "https://api.example.com/v1/private-path?token=abc123";
+    let provider = || {
+        provider(
+            base_url,
+            KEY,
+            CustomEndpointSchema::OpenaiChatCompletions,
+            &[(MODEL, CONFIG_KEY)],
+        )
+    };
+    let leaks = |text: &str| {
+        [KEY, "private-path", "abc123", base_url]
+            .iter()
+            .any(|secret| text.contains(secret))
+    };
+    let echoed_key = format!(r#"{{"error":{{"message":"Incorrect API key provided: {KEY}"}}}}"#);
+    let outcomes = [
+        answer(&["ok"]),
+        Canned::status(401, &echoed_key),
+        Canned::status(404, base_url),
+        Canned::Error(TransportError::HostNotFound),
+    ];
+    for canned in outcomes {
+        let harness = Harness::new(vec![canned]);
+        let mut request = request_to(provider(), vec![], "", query_input("hi", None));
+        let endpoint = endpoint::take_selected(&mut request).unwrap();
+        assert!(!leaks(&format!("{endpoint:?}")));
+        assert!(
+            !leaks(&format!("{request:?}")),
+            "no key is left in the request"
+        );
+
+        let events = harness.run_with(request, endpoint);
+
+        assert!(!leaks(&format!("{events:?}")));
+        assert!(!leaks(&format!("{:?}", harness.transport.requests())));
+    }
+
+    let refusals = [
+        CustomEndpointSchema::OpenaiResponses,
+        CustomEndpointSchema::AnthropicMessages,
+    ];
+    for schema in refusals {
+        let harness = Harness::new(Vec::new());
+        let mut provider = provider();
+        provider.schema = schema as i32;
+        let mut request = request_to(provider, vec![], "", query_input("hi", None));
+        let error = endpoint::take_selected(&mut request).unwrap_err();
+        assert!(!leaks(&format!("{error:?} {error}")));
+
+        let events = collect(refuse(request, error, harness.env()));
+
+        assert!(!leaks(&format!("{events:?}")));
+        assert!(card(&events).message.contains("api.example.com"));
+    }
+}
+
+#[test]
+fn run_mints_a_harness_token_unless_the_conversation_already_has_one() {
+    let cases = [
+        ("", None),
+        ("native-harness:earlier", Some("native-harness:earlier")),
+        ("3f1c-server-token", None),
+    ];
+    for (token, kept) in cases {
+        let harness = Harness::new(vec![answer(&["ok"])]);
+
+        let events = harness.run(request(vec![], token, query_input("hi", None)));
+
+        let conversation_id = &init(&events).conversation_id;
+        assert!(is_harness_conversation(conversation_id));
+        match kept {
+            Some(kept) => assert_eq!(conversation_id, kept),
+            None => assert_ne!(conversation_id, token),
+        }
+    }
+}
+
+#[test]
+fn refuse_keeps_any_token_and_otherwise_leaves_the_conversation_unpinned() {
+    let cases = [
+        ("native-harness:earlier", Some("native-harness:earlier")),
+        ("3f1c-server-token", Some("3f1c-server-token")),
+        ("", None),
+    ];
+    for (token, kept) in cases {
+        let harness = Harness::new(Vec::new());
+
+        let events = collect(refuse(
+            request(vec![], token, query_input("hi", None)),
+            ResolveError::NoEndpointConfigured,
+            harness.env(),
+        ));
+
+        let conversation_id = &init(&events).conversation_id;
+        match kept {
+            Some(kept) => assert_eq!(conversation_id, kept),
+            None => {
+                assert!(!conversation_id.is_empty());
+                assert!(!is_harness_conversation(conversation_id));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_first_request_still_creates_the_root_and_keeps_the_query() {
+    let harness = Harness::new(Vec::new());
+
+    let events = collect(refuse(
+        first_request("hello?"),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+
+    assert_eq!(
+        shape(&events),
+        ["init", "create_task", "add_messages", "finished"]
+    );
+    let card = card(&events);
+    assert_eq!(card.code, "no_endpoint");
+    assert!(matches!(
+        card.actions[0].kind,
+        Some(api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind::OpenUrl(ref open))
+            if open.url == "app://settings/models"
+    ));
+    let mut store = Store::default();
+    store.apply(&events);
+    assert!(matches!(
+        &store.root().messages[0].message,
+        Some(Kind::UserQuery(query)) if query.query == "hello?"
+    ));
+
+    let follow_up = collect(refuse(
+        store.request(resume_input()),
+        ResolveError::InvalidBaseUrl,
+        harness.env(),
+    ));
+
+    assert_eq!(shape(&follow_up), ["init", "finished"]);
+    assert_eq!(
+        super::test_support::card(&follow_up).code,
+        "invalid_base_url"
+    );
+}
+
+#[test]
+fn cards_offer_settings_only_when_the_app_can_open_them() {
+    let mut harness = Harness::new(vec![Canned::status(401, "")]);
+    harness.settings_url = None;
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unauthorized");
+    assert!(card.actions.is_empty());
+}
+
+#[test]
+fn retryable_cards_offer_a_retry() {
+    let harness = Harness::new(vec![Canned::Error(TransportError::ConnectionRefused)]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(card(&events).actions.iter().any(|action| matches!(
+        action.kind,
+        Some(
+            api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind::Retry(
+                _
+            )
+        )
+    )));
+}
+
+#[test]
+fn a_request_without_a_root_task_is_refused() {
+    let harness = Harness::new(Vec::new());
+    let subtask = api::Task {
+        id: "cli-1".to_owned(),
+        dependencies: Some(api::task::Dependencies {
+            parent_task_id: "gone".to_owned(),
+        }),
+        ..Default::default()
+    };
+
+    let events = harness.run(request(vec![subtask], "", query_input("hi", None)));
+
+    assert_eq!(shape(&events), ["init", "finished"]);
+    assert_eq!(card(&events).code, "missing_root_task");
+    assert!(harness.transport.requests().is_empty());
+}
+
+#[test]
+fn the_stream_is_lazy_and_dropping_it_drops_the_body() {
+    let harness = Harness::new(vec![
+        Canned::ok(vec![Ok(sse_bytes(&[text("first")]))]).hanging(),
+    ]);
+    let mut request = first_request("hi");
+    let endpoint = endpoint::take_selected(&mut request).unwrap();
+
+    let mut events = Box::pin(run(request, endpoint, harness.env()));
+    assert!(harness.transport.requests().is_empty());
+
+    block_on(async {
+        while let Some(event) = events.next().await {
+            if streamed_text(&[event]) == "first" {
+                break;
+            }
+        }
+    });
+    assert_eq!(harness.transport.opened_bodies(), 1);
+    assert_eq!(harness.transport.dropped_bodies(), 0);
+
+    drop(events);
+
+    assert_eq!(harness.transport.dropped_bodies(), 1);
+}
+
+#[test]
+fn the_stream_reader_tolerates_splits_noise_and_missing_markers() {
+    let body = concat!(
+        ": keepalive\r\n\r\n",
+        "event: message\r\n",
+        "id: 1\n",
+        "retry: 1000\n",
+        "data: null\n\n",
+        "data:\n\n",
+        "data: not json\n\n",
+        "data:{\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"h\u{e9}llo \u{1f30d}\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\", w\u{f6}rld\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4}}",
+    );
+    let byte_by_byte = body
+        .as_bytes()
+        .iter()
+        .map(|byte| Ok(Bytes::copy_from_slice(&[*byte])))
+        .collect();
+    let harness = Harness::new(vec![Canned::ok(byte_by_byte)]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "h\u{e9}llo \u{1f30d}, w\u{f6}rld");
+    let usage = &finished(&events).token_usage[0];
+    assert_eq!((usage.total_input, usage.output), (5, 4));
+}
+
+#[test]
+fn usage_may_arrive_on_a_choice_and_the_done_marker_ends_reading() {
+    let harness = Harness::new(vec![Canned::ok(vec![
+        Ok(sse_bytes(&[
+            text("ok"),
+            json!({
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "length",
+                    "usage": { "prompt_tokens": 9, "completion_tokens": 1, "prompt_tokens_details": { "cached_tokens": 4 } }
+                }]
+            }),
+        ])),
+        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        Err(TransportError::Read),
+    ])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    let usage = &finished(&events).token_usage[0];
+    assert_eq!(
+        (usage.total_input, usage.output, usage.input_cache_read),
+        (9, 1, 4)
+    );
+}
+
+#[test]
+fn a_body_that_breaks_after_the_finish_reason_still_counts_as_finished() {
+    let harness = Harness::new(vec![Canned::ok(vec![
+        Ok(sse_bytes(&[text("done"), finish("stop")])),
+        Err(TransportError::Read),
+    ])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    assert!(finished(&events).token_usage.is_empty());
+}
+
+#[test]
+fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration() {
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let harness = Harness::new(vec![Canned::sse(&[
+            reasoning(field, "Let me "),
+            reasoning(field, "think."),
+            text("Answer"),
+            finish("stop"),
+        ])]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(
+            shape(&events),
+            [
+                "init",
+                "create_task",
+                "add_messages",
+                "add_messages",
+                "append",
+                "update_message",
+                "add_messages",
+                "finished"
+            ],
+            "{field}"
+        );
+        let mut store = Store::default();
+        store.apply(&events);
+        let Some(Kind::AgentReasoning(reasoning)) = &store.root().messages[1].message else {
+            panic!("the reasoning message follows the query");
+        };
+        assert_eq!(reasoning.reasoning, "Let me think.");
+        assert!(reasoning.finished_duration.is_some());
+        let data: Value =
+            serde_json::from_str(&store.root().messages[1].server_message_data).unwrap();
+        assert_eq!(data["reasoning_field"], field);
+        assert!(matches!(
+            &store.root().messages[2].message,
+            Some(Kind::AgentOutput(output)) if output.text == "Answer"
+        ));
+    }
+}
+
+#[test]
+fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        reasoning("reasoning_content", "only thoughts"),
+        finish("stop"),
+    ])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(
+        shape(&events)[3..],
+        ["add_messages", "update_message", "finished"]
+    );
+}
+
+#[test]
+fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        text("Let me look."),
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "id": "call_1", "type": "function", "function": { "name": "ls", "arguments": "" } }
+        ] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "function": { "arguments": "{}" } }
+        ] } }] }),
+        finish("tool_calls"),
+    ])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Let me look.");
+    assert_eq!(added_messages(&events).len(), 2);
+}
+
+#[test]
+fn backoff_doubles_from_two_seconds_up_to_ten() {
+    assert_eq!(backoff(0, None), secs(2));
+    assert_eq!(backoff(1, None), secs(4));
+    assert_eq!(backoff(2, None), secs(8));
+    assert_eq!(backoff(3, None), secs(10));
+    assert_eq!(backoff(0, Some(secs(500))), secs(60));
+}

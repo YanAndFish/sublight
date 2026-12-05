@@ -1,0 +1,31 @@
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+
+use crate::Transport;
+
+/// What the harness needs from its host.
+pub struct HarnessEnv {
+    pub transport: Arc<dyn Transport>,
+    pub clock: Arc<dyn Clock>,
+    pub ids: Arc<dyn IdSource>,
+    /// Shown to the model in the system prompt; an empty name leaves that section out.
+    pub product_name: String,
+    pub user_agent: String,
+    /// Opened by the "Open settings" action on error cards; without it the cards offer no such
+    /// action.
+    pub settings_url: Option<String>,
+}
+
+#[async_trait]
+pub trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+
+    async fn sleep(&self, duration: Duration);
+}
+
+pub trait IdSource: Send + Sync {
+    /// Returns an id that no earlier call returned.
+    fn new_id(&self) -> String;
+}

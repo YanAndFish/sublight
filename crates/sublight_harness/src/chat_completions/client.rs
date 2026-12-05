@@ -1,0 +1,228 @@
+//! One streamed model call: send, check the status, read the body.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_stream::stream;
+use bytes::Bytes;
+use futures::future::{Either, select};
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt as _};
+
+use super::error::{self, Failure};
+use super::sse::DataLines;
+use super::wire::{
+    ChatMessage, ChatRequest, FinishReason, Payload, ReasoningField, StreamOptions, ToolCallKey,
+    Usage, parse_payload,
+};
+use crate::transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
+use crate::{Clock, ResolvedEndpoint, Secret};
+
+/// How long the endpoint may take to send response headers.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long the endpoint may stay silent between two body chunks.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(900);
+/// How much of an error response body is read for classification.
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+pub(crate) enum Step {
+    Delta(Delta),
+    Finished { usage: Option<Usage> },
+    Failed(Failure),
+}
+
+pub(crate) enum Delta {
+    Text(String),
+    Reasoning(ReasoningField, String),
+}
+
+pub(crate) fn chat_request(
+    endpoint: &ResolvedEndpoint,
+    messages: &[ChatMessage],
+    user_agent: &str,
+) -> HttpRequest {
+    let body = serde_json::to_vec(&ChatRequest {
+        model: endpoint.model(),
+        messages,
+        stream: true,
+        stream_options: StreamOptions {
+            include_usage: true,
+        },
+    })
+    .expect("the request body holds only strings and booleans");
+    let mut headers = vec![
+        (
+            "Content-Type",
+            HeaderValue::Plain("application/json".to_owned()),
+        ),
+        ("Accept", HeaderValue::Plain("text/event-stream".to_owned())),
+        ("User-Agent", HeaderValue::Plain(user_agent.to_owned())),
+    ];
+    if let Some(key) = endpoint.api_key() {
+        headers.push((
+            "Authorization",
+            HeaderValue::Sensitive(Secret::new(format!("Bearer {}", key.expose()))),
+        ));
+    }
+    HttpRequest {
+        url: endpoint.chat_completions_url(),
+        headers,
+        body: Bytes::from(body),
+    }
+}
+
+/// Sends `request` and streams what the model produces, ending with exactly one
+/// [`Step::Finished`] or [`Step::Failed`].
+pub(crate) fn attempt(
+    transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
+    request: HttpRequest,
+) -> impl Stream<Item = Step> + Send + 'static {
+    stream! {
+        let response = match within(&*clock, RESPONSE_TIMEOUT, transport.post(request)).await {
+            None => {
+                yield Step::Failed(Failure::Timeout);
+                return;
+            }
+            Some(Err(error)) => {
+                yield Step::Failed(error.into());
+                return;
+            }
+            Some(Ok(response)) => response,
+        };
+        let HttpResponse { status, headers, mut body } = response;
+        if !(200..300).contains(&status) {
+            let retry_after = error::retry_after(&headers, clock.now());
+            let error_body = read_error_body(&*clock, &mut body).await;
+            yield Step::Failed(error::from_status(
+                status,
+                retry_after,
+                &error::parse_error_body(&error_body),
+            ));
+            return;
+        }
+        let mut lines = DataLines::default();
+        let mut reading = Reading::default();
+        loop {
+            let (payloads, body_end) = match within(&*clock, CHUNK_TIMEOUT, body.next()).await {
+                None => (Vec::new(), Some(End::Broken(Failure::Timeout))),
+                Some(None) => (lines.finish().into_iter().collect(), Some(End::BodyEnded)),
+                Some(Some(Err(error))) => (Vec::new(), Some(End::Broken(error.into()))),
+                Some(Some(Ok(bytes))) => (lines.push(&bytes), None),
+            };
+            for payload in payloads {
+                let (deltas, end) = reading.accept(&payload);
+                for delta in deltas {
+                    yield Step::Delta(delta);
+                }
+                if let Some(end) = end {
+                    yield reading.finish(end);
+                    return;
+                }
+            }
+            if let Some(end) = body_end {
+                yield reading.finish(end);
+                return;
+            }
+        }
+    }
+}
+
+async fn within<T>(
+    clock: &dyn Clock,
+    limit: Duration,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    let future = pin!(future);
+    match select(future, clock.sleep(limit)).await {
+        Either::Left((value, _)) => Some(value),
+        Either::Right(((), _)) => None,
+    }
+}
+
+async fn read_error_body(
+    clock: &dyn Clock,
+    body: &mut BoxStream<'static, Result<Bytes, TransportError>>,
+) -> Vec<u8> {
+    let mut read = Vec::new();
+    while read.len() < ERROR_BODY_LIMIT {
+        match within(clock, CHUNK_TIMEOUT, body.next()).await {
+            Some(Some(Ok(bytes))) => read.extend_from_slice(&bytes),
+            Some(Some(Err(_)) | None) | None => break,
+        }
+    }
+    read.truncate(ERROR_BODY_LIMIT);
+    read
+}
+
+/// How a body stopped being read.
+enum End {
+    /// The `[DONE]` sentinel.
+    Done,
+    BodyEnded,
+    /// A read error or a timeout.
+    Broken(Failure),
+    /// An error object inside the stream.
+    Error(Failure),
+}
+
+/// What the stream has told so far.
+#[derive(Default)]
+struct Reading {
+    saw_chunk: bool,
+    finish_reason: Option<FinishReason>,
+    usage: Option<Usage>,
+    ignored_tool_calls: HashSet<ToolCallKey>,
+}
+
+impl Reading {
+    fn accept(&mut self, payload: &str) -> (Vec<Delta>, Option<End>) {
+        let chunk = match parse_payload(payload) {
+            Payload::Chunk(chunk) => chunk,
+            Payload::Done => return (Vec::new(), Some(End::Done)),
+            Payload::Ignored => return (Vec::new(), None),
+        };
+        self.saw_chunk = true;
+        self.usage = chunk.usage.or(self.usage);
+        self.finish_reason = chunk.finish_reason.or(self.finish_reason);
+        self.ignored_tool_calls.extend(chunk.tool_calls);
+        let mut deltas = Vec::new();
+        if let Some((field, text)) = chunk.reasoning {
+            deltas.push(Delta::Reasoning(field, text));
+        }
+        if let Some(text) = chunk.text {
+            deltas.push(Delta::Text(text));
+        }
+        let end = chunk
+            .error
+            .map(|error| End::Error(error::from_stream_error(&error)));
+        (deltas, end)
+    }
+
+    fn finish(&self, end: End) -> Step {
+        if !self.ignored_tool_calls.is_empty() {
+            log::debug!(
+                "Ignored {} tool call(s) the model streamed without being offered tools",
+                self.ignored_tool_calls.len()
+            );
+        }
+        let failure = match (end, self.finish_reason) {
+            (End::Error(failure), _) => Some(failure),
+            (_, Some(FinishReason::ContentFilter)) => Some(Failure::ContentFiltered),
+            (End::Done, _) | (End::BodyEnded | End::Broken(_), Some(_)) => None,
+            (End::BodyEnded, None) if self.saw_chunk => Some(Failure::Incomplete),
+            (End::BodyEnded, None) => Some(Failure::NotAStream),
+            (End::Broken(failure), None) => Some(failure),
+        };
+        if self.finish_reason == Some(FinishReason::Length) {
+            log::debug!("The model stopped at its output token limit");
+        }
+        match failure {
+            Some(failure) => Step::Failed(failure),
+            None => Step::Finished { usage: self.usage },
+        }
+    }
+}

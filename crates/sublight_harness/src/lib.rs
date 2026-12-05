@@ -1,0 +1,265 @@
+//! In-process agent loop: turns a protocol request into the response event stream by calling a
+//! user-configured model endpoint directly.
+//!
+//! The harness keeps no state between requests. Every call rebuilds the model input from the
+//! task history the request carries, and every stream starts with `StreamInit` and ends with
+//! `StreamFinished`, failures included.
+
+mod cards;
+mod chat_completions;
+pub mod endpoint;
+mod env;
+mod events;
+mod prompt;
+mod secret;
+mod transcript;
+mod transport;
+mod turn;
+
+use std::pin::pin;
+use std::time::Duration;
+
+use async_stream::stream;
+use futures::{Stream, StreamExt as _};
+use warp_multi_agent_api as api;
+
+use cards::{Card, CardContext};
+use chat_completions::client::{self, Step};
+use chat_completions::error::Failure;
+use endpoint::{ResolveError, ResolvedEndpoint};
+pub use env::{Clock, HarnessEnv, IdSource};
+use events::{Finish, OutputWriter, Stamp};
+use prompt::PromptValues;
+pub use secret::Secret;
+pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
+use turn::{Root, Turn, TurnInput};
+
+const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
+
+/// How often a transient failure is retried before any output has streamed.
+const MAX_RETRIES: u32 = 3;
+const FIRST_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// The longest delay a server's retry-after header can impose.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether `token` was minted by the harness; the app uses it to pin a conversation to this
+/// engine.
+pub fn is_harness_conversation(token: &str) -> bool {
+    token
+        .strip_prefix(HARNESS_CONVERSATION_PREFIX)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Answers `request` with the model at `endpoint`.
+///
+/// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
+/// Always ends with `StreamFinished`; failures are reported in-band, never as a missing
+/// terminator.
+pub fn run(
+    request: api::Request,
+    endpoint: ResolvedEndpoint,
+    env: HarnessEnv,
+) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
+    stream! {
+        let turn = Turn::from_request(request);
+        let conversation_id = match &turn.conversation_token {
+            Some(token) if is_harness_conversation(token) => token.clone(),
+            Some(_) | None => format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id()),
+        };
+        let (opening, opened) = open(turn, conversation_id, &env);
+        for event in opening {
+            yield event;
+        }
+        let Opened { stamp, history } = match opened {
+            Ok(opened) => opened,
+            Err(refusal) => {
+                yield events::finished(Finish::Card(refusal.card()), Vec::new());
+                return;
+            }
+        };
+        let card_context = CardContext {
+            host: endpoint.host(),
+            model: endpoint.model().to_owned(),
+            has_key: endpoint.api_key().is_some(),
+            settings_url: env.settings_url.clone(),
+        };
+        let system_prompt = prompt::system_prompt(&PromptValues {
+            product_name: &env.product_name,
+            model_name: endpoint.model(),
+        });
+        let messages = transcript::chat_messages(system_prompt, &history);
+        let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
+        let mut writer = OutputWriter::new(stamp);
+        let mut retries = 0;
+        let outcome = loop {
+            let mut steps = pin!(client::attempt(
+                env.transport.clone(),
+                env.clock.clone(),
+                http_request.clone(),
+            ));
+            let mut outcome = Err(Failure::Incomplete);
+            while let Some(step) = steps.next().await {
+                match step {
+                    Step::Delta(delta) => {
+                        for action in writer.write(delta) {
+                            yield events::action(action);
+                        }
+                    }
+                    Step::Finished { usage } => outcome = Ok(usage),
+                    Step::Failed(failure) => outcome = Err(failure),
+                }
+            }
+            match outcome {
+                Err(failure)
+                    if failure.is_transient() && !writer.wrote_output() && retries < MAX_RETRIES =>
+                {
+                    let delay = backoff(retries, failure.retry_after());
+                    log::debug!(
+                        "Model call to {} failed with {failure:?}; retrying in {delay:?}",
+                        card_context.host
+                    );
+                    env.clock.sleep(delay).await;
+                    retries += 1;
+                }
+                outcome => break outcome,
+            }
+        };
+        for action in writer.close() {
+            yield events::action(action);
+        }
+        match outcome {
+            Ok(usage) => {
+                let usage = usage
+                    .map(|usage| events::token_usage(endpoint.model(), usage))
+                    .into_iter()
+                    .collect();
+                yield events::finished(Finish::Done, usage);
+            }
+            Err(failure) => {
+                log::warn!("Model call to {} failed: {failure:?}", card_context.host);
+                let finish = match cards::for_failure(failure, &card_context) {
+                    Some(card) => Finish::Card(card),
+                    None => Finish::ContextWindowExceeded,
+                };
+                yield events::finished(finish, Vec::new());
+            }
+        }
+    }
+}
+
+/// The stream for a request that cannot start (no endpoint, unsupported protocol, model not
+/// configured). It keeps the conversation's token, or mints one without the harness mark, so the
+/// conversation stays unpinned.
+pub fn refuse(
+    request: api::Request,
+    error: ResolveError,
+    env: HarnessEnv,
+) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
+    stream! {
+        log::debug!("Refusing a request: {error}");
+        let turn = Turn::from_request(request);
+        let conversation_id = turn
+            .conversation_token
+            .clone()
+            .unwrap_or_else(|| env.ids.new_id());
+        let (opening, _) = open(turn, conversation_id, &env);
+        for event in opening {
+            yield event;
+        }
+        let card = cards::for_resolve_error(&error, env.settings_url.as_ref());
+        yield events::finished(Finish::Card(card), Vec::new());
+    }
+}
+
+enum Refusal {
+    MissingRootTask,
+    UnsupportedInput(&'static str),
+}
+
+impl Refusal {
+    fn card(&self) -> Card {
+        match self {
+            Self::MissingRootTask => cards::missing_root_task(),
+            Self::UnsupportedInput(kind) => cards::unsupported_input(kind),
+        }
+    }
+}
+
+struct Opened {
+    /// Stamps the messages this request adds to the root task.
+    stamp: Stamp,
+    /// The root task's messages, the written-back inputs included.
+    history: Vec<api::Message>,
+}
+
+/// The events that open every stream: `StreamInit`, the root task on a first request, and the
+/// new inputs written back to the root task. Returns them with what the model call needs, or
+/// with the reason the request cannot be answered.
+fn open(
+    turn: Turn,
+    conversation_id: String,
+    env: &HarnessEnv,
+) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+    let request_id = env.ids.new_id();
+    let mut opening = vec![events::stream_init(conversation_id, request_id.clone())];
+    let (task_id, mut history) = match turn.root {
+        Root::New => {
+            let task_id = env.ids.new_id();
+            opening.push(events::action(events::create_root_task(&task_id)));
+            (task_id, Vec::new())
+        }
+        Root::Existing { id, history } => (id, history),
+        Root::Missing => return (opening, Err(Refusal::MissingRootTask)),
+    };
+    let stamp = Stamp {
+        task_id,
+        request_id,
+        ids: env.ids.clone(),
+        clock: env.clock.clone(),
+    };
+    match turn.input {
+        TurnInput::New { items, context } => {
+            let written = events::written_back(items, context, &stamp);
+            log_ignored_context(&written);
+            opening.push(events::action(events::add_messages(
+                &stamp.task_id,
+                written.clone(),
+            )));
+            history.extend(written);
+        }
+        TurnInput::Resume => {}
+        TurnInput::Unsupported(kind) => {
+            log::debug!("Refusing unsupported input: {kind}");
+            return (opening, Err(Refusal::UnsupportedInput(kind)));
+        }
+    }
+    (opening, Ok(Opened { stamp, history }))
+}
+
+fn log_ignored_context(written: &[api::Message]) {
+    for message in written {
+        if let Some(api::message::Message::UserQuery(query)) = &message.message {
+            let ignored = prompt::ignored_context(query);
+            if !ignored.is_empty() {
+                log::debug!("The model input leaves out: {}", ignored.join(", "));
+            }
+        }
+    }
+}
+
+/// The delay before retry number `retries + 1`: exponential from [`FIRST_BACKOFF`] up to
+/// [`MAX_BACKOFF`], never shorter than what the server asked for (up to [`MAX_RETRY_AFTER`]).
+fn backoff(retries: u32, retry_after: Option<Duration>) -> Duration {
+    let exponential = FIRST_BACKOFF
+        .saturating_mul(2u32.saturating_pow(retries))
+        .min(MAX_BACKOFF);
+    exponential.max(retry_after.unwrap_or_default().min(MAX_RETRY_AFTER))
+}
+
+#[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

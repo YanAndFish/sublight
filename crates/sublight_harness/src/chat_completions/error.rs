@@ -1,0 +1,208 @@
+//! Classifies a failed model call once, so retrying and reporting branch on one enum.
+
+use std::time::{Duration, SystemTime};
+
+use chrono::DateTime;
+use serde_json::Value;
+
+use super::wire::{WireError, wire_error};
+use crate::TransportError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    ConnectionRefused,
+    HostNotFound,
+    ConnectFailed,
+    /// 401 or 403.
+    Unauthorized {
+        status: u16,
+    },
+    ModelNotFound,
+    /// A 404 that does not name the model: usually a wrong address.
+    EndpointNotFound,
+    ContextOverflow,
+    /// Any other client error.
+    Rejected {
+        status: u16,
+    },
+    ContentFiltered,
+    /// A successful response whose body held no stream chunk.
+    NotAStream,
+    Timeout,
+    /// 408, 409, 429, 5xx, or an error inside the stream that names no client error.
+    Unavailable {
+        status: Option<u16>,
+        retry_after: Option<Duration>,
+    },
+    /// The body ended before the model finished.
+    Incomplete,
+    ReadFailed,
+}
+
+impl Failure {
+    /// Whether retrying the same request may succeed.
+    pub(crate) fn is_transient(self) -> bool {
+        match self {
+            Self::Timeout | Self::Unavailable { .. } | Self::Incomplete | Self::ReadFailed => true,
+            Self::ConnectionRefused
+            | Self::HostNotFound
+            | Self::ConnectFailed
+            | Self::Unauthorized { .. }
+            | Self::ModelNotFound
+            | Self::EndpointNotFound
+            | Self::ContextOverflow
+            | Self::Rejected { .. }
+            | Self::ContentFiltered
+            | Self::NotAStream => false,
+        }
+    }
+
+    pub(crate) fn retry_after(self) -> Option<Duration> {
+        match self {
+            Self::Unavailable { retry_after, .. } => retry_after,
+            Self::ConnectionRefused
+            | Self::HostNotFound
+            | Self::ConnectFailed
+            | Self::Unauthorized { .. }
+            | Self::ModelNotFound
+            | Self::EndpointNotFound
+            | Self::ContextOverflow
+            | Self::Rejected { .. }
+            | Self::ContentFiltered
+            | Self::NotAStream
+            | Self::Timeout
+            | Self::Incomplete
+            | Self::ReadFailed => None,
+        }
+    }
+}
+
+impl From<TransportError> for Failure {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::ConnectionRefused => Self::ConnectionRefused,
+            TransportError::HostNotFound => Self::HostNotFound,
+            TransportError::ConnectFailed => Self::ConnectFailed,
+            TransportError::Timeout => Self::Timeout,
+            TransportError::Read => Self::ReadFailed,
+        }
+    }
+}
+
+/// Classifies a response with a non-success status.
+pub(crate) fn from_status(
+    status: u16,
+    retry_after: Option<Duration>,
+    error: &WireError,
+) -> Failure {
+    match status {
+        401 | 403 => Failure::Unauthorized { status },
+        429 => Failure::Unavailable {
+            status: Some(status),
+            retry_after,
+        },
+        400 | 413 if says_context_overflow(error) => Failure::ContextOverflow,
+        404 if says_model_not_found(error) => Failure::ModelNotFound,
+        404 => Failure::EndpointNotFound,
+        400 | 422 if says_model_not_found(error) => Failure::ModelNotFound,
+        408 | 409 | 500..=599 => Failure::Unavailable {
+            status: Some(status),
+            retry_after,
+        },
+        _ => Failure::Rejected { status },
+    }
+}
+
+/// Classifies an error object that arrived inside a stream.
+pub(crate) fn from_stream_error(error: &WireError) -> Failure {
+    match error.status.filter(|status| (100..=599).contains(status)) {
+        Some(status) => from_status(status, None, error),
+        None if says_context_overflow(error) => Failure::ContextOverflow,
+        None if says_model_not_found(error) => Failure::ModelNotFound,
+        None => Failure::Unavailable {
+            status: None,
+            retry_after: None,
+        },
+    }
+}
+
+/// Reads the error object of an error response body; any shape it cannot read becomes the
+/// message, so classification still sees the text.
+pub(crate) fn parse_error_body(body: &[u8]) -> WireError {
+    let text = String::from_utf8_lossy(body);
+    let parsed = serde_json::from_str::<Value>(&text).ok();
+    let from_json = parsed.as_ref().and_then(|value| {
+        wire_error(&value["error"])
+            .or_else(|| wire_error(&value["detail"]))
+            .or_else(|| value.get("message").and_then(|_| wire_error(value)))
+    });
+    from_json.unwrap_or_else(|| WireError {
+        message: text.into_owned(),
+        ..Default::default()
+    })
+}
+
+const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
+    "context_length_exceeded",
+    "context length",
+    "context window",
+    "context size",
+    "prompt is too long",
+    "input is too long",
+    "too many tokens",
+    "maximum prompt length",
+    "reduce the length of the messages",
+    "exceeds the maximum number of tokens",
+];
+
+fn says_context_overflow(error: &WireError) -> bool {
+    mentions_any(error, CONTEXT_OVERFLOW_PHRASES)
+}
+
+const MODEL_NOT_FOUND_PHRASES: &[&str] = &[
+    "not found",
+    "does not exist",
+    "unknown model",
+    "no such model",
+    "invalid model",
+];
+
+fn says_model_not_found(error: &WireError) -> bool {
+    if error.code.as_deref() == Some("model_not_found") {
+        return true;
+    }
+    let message = error.message.to_lowercase();
+    message.contains("model") && MODEL_NOT_FOUND_PHRASES.iter().any(|p| message.contains(p))
+}
+
+fn mentions_any(error: &WireError, phrases: &[&str]) -> bool {
+    let code = error.code.as_deref().unwrap_or_default().to_lowercase();
+    let message = error.message.to_lowercase();
+    phrases
+        .iter()
+        .any(|phrase| code.contains(phrase) || message.contains(phrase))
+}
+
+/// The delay a response asks for through `retry-after-ms` or `retry-after` (seconds or an HTTP
+/// date).
+pub(crate) fn retry_after(headers: &[(String, String)], now: SystemTime) -> Option<Duration> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
+        return Duration::try_from_secs_f64(millis / 1000.0).ok();
+    }
+    let value = header("retry-after")?;
+    if let Ok(seconds) = value.parse::<f64>() {
+        return Duration::try_from_secs_f64(seconds).ok();
+    }
+    let date = DateTime::parse_from_rfc2822(value).ok()?;
+    SystemTime::from(date).duration_since(now).ok()
+}
+
+#[cfg(test)]
+#[path = "error_tests.rs"]
+mod tests;

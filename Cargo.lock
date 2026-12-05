@@ -13443,6 +13443,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sublight_harness"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "field_mask",
+ "futures",
+ "log",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "url",
+ "warp_multi_agent_api",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

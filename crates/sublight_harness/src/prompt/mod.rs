@@ -1,0 +1,196 @@
+//! The text the model reads: the system prompt and the user messages rendered from a stored
+//! query and its context.
+
+use std::fmt::Write as _;
+
+use chrono::{DateTime, SecondsFormat};
+use warp_multi_agent_api as api;
+
+use api::attachment::Value as AttachmentValue;
+
+const SYSTEM_TEMPLATE: &str = include_str!("system.md");
+
+pub(crate) struct PromptValues<'a> {
+    pub(crate) product_name: &'a str,
+    pub(crate) model_name: &'a str,
+}
+
+pub(crate) fn system_prompt(values: &PromptValues) -> String {
+    render(SYSTEM_TEMPLATE, |slot| match slot {
+        "product_name" => Some(values.product_name),
+        "model_name" => Some(values.model_name),
+        _ => None,
+    })
+}
+
+/// Fills `{{slot}}` placeholders. A section (a heading and the lines up to the next heading, or
+/// the lines before the first heading) is left out when any of its slots has no value or an
+/// empty one.
+fn render<'a>(template: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in template.lines() {
+        match sections.last_mut() {
+            Some(section) if !line.starts_with('#') => section.push(line),
+            _ => sections.push(vec![line]),
+        }
+    }
+    let mut rendered = String::new();
+    for section in sections {
+        if let Some(text) = render_section(&section.join("\n"), &value) {
+            rendered.push_str(&text);
+            rendered.push('\n');
+        }
+    }
+    rendered.trim().to_owned()
+}
+
+fn render_section<'a>(section: &str, value: &impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let mut rendered = String::with_capacity(section.len());
+    let mut rest = section;
+    while let Some(start) = rest.find("{{") {
+        let Some(len) = rest[start..].find("}}") else {
+            break;
+        };
+        let slot = rest[start + 2..start + len].trim();
+        let filled = value(slot).filter(|filled| !filled.is_empty())?;
+        rendered.push_str(&rest[..start]);
+        rendered.push_str(filled);
+        rest = &rest[start + len + 2..];
+    }
+    rendered.push_str(rest);
+    Some(rendered)
+}
+
+/// The environment the query was asked in, or `None` when the context records none of it.
+pub(crate) fn environment_message(context: &api::InputContext) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(directory) = &context.directory {
+        if !directory.pwd.is_empty() {
+            lines.push(format!("Working directory: {}", directory.pwd));
+        }
+        if !directory.home.is_empty() {
+            lines.push(format!("Home directory: {}", directory.home));
+        }
+    }
+    if let Some(os) = &context.operating_system {
+        let os = format!("{} {}", os.platform, os.distribution);
+        if !os.trim().is_empty() {
+            lines.push(format!("Operating system: {}", os.trim()));
+        }
+    }
+    if let Some(shell) = &context.shell {
+        let shell = format!("{} {}", shell.name, shell.version);
+        if !shell.trim().is_empty() {
+            lines.push(format!("Shell: {}", shell.trim()));
+        }
+    }
+    if let Some(time) = context
+        .current_time
+        .as_ref()
+        .and_then(|time| DateTime::from_timestamp(time.seconds, time.nanos.max(0) as u32))
+    {
+        lines.push(format!(
+            "Current time: {}",
+            time.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<environment>\n{}\n</environment>",
+        lines.join("\n")
+    ))
+}
+
+/// The query followed by the command blocks and the text the user attached to it.
+pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
+    let mut message = query.query.clone();
+    #[allow(deprecated)]
+    let attached_commands = query
+        .context
+        .iter()
+        .flat_map(|context| &context.executed_shell_commands);
+    for command in attached_commands {
+        push_command(&mut message, None, command);
+    }
+    let mut referenced: Vec<_> = query.referenced_attachments.iter().collect();
+    referenced.sort_by_key(|(reference, _)| *reference);
+    for (reference, attachment) in referenced {
+        if let Some(AttachmentValue::ExecutedShellCommand(command)) = &attachment.value {
+            push_command(&mut message, Some(reference), command);
+        }
+    }
+    let selections = query
+        .context
+        .iter()
+        .flat_map(|context| &context.selected_text);
+    for selection in selections {
+        let _ = write!(
+            message,
+            "\n\n<selected_text>\n{}\n</selected_text>",
+            selection.text
+        );
+    }
+    message
+}
+
+fn push_command(
+    message: &mut String,
+    reference: Option<&str>,
+    command: &api::ExecutedShellCommand,
+) {
+    let open = match reference {
+        Some(reference) => format!("<attached_command reference=\"{reference}\">"),
+        None => "<attached_command>".to_owned(),
+    };
+    let _ = write!(
+        message,
+        "\n\n{open}\nCommand: {}\nExit code: {}\nOutput:\n{}\n</attached_command>",
+        command.command, command.exit_code, command.output
+    );
+}
+
+/// The kinds of context and attachments a query carries that the model input leaves out.
+pub(crate) fn ignored_context(query: &api::message::UserQuery) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if let Some(context) = &query.context {
+        let present = [
+            ("codebases", !context.codebases.is_empty()),
+            ("project_rules", !context.project_rules.is_empty()),
+            ("git", context.git.is_some()),
+            ("skills", context.updated_skills_context.is_some()),
+            ("lsp_servers", context.updated_lsp_servers_context.is_some()),
+            ("images", !context.images.is_empty()),
+            ("files", !context.files.is_empty()),
+        ];
+        ignored.extend(
+            present
+                .into_iter()
+                .filter(|(_, present)| *present)
+                .map(|(name, _)| name),
+        );
+    }
+    for attachment in query.referenced_attachments.values() {
+        #[allow(deprecated)]
+        let kind = match &attachment.value {
+            Some(AttachmentValue::ExecutedShellCommand(_)) => continue,
+            Some(AttachmentValue::PlainText(_)) => "plain_text_attachment",
+            Some(AttachmentValue::RunningShellCommand(_)) => "running_command_attachment",
+            Some(AttachmentValue::DriveObject(_)) => "drive_object_attachment",
+            Some(AttachmentValue::DiffHunk(_)) => "diff_hunk_attachment",
+            Some(AttachmentValue::DiffSet(_)) => "diff_set_attachment",
+            Some(AttachmentValue::DocumentContent(_)) => "document_attachment",
+            Some(AttachmentValue::FilePathReference(_)) => "file_reference_attachment",
+            None => "unknown_attachment",
+        };
+        if !ignored.contains(&kind) {
+            ignored.push(kind);
+        }
+    }
+    ignored
+}
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;
