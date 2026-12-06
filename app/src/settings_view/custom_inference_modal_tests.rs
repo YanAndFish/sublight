@@ -462,7 +462,11 @@ fn endpoint_form_valid_needs_a_key_only_for_endpoints_off_this_computer_and_priv
 
 #[test]
 fn endpoint_form_valid_refuses_a_key_an_http_header_cannot_carry() {
-    for key in ["sk-fake-\u{200B}key", "sk-fake\nkey", "sk-fake-\u{43a}\u{43b}\u{44e}\u{447}"] {
+    for key in [
+        "sk-fake-\u{200B}key",
+        "sk-fake\nkey",
+        "sk-fake-\u{43a}\u{43b}\u{44e}\u{447}",
+    ] {
         assert!(
             !is_endpoint_form_valid("Endpoint", "https://api.example.com/v1", key, true),
             "{key:?}"
@@ -482,7 +486,9 @@ fn a_key_an_http_header_cannot_carry_is_pointed_out_in_the_form() {
             CustomEndpointModal::new(None, None, ctx)
         });
 
-        modal.update(&mut app, |modal, ctx| modal.prefill(Some(&endpoint), Some(0), ctx));
+        modal.update(&mut app, |modal, ctx| {
+            modal.prefill(Some(&endpoint), Some(0), ctx)
+        });
         modal.read(&app, |modal, ctx| {
             assert!(modal.api_key_error.is_some());
             assert!(!modal.is_valid(ctx));
@@ -502,8 +508,14 @@ fn a_key_an_http_header_cannot_carry_is_pointed_out_in_the_form() {
 
 #[test]
 fn the_key_is_labelled_optional_only_for_an_endpoint_that_may_go_without_one() {
-    assert_eq!(api_key_label("http://localhost:11434/v1"), "API key (optional)");
-    assert_eq!(api_key_label("https://192.168.1.2/v1"), "API key (optional)");
+    assert_eq!(
+        api_key_label("http://localhost:11434/v1"),
+        "API key (optional)"
+    );
+    assert_eq!(
+        api_key_label("https://192.168.1.2/v1"),
+        "API key (optional)"
+    );
     assert_eq!(api_key_label("https://api.example.com/v1"), "API key");
     assert_eq!(api_key_label(""), "API key");
 }

@@ -142,7 +142,10 @@ fn offline_legacy_endpoints_move_to_the_settings_file_at_startup() {
             };
             assert_eq!(definition.base_url, legacy.url);
             let manager = ApiKeyManager::as_ref(ctx);
-            assert_eq!(manager.custom_endpoint_key(id), Some(legacy.api_key.as_str()));
+            assert_eq!(
+                manager.custom_endpoint_key(id),
+                Some(legacy.api_key.as_str())
+            );
             assert_eq!(manager.custom_endpoints(), std::slice::from_ref(&legacy));
         });
     });
@@ -207,16 +210,23 @@ fn adding_an_endpoint_deletes_the_keys_of_the_entries_it_drops_from_the_file() {
         add(endpoint_params(PUBLIC_URL, "sk-fake-added-key"), ctx).map(drop)
     });
     assert_eq!(keys.get("endpoint-ignored"), None);
-    assert_eq!(keys.get("endpoint-kept").map(String::as_str), Some("sk-fake-kept-key"));
+    assert_eq!(
+        keys.get("endpoint-kept").map(String::as_str),
+        Some("sk-fake-kept-key")
+    );
     assert!(keys.values().any(|key| key == "sk-fake-added-key"));
 }
 
 #[test]
 fn saving_an_endpoint_deletes_the_keys_of_the_entries_it_drops_from_the_file() {
-    let keys =
-        endpoint_keys_after_write(|ctx| save(0, endpoint_params(PUBLIC_URL, "sk-fake-new-key"), ctx));
+    let keys = endpoint_keys_after_write(|ctx| {
+        save(0, endpoint_params(PUBLIC_URL, "sk-fake-new-key"), ctx)
+    });
     assert_eq!(keys.get("endpoint-ignored"), None);
-    assert_eq!(keys.get("endpoint-kept").map(String::as_str), Some("sk-fake-new-key"));
+    assert_eq!(
+        keys.get("endpoint-kept").map(String::as_str),
+        Some("sk-fake-new-key")
+    );
 }
 
 #[test]
@@ -240,7 +250,10 @@ fn an_endpoint_whose_key_cannot_be_deleted_is_not_removed() {
         assert!(app.update(|ctx| remove(0, ctx)).is_err());
 
         assert_eq!(
-            keychain.endpoint_keys().get("endpoint-kept").map(String::as_str),
+            keychain
+                .endpoint_keys()
+                .get("endpoint-kept")
+                .map(String::as_str),
             Some("sk-fake-kept-key")
         );
         app.read(|ctx| {

@@ -327,8 +327,10 @@ fn hosted_endpoint(name: &str, api_key: &str) -> CustomEndpointParams {
 /// Adds the endpoints named `names`, each with its own key, and returns them in list order.
 fn add_hosted_endpoints(app: &mut App, names: &[&str]) {
     for name in names {
-        app.update(|ctx| custom_endpoints::add(hosted_endpoint(name, &format!("sk-fake-{name}")), ctx))
-            .expect("a valid endpoint is saved");
+        app.update(|ctx| {
+            custom_endpoints::add(hosted_endpoint(name, &format!("sk-fake-{name}")), ctx)
+        })
+        .expect("a valid endpoint is saved");
     }
 }
 

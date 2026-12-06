@@ -431,7 +431,9 @@ fn select_current_engine(
 }
 
 /// The endpoints the page lists, each with its id.
-fn listed_endpoints(app: &AppContext) -> impl Iterator<Item = (&CustomEndpointId, &CustomEndpoint)> {
+fn listed_endpoints(
+    app: &AppContext,
+) -> impl Iterator<Item = (&CustomEndpointId, &CustomEndpoint)> {
     let manager = ApiKeyManager::as_ref(app);
     manager
         .custom_endpoint_definitions()

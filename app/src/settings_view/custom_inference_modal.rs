@@ -861,7 +861,11 @@ impl View for CustomEndpointModal {
                 )
                 .with_border(Border::all(1.).with_border_fill(api_key_border_fill))
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-                .with_margin_bottom(if self.api_key_error.is_some() { 4. } else { 16. })
+                .with_margin_bottom(if self.api_key_error.is_some() {
+                    4.
+                } else {
+                    16.
+                })
                 .finish(),
                 API_KEY_SCROLL_POSITION_ID,
             )
