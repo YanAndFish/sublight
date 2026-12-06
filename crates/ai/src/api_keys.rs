@@ -449,6 +449,8 @@ fn is_restricted_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
+    // DNS reads one trailing dot as the root, so `localhost.` names the same host as `localhost`.
+    let host = host.strip_suffix('.').unwrap_or(host);
     host.eq_ignore_ascii_case("localhost")
         || host.to_ascii_lowercase().ends_with(".localhost")
         || host.parse::<IpAddr>().is_ok_and(is_restricted_ip)

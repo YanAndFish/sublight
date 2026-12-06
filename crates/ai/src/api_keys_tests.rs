@@ -329,7 +329,9 @@ fn custom_endpoint_definitions_reject_duplicate_model_config_keys() {
 const LOCAL_HOST_URLS: &[&str] = &[
     "localhost:11434/v1",
     "LOCALHOST/v1",
+    "localhost.:11434/v1",
     "ollama.localhost/v1",
+    "Ollama.Localhost./v1",
     "127.0.0.1:1234/v1",
     "127.1.2.3/v1",
     "0.0.0.0/v1",
@@ -351,6 +353,7 @@ const PUBLIC_HOST_URLS: &[&str] = &[
     "printer.local/v1",
     "host.docker.internal/v1",
     "localhost.example.com/v1",
+    "localhost../v1",
 ];
 
 #[test]
