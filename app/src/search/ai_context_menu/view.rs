@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -7,6 +7,8 @@ use itertools::Itertools;
 #[cfg(not(target_family = "wasm"))]
 use repo_metadata::repositories::DetectedRepositories;
 use settings::Setting as _;
+use strum::IntoEnumIterator as _;
+use strum_macros::EnumIter;
 use warp_core::features::FeatureFlag;
 use warpui::elements::{
     AnchorPair, Border, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
@@ -77,7 +79,7 @@ pub enum AIContextMenuPosition {
     AtCursor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter)]
 pub enum AIContextMenuCategory {
     CurrentFolderFiles,
     RepoFiles,
@@ -199,7 +201,8 @@ struct AIContextMenuState {
     navigation_state: NavigationState,
     scroll_state: ScrollStateHandle,
     uniform_list_state: UniformListState,
-    category_hover_states: Vec<MouseStateHandle>,
+    /// One per category, so a row keeps its state whichever categories the menu lists.
+    category_hover_states: HashMap<AIContextMenuCategory, MouseStateHandle>,
     /// Selected category index in main menu
     selected_category_index: usize,
     /// Current query for filtering categories in main menu
@@ -530,9 +533,6 @@ impl AIContextMenu {
             self.state.navigation_state = NavigationState::Category(categories[0]);
         }
 
-        // Update category hover states for the new set of categories
-        self.state.category_hover_states = categories.iter().map(|_| Default::default()).collect();
-
         // Reset selection and query
         self.state.selected_category_index = 0;
         self.state.main_menu_query = String::new();
@@ -645,9 +645,8 @@ impl AIContextMenu {
                 },
                 scroll_state: Default::default(),
                 uniform_list_state: Default::default(),
-                category_hover_states: initial_categories
-                    .iter()
-                    .map(|_| Default::default())
+                category_hover_states: AIContextMenuCategory::iter()
+                    .map(|category| (category, MouseStateHandle::default()))
                     .collect(),
                 selected_category_index: 0,
                 main_menu_query: String::new(),
@@ -1314,21 +1313,7 @@ impl AIContextMenu {
                 .with_child(chevron)
                 .finish();
 
-            // Find the original index of this category in current categories for hover state
-            let categories = Self::get_categories_for_mode(
-                self.state.is_ai_or_autodetect_mode,
-                self.state.is_shared_session_viewer,
-                self.state.is_in_ambient_agent,
-                self.state.is_cli_agent_input,
-                app,
-            );
-            let original_index = categories.iter().position(|c| *c == *category).unwrap_or(0);
-            let hover_state = self
-                .state
-                .category_hover_states
-                .get(original_index)
-                .cloned()
-                .unwrap_or_default();
+            let hover_state = self.category_hover_state(*category);
 
             // Extract theme colors outside the closure to avoid lifetime issues
             let accent_color = theme.accent();
@@ -1366,6 +1351,10 @@ impl AIContextMenu {
             flex.add_child(category_row);
         }
         flex.finish()
+    }
+
+    fn category_hover_state(&self, category: AIContextMenuCategory) -> MouseStateHandle {
+        self.state.category_hover_states[&category].clone()
     }
 
     fn render_no_results(&self, app: &AppContext) -> Box<dyn Element> {
@@ -1710,3 +1699,7 @@ impl View for AIContextMenu {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;
