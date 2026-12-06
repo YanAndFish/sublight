@@ -256,9 +256,10 @@ impl CustomEndpointDefinition {
 #[serde(transparent)]
 pub struct CustomEndpointDefinitions(
     IndexMap<CustomEndpointId, CustomEndpointDefinition>,
-    /// Stored entries left out when this value was read; see [`Self::ignored_entries`].
+    /// The id of each stored entry left out when this value was read, `None` where the id itself
+    /// was invalid; see [`Self::ignored_entries`].
     #[serde(skip)]
-    usize,
+    Vec<Option<CustomEndpointId>>,
 );
 
 impl CustomEndpointDefinitions {
@@ -290,7 +291,7 @@ impl CustomEndpointDefinitions {
 
     pub fn remove(&mut self, id: &CustomEndpointId) -> Option<CustomEndpointDefinition> {
         let removed = self.0.shift_remove(id)?;
-        self.1 = 0;
+        self.1.clear();
         Some(removed)
     }
 
@@ -305,7 +306,12 @@ impl CustomEndpointDefinitions {
     /// How many entries of the stored settings this value was read from were left out as invalid.
     /// Zero once the value is changed, since writing it back drops those entries.
     pub fn ignored_entries(&self) -> usize {
-        self.1
+        self.1.len()
+    }
+
+    /// The ids of the stored entries this value was read from, the ignored ones included.
+    pub fn stored_ids(&self) -> impl Iterator<Item = &CustomEndpointId> {
+        self.0.keys().chain(self.1.iter().flatten())
     }
 
     pub fn from_legacy(
@@ -335,7 +341,7 @@ impl CustomEndpointDefinitions {
                 .flat_map(|definition| &definition.models)
                 .all(|model| config_keys.insert(model.config_key.clone()))
         {
-            Some(Self(definitions, 0))
+            Some(Self(definitions, Vec::new()))
         } else {
             None
         }
@@ -348,19 +354,21 @@ impl CustomEndpointDefinitions {
     fn from_stored_entries(entries: BTreeMap<String, serde_json::Value>) -> Self {
         let mut definitions = IndexMap::new();
         let mut config_keys = HashSet::new();
-        let mut stored = 0;
+        let mut ignored = Vec::new();
         for (raw_id, value) in entries {
-            stored += 1;
             let Some(id) = CustomEndpointId::parse(raw_id) else {
                 log::warn!("Ignoring a custom endpoint with an invalid id");
+                ignored.push(None);
                 continue;
             };
             let Ok(definition) = serde_json::from_value::<CustomEndpointDefinition>(value) else {
                 log::warn!("Ignoring custom endpoint {id}: unreadable definition");
+                ignored.push(Some(id));
                 continue;
             };
             if !definition.is_valid() {
                 log::warn!("Ignoring custom endpoint {id}: invalid name, URL or models");
+                ignored.push(Some(id));
                 continue;
             }
             let mut entry_keys = HashSet::new();
@@ -369,12 +377,12 @@ impl CustomEndpointDefinitions {
                     && entry_keys.insert(model.config_key.clone())
             }) {
                 log::warn!("Ignoring custom endpoint {id}: a model config key is already in use");
+                ignored.push(Some(id));
                 continue;
             }
             config_keys.extend(entry_keys);
             definitions.insert(id, definition);
         }
-        let ignored = stored - definitions.len();
         Self(definitions, ignored)
     }
 }
@@ -777,6 +785,10 @@ impl ApiKeyManager {
 
     pub fn custom_endpoint_settings_valid(&self) -> bool {
         self.custom_endpoints.settings_valid
+    }
+
+    pub fn custom_endpoint_keys(&self) -> &HashMap<CustomEndpointId, String> {
+        &self.custom_endpoints.keys
     }
 
     pub fn custom_endpoint_key(&self, id: &CustomEndpointId) -> Option<&str> {

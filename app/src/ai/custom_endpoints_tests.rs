@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use ai::api_keys::{ApiKeys, CustomEndpoint, CustomEndpointSchema};
 use settings::Setting as _;
+use settings_value::SettingsValue as _;
 use warp_core::offline::{is_offline, override_offline};
 use warpui::{App, SingletonEntity as _};
 use warpui_extras::secure_storage;
@@ -23,14 +24,43 @@ use crate::settings::{CloudPreferencesSettings, init_and_register_user_preferenc
 use crate::workspaces::team_tester::TeamTesterStatus;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
-/// A keychain kept in memory.
+const PUBLIC_URL: &str = "https://models.example.invalid/v1";
+
+/// A keychain kept in memory, whose writes can be made to fail.
 #[derive(Clone, Default)]
 struct MemoryKeychain {
     values: Rc<RefCell<HashMap<String, String>>>,
+    fail_writes: Rc<Cell<bool>>,
+}
+
+impl MemoryKeychain {
+    fn with_endpoint_keys(keys: &[(&str, &str)]) -> Self {
+        let keychain = Self::default();
+        let keys: HashMap<_, _> = keys.iter().copied().collect();
+        keychain.values.borrow_mut().insert(
+            "AiCustomEndpointKeys".to_owned(),
+            serde_json::to_string(&keys).unwrap(),
+        );
+        keychain
+    }
+
+    /// The stored endpoint key of each id.
+    fn endpoint_keys(&self) -> HashMap<String, String> {
+        self.values
+            .borrow()
+            .get("AiCustomEndpointKeys")
+            .map(|json| serde_json::from_str(json).unwrap())
+            .unwrap_or_default()
+    }
 }
 
 impl secure_storage::SecureStorage for MemoryKeychain {
     fn write_value(&self, key: &str, value: &str) -> Result<(), secure_storage::Error> {
+        if self.fail_writes.get() {
+            return Err(secure_storage::Error::Unknown(anyhow::anyhow!(
+                "deliberate test failure"
+            )));
+        }
         self.values
             .borrow_mut()
             .insert(key.to_owned(), value.to_owned());
@@ -118,81 +148,132 @@ fn offline_legacy_endpoints_move_to_the_settings_file_at_startup() {
     });
 }
 
-struct FailingSecureStorage {
-    write_attempts: Rc<Cell<usize>>,
+fn stored_entry(url: &str, config_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "Endpoint",
+        "base_url": url,
+        "models": [{ "name": "model", "config_key": config_key }],
+    })
 }
 
-impl secure_storage::SecureStorage for FailingSecureStorage {
-    fn write_value(&self, _key: &str, _value: &str) -> Result<(), secure_storage::Error> {
-        self.write_attempts.set(self.write_attempts.get() + 1);
-        Err(secure_storage::Error::Unknown(anyhow::anyhow!(
-            "deliberate test failure"
-        )))
-    }
+/// Loads `stored` the way a read of the settings file does.
+fn load_stored_endpoints(app: &mut App, stored: serde_json::Value) {
+    let loaded = CustomEndpointDefinitions::from_file_value(&stored).expect("entries load");
+    AISettings::handle(app)
+        .update(app, |settings, ctx| {
+            settings.custom_endpoints.load_value(loaded, true, ctx)
+        })
+        .unwrap();
+}
 
-    fn read_value(&self, _key: &str) -> Result<String, secure_storage::Error> {
-        Err(secure_storage::Error::NotFound)
+fn endpoint_params(url: &str, api_key: &str) -> CustomEndpointParams {
+    CustomEndpointParams {
+        name: "Endpoint".to_owned(),
+        url: url.to_owned(),
+        api_key: api_key.to_owned(),
+        models: vec![("model".to_owned(), None, None)],
+        schema: CustomEndpointSchema::OpenaiChatCompletions,
     }
+}
 
-    fn remove_value(&self, _key: &str) -> Result<(), secure_storage::Error> {
-        Ok(())
-    }
+/// The keychain after `write` runs on a settings file that holds a valid entry and one that is
+/// ignored, each with a key.
+fn endpoint_keys_after_write(
+    write: impl FnOnce(&mut AppContext) -> anyhow::Result<()> + 'static,
+) -> HashMap<String, String> {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let keychain = MemoryKeychain::with_endpoint_keys(&[
+            ("endpoint-kept", "sk-fake-kept-key"),
+            ("endpoint-ignored", "sk-fake-ignored-key"),
+        ]);
+        start_app(&mut app, keychain.clone());
+        load_stored_endpoints(
+            &mut app,
+            serde_json::json!({
+                "endpoint-kept": stored_entry(PUBLIC_URL, "config-kept"),
+                "endpoint-ignored": stored_entry("http://models.example.invalid/v1", "config-ignored"),
+            }),
+        );
+
+        app.update(write).expect("the write succeeds");
+        keychain.endpoint_keys()
+    })
 }
 
 #[test]
-fn removal_succeeds_when_credential_cleanup_fails() {
+fn adding_an_endpoint_deletes_the_keys_of_the_entries_it_drops_from_the_file() {
+    let keys = endpoint_keys_after_write(|ctx| {
+        add(endpoint_params(PUBLIC_URL, "sk-fake-added-key"), ctx).map(drop)
+    });
+    assert_eq!(keys.get("endpoint-ignored"), None);
+    assert_eq!(keys.get("endpoint-kept").map(String::as_str), Some("sk-fake-kept-key"));
+    assert!(keys.values().any(|key| key == "sk-fake-added-key"));
+}
+
+#[test]
+fn saving_an_endpoint_deletes_the_keys_of_the_entries_it_drops_from_the_file() {
+    let keys =
+        endpoint_keys_after_write(|ctx| save(0, endpoint_params(PUBLIC_URL, "sk-fake-new-key"), ctx));
+    assert_eq!(keys.get("endpoint-ignored"), None);
+    assert_eq!(keys.get("endpoint-kept").map(String::as_str), Some("sk-fake-new-key"));
+}
+
+#[test]
+fn removing_an_endpoint_deletes_its_key_and_the_keys_of_the_entries_it_drops_from_the_file() {
+    let keys = endpoint_keys_after_write(|ctx| remove(0, ctx));
+    assert_eq!(keys, HashMap::new());
+}
+
+#[test]
+fn an_endpoint_whose_key_cannot_be_deleted_is_not_removed() {
     App::test((), |mut app| async move {
-        app.update(init_and_register_user_preferences);
-        app.add_singleton_model(AISettings::new_with_defaults);
+        let _offline = override_offline(true);
+        let keychain = MemoryKeychain::with_endpoint_keys(&[("endpoint-kept", "sk-fake-kept-key")]);
+        start_app(&mut app, keychain.clone());
+        load_stored_endpoints(
+            &mut app,
+            serde_json::json!({ "endpoint-kept": stored_entry(PUBLIC_URL, "config-kept") }),
+        );
+        keychain.fail_writes.set(true);
 
-        let write_attempts = Rc::new(Cell::new(0));
-        let storage_write_attempts = write_attempts.clone();
-        app.add_singleton_model(move |_| -> secure_storage::Model {
-            Box::new(FailingSecureStorage {
-                write_attempts: storage_write_attempts,
-            })
-        });
-        app.add_singleton_model(ApiKeyManager::new);
+        assert!(app.update(|ctx| remove(0, ctx)).is_err());
 
-        let mut definitions = CustomEndpointDefinitions::default();
-        definitions
-            .insert(
-                CustomEndpointId::generated(),
-                CustomEndpointDefinition {
-                    name: "Test".to_owned(),
-                    base_url: "https://example.com/v1".to_owned(),
-                    schema: CustomEndpointSchema::default(),
-                    models: vec![CustomEndpointModel {
-                        name: "model".to_owned(),
-                        alias: None,
-                        config_key: "config-key".to_owned(),
-                    }],
-                },
-            )
-            .unwrap();
-        AISettings::handle(&app)
-            .update(&mut app, |settings, ctx| {
-                settings
-                    .custom_endpoints
-                    .load_value(definitions.clone(), true, ctx)
-            })
-            .unwrap();
-        ApiKeyManager::handle(&app).update(&mut app, |manager, ctx| {
-            manager.set_custom_endpoint_definitions(definitions, ctx);
+        assert_eq!(
+            keychain.endpoint_keys().get("endpoint-kept").map(String::as_str),
+            Some("sk-fake-kept-key")
+        );
+        app.read(|ctx| {
+            assert_eq!(AISettings::as_ref(ctx).custom_endpoints.value().len(), 1);
+            assert_eq!(ApiKeyManager::as_ref(ctx).custom_endpoints().len(), 1);
         });
+    });
+}
 
-        assert!(app.update(|ctx| remove(0, ctx)).is_ok());
-        assert_eq!(write_attempts.get(), 1);
-        AISettings::handle(&app).read(&app, |settings, _| {
-            assert!(settings.custom_endpoints.value().is_empty());
-        });
-        ApiKeyManager::handle(&app).read(&app, |manager, _| {
-            assert!(
-                manager
-                    .custom_endpoint_definitions()
-                    .is_some_and(CustomEndpointDefinitions::is_empty)
-            );
-            assert!(manager.custom_endpoints().is_empty());
-        });
+/// Taking an entry out of the file by hand, say by commenting it out, keeps its key, so putting the
+/// entry back restores the endpoint whole.
+#[test]
+fn reading_the_settings_file_keeps_the_key_of_an_entry_taken_out_by_hand() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let keychain = MemoryKeychain::with_endpoint_keys(&[
+            ("endpoint-kept", "sk-fake-kept-key"),
+            ("endpoint-commented-out", "sk-fake-commented-out-key"),
+        ]);
+        start_app(&mut app, keychain.clone());
+        load_stored_endpoints(
+            &mut app,
+            serde_json::json!({
+                "endpoint-kept": stored_entry(PUBLIC_URL, "config-kept"),
+                "endpoint-commented-out": stored_entry(PUBLIC_URL, "config-commented-out"),
+            }),
+        );
+
+        load_stored_endpoints(
+            &mut app,
+            serde_json::json!({ "endpoint-kept": stored_entry(PUBLIC_URL, "config-kept") }),
+        );
+
+        assert_eq!(keychain.endpoint_keys().len(), 2);
     });
 }

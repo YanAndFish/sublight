@@ -566,7 +566,9 @@ fn render_ignored_entries_warning(count: usize, appearance: &Appearance) -> Box<
             format!("{count} endpoints in the settings file were ignored because they are invalid.")
         }
     };
-    let message = format!("{message} Changing endpoints here removes them from the file.");
+    let message = format!(
+        "{message} Changing endpoints here removes them from the file and deletes their keys."
+    );
     let color = appearance.theme().ui_warning_color();
     let icon = ConstrainedBox::new(Icon::AlertTriangle.to_warpui_icon(color.into()).finish())
         .with_width(14.)
