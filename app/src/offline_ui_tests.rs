@@ -116,6 +116,8 @@ fn agent_entry_points_stay_available_offline() {
         "workspace:left_panel_agent_conversations",
         "workspace:new_agent_tab",
         "workspace:open_mcp_servers",
+        // Opens the models page, which stands in for the agent page offline.
+        "workspace:show_ai_settings_page",
     ] {
         assert!(
             is_binding_allowed(binding),

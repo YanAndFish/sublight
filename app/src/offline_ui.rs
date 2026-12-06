@@ -79,7 +79,6 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "workspace:show_settings_shared_blocks_page",
     "workspace:show_settings_environments_page",
     "workspace:show_settings_code_page",
-    "workspace:show_ai_settings_page",
     "workspace:show_invite_modal",
     "workspace:link_to_privacy_policy",
     "workspace:link_to_slack",
