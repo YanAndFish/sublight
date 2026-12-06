@@ -214,9 +214,18 @@ impl Reading {
         let failure = match (end, self.finish_reason) {
             (End::Error(failure), _) => Some(failure),
             (_, Some(FinishReason::ContentFilter)) => Some(Failure::ContentFiltered),
-            (End::Done, _) | (End::BodyEnded | End::Broken(_), Some(_)) => None,
-            (End::BodyEnded, None) if self.saw_chunk => Some(Failure::Incomplete),
-            (End::BodyEnded, None) => Some(Failure::NotAStream),
+            (End::Done | End::BodyEnded, None) if !self.saw_chunk => Some(Failure::NotAStream),
+            (End::Done, None) => None,
+            (
+                End::Done | End::BodyEnded | End::Broken(_),
+                Some(
+                    FinishReason::Stop
+                    | FinishReason::Length
+                    | FinishReason::ToolCalls
+                    | FinishReason::Other,
+                ),
+            ) => None,
+            (End::BodyEnded, None) => Some(Failure::Incomplete),
             (End::Broken(failure), None) => Some(failure),
         };
         if self.finish_reason == Some(FinishReason::Length) {

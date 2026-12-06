@@ -139,7 +139,9 @@ fn chunk(value: &Value) -> Chunk {
             .iter()
             .filter_map(tool_call_key)
             .collect(),
-        finish_reason: choice["finish_reason"].as_str().map(finish_reason),
+        finish_reason: non_empty_str(&choice["finish_reason"])
+            .as_deref()
+            .map(finish_reason),
         usage,
         error: wire_error(&value["error"]),
     }

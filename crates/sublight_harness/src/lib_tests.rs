@@ -1449,6 +1449,41 @@ fn a_body_that_breaks_after_the_finish_reason_still_counts_as_finished() {
 }
 
 #[test]
+fn an_empty_finish_reason_does_not_finish_the_answer() {
+    let partial = || {
+        Ok(sse_bytes(&[json!({
+            "choices": [{ "index": 0, "delta": { "content": "partial" }, "finish_reason": "" }]
+        })]))
+    };
+    let cases = [
+        (Canned::ok(vec![partial()]), "incomplete"),
+        (
+            Canned::ok(vec![partial(), Err(TransportError::Read)]),
+            "read_failed",
+        ),
+    ];
+    for (canned, code) in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, code);
+    }
+}
+
+#[test]
+fn a_done_marker_without_any_chunk_is_not_an_answer() {
+    let harness = Harness::new(vec![Canned::ok(vec![Ok(Bytes::from_static(
+        b"data: [DONE]\n\n",
+    ))])]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "not_a_stream");
+    assert_eq!(harness.transport.requests().len(), 1);
+}
+
+#[test]
 fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration() {
     for field in ["reasoning_content", "reasoning", "reasoning_text"] {
         let harness = Harness::new(vec![Canned::sse(&[
