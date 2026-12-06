@@ -9,6 +9,16 @@ use warp_multi_agent_api as api;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 
+/// The tags the harness writes around and into user messages. The system prompt tells the model to
+/// follow `system-reminder`, so text from the user or their machine must not open or close any of
+/// them.
+const HARNESS_TAGS: [&str; 4] = [
+    "system-reminder",
+    "environment",
+    "attached_command",
+    "selected_text",
+];
+
 /// Follows an answer that was cut off, when the model is called again on that history.
 pub(crate) const CUT_OFF_REMINDER: &str = "<system-reminder>Your previous response was cut off. \
      Continue from where it stopped, without repeating what you already wrote.</system-reminder>";
@@ -110,13 +120,13 @@ pub(crate) fn environment_message(context: &api::InputContext) -> Option<String>
         "Context about my environment, in case it is useful:\n<environment>\n{}\n</environment>\n\n\
          <system-reminder>Only bring up this environment context when it is directly relevant to \
          what I ask.</system-reminder>",
-        lines.join("\n")
+        escape_harness_tags(&lines.join("\n"))
     ))
 }
 
 /// The query followed by the command blocks and the text the user attached to it.
 pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
-    let mut message = query.query.clone();
+    let mut message = escape_harness_tags(&query.query);
     #[allow(deprecated)]
     let attached_commands = query
         .context
@@ -140,7 +150,7 @@ pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
         let _ = write!(
             message,
             "\n\n<selected_text>\n{}\n</selected_text>",
-            selection.text
+            escape_harness_tags(&selection.text)
         );
     }
     message
@@ -158,8 +168,28 @@ fn push_command(
     let _ = write!(
         message,
         "\n\n{open}\nCommand: {}\nExit code: {}\nOutput:\n{}\n</attached_command>",
-        command.command, command.exit_code, command.output
+        escape_harness_tags(&command.command),
+        command.exit_code,
+        escape_harness_tags(&command.output)
     );
+}
+
+/// `text` with the `<` that opens any of [`HARNESS_TAGS`], or its closing tag, written as `&lt;`.
+fn escape_harness_tags(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('<') {
+        escaped.push_str(&rest[..index]);
+        rest = &rest[index + 1..];
+        let name = rest.strip_prefix('/').unwrap_or(rest);
+        let starts_tag = HARNESS_TAGS.iter().any(|tag| {
+            name.get(..tag.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+        });
+        escaped.push_str(if starts_tag { "&lt;" } else { "<" });
+    }
+    escaped.push_str(rest);
+    escaped
 }
 
 /// The kinds of context and attachments a query carries that the model input leaves out.
