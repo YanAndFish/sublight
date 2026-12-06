@@ -415,12 +415,20 @@ impl schemars::JsonSchema for CustomEndpointDefinitions {
 }
 
 /// Plain HTTP is accepted only for hosts on this computer or a private network, where local model
-/// servers usually run without TLS.
+/// servers usually run without TLS. The address is written to the settings file and to logs, so a
+/// user name, password or query, where credentials go, is refused, and so is a fragment, which is
+/// never sent.
 pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
     let parsed = Url::parse(value).map_err(|_| "Invalid URL")?;
     let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
         return Err("URL must include a host");
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not include a user name or password");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("URL must not include a query or fragment");
+    }
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_restricted_host(host) => Ok(()),

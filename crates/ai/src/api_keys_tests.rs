@@ -387,6 +387,25 @@ fn custom_endpoint_url_accepts_https_anywhere_and_http_only_on_local_hosts() {
 }
 
 #[test]
+fn custom_endpoint_url_rejects_credentials_queries_and_fragments() {
+    for url in [
+        "https://user:secret@api.example.com/v1",
+        "https://user@api.example.com/v1",
+        "https://:secret@api.example.com/v1",
+        "http://user:secret@localhost:11434/v1",
+        "https://api.example.com/v1?api_key=secret",
+        "https://api.example.com/v1?",
+        "https://api.example.com/v1#secret",
+        "https://api.example.com/v1#",
+    ] {
+        assert!(
+            validate_custom_endpoint_url(url).is_err(),
+            "{url} should be rejected"
+        );
+    }
+}
+
+#[test]
 fn only_local_endpoints_are_usable_without_a_key() {
     for host_and_path in LOCAL_HOST_URLS {
         let url = format!("http://{host_and_path}");
