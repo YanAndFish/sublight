@@ -64,8 +64,8 @@ fn engine_label(engine: AgentEngine) -> &'static str {
 
 fn engine_palette_description(engine: AgentEngine) -> &'static str {
     match engine {
-        AgentEngine::DirectModel => "Answer agent prompts with a model endpoint",
-        AgentEngine::ExternalAgent => "Answer agent prompts with an external agent",
+        AgentEngine::DirectModel => "Set agent engine: model endpoint",
+        AgentEngine::ExternalAgent => "Set agent engine: external agent",
     }
 }
 
