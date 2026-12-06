@@ -14,6 +14,7 @@ use ai::api_keys::{
 };
 use settings::Setting as _;
 use settings_value::SettingsValue as _;
+use uuid::Uuid;
 use warp_core::offline::override_offline;
 use warp_multi_agent_api::request::settings::custom_model_providers::CustomEndpointSchema as WireSchema;
 use warpui::{App, SingletonEntity as _};
@@ -241,10 +242,7 @@ fn offline_an_endpoint_without_a_given_config_key_gets_a_generated_one_as_its_mo
         let [generated] = choices.as_slice() else {
             panic!("expected only the custom model: {choices:?}");
         };
-        assert!(
-            uuid::Uuid::parse_str(generated).is_ok(),
-            "{generated} is a UUID"
-        );
+        assert!(Uuid::parse_str(generated).is_ok(), "{generated} is a UUID");
     });
 }
 

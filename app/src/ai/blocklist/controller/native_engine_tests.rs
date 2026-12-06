@@ -7,9 +7,10 @@
 //! loopback servers.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+use std::{env, thread};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use settings::Setting as _;
@@ -69,7 +70,7 @@ impl Pane {
                 kind: AgentKind::OPENCODE,
                 program: "sublight-test-no-such-agent".to_owned(),
                 args: Vec::new(),
-                cwd: std::env::temp_dir(),
+                cwd: env::temp_dir(),
                 path_env: Some("/nonexistent".to_owned()),
                 cancels_on_reject: true,
             });
@@ -171,15 +172,15 @@ async fn wait_until(app: &App, what: &str, done: impl Fn(&AppContext) -> bool) {
     panic!("{what} did not happen within {TIMEOUT:?}");
 }
 
-fn conversation(ctx: &AppContext, id: AIConversationId) -> &AIConversation {
+fn conversation(id: AIConversationId, ctx: &AppContext) -> &AIConversation {
     BlocklistAIHistoryModel::as_ref(ctx)
         .conversation(&id)
         .expect("the conversation exists")
 }
 
 /// The title of the card the conversation's latest turn ended with.
-fn card(ctx: &AppContext, id: AIConversationId) -> Option<String> {
-    match &conversation(ctx, id).latest_exchange()?.output_status {
+fn card(id: AIConversationId, ctx: &AppContext) -> Option<String> {
+    match &conversation(id, ctx).latest_exchange()?.output_status {
         AIAgentOutputStatus::Finished {
             finished_output:
                 FinishedAIAgentOutput::Error {
@@ -195,13 +196,13 @@ fn card(ctx: &AppContext, id: AIConversationId) -> Option<String> {
 /// ended with.
 async fn card_of_turn(app: &App, id: AIConversationId, exchanges: usize) -> String {
     wait_until(app, "the turn ends with a card", |ctx| {
-        let conversation = conversation(ctx, id);
+        let conversation = conversation(id, ctx);
         conversation.exchange_count() == exchanges
             && conversation.status() == &ConversationStatus::Error
-            && card(ctx, id).is_some()
+            && card(id, ctx).is_some()
     })
     .await;
-    app.read(|ctx| card(ctx, id)).unwrap()
+    app.read(|ctx| card(id, ctx)).unwrap()
 }
 
 fn expected_card(engine: AgentEngine) -> &'static str {
@@ -211,9 +212,9 @@ fn expected_card(engine: AgentEngine) -> &'static str {
     }
 }
 
-/// The conversation's messages in order, one line each, from every task.
-fn transcript(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
-    conversation(ctx, id)
+/// The root task's messages in order, one line each.
+fn transcript(id: AIConversationId, ctx: &AppContext) -> Vec<String> {
+    conversation(id, ctx)
         .get_root_task()
         .into_iter()
         .flat_map(|task| task.messages())
@@ -225,16 +226,16 @@ fn transcript(ctx: &AppContext, id: AIConversationId) -> Vec<String> {
         .collect()
 }
 
-fn task_count(ctx: &AppContext, id: AIConversationId) -> usize {
-    conversation(ctx, id).all_tasks().count()
+fn task_count(id: AIConversationId, ctx: &AppContext) -> usize {
+    conversation(id, ctx).all_tasks().count()
 }
 
-fn root_task(ctx: &AppContext, id: AIConversationId) -> String {
-    conversation(ctx, id).get_root_task_id().to_string()
+fn root_task(id: AIConversationId, ctx: &AppContext) -> String {
+    conversation(id, ctx).get_root_task_id().to_string()
 }
 
-fn token(ctx: &AppContext, id: AIConversationId) -> Option<String> {
-    conversation(ctx, id)
+fn token(id: AIConversationId, ctx: &AppContext) -> Option<String> {
+    conversation(id, ctx)
         .server_conversation_token()
         .map(|token| token.as_str().to_owned())
 }
@@ -253,9 +254,9 @@ fn a_new_conversation_goes_to_the_engine_the_setting_names() {
                 "{engine:?}"
             );
             app.read(|ctx| {
-                assert_eq!(transcript(ctx, id), ["user: hello"]);
+                assert_eq!(transcript(id, ctx), ["user: hello"]);
                 assert_eq!(
-                    conversation(ctx, id).driver(),
+                    conversation(id, ctx).driver(),
                     match engine {
                         AgentEngine::DirectModel => ConversationDriver::Native,
                         AgentEngine::ExternalAgent => ConversationDriver::ExternalHarness,
@@ -335,7 +336,7 @@ fn a_follow_up_goes_to_the_engine_its_conversation_is_pinned_to() {
                 );
                 if let State::AnsweredByTheHarness = state {
                     assert_eq!(
-                        app.read(|ctx| token(ctx, id)).as_deref(),
+                        app.read(|ctx| token(id, ctx)).as_deref(),
                         Some(HARNESS_TOKEN)
                     );
                 }
@@ -353,7 +354,7 @@ fn after_the_no_endpoint_card_the_conversation_goes_to_the_engine_set_next() {
             set_engine(&mut app, AgentEngine::DirectModel);
             let id = pane.prompt_new_conversation(&mut app, "first");
             assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
-            let (root, first_token) = app.read(|ctx| (root_task(ctx, id), token(ctx, id)));
+            let (root, first_token) = app.read(|ctx| (root_task(id, ctx), token(id, ctx)));
             let first_token = first_token.expect("the harness gave the conversation a token");
             assert!(
                 !sublight_harness::is_harness_conversation(&first_token),
@@ -368,10 +369,10 @@ fn after_the_no_endpoint_card_the_conversation_goes_to_the_engine_set_next() {
                 "{next_engine:?}"
             );
             app.read(|ctx| {
-                assert_eq!(root_task(ctx, id), root, "{next_engine:?}");
-                assert_eq!(task_count(ctx, id), 1, "{next_engine:?}: one root task");
+                assert_eq!(root_task(id, ctx), root, "{next_engine:?}");
+                assert_eq!(task_count(id, ctx), 1, "{next_engine:?}: one root task");
                 assert_eq!(
-                    transcript(ctx, id),
+                    transcript(id, ctx),
                     ["user: first", "user: second"],
                     "{next_engine:?}"
                 );
@@ -403,9 +404,9 @@ fn an_external_conversation_that_failed_before_its_link_stays_external_until_res
         pane.prompt(&mut app, id, "third");
         assert_eq!(card_of_turn(&app, id, 3).await, NO_ENDPOINT_CARD);
         app.read(|ctx| {
-            assert_eq!(task_count(ctx, id), 1);
+            assert_eq!(task_count(id, ctx), 1);
             assert_eq!(
-                transcript(ctx, id),
+                transcript(id, ctx),
                 ["user: first", "user: second", "user: third"]
             );
         });
@@ -414,8 +415,8 @@ fn an_external_conversation_that_failed_before_its_link_stays_external_until_res
 
 /// The user query of the conversation's latest exchange, and whether it was sent as a question
 /// about a running command.
-fn latest_query(ctx: &AppContext, id: AIConversationId) -> (String, bool) {
-    let exchange = conversation(ctx, id)
+fn latest_query(id: AIConversationId, ctx: &AppContext) -> (String, bool) {
+    let exchange = conversation(id, ctx)
         .latest_exchange()
         .expect("the prompt opened an exchange");
     match exchange.input.as_slice() {
@@ -446,17 +447,17 @@ fn a_prompt_sent_offline_while_a_command_runs_is_a_plain_prompt() {
         let id = pane.prompt_new_conversation(&mut app, "what is it doing");
         app.read(|ctx| {
             assert_eq!(
-                latest_query(ctx, id),
+                latest_query(id, ctx),
                 ("what is it doing".to_owned(), false)
             );
-            assert_eq!(task_count(ctx, id), 1, "no subtask for the command");
+            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
         });
         assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
 
         pane.prompt(&mut app, id, "and now");
         app.read(|ctx| {
-            assert_eq!(latest_query(ctx, id), ("and now".to_owned(), false));
-            assert_eq!(task_count(ctx, id), 1, "no subtask for the command");
+            assert_eq!(latest_query(id, ctx), ("and now".to_owned(), false));
+            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
         });
         assert_eq!(card_of_turn(&app, id, 2).await, NO_ENDPOINT_CARD);
     });
@@ -495,12 +496,65 @@ fn chat_answer(text: &str) -> Vec<u8> {
     [chat_delta(text), format!("data: {finish}\n\n").into_bytes()].concat()
 }
 
+/// A model endpoint whose first answer streams `Partial` and stays open, as a slow model's does,
+/// until the client hangs up, which the returned flag records. Its later answers are `Done`.
+/// Also returns the number of calls it took.
+fn hanging_endpoint(
+    endpoint: &mut mockito::Server,
+) -> (mockito::Mock, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hung_up = Arc::new(AtomicBool::new(false));
+    let (counted, noticed) = (calls.clone(), hung_up.clone());
+    let mock = endpoint
+        .mock("POST", "/v1/chat/completions")
+        .with_header("content-type", "text/event-stream")
+        .with_chunked_body(move |body| {
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                return body.write_all(&chat_answer("Done"));
+            }
+            body.write_all(&chat_delta("Partial"))?;
+            loop {
+                thread::sleep(Duration::from_millis(20));
+                if let Err(error) = body.write_all(b": keepalive\n\n") {
+                    noticed.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
+            }
+        })
+        .create();
+    (mock, calls, hung_up)
+}
+
+/// A model endpoint whose first answer streams `One`, then finishes when the returned sender sends
+/// or is dropped. Its later answers are `Two`. Also returns the number of calls it took.
+fn held_endpoint(
+    endpoint: &mut mockito::Server,
+) -> (mockito::Mock, Arc<AtomicUsize>, mpsc::Sender<()>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let counted = calls.clone();
+    let mock = endpoint
+        .mock("POST", "/v1/chat/completions")
+        .with_header("content-type", "text/event-stream")
+        .with_chunked_body(move |body| {
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                return body.write_all(&chat_answer("Two"));
+            }
+            body.write_all(&chat_delta("One"))?;
+            let _ = released.lock().unwrap().recv();
+            body.write_all(&chat_answer(""))
+        })
+        .create();
+    (mock, calls, release)
+}
+
 #[test]
 fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
-        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = bodies.clone();
         let _chat = endpoint
             .mock("POST", "/v1/chat/completions")
@@ -516,27 +570,27 @@ fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card(
 
         let id = pane.prompt_new_conversation(&mut app, "say hello");
         wait_until(&app, "the first turn is answered", |ctx| {
-            conversation(ctx, id).status() == &ConversationStatus::Success
+            conversation(id, ctx).status() == &ConversationStatus::Success
         })
         .await;
         let root = app.read(|ctx| {
-            let token = token(ctx, id).expect("the harness gave the conversation a token");
+            let token = token(id, ctx).expect("the harness gave the conversation a token");
             assert!(sublight_harness::is_harness_conversation(&token));
-            assert_eq!(transcript(ctx, id), ["user: say hello", "agent: Answer 1"]);
-            root_task(ctx, id)
+            assert_eq!(transcript(id, ctx), ["user: say hello", "agent: Answer 1"]);
+            root_task(id, ctx)
         });
 
         pane.prompt(&mut app, id, "again");
         wait_until(&app, "the follow-up is answered", |ctx| {
-            conversation(ctx, id).exchange_count() == 2
-                && conversation(ctx, id).status() == &ConversationStatus::Success
+            conversation(id, ctx).exchange_count() == 2
+                && conversation(id, ctx).status() == &ConversationStatus::Success
         })
         .await;
         app.read(|ctx| {
-            assert_eq!(root_task(ctx, id), root);
-            assert_eq!(task_count(ctx, id), 1);
+            assert_eq!(root_task(id, ctx), root);
+            assert_eq!(task_count(id, ctx), 1);
             assert_eq!(
-                transcript(ctx, id),
+                transcript(id, ctx),
                 [
                     "user: say hello",
                     "agent: Answer 1",
@@ -563,7 +617,7 @@ fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card(
         wait_until(&app, "the summary request ends with a card", |ctx| {
             BlocklistAIHistoryModel::as_ref(ctx)
                 .active_conversation_id(surface)
-                .is_some_and(|active| card(ctx, active).as_deref() == Some(UNSUPPORTED_CARD))
+                .is_some_and(|active| card(active, ctx).as_deref() == Some(UNSUPPORTED_CARD))
         })
         .await;
         assert_eq!(
@@ -579,38 +633,18 @@ fn stop_drops_the_harness_turn_and_its_connection_and_the_next_prompt_is_answere
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let hung_up = Arc::new(AtomicBool::new(false));
-        let (counted, noticed) = (calls.clone(), hung_up.clone());
-        let _chat = endpoint
-            .mock("POST", "/v1/chat/completions")
-            .with_header("content-type", "text/event-stream")
-            .with_chunked_body(move |body| {
-                if counted.fetch_add(1, Ordering::SeqCst) > 0 {
-                    return body.write_all(&chat_answer("Done"));
-                }
-                body.write_all(&chat_delta("Partial"))?;
-                // Holds the stream open, as a slow model does, until the client hangs up.
-                loop {
-                    std::thread::sleep(Duration::from_millis(20));
-                    if let Err(error) = body.write_all(b": keepalive\n\n") {
-                        noticed.store(true, Ordering::SeqCst);
-                        return Err(error);
-                    }
-                }
-            })
-            .create();
+        let (_chat, calls, hung_up) = hanging_endpoint(&mut endpoint);
         let pane = Pane::new(&mut app);
         add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
 
         let id = pane.prompt_new_conversation(&mut app, "take your time");
         wait_until(&app, "the first words arrive", |ctx| {
-            transcript(ctx, id).contains(&"agent: Partial".to_owned())
+            transcript(id, ctx).contains(&"agent: Partial".to_owned())
         })
         .await;
         pane.press_stop(&mut app);
         wait_until(&app, "the turn is cancelled", |ctx| {
-            conversation(ctx, id).status() == &ConversationStatus::Cancelled
+            conversation(id, ctx).status() == &ConversationStatus::Cancelled
         })
         .await;
         wait_until(&app, "the endpoint sees the connection close", |_| {
@@ -620,14 +654,14 @@ fn stop_drops_the_harness_turn_and_its_connection_and_the_next_prompt_is_answere
 
         pane.prompt(&mut app, id, "go on");
         wait_until(&app, "the follow-up is answered", |ctx| {
-            conversation(ctx, id).exchange_count() == 2
-                && conversation(ctx, id).status() == &ConversationStatus::Success
+            conversation(id, ctx).exchange_count() == 2
+                && conversation(id, ctx).status() == &ConversationStatus::Success
         })
         .await;
         app.read(|ctx| {
-            assert_eq!(task_count(ctx, id), 1);
+            assert_eq!(task_count(id, ctx), 1);
             assert_eq!(
-                transcript(ctx, id).last().map(String::as_str),
+                transcript(id, ctx).last().map(String::as_str),
                 Some("agent: Done")
             );
         });
@@ -640,29 +674,13 @@ fn a_prompt_queued_during_a_harness_turn_is_sent_when_the_turn_ends() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(AtomicBool::new(false));
-        let (counted, released) = (calls.clone(), release.clone());
-        let _chat = endpoint
-            .mock("POST", "/v1/chat/completions")
-            .with_header("content-type", "text/event-stream")
-            .with_chunked_body(move |body| {
-                if counted.fetch_add(1, Ordering::SeqCst) > 0 {
-                    return body.write_all(&chat_answer("Two"));
-                }
-                body.write_all(&chat_delta("One"))?;
-                while !released.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                body.write_all(&chat_answer(""))
-            })
-            .create();
+        let (_chat, calls, release) = held_endpoint(&mut endpoint);
         let pane = Pane::new(&mut app);
         add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
 
         let id = pane.prompt_new_conversation(&mut app, "first");
         wait_until(&app, "the first turn is under way", |ctx| {
-            transcript(ctx, id).contains(&"agent: One".to_owned())
+            transcript(id, ctx).contains(&"agent: One".to_owned())
         })
         .await;
         app.update(|ctx| {
@@ -674,16 +692,16 @@ fn a_prompt_queued_during_a_harness_turn_is_sent_when_the_turn_ends() {
                 );
             });
         });
-        release.store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
 
         wait_until(&app, "the queued prompt is answered", |ctx| {
-            conversation(ctx, id).exchange_count() == 2
-                && conversation(ctx, id).status() == &ConversationStatus::Success
+            conversation(id, ctx).exchange_count() == 2
+                && conversation(id, ctx).status() == &ConversationStatus::Success
         })
         .await;
         app.read(|ctx| {
             assert_eq!(
-                transcript(ctx, id),
+                transcript(id, ctx),
                 ["user: first", "agent: One", "user: second", "agent: Two"]
             );
             assert!(QueuedQueryModel::as_ref(ctx).queue(id).is_empty());

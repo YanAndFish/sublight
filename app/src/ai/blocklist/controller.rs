@@ -3393,7 +3393,10 @@ impl BlocklistAIController {
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
         if self.refuses_request_offline(&request_input, ctx) {
-            log::warn!("Not sending an agent request to the server while offline");
+            log::warn!(
+                "Not sending a passive request, or a request in a conversation the external agent \
+                 answers, while offline"
+            );
             return Err(anyhow!(
                 "agent requests to the server are disabled while offline"
             ));
