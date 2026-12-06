@@ -176,10 +176,10 @@ proxy_parser_self_test() {
     0 : 127.0.0.1
   }
   HTTPEnable : 1
-  HTTPPort : 7897
+  HTTPPort : 8118
   HTTPProxy : 127.0.0.1
   HTTPSEnable : 1
-  HTTPSPort : 7897
+  HTTPSPort : 8118
   HTTPSProxy : localhost
   SOCKSEnable : 0
   SOCKSPort : 1080
@@ -190,8 +190,8 @@ proxy_parser_self_test() {
 }
 SCUTIL
   )"
-  if [[ "${got}" != "7897" ]]; then
-    echo "FAIL local proxy ports: expected 7897, got '${got}'"
+  if [[ "${got}" != "8118" ]]; then
+    echo "FAIL local proxy ports: expected 8118, got '${got}'"
     return 1
   fi
   got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
