@@ -761,3 +761,64 @@ fn resuming_an_external_conversation_with_no_unanswered_prompt_ends_with_a_card(
         app.read(|ctx| assert_eq!(transcript(id, ctx), Vec::<String>::new()));
     });
 }
+
+#[test]
+fn retry_on_the_card_of_an_earlier_turn_does_nothing() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (_chat, calls, release) = held_endpoint(&mut endpoint);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let id = pane.prompt_new_conversation(&mut app, "first");
+        assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
+        add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
+
+        pane.prompt(&mut app, id, "second");
+        wait_until(&app, "the second turn is under way", |ctx| {
+            transcript(id, ctx).contains(&"agent: One".to_owned())
+        })
+        .await;
+        pane.click_retry(&mut app, id, 1);
+        app.read(|ctx| assert_eq!(conversation(id, ctx).exchange_count(), 2));
+
+        release.send(()).unwrap();
+        wait_until(&app, "the second turn is answered", |ctx| {
+            conversation(id, ctx).status() == &ConversationStatus::Success
+        })
+        .await;
+        pane.click_retry(&mut app, id, 1);
+        app.read(|ctx| {
+            assert_eq!(conversation(id, ctx).exchange_count(), 2);
+            assert_eq!(conversation(id, ctx).status(), &ConversationStatus::Success);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn a_second_click_on_retry_does_not_send_the_turn_again() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (_chat, calls, release) = held_endpoint(&mut endpoint);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let id = pane.prompt_new_conversation(&mut app, "first");
+        assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
+        add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
+
+        pane.click_retry(&mut app, id, 1);
+        pane.click_retry(&mut app, id, 1);
+        release.send(()).unwrap();
+        wait_until(&app, "the retried turn is answered", |ctx| {
+            conversation(id, ctx).status() == &ConversationStatus::Success
+        })
+        .await;
+        app.read(|ctx| {
+            assert_eq!(conversation(id, ctx).exchange_count(), 2);
+            assert_eq!(transcript(id, ctx), ["user: first", "agent: One"]);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}

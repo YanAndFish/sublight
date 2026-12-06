@@ -3073,6 +3073,8 @@ pub struct ChatGPTSubscriptionActionProps<'a> {
     /// One handle per action, in server order.
     pub handles: &'a [MouseStateHandle],
     pub on_click: fn(&ChatGPTSubscriptionErrorActionKind, &mut EventContext, &AppContext),
+    /// Whether the Retry action is offered.
+    pub can_retry: bool,
 }
 
 pub struct FailedOutputProps<'a> {
@@ -3476,6 +3478,10 @@ fn render_chatgpt_subscription_error(
             actions
                 .iter()
                 .zip(action_props.handles)
+                .filter(|(action, _)| {
+                    action_props.can_retry
+                        || !matches!(action.kind, ChatGPTSubscriptionErrorActionKind::Retry)
+                })
                 .enumerate()
                 .map(|(index, (action, handle))| {
                     let kind = action.kind.clone();
