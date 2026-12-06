@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
@@ -289,8 +289,9 @@ impl CustomEndpointDefinitions {
     }
 
     pub fn remove(&mut self, id: &CustomEndpointId) -> Option<CustomEndpointDefinition> {
+        let removed = self.0.shift_remove(id)?;
         self.1 = 0;
-        self.0.shift_remove(id)
+        Some(removed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -340,10 +341,11 @@ impl CustomEndpointDefinitions {
         }
     }
 
-    /// Keeps each stored entry that is valid and whose model config keys no earlier entry uses, so
-    /// one bad entry does not take the others down with it. Dropped entries are logged by id only:
-    /// their URL and fields may hold anything the user typed.
-    fn from_stored_entries(entries: impl IntoIterator<Item = (String, serde_json::Value)>) -> Self {
+    /// Keeps each stored entry that is valid and whose model config keys no entry before it in id
+    /// order uses, so one bad entry does not take the others down with it. Id order, because the
+    /// settings file is read into a JSON map that loses the file's own order. Dropped entries are
+    /// logged by id only: their URL and fields may hold anything the user typed.
+    fn from_stored_entries(entries: BTreeMap<String, serde_json::Value>) -> Self {
         let mut definitions = IndexMap::new();
         let mut config_keys = HashSet::new();
         let mut stored = 0;
@@ -382,7 +384,7 @@ impl<'de> Deserialize<'de> for CustomEndpointDefinitions {
     where
         D: Deserializer<'de>,
     {
-        IndexMap::<String, serde_json::Value>::deserialize(deserializer)
+        BTreeMap::<String, serde_json::Value>::deserialize(deserializer)
             .map(Self::from_stored_entries)
     }
 }
@@ -391,7 +393,7 @@ impl settings_value::SettingsValue for CustomEndpointDefinitions {
     fn from_file_value(value: &serde_json::Value) -> Option<Self> {
         value
             .as_object()
-            .map(|entries| Self::from_stored_entries(entries.clone()))
+            .map(|entries| Self::from_stored_entries(entries.clone().into_iter().collect()))
     }
 
     fn file_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema

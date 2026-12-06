@@ -471,6 +471,15 @@ fn changing_loaded_definitions_forgets_the_ignored_entries_count() {
     removed.remove(&id);
     assert_eq!(removed.ignored_entries(), 0);
 
+    let mut unchanged = loaded.clone();
+    let absent = CustomEndpointId::parse("endpoint-absent").expect("a valid id");
+    assert_eq!(unchanged.remove(&absent), None);
+    assert_eq!(
+        unchanged.ignored_entries(),
+        1,
+        "removing nothing changes nothing"
+    );
+
     let mut inserted = loaded;
     inserted
         .insert(
@@ -501,6 +510,34 @@ fn stored_definitions_drop_an_entry_that_repeats_a_config_key_within_itself() {
         .map(|(id, _)| id.as_str())
         .collect();
     assert_eq!(ids, ["endpoint-after"]);
+}
+
+#[test]
+fn stored_definitions_read_the_same_from_the_settings_file_and_through_serde() {
+    // Written out of id order, with two entries claiming one config key.
+    let stored = format!(
+        r#"{{"endpoint-c": {}, "endpoint-b": {}, "endpoint-a": {}}}"#,
+        stored_entry("https://c.example.com/v1", "key-c"),
+        stored_entry("https://b.example.com/v1", "shared"),
+        stored_entry("https://a.example.com/v1", "shared"),
+    );
+    let ids = |definitions: &CustomEndpointDefinitions| {
+        definitions
+            .definitions()
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let from_file = CustomEndpointDefinitions::from_file_value(
+        &serde_json::from_str(&stored).expect("the stored entries parse"),
+    )
+    .expect("an object of entries loads");
+    let from_serde: CustomEndpointDefinitions =
+        serde_json::from_str(&stored).expect("an object of entries deserializes");
+
+    assert_eq!(ids(&from_serde), ids(&from_file));
+    assert_eq!(from_file.ignored_entries(), 1);
+    assert_eq!(from_serde.ignored_entries(), 1);
 }
 
 #[test]
