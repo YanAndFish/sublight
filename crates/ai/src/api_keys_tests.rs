@@ -923,6 +923,41 @@ fn local_endpoints_without_a_key_are_sent_with_an_empty_key() {
 }
 
 #[test]
+fn unmigrated_endpoints_whose_url_fails_validation_are_not_sent() {
+    let manager = make_manager(ApiKeys {
+        custom_endpoints: vec![
+            endpoint_with_keys(
+                "public-http",
+                "http://api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-http")],
+            ),
+            endpoint_with_keys(
+                "user-info",
+                "https://user:secret@api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-user-info")],
+            ),
+            endpoint_with_keys(
+                "valid",
+                "https://api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-valid")],
+            ),
+        ],
+        ..Default::default()
+    });
+
+    let providers = manager
+        .custom_model_providers_for_request(true)
+        .expect("the valid endpoint is sent")
+        .providers;
+    let base_urls: Vec<_> = providers.iter().map(|p| p.base_url.as_str()).collect();
+    assert_eq!(base_urls, ["https://api.example.com/v1"]);
+    assert!(!custom_endpoint_is_usable("http://api.example.com/v1", "key"));
+}
+
+#[test]
 fn endpoints_with_only_empty_models_are_skipped() {
     let mgr = make_manager(ApiKeys {
         custom_endpoints: vec![endpoint_with_keys(

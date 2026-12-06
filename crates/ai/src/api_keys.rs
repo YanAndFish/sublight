@@ -446,9 +446,11 @@ pub fn is_local_url(url: &Url) -> bool {
     url.host_str().is_some_and(is_restricted_host)
 }
 
-/// Whether an endpoint can be offered as a model and carried by a request.
+/// Whether an endpoint can be offered as a model and carried by a request. Endpoints read from the
+/// legacy keychain entry were never validated, so the URL is checked here as well.
 pub fn custom_endpoint_is_usable(url: &str, api_key: &str) -> bool {
-    !url.trim().is_empty() && (!api_key.trim().is_empty() || custom_endpoint_allows_empty_key(url))
+    validate_custom_endpoint_url(url).is_ok()
+        && (!api_key.trim().is_empty() || custom_endpoint_allows_empty_key(url))
 }
 
 /// Whether `host` is this computer or on a private network.
