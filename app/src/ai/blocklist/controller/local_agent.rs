@@ -102,6 +102,7 @@ impl LocalAgentState {
         let history = BlocklistAIHistoryModel::handle(ctx);
         ctx.subscribe_to_model(&history, |me, _, event, ctx| {
             me.on_history_event_for_local_agent(event, ctx);
+            me.end_harness_turn_of_transferred_conversation(event, ctx);
         });
         let permissions = ctx.add_model(|_| ExternalPermissionRequests::default());
         ctx.subscribe_to_model(&permissions, |me, _, event, ctx| match event {

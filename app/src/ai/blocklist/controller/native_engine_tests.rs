@@ -32,10 +32,11 @@ use crate::ai::agent_sdk::driver::harness::acp::local::link::{
     AgentKind, SessionLink, SessionLinks,
 };
 use crate::ai::blocklist::block::AIBlockAction;
-use crate::ai::blocklist::hooks::test_utils::ControllerHarness;
+use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, TestHooks};
 use crate::ai::blocklist::{AIBlock, QueuedQuery, QueuedQueryModel, QueuedQueryOrigin};
 use crate::ai::custom_endpoints;
 use crate::settings::AISettings;
+use crate::test_util::terminal::add_window_with_terminal;
 
 /// The card of a turn the external agent was asked to run.
 const EXTERNAL_AGENT_CARD: &str = "Local agent not found";
@@ -65,6 +66,24 @@ struct Pane {
 impl Pane {
     fn new(app: &mut App) -> Self {
         let harness = logged_out_pane(app);
+        Self::with_harness(app, harness)
+    }
+
+    /// A pane in a window of its own, in the app this pane set up.
+    fn another(&self, app: &mut App) -> Self {
+        let hooks = &self.harness.hooks;
+        let harness = ControllerHarness {
+            hooks: TestHooks {
+                adapter: hooks.adapter.clone(),
+                runner: hooks.runner.clone(),
+                messenger: hooks.messenger.clone(),
+            },
+            terminal: add_window_with_terminal(app, None),
+        };
+        Self::with_harness(app, harness)
+    }
+
+    fn with_harness(app: &mut App, harness: ControllerHarness) -> Self {
         let links = TempDir::new().unwrap();
         let dir = links.path().to_owned();
         harness.update_controller(app, |controller, _| {
@@ -883,5 +902,48 @@ fn a_follow_up_to_the_external_agent_ends_the_harness_turn_still_opening() {
                     .is_none_or(|token| !sublight_harness::is_harness_conversation(&token))
             );
         });
+    });
+}
+
+#[test]
+fn opening_a_conversation_in_another_pane_mid_turn_ends_the_first_panes_harness_turn() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (_chat, calls, hung_up) = hanging_endpoint(&mut endpoint);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
+        let id = pane.prompt_new_conversation(&mut app, "take your time");
+        wait_until(&app, "the first words arrive", |ctx| {
+            transcript(id, ctx).contains(&"agent: Partial".to_owned())
+        })
+        .await;
+
+        let other = pane.another(&mut app);
+        let opened = app.read(|ctx| conversation(id, ctx).clone());
+        other.open(&mut app, opened);
+        wait_until(&app, "the first pane's turn is cancelled", |ctx| {
+            conversation(id, ctx).status() == &ConversationStatus::Cancelled
+        })
+        .await;
+        wait_until(&app, "the endpoint sees the connection close", |_| {
+            hung_up.load(Ordering::SeqCst)
+        })
+        .await;
+
+        other.prompt(&mut app, id, "go on");
+        wait_until(&app, "the other pane's follow-up is answered", |ctx| {
+            conversation(id, ctx).exchange_count() == 2
+                && conversation(id, ctx).status() == &ConversationStatus::Success
+        })
+        .await;
+        app.read(|ctx| {
+            assert_eq!(
+                transcript(id, ctx).last().map(String::as_str),
+                Some("agent: Done")
+            );
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     });
 }

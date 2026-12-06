@@ -12,7 +12,7 @@ use warpui::{AppContext, ModelContext, SingletonEntity as _};
 use super::{BlocklistAIController, RequestInput};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId};
 use crate::ai::agent::{AIAgentInput, CancellationReason, RenderableAIError};
-use crate::ai::blocklist::BlocklistAIHistoryModel;
+use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 
 impl BlocklistAIController {
@@ -73,6 +73,31 @@ impl BlocklistAIController {
                 };
                 self.cancel_conversation_progress(id, reason, ctx);
             }
+        }
+    }
+
+    /// Ends this pane's harness turn on a conversation another pane opened, as the local agent's
+    /// turn is ended: the other pane runs the conversation's turns from then on, and its Stop does
+    /// not reach this pane's streams.
+    pub(super) fn end_harness_turn_of_transferred_conversation(
+        &mut self,
+        event: &BlocklistAIHistoryEvent,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if let BlocklistAIHistoryEvent::ConversationTransferredBetweenTerminalSurfaces {
+            conversation_id,
+            previous_terminal_surface_id,
+            ..
+        } = event
+            && is_offline()
+            && *previous_terminal_surface_id == self.terminal_surface_id
+        {
+            self.in_flight_response_streams
+                .try_cancel_streams_for_conversation(
+                    *conversation_id,
+                    CancellationReason::ManuallyCancelled,
+                    ctx,
+                );
         }
     }
 
