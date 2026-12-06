@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use warp_core::offline::override_offline_on_all_threads;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warpui::r#async::Timer;
-use warpui::{App, AppContext};
+use warpui::{App, AppContext, TypedActionView as _};
 
 use super::super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 use super::*;
@@ -31,8 +31,9 @@ use crate::ai::agent_sdk::driver::harness::acp::local::LocalAgentLaunch;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{
     AgentKind, SessionLink, SessionLinks,
 };
+use crate::ai::blocklist::block::AIBlockAction;
 use crate::ai::blocklist::hooks::test_utils::ControllerHarness;
-use crate::ai::blocklist::{QueuedQuery, QueuedQueryModel, QueuedQueryOrigin};
+use crate::ai::blocklist::{AIBlock, QueuedQuery, QueuedQueryModel, QueuedQueryOrigin};
 use crate::ai::custom_endpoints;
 use crate::settings::AISettings;
 
@@ -42,6 +43,8 @@ const EXTERNAL_AGENT_CARD: &str = "Local agent not found";
 const NO_ENDPOINT_CARD: &str = "No model endpoint";
 /// The card of a request the harness does not take.
 const UNSUPPORTED_CARD: &str = "Not supported yet";
+/// The card of a retry that the external agent has no unanswered prompt for.
+const NOTHING_TO_RETRY_CARD: &str = "Nothing to retry";
 /// A token the harness gives the conversations it answers.
 const HARNESS_TOKEN: &str = "native-harness:4a3c2e0d-1b9f-4c8e-8f6a-0d2c1b3a4e5f";
 /// A token the external agent gives the conversations it answers.
@@ -123,6 +126,22 @@ impl Pane {
                 turn_open: false,
             },
         );
+    }
+
+    /// Clicks Retry on the card of the conversation's turn numbered `turn`, counted from 1.
+    fn click_retry(&self, app: &mut App, id: AIConversationId, turn: usize) {
+        let window = app.read(|ctx| self.harness.terminal.window_id(ctx));
+        let blocks = app.views_of_type::<AIBlock>(window).unwrap_or_default();
+        let block = app.read(|ctx| {
+            blocks
+                .into_iter()
+                .filter(|block| block.as_ref(ctx).conversation_id() == id)
+                .nth(turn - 1)
+                .expect("the turn has a block")
+        });
+        block.update(app, |block, ctx| {
+            block.handle_action(&AIBlockAction::ResumeConversation, ctx);
+        });
     }
 
     /// Stops the running turn the way the status bar's Stop button and ctrl-c do.
@@ -707,5 +726,38 @@ fn a_prompt_queued_during_a_harness_turn_is_sent_when_the_turn_ends() {
             assert!(QueuedQueryModel::as_ref(ctx).queue(id).is_empty());
         });
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn retry_on_the_no_endpoint_card_goes_to_the_external_agent_once_it_is_set() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let id = pane.prompt_new_conversation(&mut app, "first");
+        assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        pane.click_retry(&mut app, id, 1);
+        assert_eq!(card_of_turn(&app, id, 2).await, EXTERNAL_AGENT_CARD);
+        app.read(|ctx| {
+            assert_eq!(task_count(id, ctx), 1);
+            assert_eq!(transcript(id, ctx), ["user: first", "user: first"]);
+        });
+    });
+}
+
+#[test]
+fn resuming_an_external_conversation_with_no_unanswered_prompt_ends_with_a_card() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let pane = Pane::new(&mut app);
+        let id = State::AnsweredByTheExternalAgentInThisSession.open_in(&mut app, &pane);
+        pane.harness.update_controller(&mut app, |controller, ctx| {
+            controller.resume_conversation(id, Vec::new(), ctx);
+        });
+        assert_eq!(card_of_turn(&app, id, 1).await, NOTHING_TO_RETRY_CARD);
+        app.read(|ctx| assert_eq!(transcript(id, ctx), Vec::<String>::new()));
     });
 }

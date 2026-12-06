@@ -2993,6 +2993,10 @@ impl BlocklistAIController {
         additional_context: Vec<AIAgentContext>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if self.external_agent_answers_conversation(conversation_id, ctx) {
+            self.retry_on_local_agent(conversation_id, ctx);
+            return;
+        }
         let Some(conversation) =
             BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)
         else {

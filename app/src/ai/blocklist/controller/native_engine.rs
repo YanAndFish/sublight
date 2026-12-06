@@ -2,12 +2,15 @@
 //! the request path every Agent request takes online, or the external agent, reached through
 //! [`super::local_agent`].
 
+use std::collections::HashMap;
+
 use warp_core::offline::is_offline;
-use warpui::{AppContext, SingletonEntity as _};
+use warp_multi_agent_api::message::Message as MessageKind;
+use warpui::{AppContext, ModelContext, SingletonEntity as _};
 
 use super::{BlocklistAIController, RequestInput};
-use crate::ai::agent::AIAgentInput;
 use crate::ai::agent::conversation::{AIConversation, AIConversationId};
+use crate::ai::agent::{AIAgentInput, RenderableAIError};
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 
@@ -47,6 +50,72 @@ impl BlocklistAIController {
     ) -> bool {
         is_offline()
             && engine_for(conversation, &self.local_agent.links, ctx) == AgentEngine::ExternalAgent
+    }
+
+    /// Retries the conversation's latest turn on the external agent, which answers the
+    /// conversation now: the agent is sent the conversation's unanswered prompt again. Without
+    /// one, the retry ends at once with a card that says so.
+    pub(super) fn retry_on_local_agent(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let prompt = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .and_then(unanswered_prompt);
+        let Some(prompt) = prompt else {
+            self.end_retry_with_nothing_to_retry(conversation_id, ctx);
+            return;
+        };
+        // Like a queued prompt, it does not come from the input, so it leaves the draft and the
+        // context staged there for the user's next prompt.
+        self.send_to_local_agent(
+            Some(conversation_id),
+            prompt,
+            &HashMap::new(),
+            /*is_queued_prompt*/ true,
+            ctx,
+        );
+    }
+
+    fn end_retry_with_nothing_to_retry(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let turn = match self.begin_external_harness_turn(conversation_id, None, ctx) {
+            Ok(turn) => turn,
+            Err(error) => {
+                log::warn!("Could not open a turn for the retry: {error}");
+                return;
+            }
+        };
+        let terminal_surface_id = self.terminal_surface_id;
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.mark_response_stream_completed_with_error(
+                RenderableAIError::ChatGPTSubscriptionError {
+                    code: String::new(),
+                    title: "Nothing to retry".to_owned(),
+                    message: "This conversation has no unanswered prompt to send to the local \
+                              agent again. Send a new prompt instead."
+                        .to_owned(),
+                    actions: Vec::new(),
+                },
+                /*recovery_pending*/ false,
+                &turn.stream_id,
+                conversation_id,
+                terminal_surface_id,
+                ctx,
+            );
+        });
+    }
+}
+
+/// The text of the conversation's last prompt, when nothing has answered it yet.
+fn unanswered_prompt(conversation: &AIConversation) -> Option<String> {
+    match &conversation.get_root_task()?.messages().last()?.message {
+        Some(MessageKind::UserQuery(query)) => Some(query.query.clone()),
+        _ => None,
     }
 }
 
