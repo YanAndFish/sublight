@@ -1,6 +1,8 @@
 //! Settings for the engine that answers agent prompts and the model endpoints it calls.
 
-use ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent, CustomEndpoint, CustomEndpointParams};
+use ai::api_keys::{
+    ApiKeyManager, ApiKeyManagerEvent, CustomEndpoint, CustomEndpointId, CustomEndpointParams,
+};
 use settings::Setting as _;
 use strum::IntoEnumIterator as _;
 use url::Url;
@@ -116,6 +118,11 @@ pub struct AgentModelsPageView {
     edit_endpoint_buttons: Vec<ViewHandle<ActionButton>>,
     endpoint_modal: CustomEndpointModalViewState,
     remove_endpoint_dialog: ViewHandle<RemoveCustomEndpointConfirmationDialog>,
+    /// The endpoint the form edits. The form and the removal dialog report list positions, which a
+    /// change to the settings file can shift while they are open.
+    editing_endpoint: Option<CustomEndpointId>,
+    /// The endpoint the removal dialog asks about.
+    removing_endpoint: Option<CustomEndpointId>,
 }
 
 impl AgentModelsPageView {
@@ -217,6 +224,8 @@ impl AgentModelsPageView {
                 endpoint_modal_view,
             )),
             remove_endpoint_dialog,
+            editing_endpoint: None,
+            removing_endpoint: None,
         };
         me.sync_edit_endpoint_buttons(ctx);
         me
@@ -251,17 +260,18 @@ impl AgentModelsPageView {
     }
 
     fn open_endpoint_modal(&mut self, editing: Option<usize>, ctx: &mut ViewContext<Self>) {
-        let endpoint = editing.and_then(|index| {
-            ApiKeyManager::as_ref(ctx)
-                .custom_endpoints()
-                .get(index)
-                .cloned()
+        let listed = editing.and_then(|index| {
+            listed_endpoints(ctx)
+                .nth(index)
+                .map(|(id, endpoint)| (id.clone(), endpoint.clone()))
         });
-        if editing.is_some() && endpoint.is_none() {
+        if editing.is_some() && listed.is_none() {
             return;
         }
         self.remove_endpoint_dialog
             .update(ctx, |dialog, ctx| dialog.hide(ctx));
+        self.removing_endpoint = None;
+        let (id, endpoint) = listed.unzip();
         let title = if endpoint.is_some() {
             "Edit endpoint"
         } else {
@@ -269,6 +279,7 @@ impl AgentModelsPageView {
         };
         self.endpoint_modal.set_title(Some(title.to_owned()), ctx);
         self.endpoint_modal.prefill(endpoint.as_ref(), editing, ctx);
+        self.editing_endpoint = id;
         self.endpoint_modal.open(ctx);
         ctx.emit(AgentModelsPageEvent::ModalVisibilityChanged);
         ctx.notify();
@@ -310,12 +321,12 @@ impl AgentModelsPageView {
                 )
             }
             CustomEndpointModalEvent::SaveEndpoint {
-                index,
                 name,
                 url,
                 api_key,
                 schema,
                 models,
+                ..
             } => {
                 let params = CustomEndpointParams {
                     name: name.clone(),
@@ -324,14 +335,18 @@ impl AgentModelsPageView {
                     models: models.clone(),
                     schema: *schema,
                 };
-                (
-                    custom_endpoints::save(*index, params, ctx),
-                    "Endpoint saved",
-                )
+                let result = match &self.editing_endpoint {
+                    Some(id) => custom_endpoints::save_endpoint(id, params, ctx),
+                    None => Err(anyhow::anyhow!("no endpoint is being edited")),
+                };
+                (result, "Endpoint saved")
             }
-            CustomEndpointModalEvent::RemoveEndpoint { index } => {
+            CustomEndpointModalEvent::RemoveEndpoint { .. } => {
+                let editing = self.editing_endpoint.clone();
                 self.close_endpoint_modal(ctx);
-                self.show_remove_dialog(*index, ctx);
+                if let Some(id) = editing {
+                    self.show_remove_dialog(id, ctx);
+                }
                 return;
             }
         };
@@ -342,15 +357,16 @@ impl AgentModelsPageView {
         report_write(result, done, ctx);
     }
 
-    fn show_remove_dialog(&mut self, index: usize, ctx: &mut ViewContext<Self>) {
-        let Some(endpoint) = ApiKeyManager::as_ref(ctx)
-            .custom_endpoints()
-            .get(index)
-            .cloned()
+    fn show_remove_dialog(&mut self, id: CustomEndpointId, ctx: &mut ViewContext<Self>) {
+        let Some((index, endpoint)) = listed_endpoints(ctx)
+            .enumerate()
+            .find(|(_, (listed, _))| **listed == id)
+            .map(|(index, (_, endpoint))| (index, endpoint.clone()))
         else {
             return;
         };
         let labels = model_labels(&endpoint).collect();
+        self.removing_endpoint = Some(id);
         self.remove_endpoint_dialog.update(ctx, |dialog, ctx| {
             dialog.show(index, endpoint.name, labels, ctx);
         });
@@ -363,10 +379,13 @@ impl AgentModelsPageView {
         event: &RemoveCustomEndpointConfirmationDialogEvent,
         ctx: &mut ViewContext<Self>,
     ) {
+        let removing = self.removing_endpoint.take();
         match event {
-            RemoveCustomEndpointConfirmationDialogEvent::Confirm(index) => {
-                let result = custom_endpoints::remove(*index, ctx);
-                report_write(result, "Endpoint removed", ctx);
+            RemoveCustomEndpointConfirmationDialogEvent::Confirm(_) => {
+                if let Some(id) = removing {
+                    let result = custom_endpoints::remove_endpoint(&id, ctx);
+                    report_write(result, "Endpoint removed", ctx);
+                }
             }
             RemoveCustomEndpointConfirmationDialogEvent::Cancel => {}
         }
@@ -403,6 +422,16 @@ fn select_current_engine(
     dropdown.update(ctx, |dropdown, ctx| {
         dropdown.set_selected_by_action(AgentModelsPageAction::SetEngine(engine), ctx);
     });
+}
+
+/// The endpoints the page lists, each with its id.
+fn listed_endpoints(app: &AppContext) -> impl Iterator<Item = (&CustomEndpointId, &CustomEndpoint)> {
+    let manager = ApiKeyManager::as_ref(app);
+    manager
+        .custom_endpoint_definitions()
+        .into_iter()
+        .flat_map(|definitions| definitions.definitions().map(|(id, _)| id))
+        .zip(manager.custom_endpoints())
 }
 
 fn model_labels(endpoint: &CustomEndpoint) -> impl Iterator<Item = String> + '_ {

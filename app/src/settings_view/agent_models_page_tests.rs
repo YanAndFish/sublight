@@ -314,6 +314,125 @@ fn ignored_settings_entries_are_reported_above_the_list() {
     })
 }
 
+fn hosted_endpoint(name: &str, api_key: &str) -> CustomEndpointParams {
+    CustomEndpointParams {
+        name: name.to_owned(),
+        url: PUBLIC_URL.to_owned(),
+        api_key: api_key.to_owned(),
+        models: vec![(format!("{name}-model"), None, None)],
+        schema: CustomEndpointSchema::OpenaiChatCompletions,
+    }
+}
+
+/// Adds the endpoints named `names`, each with its own key, and returns them in list order.
+fn add_hosted_endpoints(app: &mut App, names: &[&str]) {
+    for name in names {
+        app.update(|ctx| custom_endpoints::add(hosted_endpoint(name, &format!("sk-fake-{name}")), ctx))
+            .expect("a valid endpoint is saved");
+    }
+}
+
+/// Takes the first endpoint out the way an edit of the settings file in another program does.
+fn remove_first_endpoint_outside_the_app(app: &mut App) {
+    AISettings::handle(&*app).update(app, |settings, ctx| {
+        let mut definitions = settings.custom_endpoints.value().clone();
+        let first = definitions.id_at(0).cloned().expect("an endpoint exists");
+        definitions.remove(&first);
+        settings
+            .custom_endpoints
+            .load_value(definitions.clone(), true, ctx)
+            .expect("the setting is loaded");
+        ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
+            manager.set_custom_endpoint_definitions(definitions, ctx);
+        });
+    });
+}
+
+/// Each endpoint's name and key, in list order.
+fn endpoints_and_keys(app: &App) -> Vec<(String, String)> {
+    app.read(|ctx| {
+        ApiKeyManager::as_ref(ctx)
+            .custom_endpoints()
+            .iter()
+            .map(|endpoint| (endpoint.name.clone(), endpoint.api_key.clone()))
+            .collect()
+    })
+}
+
+fn named(endpoints: &[(&str, &str)]) -> Vec<(String, String)> {
+    endpoints
+        .iter()
+        .map(|(name, key)| (name.to_string(), key.to_string()))
+        .collect()
+}
+
+#[test]
+fn saving_an_edit_after_the_settings_file_changed_saves_the_endpoint_being_edited() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        add_hosted_endpoints(&mut app, &["first", "second", "third"]);
+        page.update(&mut app, |view, ctx| {
+            view.handle_action(&AgentModelsPageAction::OpenEditEndpointModal(1), ctx);
+        });
+
+        remove_first_endpoint_outside_the_app(&mut app);
+        let edited = hosted_endpoint("second", "sk-fake-edited");
+        page.update(&mut app, |view, ctx| {
+            view.handle_endpoint_form_event(
+                &CustomEndpointModalEvent::SaveEndpoint {
+                    index: 1,
+                    name: "second, edited".to_owned(),
+                    url: edited.url,
+                    api_key: edited.api_key,
+                    schema: edited.schema,
+                    models: edited.models,
+                },
+                ctx,
+            );
+        });
+
+        assert_eq!(
+            endpoints_and_keys(&app),
+            named(&[
+                ("second, edited", "sk-fake-edited"),
+                ("third", "sk-fake-third")
+            ])
+        );
+    })
+}
+
+#[test]
+fn confirming_a_removal_after_the_settings_file_changed_removes_the_endpoint_shown() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        add_hosted_endpoints(&mut app, &["first", "second", "third"]);
+        page.update(&mut app, |view, ctx| {
+            view.handle_action(&AgentModelsPageAction::OpenEditEndpointModal(1), ctx);
+            view.handle_endpoint_form_event(
+                &CustomEndpointModalEvent::RemoveEndpoint { index: 1 },
+                ctx,
+            );
+        });
+
+        remove_first_endpoint_outside_the_app(&mut app);
+        page.update(&mut app, |view, ctx| {
+            view.handle_remove_dialog_event(
+                &RemoveCustomEndpointConfirmationDialogEvent::Confirm(1),
+                ctx,
+            );
+        });
+
+        assert_eq!(
+            endpoints_and_keys(&app),
+            named(&[("third", "sk-fake-third")])
+        );
+    })
+}
+
 /// Owns an endpoint form and records what it emits.
 struct FormHarness {
     form: ViewHandle<CustomEndpointModal>,

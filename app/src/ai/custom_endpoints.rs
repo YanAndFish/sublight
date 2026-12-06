@@ -141,25 +141,48 @@ pub(crate) fn save(
     params: CustomEndpointParams,
     ctx: &mut AppContext,
 ) -> anyhow::Result<()> {
+    let id = id_at(index, ctx)?;
+    save_endpoint(&id, params, ctx)
+}
+
+/// Fails, rather than adding the endpoint back, if `id` is no longer in the settings.
+pub(crate) fn save_endpoint(
+    id: &CustomEndpointId,
+    params: CustomEndpointParams,
+    ctx: &mut AppContext,
+) -> anyhow::Result<()> {
     let previous = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+    anyhow::ensure!(
+        previous.get(id).is_some(),
+        "the custom endpoint is no longer in the settings"
+    );
     let mut definitions = previous.clone();
-    let id = definitions
-        .id_at(index)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))?;
-    definitions.insert(id.clone(), definition_from_params(params.clone()))?;
-    write(&previous, definitions, Some((id, params.api_key)), ctx)
+    let key = params.api_key.clone();
+    definitions.insert(id.clone(), definition_from_params(params))?;
+    write(&previous, definitions, Some((id.clone(), key)), ctx)
 }
 
 pub(crate) fn remove(index: usize, ctx: &mut AppContext) -> anyhow::Result<()> {
+    let id = id_at(index, ctx)?;
+    remove_endpoint(&id, ctx)
+}
+
+pub(crate) fn remove_endpoint(id: &CustomEndpointId, ctx: &mut AppContext) -> anyhow::Result<()> {
     let previous = AISettings::as_ref(ctx).custom_endpoints.value().clone();
     let mut definitions = previous.clone();
-    let id = definitions
+    definitions
+        .remove(id)
+        .ok_or_else(|| anyhow::anyhow!("the custom endpoint is no longer in the settings"))?;
+    write(&previous, definitions, None, ctx)
+}
+
+fn id_at(index: usize, ctx: &AppContext) -> anyhow::Result<CustomEndpointId> {
+    AISettings::as_ref(ctx)
+        .custom_endpoints
+        .value()
         .id_at(index)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))?;
-    definitions.remove(&id);
-    write(&previous, definitions, None, ctx)
+        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))
 }
 
 /// Writes `definitions` over `previous`, with `key` as its endpoint's key. The keys of the entries
