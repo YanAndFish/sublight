@@ -159,6 +159,35 @@ fn the_query_carries_attached_blocks_and_selected_text() {
 }
 
 #[test]
+fn a_block_both_attached_and_referenced_is_sent_once_under_its_reference() {
+    let block = api::ExecutedShellCommand {
+        command_id: "b1".to_owned(),
+        ..command("cargo test", "1 failed", 101)
+    };
+    #[allow(deprecated)]
+    let context = api::InputContext {
+        executed_shell_commands: vec![block.clone(), command("ls", "a", 0)],
+        ..Default::default()
+    };
+    let query = api::message::UserQuery {
+        query: "why <block:b1>?".to_owned(),
+        context: Some(context),
+        referenced_attachments: HashMap::from([(
+            "<block:b1>".to_owned(),
+            block_attachment(block),
+        )]),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        query_message(&query),
+        "why <block:b1>?\n\n\
+         <attached_command>\nCommand: ls\nExit code: 0\nOutput:\na\n</attached_command>\n\n\
+         <attached_command reference=\"<block:b1>\">\nCommand: cargo test\nExit code: 101\nOutput:\n1 failed\n</attached_command>"
+    );
+}
+
+#[test]
 fn context_the_model_input_leaves_out_is_named() {
     let query = api::message::UserQuery {
         context: Some(api::InputContext {

@@ -1,6 +1,7 @@
 //! The text the model reads: the system prompt, the user messages rendered from a stored query and
 //! its context, and the reminders the harness adds.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use api::attachment::Value as AttachmentValue;
@@ -127,20 +128,35 @@ pub(crate) fn environment_message(context: &api::InputContext) -> Option<String>
 /// The query followed by the command blocks and the text the user attached to it.
 pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
     let mut message = escape_harness_tags(&query.query);
+    let mut referenced: Vec<_> = query
+        .referenced_attachments
+        .iter()
+        .filter_map(|(reference, attachment)| {
+            let Some(AttachmentValue::ExecutedShellCommand(command)) = &attachment.value else {
+                return None;
+            };
+            Some((reference, command))
+        })
+        .collect();
+    referenced.sort_by_key(|(reference, _)| *reference);
+    // A block that is both attached and referenced goes out once, under the reference the query
+    // names.
+    let mut seen = HashSet::new();
+    referenced.retain(|(_, command)| {
+        command.command_id.is_empty() || seen.insert(command.command_id.as_str())
+    });
     #[allow(deprecated)]
     let attached_commands = query
         .context
         .iter()
         .flat_map(|context| &context.executed_shell_commands);
     for command in attached_commands {
-        push_command(&mut message, None, command);
-    }
-    let mut referenced: Vec<_> = query.referenced_attachments.iter().collect();
-    referenced.sort_by_key(|(reference, _)| *reference);
-    for (reference, attachment) in referenced {
-        if let Some(AttachmentValue::ExecutedShellCommand(command)) = &attachment.value {
-            push_command(&mut message, Some(reference), command);
+        if command.command_id.is_empty() || seen.insert(command.command_id.as_str()) {
+            push_command(&mut message, None, command);
         }
+    }
+    for (reference, command) in referenced {
+        push_command(&mut message, Some(reference), command);
     }
     let selections = query
         .context
