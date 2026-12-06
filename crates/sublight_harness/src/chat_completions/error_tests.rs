@@ -20,22 +20,28 @@ fn statuses_and_bodies_map_to_failures() {
         (
             400,
             r#"{"error":{"message":"x","code":"context_length_exceeded"}}"#,
-            Failure::ContextOverflow,
+            Failure::ContextOverflow { reason: said("x") },
         ),
         (
             400,
             r#"{"error":{"message":"This model's maximum context length is 8192 tokens."}}"#,
-            Failure::ContextOverflow,
+            Failure::ContextOverflow {
+                reason: said("This model's maximum context length is 8192 tokens."),
+            },
         ),
         (
             413,
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#,
-            Failure::ContextOverflow,
+            Failure::ContextOverflow {
+                reason: said("prompt is too long"),
+            },
         ),
         (
             400,
             r#"{"error":"the request exceeds the available context size, try increasing it"}"#,
-            Failure::ContextOverflow,
+            Failure::ContextOverflow {
+                reason: said("the request exceeds the available context size, try increasing it"),
+            },
         ),
         (
             413,
@@ -140,7 +146,9 @@ fn stream_errors_use_a_numeric_code_as_the_status() {
     );
     assert_eq!(
         from_stream_error(&error(None, "prompt is too long"), None),
-        Failure::ContextOverflow
+        Failure::ContextOverflow {
+            reason: said("prompt is too long"),
+        }
     );
     assert_eq!(
         from_stream_error(&error(Some(1001), "provider error"), None),
@@ -174,7 +182,7 @@ fn only_retryable_failures_are_transient() {
     assert!(Failure::Incomplete.is_transient());
     assert!(Failure::ReadFailed.is_transient());
     assert!(!Failure::ConnectionRefused.is_transient());
-    assert!(!Failure::ContextOverflow.is_transient());
+    assert!(!Failure::ContextOverflow { reason: None }.is_transient());
     assert!(!Failure::NotAStream.is_transient());
 }
 

@@ -146,11 +146,8 @@ pub fn run(
             }
             Err(failure) => {
                 log::warn!("Model call to {} failed: {failure:?}", card_context.host);
-                let finish = match cards::for_failure(failure, &card_context) {
-                    Some(card) => Finish::Card(card),
-                    None => Finish::ContextWindowExceeded,
-                };
-                yield events::finished(finish, Vec::new());
+                let card = cards::for_failure(failure, &card_context);
+                yield events::finished(Finish::Card(card), Vec::new());
             }
         }
     }

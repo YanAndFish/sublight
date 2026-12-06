@@ -374,29 +374,39 @@ fn every_failure_ends_with_a_card_and_is_tried_once() {
 }
 
 #[test]
-fn a_context_overflow_ends_with_its_own_reason() {
+fn a_context_overflow_ends_with_a_card_that_offers_no_retry() {
     let cases = [
-        Canned::status(
-            400,
-            r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
+        (
+            Canned::status(
+                400,
+                r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
+            ),
+            "too long",
         ),
-        Canned::status(
-            413,
-            r#"{"error":{"message":"prompt is too long: 210000 tokens"}}"#,
+        (
+            Canned::status(
+                413,
+                r#"{"error":{"message":"prompt is too long: 210000 tokens"}}"#,
+            ),
+            "prompt is too long: 210000 tokens",
         ),
-        Canned::sse(&[json!({
-            "error": { "message": "This model's maximum context length is 8192 tokens", "code": 400 }
-        })]),
+        (
+            Canned::sse(&[json!({
+                "error": { "message": "This model's maximum context length is 8192 tokens", "code": 400 }
+            })]),
+            "This model's maximum context length is 8192 tokens",
+        ),
     ];
-    for canned in cases {
+    for (canned, reason) in cases {
         let harness = Harness::new(vec![canned]);
 
         let events = harness.run(first_request("hi"));
 
-        assert!(matches!(
-            finished(&events).reason,
-            Some(Reason::ContextWindowExceeded(_))
-        ));
+        let card = card(&events);
+        assert_eq!(card.code, "context_overflow");
+        assert!(card.message.contains(MODEL), "{}", card.message);
+        assert_eq!(quoted_reason(card), Some(reason));
+        assert!(action_names(card).is_empty(), "{reason}");
         assert_eq!(harness.transport.requests().len(), 1);
     }
 }

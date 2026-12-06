@@ -26,7 +26,6 @@ const REASONING_DURATION_PATH: &str = "agent_reasoning.finished_duration";
 pub(crate) enum Finish {
     Done,
     Card(Card),
-    ContextWindowExceeded,
 }
 
 pub(crate) fn stream_init(conversation_id: String, request_id: String) -> api::ResponseEvent {
@@ -68,9 +67,6 @@ pub(crate) fn finished(
     let reason = match finish {
         Finish::Done => Reason::Done(stream_finished::Done {}),
         Finish::Card(card) => Reason::ChatgptSubscriptionError(card_proto(card)),
-        Finish::ContextWindowExceeded => {
-            Reason::ContextWindowExceeded(stream_finished::ContextWindowExceeded {})
-        }
     };
     event(Type::Finished(StreamFinished {
         reason: Some(reason),

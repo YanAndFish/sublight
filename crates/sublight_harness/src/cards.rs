@@ -59,9 +59,7 @@ impl Card {
     }
 }
 
-/// The card for a failed model call; `None` for a context overflow, which has its own finish
-/// reason.
-pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Card> {
+pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Card {
     let CardContext {
         host,
         model,
@@ -69,8 +67,16 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
         settings_url,
     } = context;
     let settings_url = settings_url.as_ref();
-    let card = match failure {
-        Failure::ContextOverflow => return None,
+    match failure {
+        Failure::ContextOverflow { reason } => Card::new(
+            "context_overflow",
+            "Conversation too long",
+            format!(
+                "This conversation is too long for {model}. Start a new conversation, or pick a \
+                 model with a larger context window."
+            ),
+        )
+        .quoting(host, reason),
         Failure::ConnectionRefused => Card::new(
             "connection_refused",
             "Could not reach the model endpoint",
@@ -222,8 +228,7 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
             format!("The connection to {host} dropped while the response was streaming. Retry."),
         )
         .retry(),
-    };
-    Some(card)
+    }
 }
 
 pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&String>) -> Card {

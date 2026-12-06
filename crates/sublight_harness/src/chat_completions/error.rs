@@ -25,7 +25,9 @@ pub(crate) enum Failure {
     EndpointNotFound {
         reason: Option<EndpointReason>,
     },
-    ContextOverflow,
+    ContextOverflow {
+        reason: Option<EndpointReason>,
+    },
     /// Any other client error.
     Rejected {
         status: u16,
@@ -56,7 +58,7 @@ impl Failure {
             | Self::Unauthorized { .. }
             | Self::ModelNotFound { .. }
             | Self::EndpointNotFound { .. }
-            | Self::ContextOverflow
+            | Self::ContextOverflow { .. }
             | Self::Rejected { .. }
             | Self::ContentFiltered
             | Self::NotAStream => false,
@@ -72,7 +74,7 @@ impl Failure {
             | Self::Unauthorized { .. }
             | Self::ModelNotFound { .. }
             | Self::EndpointNotFound { .. }
-            | Self::ContextOverflow
+            | Self::ContextOverflow { .. }
             | Self::Rejected { .. }
             | Self::ContentFiltered
             | Self::NotAStream
@@ -111,7 +113,7 @@ pub(crate) fn from_status(
             retry_after,
             reason,
         },
-        400 | 413 if says_context_overflow(error) => Failure::ContextOverflow,
+        400 | 413 if says_context_overflow(error) => Failure::ContextOverflow { reason },
         404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
         404 => Failure::EndpointNotFound { reason },
         400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
@@ -127,7 +129,9 @@ pub(crate) fn from_status(
 pub(crate) fn from_stream_error(error: &WireError, key: Option<&Secret>) -> Failure {
     match error.status.filter(|status| (100..=599).contains(status)) {
         Some(status) => from_status(status, None, error, key),
-        None if says_context_overflow(error) => Failure::ContextOverflow,
+        None if says_context_overflow(error) => Failure::ContextOverflow {
+            reason: stated_reason(error, key),
+        },
         None if says_model_not_found(error) => Failure::ModelNotFound {
             reason: stated_reason(error, key),
         },
