@@ -78,6 +78,8 @@ ALLOW_PEERS=()
 read -r -d '' PEER_MATCHER <<'PY' || true
 import ipaddress, re, sys
 
+IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+
 def parse_spec(spec):
     bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", spec)
     if bracketed:
@@ -88,7 +90,11 @@ def parse_spec(spec):
         network, port = spec, None
     if port is not None and not 0 < int(port) < 65536:
         raise ValueError(f"bad port {port}")
-    return ipaddress.ip_network(network, strict=False), int(port) if port else None
+    network = ipaddress.ip_network(network, strict=False)
+    # Peers are matched as IPv4 once unwrapped, so a mapped spec must be too.
+    if network.version == 6 and network.subnet_of(IPV4_MAPPED):
+        network = ipaddress.ip_network(f"{network.network_address.ipv4_mapped}/{network.prefixlen - 96}")
+    return network, int(port) if port else None
 
 def parse_peer(peer):
     found = re.fullmatch(r"\[([^\]]+)\]:(\d+|\*)", peer) or re.fullmatch(r"([^:\[\]]+):(\d+|\*)", peer)
@@ -115,6 +121,9 @@ def self_test():
         ("203.0.113.0/24", "203.0.113.200:8443", True),
         ("203.0.113.0/24:443", "203.0.114.1:443", False),
         ("203.0.113.0/24", "[::ffff:203.0.113.9]:443", True),
+        ("::ffff:203.0.113.9", "203.0.113.9:443", True),
+        ("[::ffff:203.0.113.0/120]:443", "[::ffff:203.0.113.9]:443", True),
+        ("::ffff:203.0.113.9", "203.0.113.10:443", False),
         ("2001:db8::1", "[2001:db8::1]:443", True),
         ("2001:db8::/32", "[2001:db8:ffff::5]:443", True),
         ("2001:db8::/32", "[2001:db9::5]:443", False),
