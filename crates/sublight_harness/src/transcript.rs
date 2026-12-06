@@ -1,11 +1,11 @@
 //! Rebuilds the model input from stored task messages alone. Nothing else feeds it, so a later
 //! request's input extends an earlier one's, and a restored conversation rebuilds the same input.
 
+use api::message::Message as Kind;
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::ChatMessage;
 use crate::prompt;
-use api::message::Message as Kind;
 
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::System {

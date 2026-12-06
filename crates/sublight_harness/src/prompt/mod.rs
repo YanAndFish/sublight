@@ -3,10 +3,9 @@
 
 use std::fmt::Write as _;
 
+use api::attachment::Value as AttachmentValue;
 use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
-
-use api::attachment::Value as AttachmentValue;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 

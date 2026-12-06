@@ -4,6 +4,12 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use api::client_action::{
+    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
+};
+use api::message::Message as Kind;
+use api::response_event::stream_finished::{self, Reason, chat_gpt_subscription_error};
+use api::response_event::{ClientActions, StreamFinished, StreamInit, Type};
 use prost_types::FieldMask;
 use warp_multi_agent_api as api;
 
@@ -12,12 +18,6 @@ use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
 use crate::turn::NewInput;
 use crate::{Clock, IdSource};
-use api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
-};
-use api::message::Message as Kind;
-use api::response_event::stream_finished::{self, Reason, chat_gpt_subscription_error};
-use api::response_event::{ClientActions, StreamFinished, StreamInit, Type};
 
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
 const REASONING_TEXT_PATH: &str = "agent_reasoning.reasoning";

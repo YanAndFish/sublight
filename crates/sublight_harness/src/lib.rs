@@ -21,19 +21,18 @@ use std::pin::pin;
 use std::time::Duration;
 
 use async_stream::stream;
-use futures::{Stream, StreamExt as _};
-use warp_multi_agent_api as api;
-
 use cards::{Card, CardContext};
 use chat_completions::client::{self, Step};
 use chat_completions::error::Failure;
 use endpoint::{ResolveError, ResolvedEndpoint};
 pub use env::{Clock, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
+use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{Root, Turn, TurnInput};
+use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
 

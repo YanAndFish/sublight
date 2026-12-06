@@ -1,5 +1,12 @@
 use std::time::Duration;
 
+use api::client_action::Action;
+use api::message::Message as Kind;
+use api::request::input::Type as InputType;
+use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use api::request::settings::custom_model_providers::CustomEndpointSchema;
+use api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind as ActionKind;
+use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::executor::block_on;
@@ -8,13 +15,6 @@ use warp_multi_agent_api as api;
 
 use super::*;
 use crate::test_support::*;
-use api::client_action::Action;
-use api::message::Message as Kind;
-use api::request::input::Type as InputType;
-use api::request::input::user_inputs::user_input::Input as UserInputKind;
-use api::request::settings::custom_model_providers::CustomEndpointSchema;
-use api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind as ActionKind;
-use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 
 fn first_request(query: &str) -> api::Request {
     request(

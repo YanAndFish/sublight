@@ -1,9 +1,8 @@
 //! Reads what one request asks for: which conversation, which root task, and which input.
 
-use warp_multi_agent_api as api;
-
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use warp_multi_agent_api as api;
 
 pub(crate) struct Turn {
     /// The conversation token the client sent, if any.

@@ -2,11 +2,11 @@
 
 use std::fmt;
 
+use api::request::settings::custom_model_providers::{CustomEndpointSchema, CustomModelProvider};
 use url::Url;
 use warp_multi_agent_api as api;
 
 use crate::Secret;
-use api::request::settings::custom_model_providers::{CustomEndpointSchema, CustomModelProvider};
 
 /// The endpoint and model one request talks to.
 pub struct ResolvedEndpoint {

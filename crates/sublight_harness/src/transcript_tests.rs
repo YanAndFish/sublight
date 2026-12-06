@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
+use api::message::Message as Kind;
 use prost::Message as _;
 use warp_multi_agent_api as api;
 
 use super::chat_messages;
 use crate::chat_completions::wire::ChatMessage;
-use api::message::Message as Kind;
 
 fn message(request_id: &str, kind: Kind) -> api::Message {
     api::Message {

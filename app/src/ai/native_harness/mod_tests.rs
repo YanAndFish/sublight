@@ -1,5 +1,12 @@
 use std::sync::{Arc, Mutex};
 
+use api::request::input::Type as InputType;
+use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use api::request::settings::custom_model_providers::{
+    CustomEndpointSchema, CustomModel, CustomModelProvider,
+};
+use api::response_event::stream_finished::Reason;
+use api::response_event::{StreamFinished, Type as EventType};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::executor::block_on;
@@ -12,13 +19,6 @@ use crate::ai::agent::{AIAgentInput, UserQueryMode};
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
-use api::request::input::Type as InputType;
-use api::request::input::user_inputs::user_input::Input as UserInputKind;
-use api::request::settings::custom_model_providers::{
-    CustomEndpointSchema, CustomModel, CustomModelProvider,
-};
-use api::response_event::stream_finished::Reason;
-use api::response_event::{StreamFinished, Type as EventType};
 
 const SELECTED_KEY: &str = "sk-fake-selected-endpoint-key";
 const OTHER_KEY: &str = "sk-fake-other-endpoint-key";

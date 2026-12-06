@@ -1,8 +1,8 @@
+use api::request::settings::custom_model_providers::CustomEndpointSchema;
 use warp_multi_agent_api as api;
 
 use super::{ResolveError, UnsupportedProtocol, take_selected};
 use crate::test_support::{provider, settings};
-use api::request::settings::custom_model_providers::CustomEndpointSchema;
 
 fn request_with(settings: api::request::Settings) -> api::Request {
     let mut settings = settings;

@@ -6,21 +6,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use field_mask::FieldMaskOperation;
-use futures::{Stream, StreamExt as _, executor::block_on, stream};
-use serde_json::Value;
-use warp_multi_agent_api as api;
-
-use crate::endpoint::{ResolvedEndpoint, take_selected};
-use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
 use api::client_action::Action;
 use api::request::settings::custom_model_providers::{
     CustomEndpointSchema, CustomModel, CustomModelProvider,
 };
 use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 use api::response_event::{StreamFinished, StreamInit, Type};
+use async_trait::async_trait;
+use bytes::Bytes;
+use field_mask::FieldMaskOperation;
+use futures::executor::block_on;
+use futures::{Stream, StreamExt as _, stream};
+use serde_json::Value;
+use warp_multi_agent_api as api;
+
+use crate::endpoint::{ResolvedEndpoint, take_selected};
+use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
