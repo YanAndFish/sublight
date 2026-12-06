@@ -679,6 +679,12 @@ fn a_retry_waits_at_least_as_long_as_the_server_asks_up_to_a_minute() {
             Canned::status(429, "").with_header("retry-after", "1"),
             secs(2),
         ),
+        (
+            Canned::status(429, "")
+                .with_header("retry-after-ms", "-1")
+                .with_header("retry-after", "7"),
+            secs(7),
+        ),
     ];
     for (canned, expected) in cases {
         let harness = Harness::new(vec![canned, answer(&["ok"])]);
@@ -1591,6 +1597,21 @@ fn usage_may_arrive_on_a_choice_and_the_done_marker_ends_reading() {
         (usage.total_input, usage.output, usage.input_cache_read),
         (9, 1, 4)
     );
+}
+
+#[test]
+fn an_empty_usage_object_does_not_replace_the_usage_before_it() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        text("ok"),
+        finish("stop"),
+        usage(9, 3),
+        json!({ "choices": [], "usage": {} }),
+    ])]);
+
+    let events = harness.run(first_request("hi"));
+
+    let usage = &finished(&events).token_usage[0];
+    assert_eq!((usage.total_input, usage.output), (9, 3));
 }
 
 #[test]

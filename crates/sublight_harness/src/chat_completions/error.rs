@@ -240,8 +240,11 @@ pub(crate) fn retry_after(headers: &[(String, String)], now: SystemTime) -> Opti
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.trim())
     };
-    if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
-        return Duration::try_from_secs_f64(millis / 1000.0).ok();
+    if let Some(delay) = header("retry-after-ms")
+        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|millis| Duration::try_from_secs_f64(millis / 1000.0).ok())
+    {
+        return Some(delay);
     }
     let value = header("retry-after")?;
     if let Ok(seconds) = value.parse::<f64>() {

@@ -8,6 +8,9 @@
 /// event stream, and keeping it would hold the whole body in memory.
 const MAX_PENDING_LINE: usize = 16 * 1024 * 1024;
 
+/// May precede the first line of a stream.
+const BYTE_ORDER_MARK: &[u8] = "\u{FEFF}".as_bytes();
+
 #[derive(Default)]
 pub(crate) struct DataLines {
     pending: Vec<u8>,
@@ -50,6 +53,7 @@ impl DataLines {
 }
 
 fn data(line: &[u8]) -> Option<String> {
+    let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let payload = line.strip_prefix(b"data:")?;
     let payload = payload.strip_prefix(b" ").unwrap_or(payload);

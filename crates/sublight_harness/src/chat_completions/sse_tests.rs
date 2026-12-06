@@ -32,6 +32,11 @@ fn only_data_lines_with_content_are_payloads() {
 }
 
 #[test]
+fn a_byte_order_mark_before_the_first_line_is_skipped() {
+    assert_eq!(payloads(&[b"\xEF\xBB", b"\xBFdata: a\ndata: b\n"]), ["a", "b"]);
+}
+
+#[test]
 fn an_unterminated_last_line_is_kept() {
     assert_eq!(payloads(&[b"data: a\ndata: b"]), ["a", "b"]);
     assert!(payloads(&[b": keepalive"]).is_empty());

@@ -172,7 +172,7 @@ fn finish_reason(reason: &str) -> FinishReason {
 }
 
 fn usage(value: &Value) -> Option<Usage> {
-    value.as_object()?;
+    value.as_object().filter(|usage| !usage.is_empty())?;
     Some(Usage {
         input: count(&value["prompt_tokens"]),
         output: count(&value["completion_tokens"]),
