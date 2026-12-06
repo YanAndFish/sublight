@@ -17,6 +17,7 @@ Examples:
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -88,6 +89,13 @@ class Disconnected(Exception):
     pass
 
 
+def client_gone(error):
+    """Whether `error` only says the client has already left. macOS reports a socket the client
+    reset as ENOTCONN, which is no ConnectionError."""
+    return isinstance(error, (ConnectionError, TimeoutError)) or (
+        isinstance(error, OSError) and error.errno == errno.ENOTCONN)
+
+
 def text_of(content):
     if isinstance(content, str):
         return content
@@ -133,7 +141,7 @@ class Server(ThreadingHTTPServer):
             return count
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+        if not client_gone(sys.exc_info()[1]):
             super().handle_error(request, client_address)
 
 
@@ -173,7 +181,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"object": "list", "data": data})
 
     def do_POST(self):
-        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        length = self.headers.get("Content-Length") or "0"
+        if not (length.isascii() and length.isdigit()):
+            # The body's end is unknown, so the connection cannot carry another request.
+            self.close_connection = True
+            self.send_error_body(400, "Content-Length must be a whole number of bytes.",
+                                 "invalid_request_error", None)
+            self.log_request_line(None, 0, f"400 bad Content-Length {length!r}")
+            return
+        raw = self.rfile.read(int(length))
         if self.path.rstrip("/") != "/v1/chat/completions":
             self.send_error_body(404, f"Unknown path {self.path}", "invalid_request_error", None)
             return
@@ -260,7 +276,12 @@ class Handler(BaseHTTPRequestHandler):
             # Close without the final chunk, so the body is cut short at the HTTP level.
             self.close_connection = True
             self.wfile.flush()
-            self.connection.shutdown(socket.SHUT_RDWR)
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError as error:
+                if not client_gone(error):
+                    raise
+                return f"200, client left before the drop after {sent} events"
             return f"200, dropped the connection on purpose after {sent} events"
         elif model == "stream-error":
             stream_tokens(tokens(reply)[:6])
