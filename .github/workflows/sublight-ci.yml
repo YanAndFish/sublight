@@ -49,6 +49,10 @@ jobs:
       - name: ShellCheck
         run: ./script/lint_shellcheck --ci
 
+      # Upstream's lint_shellcheck covers only its own files; this finds the fork's by shebang.
+      - name: ShellCheck (fork scripts)
+        run: grep -lE -d skip '^#!/(usr/)?bin/(env )?(ba)?sh' script/sublight/* | xargs shellcheck --severity=warning
+
       - name: clang-format
         run: ./script/run-clang-format.py -r --extensions 'c,h,cpp,m' ./crates/warpui/src/ ./app/src/
 
@@ -58,6 +62,11 @@ jobs:
       # Fails when a merge from upstream adds an AI gate nobody has ruled on for offline use.
       - name: AI gate audit
         run: ./script/sublight/audit_ai_gates --check
+
+      - name: Script self-tests
+        run: |
+          ./script/sublight/check_egress --self-test
+          ./script/sublight/chat_probe --self-test
 
   licenses:
     name: Dependency licenses
@@ -115,7 +124,7 @@ jobs:
           node-version: '22'
 
       - name: Clippy (default GUI configuration)
-        run: cargo clippy -p warp -p sublight_harness --all-targets --tests -- -D warnings
+        run: cargo clippy -p warp -p sublight_harness -p ai -p warp_core --all-targets --tests -- -D warnings
 
       - name: Build the Sublight app binary
         run: cargo build --locked --bin sublight
