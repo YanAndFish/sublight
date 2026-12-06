@@ -428,7 +428,12 @@ pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
 
 /// Local model servers usually take no API key; endpoints elsewhere always need one.
 pub fn custom_endpoint_allows_empty_key(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| url.host_str().is_some_and(is_restricted_host))
+    Url::parse(url).is_ok_and(|url| is_local_url(&url))
+}
+
+/// Whether `url` points at this computer or a private network.
+pub fn is_local_url(url: &Url) -> bool {
+    url.host_str().is_some_and(is_restricted_host)
 }
 
 /// Whether an endpoint can be offered as a model and carried by a request.

@@ -6,26 +6,37 @@ use std::io;
 use std::iter::successors;
 use std::sync::OnceLock;
 
+use ai::api_keys::is_local_url;
 use async_compat::{Compat, CompatExt as _};
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
 use reqwest::redirect;
 use sublight_harness::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 
+#[derive(Clone)]
 pub(super) struct HttpTransport {
-    client: reqwest::Client,
+    /// For endpoints on this computer or a private network. reqwest ignores the exceptions list of
+    /// the system proxy, so through it even a loopback request would go to the proxy.
+    direct: reqwest::Client,
+    /// For every other endpoint, through the proxy the system or the environment names: a cloud
+    /// endpoint may be reachable only that way.
+    proxied: reqwest::Client,
 }
 
 impl HttpTransport {
     pub(super) fn shared() -> Self {
-        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-        let client = CLIENT.get_or_init(|| {
-            client_builder()
-                .build()
-                .expect("the model endpoint client builds")
-        });
+        static SHARED: OnceLock<HttpTransport> = OnceLock::new();
+        SHARED.get_or_init(|| Self::new(client_builder)).clone()
+    }
+
+    /// Builds both clients from `builder`; the direct one drops whatever proxy it names.
+    fn new(builder: impl Fn() -> reqwest::ClientBuilder) -> Self {
         Self {
-            client: client.clone(),
+            direct: builder()
+                .no_proxy()
+                .build()
+                .expect("the model endpoint client builds"),
+            proxied: builder().build().expect("the model endpoint client builds"),
         }
     }
 }
@@ -40,7 +51,12 @@ fn client_builder() -> reqwest::ClientBuilder {
 impl Transport for HttpTransport {
     async fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let HttpRequest { url, headers, body } = request;
-        let mut builder = self.client.post(url).body(body);
+        let client = if is_local_url(&url) {
+            &self.direct
+        } else {
+            &self.proxied
+        };
+        let mut builder = client.post(url).body(body);
         for (name, value) in &headers {
             builder = builder.header(*name, wire_header_value(name, value)?);
         }

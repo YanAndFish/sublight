@@ -387,11 +387,13 @@ fn custom_endpoint_url_accepts_https_anywhere_and_http_only_on_local_hosts() {
 fn only_local_endpoints_are_usable_without_a_key() {
     for host_and_path in LOCAL_HOST_URLS {
         let url = format!("http://{host_and_path}");
+        assert!(is_local_url(&Url::parse(&url).unwrap()), "{url}");
         assert!(custom_endpoint_allows_empty_key(&url), "{url}");
         assert!(custom_endpoint_is_usable(&url, ""), "{url}");
     }
     for host_and_path in PUBLIC_HOST_URLS {
         let url = format!("https://{host_and_path}");
+        assert!(!is_local_url(&Url::parse(&url).unwrap()), "{url}");
         assert!(!custom_endpoint_allows_empty_key(&url), "{url}");
         assert!(!custom_endpoint_is_usable(&url, ""), "{url}");
         assert!(!custom_endpoint_is_usable(&url, "   "), "{url}");

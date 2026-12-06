@@ -5,17 +5,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::executor::block_on;
+use reqwest::Proxy;
 use reqwest::dns::{Name, Resolve, Resolving};
 use sublight_harness::Secret;
 use url::Url;
 
 use super::*;
 
-/// The production client, reaching loopback servers directly whatever proxy the environment names.
 fn transport() -> HttpTransport {
-    HttpTransport {
-        client: client_builder().no_proxy().build().unwrap(),
-    }
+    HttpTransport::new(client_builder)
 }
 
 fn request(url: &str) -> HttpRequest {
@@ -57,13 +55,7 @@ impl Resolve for NoSuchHost {
 /// Resolution goes through a stand-in resolver: some networks answer every name.
 #[test]
 fn a_name_that_does_not_resolve_is_a_host_not_found() {
-    let transport = HttpTransport {
-        client: client_builder()
-            .no_proxy()
-            .dns_resolver(NoSuchHost)
-            .build()
-            .unwrap(),
-    };
+    let transport = HttpTransport::new(|| client_builder().no_proxy().dns_resolver(NoSuchHost));
     assert_eq!(
         post_error(transport, "http://models.example.invalid/v1"),
         Some(TransportError::HostNotFound)
@@ -90,13 +82,63 @@ fn a_redirect_is_returned_instead_of_followed() {
     followed.assert();
 }
 
-fn read_request_head(connection: &mut TcpStream) {
+fn read_request_head(connection: &mut TcpStream) -> String {
     let mut head = Vec::new();
     let mut byte = [0];
     while !head.ends_with(b"\r\n\r\n") {
         connection.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
     }
+    String::from_utf8(head).unwrap()
+}
+
+/// A proxy that answers every request with a 502 and reports the request line of each.
+fn recording_proxy() -> (Proxy, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = Proxy::all(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let (sender, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let head = read_request_head(&mut connection);
+            let _ = sender.send(head.lines().next().unwrap_or_default().to_owned());
+            let _ = connection.write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    (proxy, requests)
+}
+
+#[test]
+fn a_local_endpoint_is_reached_directly_whatever_proxy_is_configured() {
+    for host in ["127.0.0.1", "localhost"] {
+        let (proxy, proxied) = recording_proxy();
+        let transport = HttpTransport::new(|| client_builder().proxy(proxy.clone()));
+        let mut endpoint = mockito::Server::new();
+        let reached = endpoint.mock("POST", "/v1").with_status(200).create();
+        let url = format!("http://{host}:{}/v1", endpoint.socket_address().port());
+
+        let response = block_on(transport.post(request(&url))).expect("the endpoint answers");
+
+        assert_eq!(response.status, 200, "{host}");
+        reached.assert();
+        assert_eq!(proxied.try_recv(), Err(mpsc::TryRecvError::Empty), "{host}");
+    }
+}
+
+/// The proxy resolves the host, so this needs no network.
+#[test]
+fn any_other_endpoint_goes_through_the_proxy() {
+    let (proxy, proxied) = recording_proxy();
+    let transport = HttpTransport::new(|| client_builder().proxy(proxy.clone()));
+
+    let response = block_on(transport.post(request("http://models.example.invalid/v1")))
+        .expect("the proxy answers");
+
+    assert_eq!(response.status, 502);
+    assert_eq!(
+        proxied.recv_timeout(Duration::from_secs(10)).as_deref(),
+        Ok("POST http://models.example.invalid/v1 HTTP/1.1")
+    );
 }
 
 #[test]
