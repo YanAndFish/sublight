@@ -41,8 +41,8 @@ const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
 
 /// How often a transient failure is retried before any output has streamed.
 const MAX_RETRIES: u32 = 3;
-/// How long after a model call's first attempt began a failure may still be retried. Retries are
-/// for failures that come back quickly; a slow one is reported rather than waited out again.
+/// How long after a model call's first attempt began a retry may still start. Retries are for
+/// failures that come back quickly; a slow one is reported rather than waited out again.
 const RETRY_WINDOW: Duration = Duration::from_secs(60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -111,16 +111,17 @@ pub fn run(
                     Step::Failed(failure) => outcome = Err(failure),
                 }
             }
-            let in_window =
-                env.clock.now().duration_since(started).unwrap_or_default() < RETRY_WINDOW;
+            let elapsed = env.clock.now().duration_since(started).unwrap_or_default();
             match outcome {
                 Err(failure)
                     if failure.is_transient()
                         && !writer.wrote_output()
-                        && retries < MAX_RETRIES
-                        && in_window =>
+                        && retries < MAX_RETRIES =>
                 {
                     let delay = backoff(retries, failure.retry_after());
+                    if elapsed + delay > RETRY_WINDOW {
+                        break Err(failure);
+                    }
                     log::debug!(
                         "Model call to {} failed with {failure:?}; retrying in {delay:?}",
                         card_context.host

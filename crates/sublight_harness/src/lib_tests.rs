@@ -579,9 +579,9 @@ fn timeouts_come_from_the_clock() {
 }
 
 #[test]
-fn a_failure_is_retried_only_within_a_minute_of_the_first_attempt() {
+fn a_retry_starts_only_within_a_minute_of_the_first_attempt() {
     let late = Harness::new(vec![
-        Canned::status(500, "").after(secs(61)),
+        Canned::status(500, "").after(secs(59)),
         answer(&["ok"]),
     ]);
 
@@ -592,12 +592,28 @@ fn a_failure_is_retried_only_within_a_minute_of_the_first_attempt() {
     assert!(late.clock.sleeps().is_empty());
 
     let in_time = Harness::new(vec![
-        Canned::status(500, "").after(secs(59)),
+        Canned::status(500, "").after(secs(58)),
         answer(&["ok"]),
     ]);
 
     assert!(is_done(&in_time.run(first_request("hi"))));
     assert_eq!(in_time.clock.sleeps(), [secs(2)]);
+}
+
+#[test]
+fn a_retry_the_server_delays_past_the_minute_is_not_made() {
+    let harness = Harness::new(vec![
+        Canned::status(429, "")
+            .with_header("retry-after", "60")
+            .after(secs(55)),
+        answer(&["late"]),
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "rate_limited");
+    assert_eq!(harness.transport.requests().len(), 1);
+    assert!(harness.clock.sleeps().is_empty());
 }
 
 #[test]
