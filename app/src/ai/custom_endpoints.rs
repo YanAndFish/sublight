@@ -187,14 +187,16 @@ fn id_at(index: usize, ctx: &AppContext) -> anyhow::Result<CustomEndpointId> {
 
 /// Writes `definitions` over `previous`, with `key` as its endpoint's key. The keys of the entries
 /// the write takes out of the file go too, ignored entries included, so no key is left for an
-/// endpoint that later reuses the id. Keys are written first, so a failure there changes nothing; a
-/// failed settings write puts the old keys back.
+/// endpoint that later reuses the id. Keys are written first, so a failure there changes nothing,
+/// except that a removal still goes ahead and leaves the keys behind; a failed settings write puts
+/// the old keys back.
 fn write(
     previous: &CustomEndpointDefinitions,
     definitions: CustomEndpointDefinitions,
     key: Option<(CustomEndpointId, String)>,
     ctx: &mut AppContext,
 ) -> anyhow::Result<()> {
+    let is_removal = key.is_none();
     // A write to a settings file with errors is dropped without an error, which would lose the
     // endpoint and leave its key behind.
     anyhow::ensure!(
@@ -215,9 +217,16 @@ fn write(
             keys.insert(id, key);
         }
     }
-    ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
+    let persisted = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
         manager.persist_custom_endpoint_keys(keys, ctx)
-    })?;
+    });
+    match persisted {
+        Ok(()) => {}
+        Err(error) if is_removal => {
+            log::warn!("Could not delete the keys of removed custom endpoints: {error:#}");
+        }
+        Err(error) => return Err(error),
+    }
     if let Err(error) = write_definitions(definitions.clone(), ctx) {
         let restored = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
             manager.persist_custom_endpoint_keys(old_keys, ctx)

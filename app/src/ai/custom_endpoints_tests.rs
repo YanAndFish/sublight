@@ -236,30 +236,31 @@ fn removing_an_endpoint_deletes_its_key_and_the_keys_of_the_entries_it_drops_fro
 }
 
 #[test]
-fn an_endpoint_whose_key_cannot_be_deleted_is_not_removed() {
+fn removal_succeeds_when_credential_cleanup_fails() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
-        let keychain = MemoryKeychain::with_endpoint_keys(&[("endpoint-kept", "sk-fake-kept-key")]);
+        let keychain =
+            MemoryKeychain::with_endpoint_keys(&[("endpoint-removed", "sk-fake-removed-key")]);
         start_app(&mut app, keychain.clone());
         load_stored_endpoints(
             &mut app,
-            serde_json::json!({ "endpoint-kept": stored_entry(PUBLIC_URL, "config-kept") }),
+            serde_json::json!({ "endpoint-removed": stored_entry(PUBLIC_URL, "config-removed") }),
         );
         keychain.fail_writes.set(true);
 
-        assert!(app.update(|ctx| remove(0, ctx)).is_err());
+        app.update(|ctx| remove(0, ctx)).unwrap();
 
+        app.read(|ctx| {
+            assert!(AISettings::as_ref(ctx).custom_endpoints.value().is_empty());
+            assert!(ApiKeyManager::as_ref(ctx).custom_endpoints().is_empty());
+        });
         assert_eq!(
             keychain
                 .endpoint_keys()
-                .get("endpoint-kept")
+                .get("endpoint-removed")
                 .map(String::as_str),
-            Some("sk-fake-kept-key")
+            Some("sk-fake-removed-key")
         );
-        app.read(|ctx| {
-            assert_eq!(AISettings::as_ref(ctx).custom_endpoints.value().len(), 1);
-            assert_eq!(ApiKeyManager::as_ref(ctx).custom_endpoints().len(), 1);
-        });
     });
 }
 
