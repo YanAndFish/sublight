@@ -13,7 +13,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 
 use super::error::{self, Failure};
-use super::sse::DataLines;
+use super::sse::{DataLines, LineTooLong};
 use super::wire::{
     ChatMessage, ChatRequest, FinishReason, Payload, ReasoningField, StreamOptions, ToolCallKey,
     Usage, parse_payload,
@@ -113,7 +113,10 @@ pub(crate) fn attempt(
                 None => (Vec::new(), Some(End::Broken(Failure::Timeout))),
                 Some(None) => (lines.finish().into_iter().collect(), Some(End::BodyEnded)),
                 Some(Some(Err(error))) => (Vec::new(), Some(End::Broken(error.into()))),
-                Some(Some(Ok(bytes))) => (lines.push(&bytes), None),
+                Some(Some(Ok(bytes))) => match lines.push(&bytes) {
+                    Ok(payloads) => (payloads, None),
+                    Err(LineTooLong) => (Vec::new(), Some(End::Broken(Failure::NotAStream))),
+                },
             };
             for payload in payloads {
                 let (deltas, end) = reading.accept(&payload, key.as_ref());
@@ -165,7 +168,7 @@ enum End {
     /// The `[DONE]` sentinel.
     Done,
     BodyEnded,
-    /// A read error or a timeout.
+    /// A read error, a timeout, or a line too long to be a chunk.
     Broken(Failure),
     /// An error object inside the stream.
     Error(Failure),

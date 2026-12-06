@@ -1449,6 +1449,21 @@ fn a_body_that_breaks_after_the_finish_reason_still_counts_as_finished() {
 }
 
 #[test]
+fn a_body_that_never_ends_a_line_is_not_buffered_without_bound() {
+    let mebibyte = Bytes::from(vec![b'x'; 1024 * 1024]);
+    let harness = Harness::new(vec![
+        Canned::ok(vec![Ok(mebibyte); 17]).hanging(),
+        answer(&["unused"]),
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "not_a_stream");
+    assert_eq!(harness.transport.requests().len(), 1);
+    assert!(harness.clock.sleeps().is_empty());
+}
+
+#[test]
 fn an_empty_finish_reason_does_not_finish_the_answer() {
     let partial = || {
         Ok(sse_bytes(&[json!({

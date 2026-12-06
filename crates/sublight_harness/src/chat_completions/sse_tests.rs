@@ -2,7 +2,10 @@ use super::DataLines;
 
 fn payloads(chunks: &[&[u8]]) -> Vec<String> {
     let mut lines = DataLines::default();
-    let mut payloads: Vec<String> = chunks.iter().flat_map(|chunk| lines.push(chunk)).collect();
+    let mut payloads: Vec<String> = chunks
+        .iter()
+        .flat_map(|chunk| lines.push(chunk).unwrap())
+        .collect();
     payloads.extend(lines.finish());
     payloads
 }
