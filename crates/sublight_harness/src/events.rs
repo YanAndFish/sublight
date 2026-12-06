@@ -2,7 +2,7 @@
 //! takes later actions down with it.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::Instant;
 
 use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
@@ -186,7 +186,7 @@ struct OpenMessage {
 
 enum OpenKind {
     Text,
-    Reasoning { started_at: SystemTime },
+    Reasoning { started_at: Instant },
 }
 
 impl OutputWriter {
@@ -242,7 +242,7 @@ impl OutputWriter {
                 self.open = Some(OpenMessage {
                     id: message.id.clone(),
                     kind: OpenKind::Reasoning {
-                        started_at: self.stamp.clock.now(),
+                        started_at: self.stamp.clock.instant(),
                     },
                 });
                 actions.push(add_messages(&self.stamp.task_id, vec![message]));
@@ -261,12 +261,7 @@ impl OutputWriter {
         else {
             return Vec::new();
         };
-        let elapsed = self
-            .stamp
-            .clock
-            .now()
-            .duration_since(started_at)
-            .unwrap_or_default();
+        let elapsed = self.stamp.clock.instant().duration_since(started_at);
         let kind = Kind::AgentReasoning(api::message::AgentReasoning {
             reasoning: String::new(),
             finished_duration: prost_types::Duration::try_from(elapsed).ok(),

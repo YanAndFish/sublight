@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 
@@ -20,7 +20,11 @@ pub struct HarnessEnv {
 
 #[async_trait]
 pub trait Clock: Send + Sync {
+    /// The wall-clock time, for timestamps and dates.
     fn now(&self) -> SystemTime;
+
+    /// A reading that never goes back, for measuring how long something took.
+    fn instant(&self) -> Instant;
 
     async fn sleep(&self, duration: Duration);
 }

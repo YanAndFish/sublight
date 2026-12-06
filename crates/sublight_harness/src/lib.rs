@@ -90,7 +90,7 @@ pub fn run(
         let messages = transcript::chat_messages(system_prompt, &history);
         let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
         let mut writer = OutputWriter::new(stamp);
-        let started = env.clock.now();
+        let started = env.clock.instant();
         let mut retries = 0;
         let outcome = loop {
             let mut steps = pin!(client::attempt(
@@ -111,7 +111,7 @@ pub fn run(
                     Step::Failed(failure) => outcome = Err(failure),
                 }
             }
-            let elapsed = env.clock.now().duration_since(started).unwrap_or_default();
+            let elapsed = env.clock.instant().duration_since(started);
             match outcome {
                 Err(failure)
                     if failure.is_transient()

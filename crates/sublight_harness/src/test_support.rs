@@ -2,9 +2,9 @@
 //! applies response events the way the client's task store does.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use api::client_action::Action;
 use api::request::settings::custom_model_providers::{
@@ -218,6 +218,8 @@ impl Transport for FakeTransport {
 
 pub(crate) struct FakeClock {
     now: Mutex<SystemTime>,
+    instant: Mutex<Instant>,
+    wall_clock_stopped: AtomicBool,
     sleeps: Mutex<Vec<Duration>>,
 }
 
@@ -225,8 +227,16 @@ impl FakeClock {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             now: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+            instant: Mutex::new(Instant::now()),
+            wall_clock_stopped: AtomicBool::new(false),
             sleeps: Mutex::default(),
         })
+    }
+
+    /// Holds the wall clock where it is from now on, as if it were set back by every later
+    /// advance.
+    pub(crate) fn stop_wall_clock(&self) {
+        self.wall_clock_stopped.store(true, Ordering::SeqCst);
     }
 
     /// Every sleep that ran to completion, in order.
@@ -235,7 +245,10 @@ impl FakeClock {
     }
 
     pub(crate) fn advance(&self, duration: Duration) {
-        *self.now.lock().unwrap() += duration;
+        *self.instant.lock().unwrap() += duration;
+        if !self.wall_clock_stopped.load(Ordering::SeqCst) {
+            *self.now.lock().unwrap() += duration;
+        }
     }
 }
 
@@ -243,6 +256,10 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now(&self) -> SystemTime {
         *self.now.lock().unwrap()
+    }
+
+    fn instant(&self) -> Instant {
+        *self.instant.lock().unwrap()
     }
 
     async fn sleep(&self, duration: Duration) {

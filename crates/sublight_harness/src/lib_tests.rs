@@ -601,6 +601,20 @@ fn a_retry_starts_only_within_a_minute_of_the_first_attempt() {
 }
 
 #[test]
+fn the_retry_window_does_not_reopen_when_the_wall_clock_is_set_back() {
+    let harness = Harness::new(vec![
+        Canned::status(500, "").after(secs(61)),
+        answer(&["ok"]),
+    ]);
+    harness.clock.stop_wall_clock();
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "unavailable");
+    assert_eq!(harness.transport.requests().len(), 1);
+}
+
+#[test]
 fn a_retry_the_server_delays_past_the_minute_is_not_made() {
     let harness = Harness::new(vec![
         Canned::status(429, "")
