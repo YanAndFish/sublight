@@ -25,6 +25,11 @@ impl ProfileModelSelector {
         ctx.subscribe_to_model(&store, |me, _, _, ctx| me.refresh_state(ctx));
         ctx.subscribe_to_model(&AISettings::handle(ctx), |me, _, event, ctx| {
             if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+                // Only the local agent's models are listed in this menu; the harness's are
+                // listed in the inline model selector.
+                if !me.shows_local_agent_models(ctx) {
+                    me.set_model_menu_visibility(false, ctx);
+                }
                 me.refresh_state(ctx);
                 ctx.notify();
             }
@@ -141,3 +146,7 @@ impl ProfileModelSelector {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "local_agent_tests.rs"]
+mod tests;
