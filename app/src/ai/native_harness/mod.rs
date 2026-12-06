@@ -15,6 +15,7 @@ use transport::HttpTransport;
 use uuid::Uuid;
 use warp_core::brand::PRODUCT_NAME;
 use warp_core::channel::ChannelState;
+use warp_core::offline::is_offline;
 use warp_multi_agent_api as api;
 use warpui::r#async::Timer;
 
@@ -30,7 +31,7 @@ pub enum Route {
 /// server: the harness sends the selected endpoint's key to that endpoint only. Does no I/O; the
 /// harness starts when its stream is polled.
 pub fn route(mut request: api::Request) -> Route {
-    if !warp_core::offline::is_offline() {
+    if !is_offline() {
         return Route::Server(Box::new(request));
     }
     let env = harness_env();
