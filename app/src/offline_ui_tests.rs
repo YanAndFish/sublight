@@ -292,8 +292,10 @@ fn an_ask_entry_shown_offline_does_not_show_its_unregistered_shortcut() {
         app.read(|ctx| strip_hidden_terminal_menu_items(&mut menu, pane.id(), ctx));
 
         assert_eq!(labels(&menu), ["Attach as agent context"]);
-        let fields = format!("{:?}", menu[0].fields().expect("an item"));
-        assert!(fields.contains("key_shortcut_label: None"), "{fields}");
+        assert_eq!(
+            menu[0].fields().expect("an item").key_shortcut_label(),
+            None
+        );
     });
 }
 
@@ -356,15 +358,6 @@ enum PaneConversation {
 }
 
 impl PaneConversation {
-    /// The engine that answers the pane's next prompt under `setting`.
-    fn engine(self, setting: AgentEngine) -> AgentEngine {
-        match self {
-            Self::None | Self::Unanswered => setting,
-            Self::AnsweredByTheExternalAgent => AgentEngine::ExternalAgent,
-            Self::AnsweredByTheHarness => AgentEngine::DirectModel,
-        }
-    }
-
     fn conversation(self) -> Option<AIConversation> {
         let mut conversation = match self {
             Self::None => return None,
@@ -445,7 +438,7 @@ fn close_agent_view(app: &mut App, pane: &ViewHandle<TerminalView>) {
 }
 
 /// What each gate the engine decides shows in a pane.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Gates {
     takes_text_only: bool,
     ask_in_block_menu: bool,
@@ -489,25 +482,72 @@ fn focus(app: &mut App, pane: &ViewHandle<TerminalView>) {
     });
 }
 
+/// The gates of a pane whose next prompt the harness answers.
+const HARNESS: Gates = Gates {
+    takes_text_only: false,
+    ask_in_block_menu: true,
+    blocks_in_at_menu: true,
+    model_chip: true,
+    external_model_menu: false,
+};
+
+/// The gates of a pane whose next prompt the harness answers, with no endpoint configured.
+const HARNESS_WITHOUT_AN_ENDPOINT: Gates = Gates {
+    model_chip: false,
+    ..HARNESS
+};
+
+/// The gates of a pane whose next prompt the external agent answers in a conversation it offers
+/// models for.
+const EXTERNAL_AGENT: Gates = Gates {
+    takes_text_only: true,
+    ask_in_block_menu: false,
+    blocks_in_at_menu: false,
+    model_chip: true,
+    external_model_menu: true,
+};
+
+/// The gates of a pane whose next prompt the external agent answers, with no models to offer: its
+/// menu is for a conversation.
+const EXTERNAL_AGENT_WITHOUT_MODELS: Gates = Gates {
+    model_chip: false,
+    external_model_menu: false,
+    ..EXTERNAL_AGENT
+};
+
+/// A pane and the conversation it shows.
+type ShownPane = (PaneConversation, ViewHandle<TerminalView>);
+
+fn assert_gates(app: &mut App, expected: [(AgentEngine, &ShownPane, Gates); 8]) {
+    for (setting, (conversation, pane), gates_shown) in expected {
+        set_engine(app, setting);
+        focus(app, pane);
+        assert_eq!(
+            gates(app, pane),
+            gates_shown,
+            "{conversation:?} under {setting:?}"
+        );
+    }
+}
+
 #[test]
 fn the_gates_a_pane_shows_follow_the_engine_of_its_conversation() {
+    use AgentEngine::{DirectModel, ExternalAgent};
+
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         initialize_app_for_terminal_view(&mut app);
-        let conversations = [
+        let [none, unanswered, external, harness] = [
             PaneConversation::None,
             PaneConversation::Unanswered,
             PaneConversation::AnsweredByTheExternalAgent,
             PaneConversation::AnsweredByTheHarness,
-        ];
-        let panes: Vec<_> = conversations
-            .iter()
-            .map(|conversation| {
-                let pane = add_window_with_terminal(&mut app, None);
-                conversation.show_in(&mut app, &pane);
-                pane
-            })
-            .collect();
+        ]
+        .map(|conversation| {
+            let pane = add_window_with_terminal(&mut app, None);
+            conversation.show_in(&mut app, &pane);
+            (conversation, pane)
+        });
         // An earlier session of the external agent announced its models, which a new conversation
         // it answers lists.
         let announced = SessionOptions::parse(&serde_json::json!([{
@@ -524,52 +564,50 @@ fn the_gates_a_pane_shows_follow_the_engine_of_its_conversation() {
             });
         });
 
-        for has_endpoint in [false, true] {
-            if has_endpoint {
-                app.update(|ctx| {
-                    custom_endpoints::add(
-                        CustomEndpointParams {
-                            name: "Local endpoint".to_owned(),
-                            url: "http://localhost:11434/v1".to_owned(),
-                            api_key: String::new(),
-                            models: vec![(
-                                "local-model".to_owned(),
-                                None,
-                                Some("00000000-0000-4000-8000-0000000010ca".to_owned()),
-                            )],
-                            schema: CustomEndpointSchema::OpenaiChatCompletions,
-                        },
-                        ctx,
-                    )
-                })
-                .expect("a local endpoint is saved");
-            }
-            for setting in [AgentEngine::DirectModel, AgentEngine::ExternalAgent] {
-                set_engine(&mut app, setting);
-                for (conversation, pane) in conversations.iter().zip(&panes) {
-                    focus(&mut app, pane);
-                    let external = conversation.engine(setting) == AgentEngine::ExternalAgent;
-                    // The external agent's menu is for a conversation; a pane without one has none.
-                    let external_model_menu =
-                        external && !matches!(conversation, PaneConversation::None);
-                    assert_eq!(
-                        gates(&app, pane),
-                        Gates {
-                            takes_text_only: external,
-                            ask_in_block_menu: !external,
-                            blocks_in_at_menu: !external,
-                            model_chip: if external {
-                                external_model_menu
-                            } else {
-                                has_endpoint
-                            },
-                            external_model_menu,
-                        },
-                        "{conversation:?} under {setting:?}, endpoint: {has_endpoint}"
-                    );
-                }
-            }
-        }
+        assert_gates(
+            &mut app,
+            [
+                (DirectModel, &none, HARNESS_WITHOUT_AN_ENDPOINT),
+                (DirectModel, &unanswered, HARNESS_WITHOUT_AN_ENDPOINT),
+                (DirectModel, &external, EXTERNAL_AGENT),
+                (DirectModel, &harness, HARNESS_WITHOUT_AN_ENDPOINT),
+                (ExternalAgent, &none, EXTERNAL_AGENT_WITHOUT_MODELS),
+                (ExternalAgent, &unanswered, EXTERNAL_AGENT),
+                (ExternalAgent, &external, EXTERNAL_AGENT),
+                (ExternalAgent, &harness, HARNESS_WITHOUT_AN_ENDPOINT),
+            ],
+        );
+
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: "http://localhost:11434/v1".to_owned(),
+                    api_key: String::new(),
+                    models: vec![(
+                        "local-model".to_owned(),
+                        None,
+                        Some("00000000-0000-4000-8000-0000000010ca".to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint is saved");
+        assert_gates(
+            &mut app,
+            [
+                (DirectModel, &none, HARNESS),
+                (DirectModel, &unanswered, HARNESS),
+                (DirectModel, &external, EXTERNAL_AGENT),
+                (DirectModel, &harness, HARNESS),
+                (ExternalAgent, &none, EXTERNAL_AGENT_WITHOUT_MODELS),
+                (ExternalAgent, &unanswered, EXTERNAL_AGENT),
+                (ExternalAgent, &external, EXTERNAL_AGENT),
+                (ExternalAgent, &harness, HARNESS),
+            ],
+        );
     });
 }
 
