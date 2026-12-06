@@ -31,7 +31,10 @@ fn every_listed_category_keeps_one_hover_state_after_the_engine_adds_blocks() {
 
         menu.read(&app, |menu, ctx| {
             let listed = menu.get_filtered_categories(ctx);
-            assert!(listed.contains(&AIContextMenuCategory::Blocks), "{listed:?}");
+            assert!(
+                listed.contains(&AIContextMenuCategory::Blocks),
+                "{listed:?}"
+            );
             for category in listed {
                 assert!(
                     Arc::ptr_eq(
