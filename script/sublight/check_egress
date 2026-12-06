@@ -26,8 +26,9 @@
 #   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
 #   - With NO_PROXY=* an agent or endpoint that is only reachable through the proxy is not reached
 #     during the check.
-#   - A proxy auto-config (PAC) or a transparent proxy (TUN mode) is not recognised: peers then show
-#     whatever address the proxy hands out.
+#   - A proxy auto-config (PAC) or a transparent proxy (TUN mode) is only warned about: peers then
+#     show whatever address the proxy hands out, and an allowed Fake-IP address (198.18.0.0/15)
+#     proves only that the app reached the proxy.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
@@ -45,7 +46,8 @@
 #   on them; repeatable. lsof runs with -n, so give numeric addresses, not hostnames (resolve the
 #   endpoint's host first, e.g. with `dig +short`). Bracket an IPv6 address or prefix to add a
 #   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443. A spec that covers
-#   loopback is refused: loopback peers are only recorded when they are a local proxy.
+#   loopback is refused: loopback peers are only recorded when they are a local proxy. So is a
+#   prefix that covers Fake-IP addresses (198.18.0.0/15): one such address stands for any host.
 #   --self-test checks the --allow-peer matcher against a table of cases and exits.
 
 set -euo pipefail
@@ -74,13 +76,15 @@ LOG_FILE_NAME="sublight.log"
 ALLOW_PEERS=()
 
 # Matches peers against --allow-peer specs. With specs as arguments, reads "<peer> (<command>)" lines
-# and prints each with "allowed " or "denied " in front; with --self-test, checks its own table.
-# A spec that does not parse exits 2.
+# and prints each with "allowed " or "denied " in front; with --check <spec>, validates one spec; with
+# --self-test, checks its own table. A spec that does not parse exits 2.
 read -r -d '' PEER_MATCHER <<'PY' || true
 import ipaddress, re, sys
 
 IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+# RFC 2544 benchmarking range, where Fake-IP proxies hand out one address per resolved host name.
+FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 
 def parse_spec(spec):
     bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", spec)
@@ -100,7 +104,17 @@ def parse_spec(spec):
     if any(network.overlaps(loopback) for loopback in LOOPBACK):
         raise ValueError(f"{network} covers loopback; a local model endpoint needs no allowance, "
                          "and a connection to a local proxy must not be allowed")
+    if network.overlaps(FAKE_IP) and network.prefixlen != 32:
+        raise ValueError(f"{network} covers Fake-IP addresses ({FAKE_IP}), which stand for any host a "
+                         "proxy resolves; give the single address the endpoint's host resolved to")
     return network, int(port) if port else None
+
+def fake_ip_warning(spec):
+    network, _ = parse_spec(spec)
+    if network.overlaps(FAKE_IP):
+        return (f"warning: --allow-peer {spec} is a Fake-IP address: the check sees the app reach the "
+                "proxy, not where the proxy sends it")
+    return None
 
 def parse_peer(peer):
     found = re.fullmatch(r"\[([^\]]+)\]:(\d+|\*)", peer) or re.fullmatch(r"([^:\[\]]+):(\d+|\*)", peer)
@@ -138,6 +152,7 @@ def self_test():
         ("[2001:db8::/32]:443", "[2001:db8::7%en0]:443", True),
         ("2001:db8::/32", "203.0.113.7:443", False),
         ("203.0.113.7", "api.example.com:443", False),
+        ("198.18.0.7:443", "198.18.0.7:443", True),
     ]
     failures = 0
     for spec, peer, expected in cases:
@@ -145,17 +160,30 @@ def self_test():
         failures += result != expected
         print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} {peer:28} -> {result}")
     for spec in ("api.example.com", "203.0.113.7:99999", "300.1.1.1",
-                 "127.0.0.1", "127.0.0.0/8:7890", "[::1]:7890", "::ffff:127.0.0.1", "0.0.0.0/0", "::/0"):
+                 "127.0.0.1", "127.0.0.0/8:7890", "[::1]:7890", "::ffff:127.0.0.1", "0.0.0.0/0", "::/0",
+                 "198.18.0.0/15", "198.18.0.0/16:443", "198.0.0.0/8", "[::ffff:198.18.0.0/111]:443"):
         try:
             parse_spec(spec)
             failures += 1
             print(f"FAIL {spec:22} accepted")
         except ValueError:
             print(f"ok   {spec:22} rejected")
+    for spec, expected in (("198.18.0.7:443", True), ("203.0.113.7", False), ("2001:db8::1", False)):
+        result = fake_ip_warning(spec) is not None
+        failures += result != expected
+        print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} Fake-IP warning -> {result}")
     sys.exit(1 if failures else 0)
 
 if sys.argv[1:] == ["--self-test"]:
     self_test()
+if len(sys.argv) == 3 and sys.argv[1] == "--check":
+    try:
+        warning = fake_ip_warning(sys.argv[2])
+    except ValueError as error:
+        sys.exit(f"error: --allow-peer {sys.argv[2]}: {error}")
+    if warning:
+        print(warning, file=sys.stderr)
+    sys.exit(0)
 specs = []
 for spec in sys.argv[1:]:
     try:
@@ -272,7 +300,7 @@ while (( "$#" )); do
         echo "error: --allow-peer needs <ip|cidr>[:port], e.g. 203.0.113.0/24:443 or [2001:db8::1]:443" >&2
         exit 2
       fi
-      python3 -c "${PEER_MATCHER}" "$2" </dev/null || exit 2
+      python3 -c "${PEER_MATCHER}" --check "$2" || exit 2
       ALLOW_PEERS+=("$2")
       shift 2
       ;;
@@ -511,6 +539,11 @@ if [[ -n "${LOCAL_PROXY_PORTS}" ]]; then
 fi
 if scutil --proxy 2>/dev/null | grep -Eq 'ProxyAutoConfigEnable : 1'; then
   echo "warning: a proxy auto-config is set; connections it proxies cannot be recognised" >&2
+fi
+FAKE_IP_INTERFACE="$(route -n get 198.18.0.1 2>/dev/null | awk '$1 == "interface:" { print $2 }' || true)"
+if [[ "${FAKE_IP_INTERFACE}" == utun* ]]; then
+  echo "warning: 198.18.0.0/15 is routed through ${FAKE_IP_INTERFACE}, so a TUN-mode proxy is" \
+    "probably on; a peer in that range is an address it handed out, not the destination" >&2
 fi
 if (( ${#ALLOW_PEERS[@]} > 0 )); then
   echo "Allowed endpoint peers (listed, not checked): ${ALLOW_PEERS[*]}"
