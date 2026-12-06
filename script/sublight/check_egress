@@ -201,12 +201,12 @@ local_proxy_ports() {
   awk '
     { key = $1; value = $3 }
     key ~ /^(HTTP|HTTPS|SOCKS)Enable$/ { sub(/Enable$/, "", key); enabled[key] = (value == 1) }
-    key ~ /^(HTTP|HTTPS|SOCKS)Proxy$/ { sub(/Proxy$/, "", key); host[key] = value }
+    key ~ /^(HTTP|HTTPS|SOCKS)Proxy$/ { sub(/Proxy$/, "", key); host[key] = tolower(value) }
     key ~ /^(HTTP|HTTPS|SOCKS)Port$/ { sub(/Port$/, "", key); port[key] = value }
     END {
       for (kind in enabled) {
         if (enabled[kind] && port[kind] != "" \
-            && host[kind] ~ /^(127\.[0-9.]+|localhost|::1|\[::1\])$/) {
+            && host[kind] ~ /^\[?(127\.[0-9.]+|localhost\.?|::1|::ffff:127\.[0-9.]+|0\.0\.0\.0)\]?$/) {
           print port[kind]
         }
       }
@@ -253,6 +253,24 @@ SCUTIL
   )"
   if [[ "${got}" != "1080" ]]; then
     echo "FAIL local proxy ports: expected 1080, got '${got}'"
+    return 1
+  fi
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : LocalHost
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : ::ffff:127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7892
+  SOCKSProxy : 0.0.0.0
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "7890 7891 7892" ]]; then
+    echo "FAIL local proxy ports: expected 7890 7891 7892, got '${got}'"
     return 1
   fi
   echo "ok   local proxy ports"
