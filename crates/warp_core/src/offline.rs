@@ -113,6 +113,8 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::RevertToCheckpoints,
     FeatureFlag::FastForwardAutoexecuteButton,
     FeatureFlag::SelectionAsContext,
+    // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
+    FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
     FeatureFlag::OpenCodeNotifications,
     // Debug-only telemetry sinks.

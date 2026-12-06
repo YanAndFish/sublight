@@ -162,3 +162,12 @@ fn override_offline_false_unforces_disabled_features_on_current_thread_only() {
 
     assert!(!disabled_flag.is_enabled());
 }
+
+/// Routers pick a model on the server, so the harness cannot serve one; offline the model picker
+/// must not offer them.
+#[test]
+fn offline_custom_model_routers_are_off() {
+    let _routers = enable_globally(FeatureFlag::CustomModelRouters);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::CustomModelRouters.is_enabled());
+}
