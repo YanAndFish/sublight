@@ -2,6 +2,7 @@
 
 use ai::api_keys::{
     ApiKeyManager, ApiKeyManagerEvent, CustomEndpoint, CustomEndpointId, CustomEndpointParams,
+    custom_endpoint_allows_empty_key,
 };
 use settings::Setting as _;
 use strum::IntoEnumIterator as _;
@@ -673,6 +674,14 @@ fn render_endpoint_row(
     if address.is_some_and(|url| url.scheme() == "http") {
         details.add_child(
             Text::new_inline("Not encrypted (HTTP)", font, CONTENT_FONT_SIZE)
+                .with_color(theme.ui_warning_color())
+                .finish(),
+        );
+    }
+    // Its models are not offered until a key is added.
+    if endpoint.api_key.trim().is_empty() && !custom_endpoint_allows_empty_key(&endpoint.url) {
+        details.add_child(
+            Text::new_inline("No API key", font, CONTENT_FONT_SIZE)
                 .with_color(theme.ui_warning_color())
                 .finish(),
         );

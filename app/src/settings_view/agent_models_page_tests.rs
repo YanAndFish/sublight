@@ -469,6 +469,34 @@ fn while_the_settings_file_is_invalid_endpoints_cannot_be_added() {
     })
 }
 
+#[test]
+fn a_hosted_endpoint_without_a_key_is_marked_as_missing_one() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        let stored = serde_json::json!({
+            "endpoint-hosted": {
+                "name": "Hosted",
+                "base_url": PUBLIC_URL,
+                "models": [{ "name": "model", "config_key": "config-hosted" }],
+            },
+            "endpoint-local": {
+                "name": "Local",
+                "base_url": LOCAL_URL,
+                "models": [{ "name": "model", "config_key": "config-local" }],
+            },
+        });
+        let loaded = CustomEndpointDefinitions::from_file_value(&stored).expect("entries load");
+        ApiKeyManager::handle(&app).update(&mut app, |manager, ctx| {
+            manager.set_custom_endpoint_definitions(loaded, ctx);
+        });
+
+        let text = endpoints_text(&app, &page);
+        assert_eq!(text.matches("No API key").count(), 1, "{text}");
+    })
+}
+
 /// Owns an endpoint form and records what it emits.
 struct FormHarness {
     form: ViewHandle<CustomEndpointModal>,

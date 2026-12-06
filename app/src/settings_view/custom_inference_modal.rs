@@ -1,6 +1,6 @@
 use ::ai::api_keys::{
-    CustomEndpoint, CustomEndpointSchema, custom_endpoint_is_usable, validate_custom_endpoint_key,
-    validate_custom_endpoint_url,
+    CustomEndpoint, CustomEndpointSchema, custom_endpoint_allows_empty_key,
+    custom_endpoint_is_usable, validate_custom_endpoint_key, validate_custom_endpoint_url,
 };
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
@@ -838,8 +838,9 @@ impl View for CustomEndpointModal {
         );
 
         // API key
+        let url = self.endpoint_url_editor.as_ref(app).buffer_text(app);
         column.add_child(
-            Container::new(label("API key"))
+            Container::new(label(api_key_label(&url)))
                 .with_margin_bottom(4.)
                 .finish(),
         );
@@ -1107,6 +1108,14 @@ fn schema_items(current: CustomEndpointSchema) -> Vec<DropdownItem<CustomEndpoin
             )
         })
         .collect()
+}
+
+fn api_key_label(url: &str) -> &'static str {
+    if custom_endpoint_allows_empty_key(url) {
+        "API key (optional)"
+    } else {
+        "API key"
+    }
 }
 
 fn validate_url(url: &str) -> Result<(), &'static str> {

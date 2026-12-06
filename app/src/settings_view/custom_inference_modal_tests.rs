@@ -499,3 +499,11 @@ fn a_key_an_http_header_cannot_carry_is_pointed_out_in_the_form() {
         });
     })
 }
+
+#[test]
+fn the_key_is_labelled_optional_only_for_an_endpoint_that_may_go_without_one() {
+    assert_eq!(api_key_label("http://localhost:11434/v1"), "API key (optional)");
+    assert_eq!(api_key_label("https://192.168.1.2/v1"), "API key (optional)");
+    assert_eq!(api_key_label("https://api.example.com/v1"), "API key");
+    assert_eq!(api_key_label(""), "API key");
+}
