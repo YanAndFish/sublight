@@ -19,7 +19,8 @@ pub(super) struct HttpTransport {
     /// the system proxy, so through it even a loopback request would go to the proxy.
     direct: reqwest::Client,
     /// For every other endpoint, through the proxy the system or the environment names: a cloud
-    /// endpoint may be reachable only that way.
+    /// endpoint may be reachable only that way. HTTPS only, since the request carries the key off
+    /// this computer and its network.
     proxied: reqwest::Client,
 }
 
@@ -36,7 +37,10 @@ impl HttpTransport {
                 .no_proxy()
                 .build()
                 .expect("the model endpoint client builds"),
-            proxied: builder().build().expect("the model endpoint client builds"),
+            proxied: builder()
+                .https_only(true)
+                .build()
+                .expect("the model endpoint client builds"),
         }
     }
 }
@@ -112,7 +116,9 @@ fn classify(error: &reqwest::Error) -> TransportError {
         TransportError::ConnectionRefused
     } else if error.is_timeout() {
         TransportError::Timeout
-    } else if error.is_connect() {
+    } else if error.is_connect() || error.is_builder() {
+        // A builder error is a request refused before it was sent, such as plain HTTP to a remote
+        // endpoint.
         TransportError::ConnectFailed
     } else {
         // Connected, but the connection broke before a response came back.

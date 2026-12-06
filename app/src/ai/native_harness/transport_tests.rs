@@ -57,7 +57,7 @@ impl Resolve for NoSuchHost {
 fn a_name_that_does_not_resolve_is_a_host_not_found() {
     let transport = HttpTransport::new(|| client_builder().no_proxy().dns_resolver(NoSuchHost));
     assert_eq!(
-        post_error(transport, "http://models.example.invalid/v1"),
+        post_error(transport, "https://models.example.invalid/v1"),
         Some(TransportError::HostNotFound)
     );
 }
@@ -131,14 +131,25 @@ fn any_other_endpoint_goes_through_the_proxy() {
     let (proxy, proxied) = recording_proxy();
     let transport = HttpTransport::new(|| client_builder().proxy(proxy.clone()));
 
-    let response = block_on(transport.post(request("http://models.example.invalid/v1")))
-        .expect("the proxy answers");
+    // The proxy refuses the tunnel, so the request fails after reaching it.
+    let _ = block_on(transport.post(request("https://models.example.invalid/v1")));
 
-    assert_eq!(response.status, 502);
     assert_eq!(
         proxied.recv_timeout(Duration::from_secs(10)).as_deref(),
-        Ok("POST http://models.example.invalid/v1 HTTP/1.1")
+        Ok("CONNECT models.example.invalid:443 HTTP/1.1")
     );
+}
+
+#[test]
+fn a_remote_endpoint_is_never_sent_plain_http() {
+    let (proxy, proxied) = recording_proxy();
+    let transport = HttpTransport::new(|| client_builder().proxy(proxy.clone()));
+
+    assert_eq!(
+        post_error(transport, "http://models.example.invalid/v1"),
+        Some(TransportError::ConnectFailed)
+    );
+    assert_eq!(proxied.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]
