@@ -15,8 +15,8 @@ fn said(text: &str) -> Option<EndpointReason> {
 #[test]
 fn statuses_and_bodies_map_to_failures() {
     let cases = [
-        (401, "", Failure::Unauthorized { status: 401 }),
-        (403, "", Failure::Unauthorized { status: 403 }),
+        (401, "", Failure::Unauthorized { status: Some(401) }),
+        (403, "", Failure::Unauthorized { status: Some(403) }),
         (
             400,
             r#"{"error":{"message":"x","code":"context_length_exceeded"}}"#,
@@ -142,7 +142,7 @@ fn stream_errors_use_a_numeric_code_as_the_status() {
 
     assert_eq!(
         from_stream_error(&error(Some(401), "bad key"), None),
-        Failure::Unauthorized { status: 401 }
+        Failure::Unauthorized { status: Some(401) }
     );
     assert_eq!(
         from_stream_error(&error(None, "prompt is too long"), None),

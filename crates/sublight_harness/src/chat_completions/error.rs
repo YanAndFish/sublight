@@ -14,9 +14,11 @@ pub(crate) enum Failure {
     ConnectionRefused,
     HostNotFound,
     ConnectFailed,
-    /// 401 or 403. Never carries a reason: endpoints echo parts of the key in these.
+    /// 401 or 403, or an error inside the stream that rejects the credentials. Never carries a
+    /// reason: endpoints echo parts of the key in these.
     Unauthorized {
-        status: u16,
+        /// `None` for an error inside the stream.
+        status: Option<u16>,
     },
     ModelNotFound {
         reason: Option<EndpointReason>,
@@ -107,7 +109,9 @@ pub(crate) fn from_status(
 ) -> Failure {
     let reason = stated_reason(error, key);
     match status {
-        401 | 403 => Failure::Unauthorized { status },
+        401 | 403 => Failure::Unauthorized {
+            status: Some(status),
+        },
         429 => Failure::Unavailable {
             status: Some(status),
             retry_after,
@@ -127,8 +131,9 @@ pub(crate) fn from_status(
 }
 
 pub(crate) fn from_stream_error(error: &WireError, key: Option<&Secret>) -> Failure {
-    match error.status.filter(|status| (100..=599).contains(status)) {
+    match error.status.filter(|status| (400..=599).contains(status)) {
         Some(status) => from_status(status, None, error, key),
+        None if says_unauthorized(error) => Failure::Unauthorized { status: None },
         None if says_context_overflow(error) => Failure::ContextOverflow {
             reason: stated_reason(error, key),
         },
@@ -164,6 +169,24 @@ pub(crate) fn parse_error_body(body: &[u8]) -> WireError {
         message: text.into_owned(),
         unstructured: true,
         ..Default::default()
+    })
+}
+
+/// Error codes and types that reject the request's credentials.
+const UNAUTHORIZED_CODES: &[&str] = &[
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "unauthorized",
+    "unauthenticated",
+    "permission_denied",
+];
+
+fn says_unauthorized(error: &WireError) -> bool {
+    error.code.as_deref().is_some_and(|code| {
+        UNAUTHORIZED_CODES
+            .iter()
+            .any(|known| code.eq_ignore_ascii_case(known))
     })
 }
 

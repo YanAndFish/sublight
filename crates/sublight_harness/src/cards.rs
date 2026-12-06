@@ -108,8 +108,9 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Card {
             "unauthorized",
             "The API key was rejected",
             format!(
-                "{host} rejected the API key (HTTP {status}). Check the key saved for this \
-                 endpoint in settings."
+                "{host} rejected the API key{}. Check the key saved for this endpoint in \
+                 settings.",
+                http_status(status)
             ),
         )
         .settings(settings_url)
@@ -118,8 +119,9 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Card {
             "unauthorized",
             "The endpoint needs an API key",
             format!(
-                "{host} refused the request without an API key (HTTP {status}). Add a key for \
-                 this endpoint in settings."
+                "{host} refused the request without an API key{}. Add a key for this endpoint \
+                 in settings.",
+                http_status(status)
             ),
         )
         .settings(settings_url)
@@ -229,6 +231,13 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Card {
         )
         .retry(),
     }
+}
+
+/// The status in parentheses, after a space; empty for a failure no HTTP status reported.
+fn http_status(status: Option<u16>) -> String {
+    status
+        .map(|status| format!(" (HTTP {status})"))
+        .unwrap_or_default()
 }
 
 pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&String>) -> Card {

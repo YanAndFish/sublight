@@ -851,6 +851,73 @@ fn unauthorized_cards_never_quote_the_endpoint() {
 }
 
 #[test]
+fn an_unauthorized_card_says_whether_a_key_was_sent() {
+    let with_key = provider(
+        BASE_URL,
+        "sk-test-key",
+        CustomEndpointSchema::OpenaiChatCompletions,
+        &[(MODEL, CONFIG_KEY)],
+    );
+    let keyed = Harness::new(vec![Canned::status(401, "")])
+        .run(request_to(with_key, vec![], "", query_input("hi", None)));
+    let keyless = Harness::new(vec![Canned::status(403, "")]).run(first_request("hi"));
+
+    assert_eq!(card(&keyed).title, "The API key was rejected");
+    assert_eq!(
+        card(&keyed).message,
+        "127.0.0.1:8123 rejected the API key (HTTP 401). Check the key saved for this endpoint \
+         in settings."
+    );
+    assert_eq!(card(&keyless).title, "The endpoint needs an API key");
+    assert_eq!(
+        card(&keyless).message,
+        "127.0.0.1:8123 refused the request without an API key (HTTP 403). Add a key for this \
+         endpoint in settings."
+    );
+}
+
+#[test]
+fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
+    let echo = "Incorrect API key provided: sk-12***ab";
+    let cases = [
+        json!({ "error": { "type": "invalid_request_error", "code": "invalid_api_key", "message": echo } }),
+        json!({ "error": { "type": "authentication_error", "message": echo } }),
+        json!({ "error": { "type": "permission_error", "message": echo } }),
+        json!({ "error": { "code": "Unauthorized", "message": echo } }),
+    ];
+    for payload in cases {
+        let harness = Harness::new(vec![Canned::sse(&[payload.clone()]); 4]);
+
+        let events = harness.run(first_request("hi"));
+
+        let card = card(&events);
+        assert_eq!(card.code, "unauthorized", "{payload}");
+        assert_eq!(
+            card.message,
+            "127.0.0.1:8123 refused the request without an API key. Add a key for this endpoint \
+             in settings."
+        );
+        assert_eq!(harness.transport.requests().len(), 1, "{payload}");
+    }
+}
+
+#[test]
+fn a_numeric_code_below_400_in_the_stream_is_not_taken_for_an_http_status() {
+    let harness = Harness::new(vec![
+        Canned::sse(&[json!({
+            "error": { "code": 200, "message": "upstream hiccup" }
+        })]);
+        4
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "stream_error");
+    assert_eq!(quoted_reason(card), Some("upstream hiccup"));
+}
+
+#[test]
 fn a_reason_that_contains_the_key_is_left_off_the_card() {
     const KEY: &str = "sk-reason-789";
     let keyed = || {
