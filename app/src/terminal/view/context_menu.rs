@@ -507,7 +507,7 @@ impl TerminalView {
         mut items: Vec<MenuItem<TerminalAction>>,
         ctx: &mut ViewContext<Self>,
     ) {
-        offline_ui::strip_hidden_terminal_menu_items(&mut items);
+        offline_ui::strip_hidden_terminal_menu_items(&mut items, ctx.view_id(), ctx);
         ctx.update_view(&self.context_menu, |context_menu, view_ctx| {
             context_menu.set_origin(menu_state.menu_type.origin());
             context_menu.set_width(CONTEXT_MENU_WIDTH);

@@ -476,7 +476,7 @@ impl AIContextMenu {
                 categories.push(AIContextMenuCategory::Rules);
             }
             categories.push(AIContextMenuCategory::Skills);
-            offline_ui::retain_visible_ai_context_categories(&mut categories);
+            offline_ui::retain_visible_ai_context_categories(&mut categories, app);
             categories
         } else if !is_shared_session_viewer {
             // Terminal mode: show Files and Code categories (when enabled)

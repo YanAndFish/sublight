@@ -30,7 +30,7 @@ use warpui::platform::keyboard::KeyCode;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, UpdateModel, WeakViewHandle};
 
 use crate::ai::execution_profiles::ExecutionProfilesConfig;
-use crate::ai::native_harness::engine::AgentEngine;
+use crate::ai::native_harness::engine::{AgentEngine, mirror_engine_setting};
 use crate::ai::request_usage_model::RequestLimitInfo;
 use crate::auth::AuthStateProvider;
 use crate::settings::PrivacySettings;
@@ -2246,6 +2246,7 @@ define_settings_group!(AISettings, settings: [
 impl AISettings {
     pub fn register_and_subscribe_to_events(app: &mut AppContext) {
         Self::register(app);
+        mirror_engine_setting(app);
         app.add_singleton_model(FocusedTerminalInfo::new);
         CompiledCommandsForCodingAgentToolbar::register(app);
 

@@ -11,16 +11,24 @@ use crate::ai::agent_sdk::driver::harness::acp::local::options::{
 };
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::menu::{MenuItem, MenuItemFields, MenuVariant};
+use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::ui_components::icons::Icon;
 
 /// The tallest the menu grows before it scrolls: an agent can offer a hundred models or more.
 const MENU_MAX_HEIGHT: f32 = 360.;
 
 impl ProfileModelSelector {
-    /// Keeps the chip in step with the local agent's settings and the pane's active conversation.
+    /// Keeps the chip in step with the local agent's settings, the pane's active conversation and
+    /// the engine that answers it.
     pub(super) fn observe_local_agent_options(ctx: &mut ViewContext<Self>) {
         let store = LocalAgentOptions::store(ctx);
         ctx.subscribe_to_model(&store, |me, _, _, ctx| me.refresh_state(ctx));
+        ctx.subscribe_to_model(&AISettings::handle(ctx), |me, _, event, ctx| {
+            if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+                me.refresh_state(ctx);
+                ctx.notify();
+            }
+        });
         ctx.subscribe_to_model(
             &BlocklistAIHistoryModel::handle(ctx),
             |me, _, event, ctx| {

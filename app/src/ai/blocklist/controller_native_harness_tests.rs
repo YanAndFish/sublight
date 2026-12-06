@@ -33,6 +33,7 @@ use warp_multi_agent_api::response_event::{self, StreamFinished, StreamInit, str
 use warp_multi_agent_api::{ClientAction, ResponseEvent};
 use warpui::{App, Entity, ModelContext, ModelHandle, SingletonEntity};
 
+use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 use crate::GlobalResourceHandlesProvider;
 use crate::ai::agent::api::generate_multi_agent_output;
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
@@ -61,8 +62,6 @@ use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::model::block::BlockId;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
-
-use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
 const ROOT: &str = "root-1";
@@ -2075,8 +2074,8 @@ async fn harness_turn(
     .await;
 }
 
-/// `send_request_input` still refuses agent requests offline, so the requests are built with the
-/// controller's own request builder and sent through the request path here.
+/// The requests are built with the controller's own request builder and sent through the request
+/// path on the test thread, so the persisted conversation can be restored between the two turns.
 #[test]
 fn harness_answers_persist_restore_and_extend_the_same_model_input() {
     App::test((), |mut app| async move {

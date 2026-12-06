@@ -1,6 +1,7 @@
-//! Runs the prompts typed in a pane's Agent panel on the agent the user installed locally, in
-//! place of the server, while the app is offline. The pane's session takes its conversation's
-//! follow-ups and cancellations through the external harness sinks, as an external harness does.
+//! Runs the Agent-panel prompts that the external agent answers offline (see
+//! [`super::native_engine`]) on the agent the user installed locally. The pane's session takes its
+//! conversation's follow-ups and cancellations through the external harness sinks, as an external
+//! harness does.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,11 +66,6 @@ fn detached_slash_command(query: &str) -> Option<&'static str> {
         .find(|&command| command == token)
 }
 
-/// Whether Agent-panel prompts go to the local agent instead of the server.
-pub(super) fn is_active() -> bool {
-    warp_core::offline::is_offline()
-}
-
 /// The local agent of one pane.
 pub(super) struct LocalAgentState {
     binding: Option<Binding>,
@@ -79,10 +75,10 @@ pub(super) struct LocalAgentState {
     options: ModelHandle<LocalAgentOptions>,
     /// Numbers the sessions started here, so a replaced session's late events are ignored.
     sessions_started: u64,
-    links: SessionLinks,
+    pub(super) links: SessionLinks,
     /// Runs in place of the installed agent.
     #[cfg(test)]
-    launch: Option<LocalAgentLaunch>,
+    pub(super) launch: Option<LocalAgentLaunch>,
     /// The MCP servers handed to the agent that runs in place of the installed one.
     #[cfg(test)]
     mcp: HashMap<String, crate::ai::mcp::JSONMCPServer>,
@@ -184,11 +180,10 @@ impl BlocklistAIController {
         conversation_id: AIConversationId,
         reason: CancellationReason,
     ) -> bool {
-        is_active()
-            && reason
-                == (CancellationReason::FollowUpSubmitted {
-                    is_for_same_conversation: true,
-                })
+        reason
+            == (CancellationReason::FollowUpSubmitted {
+                is_for_same_conversation: true,
+            })
             && self.bound_local_agent_conversation() == Some(conversation_id)
     }
 
@@ -203,7 +198,7 @@ impl BlocklistAIController {
     ) -> bool {
         let Some(conversation_id) = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation_for_response_stream(stream_id)
-            .filter(|id| is_active() && self.bound_local_agent_conversation() == Some(*id))
+            .filter(|id| self.bound_local_agent_conversation() == Some(*id))
         else {
             return false;
         };

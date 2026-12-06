@@ -61,6 +61,24 @@ fn override_is_scoped_to_its_guard() {
 }
 
 #[test]
+fn the_all_threads_override_reaches_other_threads_until_it_is_dropped() {
+    let on_another_thread = || thread::spawn(is_offline).join().unwrap();
+    assert!(!on_another_thread());
+    {
+        let _offline = override_offline_on_all_threads(true);
+        assert!(is_offline());
+        assert!(on_another_thread());
+        let overridden_there = thread::spawn(|| {
+            let _online = override_offline(false);
+            is_offline()
+        });
+        assert!(!overridden_there.join().unwrap());
+    }
+    assert!(!is_offline());
+    assert!(!on_another_thread());
+}
+
+#[test]
 fn disabled_features_have_no_duplicates() {
     let unique: HashSet<_> = DISABLED_FEATURES.iter().collect();
     assert_eq!(unique.len(), DISABLED_FEATURES.len());

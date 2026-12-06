@@ -3,13 +3,16 @@
 
 use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
-use warpui::{Action, AppContext, EntityId, View, ViewContext};
+use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
 
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::llms::LLMPreferences;
+use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane, engine_setting};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
+use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::SettingsSection;
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
@@ -151,8 +154,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "input:toggle_natural_language_command_search",
 ];
 
-/// Agent-panel slash commands that need the hosted backend or Warp's own agent. `/compact` stays:
-/// the local agent runs its own command of that name.
+/// Agent-panel slash commands that need the hosted backend or Warp's own agent. `/compact` is
+/// decided in [`hides_slash_command`]: the local agent runs its own command of that name.
 fn hidden_slash_commands() -> [&'static str; 19] {
     [
         // Installs a server as a Drive object, which needs an account and which the local agent
@@ -263,14 +266,17 @@ fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {
     )
 }
 
-/// Context menu entries that attach agent context the local agent does not take (it takes text
-/// only), fork a conversation into one without an agent session, save to Drive, or ask the server.
-fn is_hidden_terminal_menu_action(action: &TerminalAction) -> bool {
+/// Context menu entries that attach agent context the agent does not take (when
+/// `takes_attached_context` is false), fork a conversation into one without an agent session, save
+/// to Drive, or ask the server.
+fn is_hidden_terminal_menu_action(action: &TerminalAction, takes_attached_context: bool) -> bool {
+    if let TerminalAction::ContextMenu(ContextMenuAction::AskAI(_)) = action {
+        return !takes_attached_context;
+    }
     matches!(
         action,
         TerminalAction::ContextMenu(
-            ContextMenuAction::AskAI(_)
-                | ContextMenuAction::ForkAIConversation { .. }
+            ContextMenuAction::ForkAIConversation { .. }
                 | ContextMenuAction::ForkAIConversationFromBlock { .. }
                 | ContextMenuAction::ForkAIConversationFromExactExchange { .. }
                 | ContextMenuAction::SavePromptAsAgentModeWorkflow { .. }
@@ -287,17 +293,37 @@ pub fn strip_hidden_user_menu_items(items: &mut Vec<MenuItem<WorkspaceAction>>) 
     }
 }
 
-/// Removes the entries of a terminal context menu that do nothing with the local agent.
-pub fn strip_hidden_terminal_menu_items(items: &mut Vec<MenuItem<TerminalAction>>) {
+/// Removes the entries of the pane `terminal_view_id`'s context menu that do nothing with the agent
+/// that answers it.
+pub fn strip_hidden_terminal_menu_items(
+    items: &mut Vec<MenuItem<TerminalAction>>,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) {
     if is_offline() {
-        strip_menu_items(items, is_hidden_terminal_menu_action);
+        let takes_attached_context = !agent_takes_text_only(Some(terminal_view_id), app);
+        strip_menu_items(items, |action| {
+            is_hidden_terminal_menu_action(action, takes_attached_context)
+        });
+        // The shortcut an Ask entry shows is a binding that is not registered offline.
+        for item in items.iter_mut() {
+            if let MenuItem::Item(fields) = item
+                && let Some(TerminalAction::ContextMenu(ContextMenuAction::AskAI(_))) =
+                    fields.on_select_action()
+            {
+                *fields = fields.clone().with_key_shortcut_label(None::<String>);
+            }
+        }
     }
 }
 
-fn strip_menu_items<A: Action + Clone>(items: &mut Vec<MenuItem<A>>, is_hidden: fn(&A) -> bool) {
+fn strip_menu_items<A: Action + Clone>(
+    items: &mut Vec<MenuItem<A>>,
+    is_hidden: impl Fn(&A) -> bool,
+) {
     items.retain(|item| {
         !matches!(item, MenuItem::Item(fields)
-            if fields.on_select_action().is_some_and(is_hidden))
+            if fields.on_select_action().is_some_and(&is_hidden))
     });
     // Drop separators left leading, doubled or trailing by the removals.
     let mut previous_was_separator = true;
@@ -323,9 +349,12 @@ pub fn hides_toggle_setting(enable_description: &str) -> bool {
                 .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
 }
 
-/// Whether the slash command named `name` is neither listed nor run.
+/// Whether the slash command named `name` is neither listed nor run. Under the direct engine
+/// `/compact` would ask the harness for a summary, which it does not make.
 pub fn hides_slash_command(name: &str) -> bool {
-    is_offline() && hidden_slash_commands().contains(&name)
+    is_offline()
+        && (hidden_slash_commands().contains(&name)
+            || (name == commands::COMPACT.name && engine_setting() == AgentEngine::DirectModel))
 }
 
 /// Whether forking a conversation is hidden. The fork would have no agent session of its own, so
@@ -334,9 +363,16 @@ pub fn hides_conversation_fork() -> bool {
     is_offline()
 }
 
+/// Whether the agent that answers the next prompt in the pane `terminal_view_id` (or in a new
+/// conversation, for `None`) takes only the prompt's text. The external agent does; the harness
+/// also takes attached blocks and selected text.
+pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContext) -> bool {
+    is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
-/// and context window usage belong to Warp's agent; the model list shows only the models the local
-/// agent offers the pane's conversation.
+/// and context window usage belong to Warp's agent. The model list shows the models the external
+/// agent offers the pane's conversation, or the model endpoints the harness calls.
 pub fn hides_agent_toolbar_item(
     item: &AgentToolbarItemKind,
     terminal_view_id: EntityId,
@@ -344,7 +380,16 @@ pub fn hides_agent_toolbar_item(
 ) -> bool {
     is_offline()
         && match item {
-            AgentToolbarItemKind::ModelSelector => model_menu(terminal_view_id, ctx).is_none(),
+            AgentToolbarItemKind::ModelSelector => {
+                if agent_takes_text_only(Some(terminal_view_id), ctx) {
+                    model_menu(terminal_view_id, ctx).is_none()
+                } else {
+                    LLMPreferences::as_ref(ctx)
+                        .custom_llm_choices(ctx)
+                        .as_slice()
+                        .is_empty()
+                }
+            }
             AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage => true,
             AgentToolbarItemKind::ContextChip(_)
             | AgentToolbarItemKind::NLDToggle
@@ -364,15 +409,28 @@ pub fn hides_agent_toolbar_item(
 pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
     let options = LocalAgentOptions::store(ctx);
     ctx.subscribe_to_model(&options, |_, _, _, ctx| ctx.notify());
+    ctx.subscribe_to_model(&LLMPreferences::handle(ctx), |_, _, _, ctx| ctx.notify());
+    ctx.subscribe_to_model(&AISettings::handle(ctx), |_, _, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            ctx.notify();
+        }
+    });
 }
 
-/// Removes the `@` menu categories that insert agent context the local agent does not take or
-/// invoke skills; files, commands and code symbols insert plain text and stay.
-pub fn retain_visible_ai_context_categories(categories: &mut Vec<AIContextMenuCategory>) {
+/// Removes the `@` menu categories that insert agent context the focused pane's agent does not
+/// take or invoke skills; files, commands and code symbols insert plain text and stay.
+pub fn retain_visible_ai_context_categories(
+    categories: &mut Vec<AIContextMenuCategory>,
+    app: &AppContext,
+) {
     if is_offline() {
+        let focused_pane = FocusedTerminalInfo::as_ref(app)
+            .terminal()
+            .map(|terminal| terminal.id());
+        let takes_blocks = !agent_takes_text_only(focused_pane, app);
         categories.retain(|category| match category {
-            AIContextMenuCategory::Blocks
-            | AIContextMenuCategory::DiffSet
+            AIContextMenuCategory::Blocks => takes_blocks,
+            AIContextMenuCategory::DiffSet
             | AIContextMenuCategory::Conversations
             | AIContextMenuCategory::Skills => false,
             AIContextMenuCategory::CurrentFolderFiles

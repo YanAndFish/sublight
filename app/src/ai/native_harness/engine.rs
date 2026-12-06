@@ -1,13 +1,16 @@
 //! Which engine answers an Agent conversation: the in-process harness calling the user's model
 //! endpoint, or the external agent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::{Deserialize, Serialize};
 use settings::{SupportedPlatforms, SyncToCloud};
 use strum_macros::EnumIter;
-use warpui::{AppContext, SingletonEntity as _};
+use warpui::{AppContext, EntityId, SingletonEntity as _};
 
 use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
 use crate::ai::agent_sdk::driver::harness::acp::local::link::SessionLinks;
+use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 
 /// The engine that answers conversations no engine has answered yet.
@@ -50,13 +53,6 @@ settings::macros::implement_setting_for_enum!(
 /// The engine that answers the next request of `conversation`, or of a new conversation when it
 /// is `None`. A conversation stays with the engine that answered it; only one that no engine has
 /// answered follows the setting.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the request entry points do not route by engine yet"
-    )
-)]
 pub(in crate::ai) fn engine_for(
     conversation: Option<&AIConversation>,
     links: &SessionLinks,
@@ -81,6 +77,85 @@ pub(in crate::ai) fn engine_for(
         return AgentEngine::ExternalAgent;
     }
     setting
+}
+
+/// The engine that answers the next prompt sent in the pane `terminal_surface_id`: the engine of
+/// the pane's active conversation, or the setting for a pane without one and for `None`.
+pub(crate) fn engine_for_pane(
+    terminal_surface_id: Option<EntityId>,
+    ctx: &AppContext,
+) -> AgentEngine {
+    let conversation = terminal_surface_id
+        .and_then(|id| BlocklistAIHistoryModel::as_ref(ctx).active_conversation(id));
+    engine_for(conversation, &SessionLinks::in_app_state(), ctx)
+}
+
+/// The setting as last seen by [`mirror_engine_setting`].
+static SETTING_IS_EXTERNAL_AGENT: AtomicBool = AtomicBool::new(false);
+
+/// The engine setting, for code that has no `AppContext` to read it from.
+pub(crate) fn engine_setting() -> AgentEngine {
+    #[cfg(test)]
+    if let Some(engine) = test_override::get() {
+        return engine;
+    }
+    if SETTING_IS_EXTERNAL_AGENT.load(Ordering::Relaxed) {
+        AgentEngine::ExternalAgent
+    } else {
+        AgentEngine::DirectModel
+    }
+}
+
+/// Keeps [`engine_setting`] in step with the setting from now on.
+pub(crate) fn mirror_engine_setting(ctx: &mut AppContext) {
+    fn store(engine: AgentEngine) {
+        SETTING_IS_EXTERNAL_AGENT.store(engine == AgentEngine::ExternalAgent, Ordering::Relaxed);
+    }
+    store(AISettings::as_ref(ctx).agent_engine);
+    ctx.subscribe_to_model(&AISettings::handle(ctx), |settings, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            store(settings.as_ref(ctx).agent_engine);
+        }
+    });
+}
+
+/// Overrides [`engine_setting`] on the current thread until the returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn override_engine_setting(engine: AgentEngine) -> test_override::Guard {
+    test_override::set(engine)
+}
+
+#[cfg(test)]
+pub(crate) mod test_override {
+    use std::cell::Cell;
+
+    use super::AgentEngine;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<AgentEngine>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<AgentEngine> {
+        OVERRIDE.get()
+    }
+
+    pub(super) fn set(engine: AgentEngine) -> Guard {
+        Guard {
+            previous: OVERRIDE.replace(Some(engine)),
+        }
+    }
+
+    /// Restores the previous override when dropped.
+    #[must_use]
+    pub(crate) struct Guard {
+        previous: Option<AgentEngine>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.previous);
+        }
+    }
 }
 
 #[cfg(test)]
