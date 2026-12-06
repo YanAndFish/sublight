@@ -38,6 +38,9 @@ const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
 
 /// How often a transient failure is retried before any output has streamed.
 const MAX_RETRIES: u32 = 3;
+/// How long after a model call's first attempt began a failure may still be retried. Retries are
+/// for failures that come back quickly; a slow one is reported rather than waited out again.
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The longest delay a server's retry-after header can impose.
@@ -89,6 +92,7 @@ pub fn run(
         let messages = transcript::chat_messages(system_prompt, &history);
         let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
         let mut writer = OutputWriter::new(stamp);
+        let started = env.clock.now();
         let mut retries = 0;
         let outcome = loop {
             let mut steps = pin!(client::attempt(
@@ -109,9 +113,14 @@ pub fn run(
                     Step::Failed(failure) => outcome = Err(failure),
                 }
             }
+            let in_window =
+                env.clock.now().duration_since(started).unwrap_or_default() < RETRY_WINDOW;
             match outcome {
                 Err(failure)
-                    if failure.is_transient() && !writer.wrote_output() && retries < MAX_RETRIES =>
+                    if failure.is_transient()
+                        && !writer.wrote_output()
+                        && retries < MAX_RETRIES
+                        && in_window =>
                 {
                     let delay = backoff(retries, failure.retry_after());
                     log::debug!(

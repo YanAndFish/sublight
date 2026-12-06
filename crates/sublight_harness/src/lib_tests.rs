@@ -450,33 +450,67 @@ fn transient_failures_before_output_are_retried_three_times_with_backoff() {
     }
 }
 
+/// Both timeouts outlast the retry window, so a timeout is reported without a retry.
 #[test]
 fn timeouts_come_from_the_clock() {
-    let harness = Harness::new(vec![Canned::Hang; 4]);
+    let cases = [
+        (Canned::Hang, secs(300)),
+        (Canned::ok(Vec::new()).hanging(), secs(900)),
+    ];
+    for (canned, timeout) in cases {
+        let harness = Harness::new(vec![canned, answer(&["late"])]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, "timeout");
+        assert_eq!(harness.transport.requests().len(), 1);
+        assert_eq!(harness.clock.sleeps(), [timeout]);
+    }
+}
+
+#[test]
+fn a_failure_is_retried_only_within_a_minute_of_the_first_attempt() {
+    let late = Harness::new(vec![
+        Canned::status(500, "").after(secs(61)),
+        answer(&["ok"]),
+    ]);
+
+    let events = late.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "unavailable");
+    assert_eq!(late.transport.requests().len(), 1);
+    assert!(late.clock.sleeps().is_empty());
+
+    let in_time = Harness::new(vec![
+        Canned::status(500, "").after(secs(59)),
+        answer(&["ok"]),
+    ]);
+
+    assert!(is_done(&in_time.run(first_request("hi"))));
+    assert_eq!(in_time.clock.sleeps(), [secs(2)]);
+}
+
+#[test]
+fn a_rate_limit_is_retried_as_the_server_asks_until_the_minute_is_up() {
+    let rate_limited = || Canned::status(429, "").with_header("retry-after", "20");
+    let harness = Harness::new(vec![
+        rate_limited(),
+        rate_limited(),
+        rate_limited(),
+        answer(&["ok"]),
+    ]);
+
+    assert!(is_done(&harness.run(first_request("hi"))));
+    assert_eq!(harness.clock.sleeps(), [secs(20), secs(20), secs(20)]);
+
+    let rate_limited = || Canned::status(429, "").with_header("retry-after", "30");
+    let harness = Harness::new(vec![rate_limited(); 4]);
 
     let events = harness.run(first_request("hi"));
 
-    assert_eq!(card(&events).code, "timeout");
-    assert_eq!(
-        harness.clock.sleeps(),
-        [
-            secs(300),
-            secs(2),
-            secs(300),
-            secs(4),
-            secs(300),
-            secs(8),
-            secs(300)
-        ]
-    );
-
-    let silent_body = Canned::ok(Vec::new()).hanging();
-    let harness = Harness::new(vec![silent_body, answer(&["late"])]);
-
-    let events = harness.run(first_request("hi"));
-
-    assert!(is_done(&events));
-    assert_eq!(harness.clock.sleeps(), [secs(900), secs(2)]);
+    assert_eq!(card(&events).code, "rate_limited");
+    assert_eq!(harness.transport.requests().len(), 3);
+    assert_eq!(harness.clock.sleeps(), [secs(30), secs(30)]);
 }
 
 #[test]

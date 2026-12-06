@@ -67,6 +67,8 @@ pub(crate) enum Canned {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<Result<Bytes, TransportError>>,
+        /// How long the endpoint takes to send the headers, on the fake clock.
+        after: Duration,
         /// Whether the body stays open after its last chunk instead of ending.
         hang: bool,
     },
@@ -85,6 +87,7 @@ impl Canned {
             status: 200,
             headers: Vec::new(),
             body,
+            after: Duration::ZERO,
             hang: false,
         }
     }
@@ -94,6 +97,7 @@ impl Canned {
             status,
             headers: Vec::new(),
             body: vec![Ok(Bytes::from(body.to_owned()))],
+            after: Duration::ZERO,
             hang: false,
         }
     }
@@ -101,6 +105,13 @@ impl Canned {
     pub(crate) fn with_header(mut self, name: &str, value: &str) -> Self {
         if let Self::Response { headers, .. } = &mut self {
             headers.push((name.to_owned(), value.to_owned()));
+        }
+        self
+    }
+
+    pub(crate) fn after(mut self, delay: Duration) -> Self {
+        if let Self::Response { after, .. } = &mut self {
+            *after = delay;
         }
         self
     }
@@ -113,19 +124,22 @@ impl Canned {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct FakeTransport {
     canned: Mutex<VecDeque<Canned>>,
+    clock: Arc<FakeClock>,
     requests: Mutex<Vec<HttpRequest>>,
     open_bodies: Arc<AtomicUsize>,
     dropped_bodies: Arc<AtomicUsize>,
 }
 
 impl FakeTransport {
-    pub(crate) fn new(canned: Vec<Canned>) -> Arc<Self> {
+    pub(crate) fn new(canned: Vec<Canned>, clock: Arc<FakeClock>) -> Arc<Self> {
         Arc::new(Self {
             canned: Mutex::new(canned.into()),
-            ..Default::default()
+            clock,
+            requests: Mutex::default(),
+            open_bodies: Arc::default(),
+            dropped_bodies: Arc::default(),
         })
     }
 
@@ -175,8 +189,10 @@ impl Transport for FakeTransport {
                 status,
                 headers,
                 body,
+                after,
                 hang,
             } => {
+                self.clock.advance(after);
                 self.open_bodies.fetch_add(1, Ordering::SeqCst);
                 let flag = DropFlag(self.dropped_bodies.clone());
                 let chunks = stream::iter(body);
@@ -253,9 +269,10 @@ pub(crate) struct Harness {
 
 impl Harness {
     pub(crate) fn new(canned: Vec<Canned>) -> Self {
+        let clock = FakeClock::new();
         Self {
-            transport: FakeTransport::new(canned),
-            clock: FakeClock::new(),
+            transport: FakeTransport::new(canned, clock.clone()),
+            clock,
             ids: Arc::default(),
             settings_url: Some("app://settings/models".to_owned()),
         }
