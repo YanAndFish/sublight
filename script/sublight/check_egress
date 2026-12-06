@@ -12,6 +12,11 @@
 # hit other than the startup configuration line means some code path still tried to reach the
 # closed backend, and fails the check.
 #
+# A proxy on this computer would make every proxied connection look like loopback. So the app is
+# started without proxy variables and with NO_PROXY=*, which makes clients that honour them connect
+# directly and show their real peer, and a connection to a loopback port that the system proxy
+# settings name fails the check: its destination cannot be seen.
+#
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
@@ -19,6 +24,10 @@
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
 #   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
 #   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
+#   - With NO_PROXY=* an agent or endpoint that is only reachable through the proxy is not reached
+#     during the check.
+#   - A proxy auto-config (PAC) or a transparent proxy (TUN mode) is not recognised: peers then show
+#     whatever address the proxy hands out.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
@@ -140,6 +149,69 @@ for line in sys.stdin:
     print(("allowed " if allowed(specs, line.split(" ", 1)[0]) else "denied ") + line)
 PY
 
+# Reads `scutil --proxy` output and prints the port of each enabled HTTP, HTTPS or SOCKS proxy that
+# listens on this computer. A proxy on another host needs no entry: its address is not loopback.
+local_proxy_ports() {
+  awk '
+    { key = $1; value = $3 }
+    key ~ /^(HTTP|HTTPS|SOCKS)Enable$/ { sub(/Enable$/, "", key); enabled[key] = (value == 1) }
+    key ~ /^(HTTP|HTTPS|SOCKS)Proxy$/ { sub(/Proxy$/, "", key); host[key] = value }
+    key ~ /^(HTTP|HTTPS|SOCKS)Port$/ { sub(/Port$/, "", key); port[key] = value }
+    END {
+      for (kind in enabled) {
+        if (enabled[kind] && port[kind] != "" \
+            && host[kind] ~ /^(127\.[0-9.]+|localhost|::1|\[::1\])$/) {
+          print port[kind]
+        }
+      }
+    }
+  ' | sort -un
+}
+
+proxy_parser_self_test() {
+  local got
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : localhost
+  SOCKSEnable : 0
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+  FTPEnable : 1
+  FTPPort : 2121
+  FTPProxy : 127.0.0.1
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "7897" ]]; then
+    echo "FAIL local proxy ports: expected 7897, got '${got}'"
+    return 1
+  fi
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 3128
+  HTTPProxy : 192.0.2.10
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "1080" ]]; then
+    echo "FAIL local proxy ports: expected 1080, got '${got}'"
+    return 1
+  fi
+  echo "ok   local proxy ports"
+}
+
 # Arguments are parsed before any directory change so relative paths resolve against the caller's
 # working directory.
 while (( "$#" )); do
@@ -187,6 +259,7 @@ while (( "$#" )); do
       shift 2
       ;;
     --self-test)
+      proxy_parser_self_test || exit 1
       exec python3 -c "${PEER_MATCHER}" --self-test
       ;;
     -h|--help)
@@ -245,7 +318,11 @@ for file in "${LOG_FILE}"*; do
   fi
 done >"${LOGS_BEFORE}"
 
-HOME="${APP_HOME}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+LOCAL_PROXY_PORTS="$(scutil --proxy 2>/dev/null | local_proxy_ports | paste -sd' ' - || true)"
+
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" \
+  "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
 # Prints the pid of each agent the app started: a direct child of the app that runs an agent
@@ -358,7 +435,17 @@ is_loopback_peer() {
   esac
 }
 
-# Appends "<peer> (<command>)" to $2 for every non-loopback socket of the comma-separated pids in $1.
+# Whether the loopback peer $1 is a proxy the system settings name.
+is_local_proxy_peer() {
+  local port
+  for port in ${LOCAL_PROXY_PORTS}; do
+    [[ "$1" == *":${port}" ]] && return 0
+  done
+  return 1
+}
+
+# Appends "<peer> (<command>)" to $2 for every socket of the comma-separated pids in $1 whose peer is
+# not loopback or is a local proxy.
 record_peers() {
   local pids="$1" out="$2" field command=""
   [[ -n "${pids}" ]] || return 0
@@ -370,8 +457,12 @@ record_peers() {
       n*)
         local name="${field#n}" peer
         peer="${name#*->}"
-        if [[ "${peer}" != "${name}" ]] && ! is_loopback_peer "${peer}"; then
+        if [[ "${peer}" == "${name}" ]]; then
+          continue
+        elif ! is_loopback_peer "${peer}"; then
           echo "${peer} (${command})" >>"${out}"
+        elif is_local_proxy_peer "${peer}"; then
+          echo "${peer} (${command}, through the local proxy: destination unknown)" >>"${out}"
         fi
         ;;
     esac
@@ -396,6 +487,13 @@ sink_hits() {
 
 echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${APP_HOME}"
 echo "Agent programs (the subtree of one the app starts is not checked): ${AGENT_PROGRAMS[*]}"
+echo "Started without proxy variables and with NO_PROXY=*"
+if [[ -n "${LOCAL_PROXY_PORTS}" ]]; then
+  echo "Local proxy ports from the system settings (a connection to one fails): ${LOCAL_PROXY_PORTS}"
+fi
+if scutil --proxy 2>/dev/null | grep -Eq 'ProxyAutoConfigEnable : 1'; then
+  echo "warning: a proxy auto-config is set; connections it proxies cannot be recognised" >&2
+fi
 if (( ${#ALLOW_PEERS[@]} > 0 )); then
   echo "Allowed endpoint peers (listed, not checked): ${ALLOW_PEERS[*]}"
 fi
@@ -434,7 +532,7 @@ fi
 
 FAILED=0
 if [[ -s "${HITS_FILE}" ]]; then
-  echo "FAIL: non-loopback connections observed:"
+  echo "FAIL: connections beyond loopback observed:"
   sort -u "${HITS_FILE}" | sed 's/^/  /'
   FAILED=1
 fi
@@ -452,7 +550,7 @@ if (( FAILED )); then
   exit 1
 fi
 echo "No offline-sink lines in the app's logs"
-echo "PASS: no non-loopback connections observed in ${DURATION}s"
+echo "PASS: no connections beyond loopback observed in ${DURATION}s"
 cleanup
 trap - EXIT
 rm -rf "${WORK_DIR}"
