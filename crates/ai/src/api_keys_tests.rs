@@ -954,7 +954,10 @@ fn unmigrated_endpoints_whose_url_fails_validation_are_not_sent() {
         .providers;
     let base_urls: Vec<_> = providers.iter().map(|p| p.base_url.as_str()).collect();
     assert_eq!(base_urls, ["https://api.example.com/v1"]);
-    assert!(!custom_endpoint_is_usable("http://api.example.com/v1", "key"));
+    assert!(!custom_endpoint_is_usable(
+        "http://api.example.com/v1",
+        "key"
+    ));
 }
 
 #[test]
