@@ -728,6 +728,33 @@ fn error_body(message: &str) -> String {
 }
 
 #[test]
+fn an_error_body_that_never_ends_is_read_for_ten_seconds_at_most() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("bad request")).hanging(),
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "rejected");
+    assert_eq!(quoted_reason(card), Some("bad request"));
+    assert_eq!(harness.clock.sleeps(), [secs(10)]);
+}
+
+#[test]
+fn an_error_body_is_read_up_to_64_kib() {
+    let past_the_limit = error_body(&"a".repeat(64 * 1024));
+    let harness = Harness::new(vec![Canned::status(400, &past_the_limit).hanging()]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "rejected");
+    assert_eq!(quoted_reason(card), None);
+    assert!(harness.clock.sleeps().is_empty());
+}
+
+#[test]
 fn a_rejection_the_endpoint_explains_quotes_it_after_the_guidance() {
     let harness = Harness::new(vec![Canned::status(
         400,

@@ -26,6 +26,9 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the endpoint may stay silent between two body chunks.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(900);
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// How long reading an error response's body may take. A body that is slower loses the rest of its
+/// text, not the turn.
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) enum Step {
     Delta(Delta),
@@ -153,13 +156,16 @@ async fn read_error_body(
     body: &mut BoxStream<'static, Result<Bytes, TransportError>>,
 ) -> Vec<u8> {
     let mut read = Vec::new();
-    while read.len() < ERROR_BODY_LIMIT {
-        match within(clock, CHUNK_TIMEOUT, body.next()).await {
-            Some(Some(Ok(bytes))) => read.extend_from_slice(&bytes),
-            Some(Some(Err(_)) | None) | None => break,
+    let reading = async {
+        while let Some(Ok(bytes)) = body.next().await {
+            let room = ERROR_BODY_LIMIT - read.len();
+            read.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            if read.len() == ERROR_BODY_LIMIT {
+                break;
+            }
         }
-    }
-    read.truncate(ERROR_BODY_LIMIT);
+    };
+    within(clock, ERROR_BODY_TIMEOUT, reading).await;
     read
 }
 
