@@ -273,6 +273,11 @@ def accepted(exchange):
                                                              "error", "stream_errors", "transport_error")}}
 
 
+def first_failed(exchange):
+    """Why a scenario that builds on a first answer stopped there."""
+    return f"the first answer failed (status {exchange.get('status')})"
+
+
 def run_text(endpoint):
     exchange = endpoint.post({"messages": [{"role": "user", "content": "Count from 1 to 20, separated by spaces."}]})
     return [exchange], stream_summary(exchange)
@@ -322,6 +327,9 @@ def with_reasoning(message, field, value):
 def run_tool_roundtrip(endpoint):
     first, first_summary = first_tool_call(endpoint, "What is the weather in Paris? Use the get_weather tool.")
     summary = {"first": {k: first_summary.get(k) for k in ("status", "finish_reasons", "calls", "error")}}
+    if not accepted(first)["accepted"]:
+        summary["skipped"] = first_failed(first)
+        return [first], summary
     if not first_summary["calls"]:
         summary["skipped"] = "the first answer had no tool call"
         return [first], summary
@@ -354,6 +362,9 @@ def run_reasoning_replay(endpoint):
     summary = {"first": {k: stream_summary(first).get(k) for k in ("status", "finish_reasons", "phases", "error")},
                "reasoning_echoed": {"field": field or "reasoning_content",
                                     "source": "response" if field else "placeholder"}}
+    if not accepted(first)["accepted"]:
+        summary["skipped"] = first_failed(first)
+        return [first], summary
     assistant = {"role": "assistant", "content": content}
     exchanges = [first]
     for variant, message in (("without_reasoning", assistant),
