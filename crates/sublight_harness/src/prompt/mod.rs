@@ -42,7 +42,7 @@ pub(crate) fn system_prompt(values: &PromptValues) -> String {
 /// and the lines up to the next heading, or the lines before the first heading) is left out when
 /// any of its known slots is empty.
 fn render<'a>(template: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
-    let mut sections: Vec<Vec<&str>> = Vec::new();
+    let mut sections: Vec<Vec<_>> = Vec::new();
     for line in template.lines() {
         match sections.last_mut() {
             Some(section) if !line.starts_with('#') => section.push(line),

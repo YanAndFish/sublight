@@ -8,6 +8,9 @@ use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
+use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
+    Kind as ActionKind, OpenUrl, Retry,
+};
 use api::response_event::stream_finished::{self, Reason, chat_gpt_subscription_error};
 use api::response_event::{ClientActions, StreamFinished, StreamInit, Type};
 use prost_types::FieldMask;
@@ -76,7 +79,7 @@ pub(crate) fn finished(
 }
 
 pub(crate) fn token_usage(model: &str, usage: Usage) -> stream_finished::TokenUsage {
-    let saturate = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
+    let saturate = |count| u32::try_from(count).unwrap_or(u32::MAX);
     stream_finished::TokenUsage {
         model_id: model.to_owned(),
         total_input: saturate(usage.input),
@@ -87,7 +90,6 @@ pub(crate) fn token_usage(model: &str, usage: Usage) -> stream_finished::TokenUs
 }
 
 fn card_proto(card: Card) -> stream_finished::ChatGptSubscriptionError {
-    use chat_gpt_subscription_error::action::{Kind as ActionKind, OpenUrl, Retry};
     stream_finished::ChatGptSubscriptionError {
         code: card.code,
         title: card.title,

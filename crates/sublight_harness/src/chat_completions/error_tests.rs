@@ -174,6 +174,8 @@ fn debug_output_leaves_the_reason_out() {
     ));
     assert!(!format!("{failure:?}").contains("detail-only-for-the-card"));
     assert!(!format!("{failure:#?}").contains("detail-only-for-the-card"));
+    let error = parse_error_body(br#"{"error":{"message":"detail-only-for-the-card"}}"#);
+    assert!(!format!("{error:?}").contains("detail-only-for-the-card"));
 }
 
 #[test]

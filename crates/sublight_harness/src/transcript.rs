@@ -87,7 +87,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
 /// Strict chat templates and some endpoints reject two user or two assistant messages in a row, or
 /// an input that ends with the assistant's.
 fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    let mut alternating: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
+    let mut alternating = Vec::with_capacity(messages.len() + 1);
     for message in messages {
         match (alternating.last_mut(), message) {
             (Some(ChatMessage::User { content }), ChatMessage::User { content: part })

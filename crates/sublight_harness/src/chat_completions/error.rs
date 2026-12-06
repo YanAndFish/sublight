@@ -30,7 +30,7 @@ pub(crate) enum Failure {
     ContextOverflow {
         reason: Option<EndpointReason>,
     },
-    /// Any other client error.
+    /// Any other unsuccessful status: a client error, or a redirect, which is not followed.
     Rejected {
         status: u16,
         reason: Option<EndpointReason>,

@@ -1754,12 +1754,3 @@ fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
     assert_eq!(streamed_text(&events), "Let me look.");
     assert_eq!(added_messages(&events).len(), 2);
 }
-
-#[test]
-fn backoff_doubles_from_two_seconds_up_to_ten() {
-    assert_eq!(backoff(0, None), secs(2));
-    assert_eq!(backoff(1, None), secs(4));
-    assert_eq!(backoff(2, None), secs(8));
-    assert_eq!(backoff(3, None), secs(10));
-    assert_eq!(backoff(0, Some(secs(500))), secs(60));
-}

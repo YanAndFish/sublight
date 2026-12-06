@@ -1,6 +1,8 @@
 //! The OpenAI Chat Completions wire format: the request body, and the streamed chunks read
 //! leniently, so a field of an unexpected type costs that field rather than the whole chunk.
 
+use std::fmt;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -65,11 +67,11 @@ impl ReasoningField {
     }
 }
 
-/// Identifies the tool call a delta belongs to: its `index`, or its `id` when a server omits the
-/// index.
+/// Identifies the tool call a delta belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ToolCallKey {
     Index(u64),
+    /// For a server that omits the index.
     Id(String),
 }
 
@@ -92,7 +94,7 @@ pub(crate) struct Usage {
 /// An error object, from an error response body or embedded in the stream. Its text reaches a card
 /// only as an [`EndpointReason`](crate::reason::EndpointReason) and is never logged: servers echo
 /// parts of the key in it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct WireError {
     /// The HTTP status a numeric `code` carries.
     pub(crate) status: Option<u16>,
@@ -101,6 +103,17 @@ pub(crate) struct WireError {
     /// Whether `message` is the raw text of a body that held no error object, such as an HTML page
     /// from a proxy. Classification reads it; a card never quotes it.
     pub(crate) unstructured: bool,
+}
+
+/// Leaves the message out.
+impl fmt::Debug for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireError")
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("unstructured", &self.unstructured)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn parse_payload(data: &str) -> Payload {

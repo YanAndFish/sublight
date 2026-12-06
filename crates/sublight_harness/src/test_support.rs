@@ -17,6 +17,7 @@ use bytes::Bytes;
 use field_mask::FieldMaskOperation;
 use futures::executor::block_on;
 use futures::{Stream, StreamExt as _, stream};
+use prost::Message as _;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
@@ -662,7 +663,6 @@ impl Store {
 
     /// The store as a restart restores it: every task through its persisted encoding.
     pub(crate) fn restored(&self) -> Self {
-        use prost::Message as _;
         Self {
             token: self.token.clone(),
             tasks: self

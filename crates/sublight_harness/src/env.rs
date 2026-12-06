@@ -10,7 +10,7 @@ pub struct HarnessEnv {
     pub transport: Arc<dyn Transport>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdSource>,
-    /// Shown to the model in the system prompt; an empty name leaves that section out.
+    /// Shown to the model in the system prompt; an empty name leaves out the sections that use it.
     pub product_name: String,
     pub user_agent: String,
     /// Opened by the "Open settings" action on error cards; without it the cards offer no such

@@ -54,9 +54,11 @@ impl fmt::Debug for ResolvedEndpoint {
 pub enum ResolveError {
     #[error("no model endpoint is configured")]
     NoEndpointConfigured,
-    /// `config_key` is the selected model id, which matches no configured endpoint model.
     #[error("the selected model is not configured on any endpoint")]
-    ModelNotConfigured { config_key: String },
+    ModelNotConfigured {
+        /// The selected model id, which matches no configured endpoint model.
+        config_key: String,
+    },
     #[error("the endpoint speaks a protocol the harness does not support")]
     UnsupportedProtocol {
         protocol: UnsupportedProtocol,

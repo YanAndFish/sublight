@@ -13,7 +13,8 @@ use crate::Secret;
 #[async_trait]
 pub trait Transport: Send + Sync {
     /// Sends a POST request and resolves once the response headers have arrived. Dropping the
-    /// returned body must close the connection.
+    /// returned body must cancel the response: close an HTTP/1 connection, or reset an HTTP/2
+    /// stream.
     async fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
