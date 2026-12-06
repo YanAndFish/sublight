@@ -44,7 +44,8 @@
 #   harness turn connects to from the app process) as allowed endpoint traffic instead of failing
 #   on them; repeatable. lsof runs with -n, so give numeric addresses, not hostnames (resolve the
 #   endpoint's host first, e.g. with `dig +short`). Bracket an IPv6 address or prefix to add a
-#   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443.
+#   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443. A spec that covers
+#   loopback is refused: loopback peers are only recorded when they are a local proxy.
 #   --self-test checks the --allow-peer matcher against a table of cases and exits.
 
 set -euo pipefail
@@ -79,6 +80,7 @@ read -r -d '' PEER_MATCHER <<'PY' || true
 import ipaddress, re, sys
 
 IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
 
 def parse_spec(spec):
     bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", spec)
@@ -94,6 +96,10 @@ def parse_spec(spec):
     # Peers are matched as IPv4 once unwrapped, so a mapped spec must be too.
     if network.version == 6 and network.subnet_of(IPV4_MAPPED):
         network = ipaddress.ip_network(f"{network.network_address.ipv4_mapped}/{network.prefixlen - 96}")
+    # The only loopback peers recorded are system proxy ports, whose destination cannot be seen.
+    if any(network.overlaps(loopback) for loopback in LOOPBACK):
+        raise ValueError(f"{network} covers loopback; a local model endpoint needs no allowance, "
+                         "and a connection to a local proxy must not be allowed")
     return network, int(port) if port else None
 
 def parse_peer(peer):
@@ -138,7 +144,8 @@ def self_test():
         result = allowed([parse_spec(spec)], peer)
         failures += result != expected
         print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} {peer:28} -> {result}")
-    for spec in ("api.example.com", "203.0.113.7:99999", "300.1.1.1"):
+    for spec in ("api.example.com", "203.0.113.7:99999", "300.1.1.1",
+                 "127.0.0.1", "127.0.0.0/8:7890", "[::1]:7890", "::ffff:127.0.0.1", "0.0.0.0/0", "::/0"):
         try:
             parse_spec(spec)
             failures += 1
@@ -149,10 +156,12 @@ def self_test():
 
 if sys.argv[1:] == ["--self-test"]:
     self_test()
-try:
-    specs = [parse_spec(spec) for spec in sys.argv[1:]]
-except ValueError as error:
-    sys.exit(f"error: --allow-peer needs an address or prefix, optionally with a port: {error}")
+specs = []
+for spec in sys.argv[1:]:
+    try:
+        specs.append(parse_spec(spec))
+    except ValueError as error:
+        sys.exit(f"error: --allow-peer {spec}: {error}")
 for line in sys.stdin:
     line = line.rstrip("\n")
     print(("allowed " if allowed(specs, line.split(" ", 1)[0]) else "denied ") + line)
