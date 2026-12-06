@@ -1,8 +1,10 @@
-//! The error cards a stream can end with. All user-facing copy lives here. A card names the model
-//! and the endpoint host at most: never the key, the address or a product name.
+//! The error cards a stream can end with. All user-facing copy lives here. Besides quoting the
+//! endpoint through an [`EndpointReason`], a card names the model and the endpoint host at most:
+//! never the key, the address or a product name.
 
 use crate::chat_completions::error::Failure;
 use crate::endpoint::{ResolveError, UnsupportedProtocol};
+use crate::reason::EndpointReason;
 
 pub(crate) struct Card {
     /// A stable identifier for logs and telemetry; clients do not branch on it.
@@ -44,6 +46,14 @@ impl Card {
     fn settings(mut self, settings_url: Option<&String>) -> Self {
         if let Some(url) = settings_url {
             self.actions.push(CardAction::OpenSettings(url.clone()));
+        }
+        self
+    }
+
+    fn quoting(mut self, host: &str, reason: Option<EndpointReason>) -> Self {
+        if let Some(reason) = reason {
+            self.message
+                .push_str(&format!(" {host} said: \"{}\"", reason.as_str()));
         }
         self
     }
@@ -108,7 +118,7 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
         )
         .settings(settings_url)
         .retry(),
-        Failure::ModelNotFound => Card::new(
+        Failure::ModelNotFound { reason } => Card::new(
             "model_not_found",
             "Model not found",
             format!(
@@ -116,9 +126,10 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  or pick another model."
             ),
         )
+        .quoting(host, reason)
         .settings(settings_url)
         .retry(),
-        Failure::EndpointNotFound => Card::new(
+        Failure::EndpointNotFound { reason } => Card::new(
             "endpoint_not_found",
             "Model endpoint not found",
             format!(
@@ -127,9 +138,10 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  model name {model} is right."
             ),
         )
+        .quoting(host, reason)
         .settings(settings_url)
         .retry(),
-        Failure::Rejected { status } => Card::new(
+        Failure::Rejected { status, reason } => Card::new(
             "rejected",
             "The request was rejected",
             format!(
@@ -137,6 +149,7 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
                  settings, or pick another model."
             ),
         )
+        .quoting(host, reason)
         .retry()
         .settings(settings_url),
         Failure::ContentFiltered => Card::new(
@@ -165,27 +178,37 @@ pub(crate) fn for_failure(failure: Failure, context: &CardContext) -> Option<Car
         )
         .retry(),
         Failure::Unavailable {
-            status: Some(429), ..
+            status: Some(429),
+            reason,
+            ..
         } => Card::new(
             "rate_limited",
             "Rate limited",
             format!("{host} is rate limiting requests for {model}. Wait a moment, then retry."),
         )
+        .quoting(host, reason)
         .retry(),
         Failure::Unavailable {
             status: Some(status),
+            reason,
             ..
         } => Card::new(
             "unavailable",
             "The model endpoint is unavailable",
             format!("{host} answered HTTP {status} for {model}. Retry in a moment."),
         )
+        .quoting(host, reason)
         .retry(),
-        Failure::Unavailable { status: None, .. } => Card::new(
+        Failure::Unavailable {
+            status: None,
+            reason,
+            ..
+        } => Card::new(
             "stream_error",
             "The model endpoint reported an error",
             format!("{host} reported an error while {model} was answering. Retry in a moment."),
         )
+        .quoting(host, reason)
         .retry(),
         Failure::Incomplete => Card::new(
             "incomplete",

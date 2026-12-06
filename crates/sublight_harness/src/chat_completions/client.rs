@@ -75,11 +75,13 @@ pub(crate) fn chat_request(
 }
 
 /// Sends `request` and streams what the model produces, ending with exactly one
-/// [`Step::Finished`] or [`Step::Failed`].
+/// [`Step::Finished`] or [`Step::Failed`]. `key` is the key `request` carries, which a failure's
+/// reason must not repeat.
 pub(crate) fn attempt(
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
     request: HttpRequest,
+    key: Option<Secret>,
 ) -> impl Stream<Item = Step> + Send + 'static {
     stream! {
         let response = match within(&*clock, RESPONSE_TIMEOUT, transport.post(request)).await {
@@ -101,6 +103,7 @@ pub(crate) fn attempt(
                 status,
                 retry_after,
                 &error::parse_error_body(&error_body),
+                key.as_ref(),
             ));
             return;
         }
@@ -114,7 +117,7 @@ pub(crate) fn attempt(
                 Some(Some(Ok(bytes))) => (lines.push(&bytes), None),
             };
             for payload in payloads {
-                let (deltas, end) = reading.accept(&payload);
+                let (deltas, end) = reading.accept(&payload, key.as_ref());
                 for delta in deltas {
                     yield Step::Delta(delta);
                 }
@@ -179,7 +182,7 @@ struct Reading {
 }
 
 impl Reading {
-    fn accept(&mut self, payload: &str) -> (Vec<Delta>, Option<End>) {
+    fn accept(&mut self, payload: &str, key: Option<&Secret>) -> (Vec<Delta>, Option<End>) {
         let chunk = match parse_payload(payload) {
             Payload::Chunk(chunk) => chunk,
             Payload::Done => return (Vec::new(), Some(End::Done)),
@@ -198,7 +201,7 @@ impl Reading {
         }
         let end = chunk
             .error
-            .map(|error| End::Error(error::from_stream_error(&error)));
+            .map(|error| End::Error(error::from_stream_error(&error, key)));
         (deltas, end)
     }
 

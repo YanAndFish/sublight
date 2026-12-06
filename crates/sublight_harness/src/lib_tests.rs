@@ -573,6 +573,290 @@ fn a_failure_after_output_started_is_reported_without_a_retry() {
     }
 }
 
+/// The endpoint's words a card quotes, if any.
+fn quoted_reason(card: &ChatGptSubscriptionError) -> Option<&str> {
+    let (_, quoted) = card.message.split_once(" said: \"")?;
+    quoted.strip_suffix('"')
+}
+
+fn error_body(message: &str) -> String {
+    json!({ "error": { "message": message } }).to_string()
+}
+
+#[test]
+fn a_rejection_the_endpoint_explains_quotes_it_after_the_guidance() {
+    let harness = Harness::new(vec![Canned::status(
+        400,
+        r#"{"error":{"message":"No model is called test-model here. Pick one of: alpha-1, beta-2.","type":"invalid_request_error"}}"#,
+    )]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "rejected");
+    assert_eq!(
+        card.message,
+        "127.0.0.1:8123 rejected the request for test-model (HTTP 400). Check the endpoint \
+         settings, or pick another model. 127.0.0.1:8123 said: \"No model is called test-model \
+         here. Pick one of: alpha-1, beta-2.\""
+    );
+}
+
+#[test]
+fn client_errors_quote_what_the_endpoint_said() {
+    let cases = [
+        (
+            Canned::status(
+                402,
+                r#"{"error":{"message":"The account balance is too low.","code":"insufficient_balance"}}"#,
+            ),
+            "rejected",
+            "The account balance is too low.",
+        ),
+        (
+            Canned::status(
+                404,
+                r#"{"error":{"message":"The model `test-model` does not exist","code":"model_not_found"}}"#,
+            ),
+            "model_not_found",
+            "The model `test-model` does not exist",
+        ),
+        (
+            Canned::status(400, r#"{"error":"model 'test-model' not found"}"#),
+            "model_not_found",
+            "model 'test-model' not found",
+        ),
+        (
+            Canned::status(404, r#"{"detail":"No route matches this path"}"#),
+            "endpoint_not_found",
+            "No route matches this path",
+        ),
+        (
+            Canned::status(
+                422,
+                r#"{"message":"Unsupported parameter: stream_options"}"#,
+            ),
+            "rejected",
+            "Unsupported parameter: stream_options",
+        ),
+    ];
+    for (canned, code, reason) in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        let card = card(&events);
+        assert_eq!(card.code, code);
+        assert_eq!(quoted_reason(card), Some(reason), "{code}");
+        assert_eq!(harness.transport.requests().len(), 1, "{code}");
+    }
+}
+
+#[test]
+fn unauthorized_cards_never_quote_the_endpoint() {
+    let echo = "Key sk-ab***yz is not valid for org acme-co";
+    let cases = [
+        (
+            Canned::status(401, &error_body(echo)),
+            Canned::status(401, ""),
+        ),
+        (
+            Canned::status(403, &error_body(echo)),
+            Canned::status(403, ""),
+        ),
+        (
+            Canned::sse(&[json!({ "error": { "message": echo, "code": 401 } })]),
+            Canned::status(401, ""),
+        ),
+    ];
+    for (echoing, silent) in cases {
+        let echoed = Harness::new(vec![echoing]).run(first_request("hi"));
+        let plain = Harness::new(vec![silent]).run(first_request("hi"));
+
+        assert_eq!(card(&echoed).code, "unauthorized");
+        assert_eq!(card(&echoed).message, card(&plain).message);
+        assert!(!format!("{echoed:?}").contains("acme-co"));
+    }
+}
+
+#[test]
+fn a_reason_that_contains_the_key_is_left_off_the_card() {
+    const KEY: &str = "sk-reason-789";
+    let keyed = || {
+        request_to(
+            provider(
+                BASE_URL,
+                KEY,
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[(MODEL, CONFIG_KEY)],
+            ),
+            vec![],
+            "",
+            query_input("hi", None),
+        )
+    };
+    let cases = [
+        (
+            Canned::status(
+                400,
+                &error_body(&format!("Key {KEY} cannot use test-model")),
+            ),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::status(
+                400,
+                &error_body(&format!("{} {KEY}", "Too long to show whole.".repeat(20))),
+            ),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::sse(&[json!({
+                "error": { "message": format!("Quota for {KEY} is used up"), "code": 400 }
+            })]),
+            Canned::sse(&[json!({ "error": { "code": 400 } })]),
+        ),
+    ];
+    for (echoing, silent) in cases {
+        let echoed = Harness::new(vec![echoing]).run(keyed());
+        let plain = Harness::new(vec![silent]).run(keyed());
+
+        assert_eq!(card(&echoed).code, "rejected");
+        assert_eq!(card(&echoed).message, card(&plain).message);
+        assert!(!format!("{echoed:?}").contains(KEY));
+    }
+}
+
+#[test]
+fn long_and_multi_line_reasons_are_flattened_and_capped() {
+    let quoted = |message: &str| {
+        let events =
+            Harness::new(vec![Canned::status(400, &error_body(message))]).run(first_request("hi"));
+        quoted_reason(card(&events)).map(str::to_owned)
+    };
+
+    assert_eq!(
+        quoted("Unsupported value:\n\n\t'temperature'\r\n  must be\u{7}between 0 and 2.\n")
+            .as_deref(),
+        Some("Unsupported value: 'temperature' must be between 0 and 2.")
+    );
+    assert_eq!(
+        quoted(&"é".repeat(500)),
+        Some(format!("{}…", "é".repeat(299)))
+    );
+    let words = quoted(&"word ".repeat(300)).unwrap();
+    assert!(words.ends_with('…') && words.chars().count() <= 300);
+    assert_eq!(quoted(" \n\t "), None);
+}
+
+#[test]
+fn a_failure_that_outlasts_the_retries_quotes_the_last_answer() {
+    let cases = [
+        (
+            429,
+            "rate_limited",
+            "Daily quota used up; it resets at midnight UTC.",
+        ),
+        (503, "unavailable", "All replicas are busy."),
+    ];
+    for (status, code, reason) in cases {
+        let mut canned = vec![Canned::status(status, &error_body("Earlier attempt.")); 3];
+        canned.push(Canned::status(status, &error_body(reason)));
+        let harness = Harness::new(canned);
+
+        let events = harness.run(first_request("hi"));
+
+        let card = card(&events);
+        assert_eq!(card.code, code);
+        assert_eq!(quoted_reason(card), Some(reason), "{code}");
+        assert_eq!(harness.transport.requests().len(), 4, "{code}");
+    }
+}
+
+#[test]
+fn an_error_object_in_the_stream_is_quoted() {
+    let cases = [
+        (
+            Canned::ok(vec![
+                Ok(sse_bytes(&[text("partial")])),
+                Ok(sse_bytes(&[
+                    json!({ "error": { "message": "The upstream model crashed." } }),
+                ])),
+            ]),
+            "stream_error",
+            "The upstream model crashed.",
+        ),
+        (
+            Canned::sse(&[json!({
+                "error": { "message": "Parameter stream_options is not supported.", "code": 400 }
+            })]),
+            "rejected",
+            "Parameter stream_options is not supported.",
+        ),
+    ];
+    for (canned, code, reason) in cases {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(first_request("hi"));
+
+        let card = card(&events);
+        assert_eq!(card.code, code);
+        assert_eq!(quoted_reason(card), Some(reason), "{code}");
+    }
+}
+
+#[test]
+fn bodies_without_an_error_object_are_not_quoted() {
+    let cases = [
+        Canned::status(502, "<html><body><h1>502 Bad Gateway</h1></body></html>"),
+        Canned::status(400, "plain words from a proxy"),
+        Canned::status(404, "<html>Not Found</html>"),
+    ];
+    for canned in cases {
+        let harness = Harness::new(vec![canned; 4]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(quoted_reason(card(&events)), None);
+    }
+}
+
+#[test]
+fn the_reason_never_reaches_the_log() {
+    capture_logs();
+    const MARKER: &str = "reason-marker-5d1c";
+    let request = || {
+        request_to(
+            provider(
+                "http://log-check.test/v1",
+                "",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[(MODEL, CONFIG_KEY)],
+            ),
+            vec![],
+            "",
+            query_input("hi", None),
+        )
+    };
+    let body = error_body(&format!("Refused: {MARKER}"));
+    for canned in [
+        vec![Canned::status(400, &body)],
+        vec![Canned::status(429, &body); 4],
+    ] {
+        let events = Harness::new(canned).run(request());
+
+        assert!(card(&events).message.contains(MARKER));
+    }
+
+    let lines: Vec<_> = logged_lines()
+        .into_iter()
+        .filter(|line| line.contains("log-check.test"))
+        .collect();
+    assert!(lines.iter().any(|line| line.contains("Rejected")));
+    assert!(lines.iter().any(|line| line.contains("retrying")));
+    assert!(lines.iter().all(|line| !line.contains(MARKER)), "{lines:?}");
+}
+
 #[test]
 fn the_request_body_is_a_plain_streaming_chat_completion() {
     let harness = Harness::new(vec![answer(&["ok"])]);

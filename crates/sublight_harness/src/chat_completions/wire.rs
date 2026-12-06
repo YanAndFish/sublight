@@ -89,14 +89,18 @@ pub(crate) struct Usage {
     pub(crate) cached_input: u64,
 }
 
-/// An error object, from an error response body or embedded in the stream. Its text is only
-/// classified, never shown or logged: servers echo parts of the key in it.
+/// An error object, from an error response body or embedded in the stream. Its text reaches a
+/// card only as an [`EndpointReason`](crate::reason::EndpointReason) and is never logged:
+/// servers echo parts of the key in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WireError {
     /// The HTTP status a numeric `code` carries.
     pub(crate) status: Option<u16>,
     pub(crate) code: Option<String>,
     pub(crate) message: String,
+    /// Whether `message` is the raw text of a body that held no error object, such as an HTML
+    /// page from a proxy. Classification reads it; a card never quotes it.
+    pub(crate) unstructured: bool,
 }
 
 pub(crate) fn parse_payload(data: &str) -> Payload {
@@ -199,6 +203,7 @@ pub(crate) fn wire_error(value: &Value) -> Option<WireError> {
                 status: numeric_code.and_then(|code| u16::try_from(code).ok()),
                 code,
                 message: value["message"].as_str().unwrap_or_default().to_owned(),
+                unstructured: false,
             })
         }
         _ => None,

@@ -2,9 +2,14 @@ use std::time::{Duration, SystemTime};
 
 use super::{Failure, from_status, from_stream_error, parse_error_body, retry_after};
 use crate::chat_completions::wire::WireError;
+use crate::reason::EndpointReason;
 
 fn classify(status: u16, body: &str) -> Failure {
-    from_status(status, None, &parse_error_body(body.as_bytes()))
+    from_status(status, None, &parse_error_body(body.as_bytes()), None)
+}
+
+fn said(text: &str) -> Option<EndpointReason> {
+    Some(EndpointReason::new(text, None).unwrap())
 }
 
 #[test]
@@ -32,31 +37,78 @@ fn statuses_and_bodies_map_to_failures() {
             r#"{"error":"the request exceeds the available context size, try increasing it"}"#,
             Failure::ContextOverflow,
         ),
-        (413, "Payload Too Large", Failure::Rejected { status: 413 }),
+        (
+            413,
+            "Payload Too Large",
+            Failure::Rejected {
+                status: 413,
+                reason: None,
+            },
+        ),
         (
             404,
             r#"{"error":"model \"llama9\" not found, try pulling it first"}"#,
-            Failure::ModelNotFound,
+            Failure::ModelNotFound {
+                reason: said(r#"model "llama9" not found, try pulling it first"#),
+            },
         ),
-        (404, r#"{"detail":"Not Found"}"#, Failure::EndpointNotFound),
+        (
+            404,
+            r#"{"detail":"Not Found"}"#,
+            Failure::EndpointNotFound {
+                reason: said("Not Found"),
+            },
+        ),
+        (
+            404,
+            "<html>Not Found</html>",
+            Failure::EndpointNotFound { reason: None },
+        ),
         (
             400,
             r#"{"error":{"message":"invalid model ID","code":null}}"#,
-            Failure::ModelNotFound,
+            Failure::ModelNotFound {
+                reason: said("invalid model ID"),
+            },
         ),
         (
             422,
             r#"{"message":"The model gpt-9 does not exist"}"#,
-            Failure::ModelNotFound,
+            Failure::ModelNotFound {
+                reason: said("The model gpt-9 does not exist"),
+            },
         ),
-        (400, "nope", Failure::Rejected { status: 400 }),
-        (418, "", Failure::Rejected { status: 418 }),
+        (
+            400,
+            "nope",
+            Failure::Rejected {
+                status: 400,
+                reason: None,
+            },
+        ),
+        (
+            402,
+            r#"{"error":{"message":"Top up to continue.","code":"insufficient_balance"}}"#,
+            Failure::Rejected {
+                status: 402,
+                reason: said("Top up to continue."),
+            },
+        ),
+        (
+            418,
+            "",
+            Failure::Rejected {
+                status: 418,
+                reason: None,
+            },
+        ),
         (
             429,
             r#"{"error":{"message":"context length rate"}}"#,
             Failure::Unavailable {
                 status: Some(429),
                 retry_after: None,
+                reason: said("context length rate"),
             },
         ),
         (
@@ -65,6 +117,7 @@ fn statuses_and_bodies_map_to_failures() {
             Failure::Unavailable {
                 status: Some(502),
                 retry_after: None,
+                reason: None,
             },
         ),
     ];
@@ -77,26 +130,42 @@ fn statuses_and_bodies_map_to_failures() {
 fn stream_errors_use_a_numeric_code_as_the_status() {
     let error = |status: Option<u16>, message: &str| WireError {
         status,
-        code: None,
         message: message.to_owned(),
+        ..Default::default()
     };
 
     assert_eq!(
-        from_stream_error(&error(Some(401), "bad key")),
+        from_stream_error(&error(Some(401), "bad key"), None),
         Failure::Unauthorized { status: 401 }
     );
     assert_eq!(
-        from_stream_error(&error(None, "prompt is too long")),
+        from_stream_error(&error(None, "prompt is too long"), None),
         Failure::ContextOverflow
     );
     assert_eq!(
-        from_stream_error(&error(Some(1001), "provider error")),
+        from_stream_error(&error(Some(1001), "provider error"), None),
         Failure::Unavailable {
             status: None,
-            retry_after: None
+            retry_after: None,
+            reason: said("provider error"),
         }
     );
-    assert!(from_stream_error(&error(None, "overloaded")).is_transient());
+    assert!(from_stream_error(&error(None, "overloaded"), None).is_transient());
+}
+
+#[test]
+fn debug_output_leaves_the_reason_out() {
+    let failure = classify(400, r#"{"error":{"message":"detail-only-for-the-card"}}"#);
+
+    assert!(matches!(
+        failure,
+        Failure::Rejected {
+            reason: Some(_),
+            ..
+        }
+    ));
+    assert!(!format!("{failure:?}").contains("detail-only-for-the-card"));
+    assert!(!format!("{failure:#?}").contains("detail-only-for-the-card"));
 }
 
 #[test]

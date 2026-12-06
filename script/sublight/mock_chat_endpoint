@@ -47,6 +47,10 @@ The panic comes from /tmp/sublight-mock/src/lib.rs:42, see `parse_config`.
 
 ERRORS = {
     "error-401": (401, "Incorrect API key provided.", "invalid_request_error", "invalid_api_key"),
+    "error-400-model": (400, "No model goes by `error-400-model` on this server. Models you can use: "
+                             "echo, reasoning, markdown.", "invalid_request_error", None),
+    "error-402": (402, "This account has run out of credit. Add funds to keep sending requests.",
+                  "billing_error", "insufficient_balance"),
     "error-404": (404, "The model `error-404` does not exist or you do not have access to it.",
                   "invalid_request_error", "model_not_found"),
     "error-429": (429, "Rate limit reached for requests.", "requests", "rate_limit_exceeded"),
@@ -68,6 +72,8 @@ SCENARIOS = {
     "no-finish": "echo whose chunks carry no finish_reason ([DONE] is still sent)",
     "drop": "closes the connection mid-stream, without the final HTTP chunk",
     "error-401": "401 invalid_api_key",
+    "error-400-model": "400 whose message lists the models to use instead, with no model_not_found code",
+    "error-402": "402 insufficient_balance",
     "error-404": "404 model_not_found",
     "error-429": "429 with retry-after: 1; a retry of the same request succeeds",
     "error-500": "500 twice for the same request, then success",

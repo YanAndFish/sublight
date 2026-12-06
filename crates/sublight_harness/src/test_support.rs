@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -21,6 +21,39 @@ use api::request::settings::custom_model_providers::{
 };
 use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 use api::response_event::{StreamFinished, StreamInit, Type};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct CapturingLogger;
+
+impl log::Log for CapturingLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        LOGGED
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", record.level(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+/// Records every log line from now on, at every level. Lines from tests that run concurrently in
+/// the same process are recorded too.
+pub(crate) fn capture_logs() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&CapturingLogger).expect("harness tests install no other logger");
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+pub(crate) fn logged_lines() -> Vec<String> {
+    LOGGED.lock().unwrap().clone()
+}
 
 pub(crate) const BASE_URL: &str = "http://127.0.0.1:8123/v1";
 pub(crate) const MODEL: &str = "test-model";

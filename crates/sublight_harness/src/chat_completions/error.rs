@@ -6,24 +6,30 @@ use chrono::DateTime;
 use serde_json::Value;
 
 use super::wire::{WireError, wire_error};
-use crate::TransportError;
+use crate::reason::EndpointReason;
+use crate::{Secret, TransportError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     ConnectionRefused,
     HostNotFound,
     ConnectFailed,
-    /// 401 or 403.
+    /// 401 or 403. Never carries a reason: endpoints echo parts of the key in these.
     Unauthorized {
         status: u16,
     },
-    ModelNotFound,
+    ModelNotFound {
+        reason: Option<EndpointReason>,
+    },
     /// A 404 that does not name the model: usually a wrong address.
-    EndpointNotFound,
+    EndpointNotFound {
+        reason: Option<EndpointReason>,
+    },
     ContextOverflow,
     /// Any other client error.
     Rejected {
         status: u16,
+        reason: Option<EndpointReason>,
     },
     ContentFiltered,
     /// A successful response whose body held no stream chunk.
@@ -33,6 +39,7 @@ pub(crate) enum Failure {
     Unavailable {
         status: Option<u16>,
         retry_after: Option<Duration>,
+        reason: Option<EndpointReason>,
     },
     /// The body ended before the model finished.
     Incomplete,
@@ -41,15 +48,15 @@ pub(crate) enum Failure {
 
 impl Failure {
     /// Whether retrying the same request may succeed.
-    pub(crate) fn is_transient(self) -> bool {
+    pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::Timeout | Self::Unavailable { .. } | Self::Incomplete | Self::ReadFailed => true,
             Self::ConnectionRefused
             | Self::HostNotFound
             | Self::ConnectFailed
             | Self::Unauthorized { .. }
-            | Self::ModelNotFound
-            | Self::EndpointNotFound
+            | Self::ModelNotFound { .. }
+            | Self::EndpointNotFound { .. }
             | Self::ContextOverflow
             | Self::Rejected { .. }
             | Self::ContentFiltered
@@ -57,15 +64,15 @@ impl Failure {
         }
     }
 
-    pub(crate) fn retry_after(self) -> Option<Duration> {
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Unavailable { retry_after, .. } => retry_after,
+            Self::Unavailable { retry_after, .. } => *retry_after,
             Self::ConnectionRefused
             | Self::HostNotFound
             | Self::ConnectFailed
             | Self::Unauthorized { .. }
-            | Self::ModelNotFound
-            | Self::EndpointNotFound
+            | Self::ModelNotFound { .. }
+            | Self::EndpointNotFound { .. }
             | Self::ContextOverflow
             | Self::Rejected { .. }
             | Self::ContentFiltered
@@ -89,41 +96,56 @@ impl From<TransportError> for Failure {
     }
 }
 
-/// Classifies a response with a non-success status.
+/// Classifies a response with a non-success status. `key` is the endpoint's key, which a reason
+/// must not repeat.
 pub(crate) fn from_status(
     status: u16,
     retry_after: Option<Duration>,
     error: &WireError,
+    key: Option<&Secret>,
 ) -> Failure {
+    let reason = stated_reason(error, key);
     match status {
         401 | 403 => Failure::Unauthorized { status },
         429 => Failure::Unavailable {
             status: Some(status),
             retry_after,
+            reason,
         },
         400 | 413 if says_context_overflow(error) => Failure::ContextOverflow,
-        404 if says_model_not_found(error) => Failure::ModelNotFound,
-        404 => Failure::EndpointNotFound,
-        400 | 422 if says_model_not_found(error) => Failure::ModelNotFound,
+        404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
+        404 => Failure::EndpointNotFound { reason },
+        400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
         408 | 409 | 500..=599 => Failure::Unavailable {
             status: Some(status),
             retry_after,
+            reason,
         },
-        _ => Failure::Rejected { status },
+        _ => Failure::Rejected { status, reason },
     }
 }
 
 /// Classifies an error object that arrived inside a stream.
-pub(crate) fn from_stream_error(error: &WireError) -> Failure {
+pub(crate) fn from_stream_error(error: &WireError, key: Option<&Secret>) -> Failure {
     match error.status.filter(|status| (100..=599).contains(status)) {
-        Some(status) => from_status(status, None, error),
+        Some(status) => from_status(status, None, error, key),
         None if says_context_overflow(error) => Failure::ContextOverflow,
-        None if says_model_not_found(error) => Failure::ModelNotFound,
+        None if says_model_not_found(error) => Failure::ModelNotFound {
+            reason: stated_reason(error, key),
+        },
         None => Failure::Unavailable {
             status: None,
             retry_after: None,
+            reason: stated_reason(error, key),
         },
     }
+}
+
+fn stated_reason(error: &WireError, key: Option<&Secret>) -> Option<EndpointReason> {
+    if error.unstructured {
+        return None;
+    }
+    EndpointReason::new(&error.message, key)
 }
 
 /// Reads the error object of an error response body; any shape it cannot read becomes the
@@ -138,6 +160,7 @@ pub(crate) fn parse_error_body(body: &[u8]) -> WireError {
     });
     from_json.unwrap_or_else(|| WireError {
         message: text.into_owned(),
+        unstructured: true,
         ..Default::default()
     })
 }

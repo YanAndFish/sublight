@@ -11,6 +11,7 @@ pub mod endpoint;
 mod env;
 mod events;
 mod prompt;
+mod reason;
 mod secret;
 mod transcript;
 mod transport;
@@ -97,6 +98,7 @@ pub fn run(
                 env.transport.clone(),
                 env.clock.clone(),
                 http_request.clone(),
+                endpoint.api_key().cloned(),
             ));
             let mut outcome = Err(Failure::Incomplete);
             while let Some(step) = steps.next().await {
