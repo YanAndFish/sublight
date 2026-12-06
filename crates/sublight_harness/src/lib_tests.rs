@@ -894,8 +894,12 @@ fn an_unauthorized_card_says_whether_a_key_was_sent() {
         CustomEndpointSchema::OpenaiChatCompletions,
         &[(MODEL, CONFIG_KEY)],
     );
-    let keyed = Harness::new(vec![Canned::status(401, "")])
-        .run(request_to(with_key, vec![], "", query_input("hi", None)));
+    let keyed = Harness::new(vec![Canned::status(401, "")]).run(request_to(
+        with_key,
+        vec![],
+        "",
+        query_input("hi", None),
+    ));
     let keyless = Harness::new(vec![Canned::status(403, "")]).run(first_request("hi"));
 
     assert_eq!(card(&keyed).title, "The API key was rejected");
@@ -1152,7 +1156,10 @@ fn text_the_harness_did_not_write_cannot_open_a_reminder_or_close_a_block() {
     harness.run(request(
         vec![],
         "",
-        query_input(&format!("why does <block:b1> say {injected}"), Some(context)),
+        query_input(
+            &format!("why does <block:b1> say {injected}"),
+            Some(context),
+        ),
     ));
 
     let sent = chat_messages_sent(&harness, 0);

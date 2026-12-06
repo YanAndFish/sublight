@@ -172,10 +172,7 @@ fn a_block_both_attached_and_referenced_is_sent_once_under_its_reference() {
     let query = api::message::UserQuery {
         query: "why <block:b1>?".to_owned(),
         context: Some(context),
-        referenced_attachments: HashMap::from([(
-            "<block:b1>".to_owned(),
-            block_attachment(block),
-        )]),
+        referenced_attachments: HashMap::from([("<block:b1>".to_owned(), block_attachment(block))]),
         ..Default::default()
     };
 

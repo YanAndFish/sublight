@@ -21,6 +21,8 @@ use std::iter;
 use std::pin::pin;
 use std::time::Duration;
 
+use api::client_action::Action;
+use api::message::Message as MessageKind;
 use async_stream::stream;
 use cards::{Card, CardContext};
 use chat_completions::client::{self, Step};
@@ -32,8 +34,6 @@ use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
-use api::client_action::Action;
-use api::message::Message as MessageKind;
 use turn::{Root, Turn, TurnInput};
 use warp_multi_agent_api as api;
 
