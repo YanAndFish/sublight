@@ -195,6 +195,12 @@ fn write(
     key: Option<(CustomEndpointId, String)>,
     ctx: &mut AppContext,
 ) -> anyhow::Result<()> {
+    // A write to a settings file with errors is dropped without an error, which would lose the
+    // endpoint and leave its key behind.
+    anyhow::ensure!(
+        ApiKeyManager::as_ref(ctx).custom_endpoint_settings_valid(),
+        "the settings file has errors, so endpoints cannot be written to it"
+    );
     let old_keys = ApiKeyManager::as_ref(ctx).custom_endpoint_keys().clone();
     let mut keys = old_keys.clone();
     for id in previous.stored_ids() {

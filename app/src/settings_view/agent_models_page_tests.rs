@@ -433,6 +433,42 @@ fn confirming_a_removal_after_the_settings_file_changed_removes_the_endpoint_sho
     })
 }
 
+#[test]
+fn while_the_settings_file_is_invalid_endpoints_cannot_be_added() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        ApiKeyManager::handle(&app).update(&mut app, |manager, ctx| {
+            manager.invalidate_custom_endpoint_definitions(ctx);
+        });
+
+        let added = hosted_endpoint("hosted", "sk-fake-hosted");
+        page.update(&mut app, |view, ctx| {
+            view.handle_endpoint_form_event(
+                &CustomEndpointModalEvent::AddEndpoint {
+                    name: added.name,
+                    url: added.url,
+                    api_key: added.api_key,
+                    schema: added.schema,
+                    models: added.models,
+                },
+                ctx,
+            );
+        });
+
+        app.read(|ctx| {
+            assert!(!ApiKeyManager::as_ref(ctx).custom_endpoint_settings_valid());
+            assert!(AISettings::as_ref(ctx).custom_endpoints.value().is_empty());
+        });
+        page.read(&app, |view, ctx| {
+            assert!(view.add_endpoint_button.as_ref(ctx).is_disabled());
+        });
+        let text = endpoints_text(&app, &page);
+        assert!(text.contains("The settings file has errors"), "{text}");
+    })
+}
+
 /// Owns an endpoint form and records what it emits.
 struct FormHarness {
     form: ViewHandle<CustomEndpointModal>,

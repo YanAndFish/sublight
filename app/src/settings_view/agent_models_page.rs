@@ -153,7 +153,7 @@ impl AgentModelsPageView {
         });
         ctx.subscribe_to_model(&ApiKeyManager::handle(ctx), |me, _, event, ctx| {
             if matches!(event, ApiKeyManagerEvent::KeysUpdated) {
-                me.sync_edit_endpoint_buttons(ctx);
+                me.sync_endpoint_buttons(ctx);
                 ctx.notify();
             }
         });
@@ -227,7 +227,7 @@ impl AgentModelsPageView {
             editing_endpoint: None,
             removing_endpoint: None,
         };
-        me.sync_edit_endpoint_buttons(ctx);
+        me.sync_endpoint_buttons(ctx);
         me
     }
 
@@ -241,8 +241,13 @@ impl AgentModelsPageView {
         }
     }
 
-    fn sync_edit_endpoint_buttons(&mut self, ctx: &mut ViewContext<Self>) {
-        let count = ApiKeyManager::as_ref(ctx).custom_endpoints().len();
+    fn sync_endpoint_buttons(&mut self, ctx: &mut ViewContext<Self>) {
+        let manager = ApiKeyManager::as_ref(ctx);
+        let settings_valid = manager.custom_endpoint_settings_valid();
+        let count = manager.custom_endpoints().len();
+        self.add_endpoint_button.update(ctx, |button, ctx| {
+            button.set_disabled(!settings_valid, ctx);
+        });
         self.edit_endpoint_buttons.truncate(count);
         for index in self.edit_endpoint_buttons.len()..count {
             let button = ctx.add_typed_action_view(move |_| {
@@ -565,6 +570,14 @@ impl SettingsWidget for EndpointsWidget {
                     .to_owned(),
             ),
         ));
+        if !manager.custom_endpoint_settings_valid() {
+            column.add_child(render_warning(
+                "The settings file has errors, so endpoints cannot be changed here until it is \
+                 fixed."
+                    .to_owned(),
+                appearance,
+            ));
+        }
         let ignored = manager
             .custom_endpoint_definitions()
             .map_or(0, |definitions| definitions.ignored_entries());
@@ -598,6 +611,10 @@ fn render_ignored_entries_warning(count: usize, appearance: &Appearance) -> Box<
     let message = format!(
         "{message} Changing endpoints here removes them from the file and deletes their keys."
     );
+    render_warning(message, appearance)
+}
+
+fn render_warning(message: String, appearance: &Appearance) -> Box<dyn Element> {
     let color = appearance.theme().ui_warning_color();
     let icon = ConstrainedBox::new(Icon::AlertTriangle.to_warpui_icon(color.into()).finish())
         .with_width(14.)
