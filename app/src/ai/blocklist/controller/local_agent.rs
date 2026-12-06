@@ -136,6 +136,7 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
+        self.end_harness_turns_for_local_agent(conversation_id, ctx);
         if !additional_attachments.is_empty()
             || !self
                 .context_model

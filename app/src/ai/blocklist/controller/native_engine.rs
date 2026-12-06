@@ -4,13 +4,14 @@
 
 use std::collections::HashMap;
 
+use itertools::Itertools as _;
 use warp_core::offline::is_offline;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warpui::{AppContext, ModelContext, SingletonEntity as _};
 
 use super::{BlocklistAIController, RequestInput};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId};
-use crate::ai::agent::{AIAgentInput, RenderableAIError};
+use crate::ai::agent::{AIAgentInput, CancellationReason, RenderableAIError};
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 
@@ -50,6 +51,29 @@ impl BlocklistAIController {
     ) -> bool {
         is_offline()
             && engine_for(conversation, &self.local_agent.links, ctx) == AgentEngine::ExternalAgent
+    }
+
+    /// Ends the harness turns that a turn of the external agent on `conversation_id` (`None` for
+    /// a new conversation) would otherwise run beside, as a prompt to the harness ends them: that
+    /// conversation's and the pane's active conversation's.
+    pub(super) fn end_harness_turns_for_local_agent(
+        &mut self,
+        conversation_id: Option<AIConversationId>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let active =
+            BlocklistAIHistoryModel::as_ref(ctx).active_conversation_id(self.terminal_surface_id);
+        for id in active.into_iter().chain(conversation_id).unique() {
+            if self
+                .in_flight_response_streams
+                .has_active_stream_for_conversation(id, ctx)
+            {
+                let reason = CancellationReason::FollowUpSubmitted {
+                    is_for_same_conversation: conversation_id == Some(id),
+                };
+                self.cancel_conversation_progress(id, reason, ctx);
+            }
+        }
     }
 
     /// Retries the conversation's latest turn on the external agent, which answers the

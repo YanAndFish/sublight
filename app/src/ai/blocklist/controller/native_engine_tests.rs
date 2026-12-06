@@ -822,3 +822,66 @@ fn a_second_click_on_retry_does_not_send_the_turn_again() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
 }
+
+#[test]
+fn a_new_conversation_on_the_external_agent_ends_the_panes_harness_turn() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (_chat, calls, hung_up) = hanging_endpoint(&mut endpoint);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        add_endpoint(&mut app, &pane, format!("{}/v1", endpoint.url()));
+        let first = pane.prompt_new_conversation(&mut app, "take your time");
+        wait_until(&app, "the first words arrive", |ctx| {
+            transcript(first, ctx).contains(&"agent: Partial".to_owned())
+        })
+        .await;
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        let second = pane.prompt_new_conversation(&mut app, "something else");
+        assert_ne!(second, first);
+        assert_eq!(card_of_turn(&app, second, 1).await, EXTERNAL_AGENT_CARD);
+        wait_until(&app, "the harness turn is cancelled", |ctx| {
+            conversation(first, ctx).status() == &ConversationStatus::Cancelled
+        })
+        .await;
+        wait_until(&app, "the endpoint sees the connection close", |_| {
+            hung_up.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn a_follow_up_to_the_external_agent_ends_the_harness_turn_still_opening() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let id = pane.prompt_new_conversation(&mut app, "first");
+        // The harness's opening events have not reached the conversation yet.
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        pane.prompt(&mut app, id, "second");
+
+        assert_eq!(card_of_turn(&app, id, 2).await, EXTERNAL_AGENT_CARD);
+        let controller = pane.harness.controller(&app);
+        wait_until(&app, "the harness turn is over", |ctx| {
+            !controller
+                .as_ref(ctx)
+                .in_flight_response_streams
+                .has_active_stream_for_conversation(id, ctx)
+        })
+        .await;
+        app.read(|ctx| {
+            assert_eq!(task_count(id, ctx), 1);
+            assert_eq!(transcript(id, ctx), ["user: second"]);
+            assert_eq!(card(id, ctx).as_deref(), Some(EXTERNAL_AGENT_CARD));
+            assert!(
+                token(id, ctx)
+                    .is_none_or(|token| !sublight_harness::is_harness_conversation(&token))
+            );
+        });
+    });
+}
