@@ -191,8 +191,8 @@ fn card(ctx: &AppContext, id: AIConversationId) -> Option<String> {
     }
 }
 
-/// Waits for the turn on `id` that `exchanges` brings the conversation to, and returns the card
-/// it ended with.
+/// Waits for the turn on `id` that `exchanges` brings the conversation to, and returns the card it
+/// ended with.
 async fn card_of_turn(app: &App, id: AIConversationId, exchanges: usize) -> String {
     wait_until(app, "the turn ends with a card", |ctx| {
         let conversation = conversation(ctx, id);

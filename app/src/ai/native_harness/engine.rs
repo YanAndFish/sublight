@@ -50,8 +50,8 @@ settings::macros::implement_setting_for_enum!(
     description: "Which engine answers new agent conversations: a configured model endpoint called directly, or an external agent.",
 );
 
-/// The engine that answers the next request of `conversation`, or of a new conversation when it
-/// is `None`. A conversation stays with the engine that answered it; only one that no engine has
+/// The engine that answers the next request of `conversation`, or of a new conversation when it is
+/// `None`. A conversation stays with the engine that answered it; only one that no engine has
 /// answered follows the setting.
 pub(in crate::ai) fn engine_for(
     conversation: Option<&AIConversation>,

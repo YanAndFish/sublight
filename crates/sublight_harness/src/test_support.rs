@@ -1,5 +1,5 @@
-//! Test doubles for the harness environment, request builders, and a small model of the client
-//! that applies response events the way the client's task store does.
+//! Test doubles for the harness environment, request builders, and a small model of the client that
+//! applies response events the way the client's task store does.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,7 +61,6 @@ pub(crate) const MODEL: &str = "test-model";
 pub(crate) const CONFIG_KEY: &str = "config-key-1";
 pub(crate) const PRODUCT: &str = "TestProduct";
 
-/// A canned HTTP exchange.
 #[derive(Clone)]
 pub(crate) enum Canned {
     Response {
@@ -548,9 +547,9 @@ pub(crate) fn added_messages(events: &[api::ResponseEvent]) -> Vec<&api::Message
         .collect()
 }
 
-/// The client's task store, reduced to what decides whether a stream is accepted and what the
-/// next request carries. Applies events with the client's own field mask code, so a mask path
-/// the client would ignore shows up as missing text here too.
+/// The client's task store, reduced to what decides whether a stream is accepted and what the next
+/// request carries. Applies events with the client's own field mask code, so a mask path the client
+/// would ignore shows up as missing text here too.
 #[derive(Default)]
 pub(crate) struct Store {
     pub(crate) token: Option<String>,

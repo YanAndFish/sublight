@@ -1,5 +1,5 @@
-//! Builds the response events. Each event carries one action, so an action the client rejects
-//! never takes later actions down with it.
+//! Builds the response events. Each event carries one action, so an action the client rejects never
+//! takes later actions down with it.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -255,8 +255,8 @@ impl OutputWriter {
         }
     }
 
-    /// Ends the open message; a reasoning message gets its duration, which the client shows
-    /// in place of "Thinking".
+    /// Ends the open message; a reasoning message gets its duration, which the client shows in
+    /// place of "Thinking".
     pub(crate) fn close(&mut self) -> Vec<Action> {
         let Some(OpenMessage {
             id,

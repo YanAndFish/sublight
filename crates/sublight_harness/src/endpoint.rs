@@ -21,8 +21,8 @@ impl ResolvedEndpoint {
         &self.model
     }
 
-    /// The host, with the port when the address names one. The only part of the address that
-    /// may be shown to the user.
+    /// The host, with the port when the address names one. The only part of the address that may be
+    /// shown to the user.
     pub(crate) fn host(&self) -> String {
         display_host(&self.base_url).unwrap_or_default()
     }
@@ -75,8 +75,8 @@ pub enum UnsupportedProtocol {
 }
 
 /// Takes `settings.custom_model_providers` out of `request`, clears `settings.api_keys`, and
-/// returns the provider model whose `config_key` equals `settings.model_config.base`. Whatever
-/// the outcome, the request holds no credential afterwards.
+/// returns the provider model whose `config_key` equals `settings.model_config.base`. Whatever the
+/// outcome, the request holds no credential afterwards.
 pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, ResolveError> {
     let Some(settings) = request.settings.as_mut() else {
         return Err(ResolveError::NoEndpointConfigured);

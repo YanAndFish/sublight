@@ -26,8 +26,7 @@ fn set_engine(app: &mut App, engine: AgentEngine) {
     });
 }
 
-/// An app whose new agent conversations the external agent answers, as every conversation was
-/// before the harness, and a pane in it.
+/// An app whose new agent conversations the external agent answers, and a pane in it.
 fn external_agent_pane(app: &mut App) -> ViewHandle<TerminalView> {
     initialize_app_for_terminal_view(app);
     set_engine(app, AgentEngine::ExternalAgent);
@@ -448,8 +447,8 @@ fn the_gates_a_pane_shows_follow_the_engine_of_its_conversation() {
                 pane
             })
             .collect();
-        // An earlier session of the external agent announced its models, which a new
-        // conversation it answers lists.
+        // An earlier session of the external agent announced its models, which a new conversation
+        // it answers lists.
         let announced = SessionOptions::parse(&serde_json::json!([{
             "id": "model", "name": "Model", "category": "model", "type": "select",
             "currentValue": "provider/model-a",

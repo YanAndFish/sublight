@@ -1,4 +1,4 @@
-//! One streamed model call: send, check the status, read the body.
+//! One streamed model call.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -25,7 +25,6 @@ use crate::{Clock, ResolvedEndpoint, Secret};
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the endpoint may stay silent between two body chunks.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(900);
-/// How much of an error response body is read for classification.
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 pub(crate) enum Step {
@@ -74,9 +73,9 @@ pub(crate) fn chat_request(
     }
 }
 
-/// Sends `request` and streams what the model produces, ending with exactly one
-/// [`Step::Finished`] or [`Step::Failed`]. `key` is the key `request` carries, which a failure's
-/// reason must not repeat.
+/// Sends `request` and streams what the model produces, ending with exactly one [`Step::Finished`]
+/// or [`Step::Failed`]. `key` is the key `request` carries, which a failure's reason must not
+/// repeat.
 pub(crate) fn attempt(
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,

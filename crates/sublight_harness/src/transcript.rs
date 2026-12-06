@@ -47,7 +47,6 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     assistant_request = Some(&message.request_id);
                 }
             },
-            // Reasoning is not sent back to the model.
             Kind::AgentReasoning(_) => {}
             Kind::ToolCall(_)
             | Kind::ToolCallResult(_)

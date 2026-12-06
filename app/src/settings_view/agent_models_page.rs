@@ -103,8 +103,8 @@ pub enum AgentModelsPageAction {
 }
 
 pub enum AgentModelsPageEvent {
-    /// The endpoint form or the removal dialog opened or closed. The settings view draws them
-    /// above the page.
+    /// The endpoint form or the removal dialog opened or closed. The settings view draws them above
+    /// the page.
     ModalVisibilityChanged,
 }
 
@@ -250,7 +250,6 @@ impl AgentModelsPageView {
         }
     }
 
-    /// Opens the endpoint form, empty or filled with the endpoint at `editing`.
     fn open_endpoint_modal(&mut self, editing: Option<usize>, ctx: &mut ViewContext<Self>) {
         let endpoint = editing.and_then(|index| {
             ApiKeyManager::as_ref(ctx)
@@ -451,8 +450,7 @@ impl SettingsPageMeta for AgentModelsPageView {
         SettingsSection::AgentModels
     }
 
-    /// Online the server answers every prompt, so there is no engine or endpoint to configure
-    /// here.
+    /// Online the server answers every prompt, so there is no engine or endpoint to configure here.
     fn should_render(&self, _ctx: &AppContext) -> bool {
         is_offline()
     }

@@ -25,9 +25,9 @@ pub enum Route {
     Server(Box<api::Request>),
 }
 
-/// Takes over every request while offline, so a request carrying endpoint keys never reaches
-/// the server: the harness sends the selected endpoint's key to that endpoint only. Does no I/O;
-/// the harness starts when its stream is polled.
+/// Takes over every request while offline, so a request carrying endpoint keys never reaches the
+/// server: the harness sends the selected endpoint's key to that endpoint only. Does no I/O; the
+/// harness starts when its stream is polled.
 pub fn route(mut request: api::Request) -> Route {
     if !warp_core::offline::is_offline() {
         return Route::Server(Box::new(request));

@@ -1,6 +1,6 @@
-//! Which engine answers what the pane sends while offline: the in-process harness, reached
-//! through the request path every Agent request takes online, or the external agent, reached
-//! through [`super::local_agent`].
+//! Which engine answers what the pane sends while offline: the in-process harness, reached through
+//! the request path every Agent request takes online, or the external agent, reached through
+//! [`super::local_agent`].
 
 use warp_core::offline::is_offline;
 use warpui::{AppContext, SingletonEntity as _};
@@ -12,12 +12,10 @@ use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 
 impl BlocklistAIController {
-    /// Whether the external agent answers a prompt that starts a new conversation.
     pub(super) fn external_agent_answers_new_conversation(&self, ctx: &AppContext) -> bool {
         self.external_agent_answers(None, ctx)
     }
 
-    /// Whether the external agent answers the next prompt of `conversation_id`.
     pub(super) fn external_agent_answers_conversation(
         &self,
         conversation_id: AIConversationId,
@@ -53,8 +51,8 @@ impl BlocklistAIController {
 }
 
 /// Whether a prompt sent while a command runs is sent as a question about that command. Offline it
-/// is sent as a plain prompt: the harness does not take questions about a running command yet,
-/// and the subtask opened for one would be left behind.
+/// is sent as a plain prompt: the harness does not take questions about a running command yet, and
+/// the subtask opened for one would be left behind.
 pub(super) fn prompts_can_ask_about_running_command() -> bool {
     !is_offline()
 }

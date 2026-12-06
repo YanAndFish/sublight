@@ -1,5 +1,5 @@
-//! The text the model reads: the system prompt and the user messages rendered from a stored
-//! query and its context.
+//! The text the model reads: the system prompt and the user messages rendered from a stored query
+//! and its context.
 
 use std::fmt::Write as _;
 

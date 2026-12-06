@@ -1,8 +1,8 @@
 //! In-process agent loop: turns a protocol request into the response event stream by calling a
 //! user-configured model endpoint directly.
 //!
-//! The harness keeps no state between requests. Every call rebuilds the model input from the
-//! task history the request carries, and every stream starts with `StreamInit` and ends with
+//! The harness keeps no state between requests. Every call rebuilds the model input from the task
+//! history the request carries, and every stream starts with `StreamInit` and ends with
 //! `StreamFinished`, failures included.
 
 mod cards;
@@ -43,8 +43,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The longest delay a server's retry-after header can impose.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Whether `token` was minted by the harness; the app uses it to pin a conversation to this
-/// engine.
+/// Whether `token` was minted by the harness.
 pub fn is_harness_conversation(token: &str) -> bool {
     token
         .strip_prefix(HARNESS_CONVERSATION_PREFIX)
@@ -54,8 +53,7 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// Answers `request` with the model at `endpoint`.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
-/// Always ends with `StreamFinished`; failures are reported in-band, never as a missing
-/// terminator.
+/// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
 pub fn run(
     request: api::Request,
     endpoint: ResolvedEndpoint,
@@ -149,9 +147,8 @@ pub fn run(
     }
 }
 
-/// The stream for a request that cannot start (no endpoint, unsupported protocol, model not
-/// configured). It keeps the conversation's token, or mints one without the harness mark, so the
-/// conversation stays unpinned.
+/// The stream for a request that cannot start. It keeps the conversation's token, or mints one
+/// without the harness mark, so the conversation stays unpinned.
 pub fn refuse(
     request: api::Request,
     error: ResolveError,
@@ -188,15 +185,14 @@ impl Refusal {
 }
 
 struct Opened {
-    /// Stamps the messages this request adds to the root task.
     stamp: Stamp,
     /// The root task's messages, the written-back inputs included.
     history: Vec<api::Message>,
 }
 
-/// The events that open every stream: `StreamInit`, the root task on a first request, and the
-/// new inputs written back to the root task. Returns them with what the model call needs, or
-/// with the reason the request cannot be answered.
+/// The events that open every stream: `StreamInit`, the root task on a first request, and the new
+/// inputs written back to the root task. Returns them with what the model call needs, or with the
+/// reason the request cannot be answered.
 fn open(
     turn: Turn,
     conversation_id: String,

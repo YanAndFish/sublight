@@ -1,8 +1,8 @@
 //! Extracts `data:` payloads from a server-sent event body.
 //!
-//! Each `data:` line is one payload. Chat Completions servers put each chunk on a single line,
-//! and some omit the blank line that ends an event, so waiting for it would stall the stream.
-//! Comments, other fields and blank lines are skipped.
+//! Each `data:` line is one payload. Chat Completions servers put each chunk on a single line, and
+//! some omit the blank line that ends an event, so waiting for it would stall the stream. Comments,
+//! other fields and blank lines are skipped.
 
 #[derive(Default)]
 pub(crate) struct DataLines {

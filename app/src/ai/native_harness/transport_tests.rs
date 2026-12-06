@@ -11,8 +11,7 @@ use url::Url;
 
 use super::*;
 
-/// The production client, reaching loopback servers directly whatever proxy the environment
-/// names.
+/// The production client, reaching loopback servers directly whatever proxy the environment names.
 fn transport() -> HttpTransport {
     HttpTransport {
         client: client_builder().no_proxy().build().unwrap(),
@@ -91,7 +90,6 @@ fn a_redirect_is_returned_instead_of_followed() {
     followed.assert();
 }
 
-/// Reads one request's head from `connection`.
 fn read_request_head(connection: &mut TcpStream) {
     let mut head = Vec::new();
     let mut byte = [0];

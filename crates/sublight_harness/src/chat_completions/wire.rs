@@ -89,17 +89,17 @@ pub(crate) struct Usage {
     pub(crate) cached_input: u64,
 }
 
-/// An error object, from an error response body or embedded in the stream. Its text reaches a
-/// card only as an [`EndpointReason`](crate::reason::EndpointReason) and is never logged:
-/// servers echo parts of the key in it.
+/// An error object, from an error response body or embedded in the stream. Its text reaches a card
+/// only as an [`EndpointReason`](crate::reason::EndpointReason) and is never logged: servers echo
+/// parts of the key in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WireError {
     /// The HTTP status a numeric `code` carries.
     pub(crate) status: Option<u16>,
     pub(crate) code: Option<String>,
     pub(crate) message: String,
-    /// Whether `message` is the raw text of a body that held no error object, such as an HTML
-    /// page from a proxy. Classification reads it; a card never quotes it.
+    /// Whether `message` is the raw text of a body that held no error object, such as an HTML page
+    /// from a proxy. Classification reads it; a card never quotes it.
     pub(crate) unstructured: bool,
 }
 

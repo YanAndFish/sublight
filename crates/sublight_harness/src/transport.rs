@@ -1,5 +1,5 @@
-//! The HTTP boundary. The app supplies the implementation; the harness decides what to send and
-//! how to read the answer.
+//! The HTTP boundary. The app supplies the implementation; the harness decides what to send and how
+//! to read the answer.
 
 use std::fmt;
 
@@ -65,8 +65,8 @@ pub struct HttpResponse {
     pub body: BoxStream<'static, Result<Bytes, TransportError>>,
 }
 
-/// Why a request or a body read failed. Carries no free text, so a transport's error message
-/// (which often embeds the URL) cannot reach events or logs.
+/// Why a request or a body read failed. Carries no free text, so a transport's error message (which
+/// often embeds the URL) cannot reach events or logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
     #[error("connection refused")]

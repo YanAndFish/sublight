@@ -301,8 +301,8 @@ impl CustomEndpointDefinitions {
         self.0.len()
     }
 
-    /// How many entries of the stored settings this value was read from were left out as
-    /// invalid. Zero once the value is changed, since writing it back drops those entries.
+    /// How many entries of the stored settings this value was read from were left out as invalid.
+    /// Zero once the value is changed, since writing it back drops those entries.
     pub fn ignored_entries(&self) -> usize {
         self.1
     }
@@ -340,9 +340,9 @@ impl CustomEndpointDefinitions {
         }
     }
 
-    /// Keeps each stored entry that is valid and whose model config keys no earlier entry uses,
-    /// so one bad entry does not take the others down with it. Dropped entries are logged by id
-    /// only: their URL and fields may hold anything the user typed.
+    /// Keeps each stored entry that is valid and whose model config keys no earlier entry uses, so
+    /// one bad entry does not take the others down with it. Dropped entries are logged by id only:
+    /// their URL and fields may hold anything the user typed.
     fn from_stored_entries(entries: impl IntoIterator<Item = (String, serde_json::Value)>) -> Self {
         let mut definitions = IndexMap::new();
         let mut config_keys = HashSet::new();

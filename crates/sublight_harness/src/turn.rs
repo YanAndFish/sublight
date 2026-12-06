@@ -5,15 +5,14 @@ use api::request::input::user_inputs::user_input::Input as UserInputKind;
 use warp_multi_agent_api as api;
 
 pub(crate) struct Turn {
-    /// The conversation token the client sent, if any.
     pub(crate) conversation_token: Option<String>,
     pub(crate) root: Root,
     pub(crate) input: TurnInput,
 }
 
 pub(crate) enum Root {
-    /// The first request of a conversation: the client's root task is optimistic, so the
-    /// harness creates it.
+    /// The first request of a conversation: the client's root task is optimistic, so the harness
+    /// creates it.
     New,
     Existing {
         id: String,

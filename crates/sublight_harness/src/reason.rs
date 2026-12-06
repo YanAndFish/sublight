@@ -9,8 +9,8 @@ pub(crate) struct EndpointReason(String);
 const MAX_CHARS: usize = 300;
 
 impl EndpointReason {
-    /// Flattens whitespace and control characters to single spaces and caps the length. `None`
-    /// when nothing is left, or when `text` contains `key`.
+    /// Flattens whitespace and control characters to single spaces and caps the length. `None` when
+    /// nothing is left, or when `text` contains `key`.
     pub(crate) fn new(text: &str, key: Option<&Secret>) -> Option<Self> {
         if key.is_some_and(|key| key.appears_in(text)) {
             return None;
@@ -37,8 +37,8 @@ impl EndpointReason {
     }
 }
 
-/// Leaves the text out: an endpoint may repeat account details or request content in it, and
-/// logs must not carry those.
+/// Leaves the text out: an endpoint may repeat account details or request content in it, and logs
+/// must not carry those.
 impl fmt::Debug for EndpointReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("EndpointReason(..)")

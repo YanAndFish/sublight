@@ -47,7 +47,6 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    /// Whether retrying the same request may succeed.
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::Timeout | Self::Unavailable { .. } | Self::Incomplete | Self::ReadFailed => true,
@@ -125,7 +124,6 @@ pub(crate) fn from_status(
     }
 }
 
-/// Classifies an error object that arrived inside a stream.
 pub(crate) fn from_stream_error(error: &WireError, key: Option<&Secret>) -> Failure {
     match error.status.filter(|status| (100..=599).contains(status)) {
         Some(status) => from_status(status, None, error, key),
@@ -148,8 +146,8 @@ fn stated_reason(error: &WireError, key: Option<&Secret>) -> Option<EndpointReas
     EndpointReason::new(&error.message, key)
 }
 
-/// Reads the error object of an error response body; any shape it cannot read becomes the
-/// message, so classification still sees the text.
+/// Reads the error object of an error response body; any shape it cannot read becomes the message,
+/// so classification still sees the text.
 pub(crate) fn parse_error_body(body: &[u8]) -> WireError {
     let text = String::from_utf8_lossy(body);
     let parsed = serde_json::from_str::<Value>(&text).ok();

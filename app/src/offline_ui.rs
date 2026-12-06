@@ -191,9 +191,9 @@ pub fn hides_settings_section(section: SettingsSection) -> bool {
     is_offline() && HIDDEN_SETTINGS_SECTIONS.contains(&section)
 }
 
-/// The section shown in place of `section`. Offline, the models page stands in for the agent
-/// page: it holds the endpoints and keys the agent page held, so it takes its place in the
-/// sidebar and receives its links.
+/// The section shown in place of `section`. Offline, the models page stands in for the agent page:
+/// it holds the endpoints and keys the agent page held, so it takes its place in the sidebar and
+/// receives its links.
 fn stand_in(section: SettingsSection) -> SettingsSection {
     match section {
         SettingsSection::WarpAgent if is_offline() => SettingsSection::AgentModels,
@@ -236,8 +236,8 @@ pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
-/// in-process agent speaks only Chat Completions, so another protocol is listed only to keep it
-/// on an endpoint that already uses it.
+/// in-process agent speaks only Chat Completions, so another protocol is listed only to keep it on
+/// an endpoint that already uses it.
 pub fn offered_endpoint_schemas(current: CustomEndpointSchema) -> Vec<CustomEndpointSchema> {
     [
         CustomEndpointSchema::OpenaiChatCompletions,
@@ -417,8 +417,8 @@ pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
     });
 }
 
-/// Removes the `@` menu categories that insert agent context the focused pane's agent does not
-/// take or invoke skills; files, commands and code symbols insert plain text and stay.
+/// Removes the `@` menu categories that insert agent context the focused pane's agent does not take
+/// or invoke skills; files, commands and code symbols insert plain text and stay.
 pub fn retain_visible_ai_context_categories(
     categories: &mut Vec<AIContextMenuCategory>,
     app: &AppContext,

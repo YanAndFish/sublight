@@ -2026,8 +2026,8 @@ fn chat_answer(parts: &[&str]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Sends `query` on the conversation through the agent request path while offline, and applies
-/// the events the harness answers with the way the controller applies a server response.
+/// Sends `query` on the conversation through the agent request path while offline, and applies the
+/// events the harness answers with the way the controller applies a server response.
 async fn harness_turn(
     app: &mut App,
     harness: &ControllerHarness,

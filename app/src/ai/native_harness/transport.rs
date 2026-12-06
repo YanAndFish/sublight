@@ -17,7 +17,6 @@ pub(super) struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// The transport on the client the process shares.
     pub(super) fn shared() -> Self {
         static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
         let client = CLIENT.get_or_init(|| {
@@ -85,8 +84,8 @@ fn wire_header_value(
     Ok(wire)
 }
 
-/// Why a request failed before its response headers arrived. reqwest's own message names the
-/// URL, so only the error's kind is kept.
+/// Why a request failed before its response headers arrived. reqwest's own message names the URL,
+/// so only the error's kind is kept.
 fn classify(error: &reqwest::Error) -> TransportError {
     let io_kind = successors(error.source(), |&error| error.source())
         .find_map(|error| error.downcast_ref::<io::Error>())
