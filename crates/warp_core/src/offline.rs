@@ -144,10 +144,11 @@ pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
     test_override::set(offline)
 }
 
-/// Overrides [`is_offline`] as [`override_offline`] does on the current thread, and also on every
-/// other thread that has no override of its own, until the returned guard is dropped. For tests of
-/// code that checks the mode on a background thread. Other tests that share the process see the
-/// override too, so it suits only test runners that run each test in a process of its own.
+/// Does what [`override_offline`] does on the current thread, and overrides [`is_offline`] on every
+/// other thread that has no override of its own, until the returned guard is dropped. On those
+/// other threads [`DISABLED_FEATURES`] keep their state. For tests of code that checks the mode on
+/// a background thread. Other tests that share the process see the override too, so it suits only
+/// test runners that run each test in a process of its own.
 #[cfg(any(test, feature = "test-util"))]
 pub fn override_offline_on_all_threads(offline: bool) -> test_override::AllThreadsOverrideGuard {
     test_override::set_on_all_threads(offline)

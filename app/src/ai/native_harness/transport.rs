@@ -30,7 +30,6 @@ impl HttpTransport {
         SHARED.get_or_init(|| Self::new(client_builder)).clone()
     }
 
-    /// Builds both clients from `builder`; the direct one drops whatever proxy it names.
     fn new(builder: impl Fn() -> reqwest::ClientBuilder) -> Self {
         Self {
             direct: builder()
