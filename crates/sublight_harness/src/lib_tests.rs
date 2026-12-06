@@ -66,6 +66,41 @@ fn chat_messages_sent(harness: &Harness, index: usize) -> Vec<Value> {
         .clone()
 }
 
+/// Roles alternate after the lone system message, from the user's to the user's.
+fn assert_alternates(messages: &[Value]) {
+    let roles: Vec<_> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = (0..roles.len())
+        .map(|index| match index {
+            0 => "system",
+            odd if odd % 2 == 1 => "user",
+            _ => "assistant",
+        })
+        .collect();
+    assert_eq!(roles, expected);
+    assert_eq!(roles.last(), Some(&"user"));
+}
+
+/// `next` repeats `previous`, less a closing cut-off reminder, except that the last message it
+/// repeats may have grown at its end.
+fn assert_extends(previous: &[Value], next: &[Value]) {
+    let previous = match previous.split_last() {
+        Some((last, rest)) if last["content"] == prompt::CUT_OFF_REMINDER => rest,
+        _ => previous,
+    };
+    let (last, settled) = previous.split_last().unwrap();
+    assert_eq!(next[..settled.len()], *settled);
+    let grown = &next[settled.len()];
+    assert_eq!(grown["role"], last["role"]);
+    let (grown, last) = (grown["content"].as_str(), last["content"].as_str());
+    assert!(
+        grown.unwrap().starts_with(last.unwrap()),
+        "{last:?} -> {grown:?}"
+    );
+}
+
 #[test]
 fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer() {
     let harness = Harness::new(vec![answer(&["Hel", "lo"])]);
@@ -178,16 +213,74 @@ fn each_request_extends_the_previous_model_input_and_a_restore_rebuilds_it() {
     );
     assert_eq!(
         third[second.len()..],
-        [json!({ "role": "assistant", "content": "Second answer" })]
+        [
+            json!({ "role": "assistant", "content": "Second answer" }),
+            json!({ "role": "user", "content": prompt::CUT_OFF_REMINDER }),
+        ]
     );
 
-    let environment = first[1]["content"].as_str().unwrap();
+    let (environment, query) = first[1]["content"]
+        .as_str()
+        .unwrap()
+        .rsplit_once("\n\n")
+        .unwrap();
     assert!(environment.contains("Working directory: /first"));
     assert!(environment.contains("Current time: 1970-01-01T00:01:40Z"));
+    assert_eq!(query, "one");
     assert!(
         !serde_json::to_string(&third)
             .unwrap()
             .contains("thinking it over")
+    );
+}
+
+#[test]
+fn every_model_input_alternates_and_extends_the_one_before() {
+    let harness = Harness::new(vec![
+        answer(&["One."]),
+        Canned::Error(TransportError::ConnectionRefused),
+        answer(&["Three."]),
+        Canned::ok(vec![
+            Ok(sse_bytes(&[text("Fo")])),
+            Err(TransportError::Read),
+        ]),
+        answer(&["ur."]),
+        answer(&["Five."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(first_request("one")));
+    for query in ["two", "three", "four"] {
+        store.apply(&harness.run(store.request(query_input(query, None))));
+    }
+    store.apply(&harness.run(store.request(resume_input())));
+    store.apply(&harness.run(store.request(query_input("five", None))));
+
+    let sent: Vec<_> = (0..6)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for messages in &sent {
+        assert_alternates(messages);
+    }
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    assert_eq!(
+        sent[2].last(),
+        Some(&json!({ "role": "user", "content": "two\n\nthree" }))
+    );
+    assert_eq!(
+        sent[4][sent[4].len() - 2..],
+        [
+            json!({ "role": "assistant", "content": "Fo" }),
+            json!({ "role": "user", "content": prompt::CUT_OFF_REMINDER }),
+        ]
+    );
+    assert_eq!(
+        sent[5][sent[5].len() - 2..],
+        [
+            json!({ "role": "assistant", "content": "Fo\n\nur." }),
+            json!({ "role": "user", "content": "five" }),
+        ]
     );
 }
 
@@ -300,10 +393,17 @@ fn resume_calls_the_model_on_the_stored_history_without_writing_anything_back() 
             .all(|message| matches!(message.message, Some(Kind::AgentOutput(_))))
     );
     let sent = chat_messages_sent(&harness, 1);
-    assert_eq!(sent.len(), 3, "system, environment and the stored query");
+    assert_eq!(sent, chat_messages_sent(&harness, 0));
     assert_eq!(
-        sent[2],
-        json!({ "role": "user", "content": "are you there?" })
+        sent.len(),
+        2,
+        "system, then the environment and the stored query"
+    );
+    assert!(
+        sent[1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n\nare you there?")
     );
     assert_eq!(streamed_text(&events), "Recovered");
 }

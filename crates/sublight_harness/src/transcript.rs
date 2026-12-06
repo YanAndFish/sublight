@@ -1,5 +1,5 @@
-//! Rebuilds the model input from stored task messages alone. Nothing else feeds it, so a later
-//! request's input extends an earlier one's, and a restored conversation rebuilds the same input.
+//! Rebuilds the model input from stored task messages alone. Nothing else feeds it, so a restored
+//! conversation rebuilds the same input.
 
 use api::message::Message as Kind;
 use warp_multi_agent_api as api;
@@ -7,6 +7,14 @@ use warp_multi_agent_api as api;
 use crate::chat_completions::wire::ChatMessage;
 use crate::prompt;
 
+const PART_SEPARATOR: &str = "\n\n";
+
+/// The model input for `history`: the system message, then user and assistant messages in turn,
+/// ending with a user message.
+///
+/// A later request's input repeats an earlier one's, less a closing cut-off reminder, and may add
+/// text to the end of the last message it repeats: a query after a failed turn joins the failed
+/// turn's user message, and a resumed answer joins the answer it continues.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::System {
         content: system_prompt,
@@ -72,7 +80,35 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     if skipped > 0 {
         log::debug!("Left {skipped} stored message(s) out of the model input");
     }
-    messages
+    alternate(messages)
+}
+
+/// Joins adjacent messages of one role and makes a user message last. Strict chat templates and
+/// some endpoints reject two user or two assistant messages in a row, or an input that ends with
+/// the assistant's.
+fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut alternating: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
+    for message in messages {
+        match (alternating.last_mut(), message) {
+            (Some(ChatMessage::User { content }), ChatMessage::User { content: part })
+            | (
+                Some(ChatMessage::Assistant { content }),
+                ChatMessage::Assistant { content: part },
+            ) => {
+                content.push_str(PART_SEPARATOR);
+                content.push_str(&part);
+            }
+            (_, message) => alternating.push(message),
+        }
+    }
+    // The client resumes a conversation after an error or after the user stopped an answer, so an
+    // assistant message last is an answer that was cut off.
+    if let Some(ChatMessage::Assistant { .. }) = alternating.last() {
+        alternating.push(ChatMessage::User {
+            content: prompt::CUT_OFF_REMINDER.to_owned(),
+        });
+    }
+    alternating
 }
 
 #[cfg(test)]

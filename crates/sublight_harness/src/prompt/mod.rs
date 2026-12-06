@@ -1,5 +1,5 @@
-//! The text the model reads: the system prompt and the user messages rendered from a stored query
-//! and its context.
+//! The text the model reads: the system prompt, the user messages rendered from a stored query and
+//! its context, and the reminders the harness adds.
 
 use std::fmt::Write as _;
 
@@ -8,6 +8,10 @@ use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
+
+/// Follows an answer that was cut off, when the model is called again on that history.
+pub(crate) const CUT_OFF_REMINDER: &str = "<system-reminder>Your previous response was cut off. \
+     Continue from where it stopped, without repeating what you already wrote.</system-reminder>";
 
 pub(crate) struct PromptValues<'a> {
     pub(crate) product_name: &'a str,

@@ -6,6 +6,7 @@ use warp_multi_agent_api as api;
 
 use super::chat_messages;
 use crate::chat_completions::wire::ChatMessage;
+use crate::prompt;
 
 fn message(request_id: &str, kind: Kind) -> api::Message {
     api::Message {
@@ -48,7 +49,7 @@ fn system() -> ChatMessage {
 }
 
 #[test]
-fn the_output_of_one_request_is_one_assistant_message() {
+fn adjacent_messages_of_one_role_become_one() {
     let history = [
         message("r1", query("first")),
         message(
@@ -63,7 +64,7 @@ fn the_output_of_one_request_is_one_assistant_message() {
         message("r2", output("A resumed answer")),
         message("r2", output("")),
         message("r3", query("second")),
-        message("r3", query("third, after a failed turn")),
+        message("r4", query("third, after a failed turn")),
     ];
 
     assert_eq!(
@@ -71,10 +72,56 @@ fn the_output_of_one_request_is_one_assistant_message() {
         [
             system(),
             user("first"),
-            assistant("Hello, world"),
-            assistant("A resumed answer"),
-            user("second"),
-            user("third, after a failed turn"),
+            assistant("Hello, world\n\nA resumed answer"),
+            user("second\n\nthird, after a failed turn"),
+        ]
+    );
+}
+
+#[test]
+fn the_environment_and_the_query_of_a_turn_are_one_user_message() {
+    let history = [message(
+        "r1",
+        Kind::UserQuery(api::message::UserQuery {
+            query: "where am I?".to_owned(),
+            context: Some(api::InputContext {
+                directory: Some(api::input_context::Directory {
+                    pwd: "/repo".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )];
+
+    let messages = chat_messages("system".to_owned(), &history);
+
+    let [ChatMessage::System { .. }, ChatMessage::User { content }] = messages.as_slice() else {
+        panic!("expected the system message and one user message, got {messages:?}");
+    };
+    let (environment, query) = content.rsplit_once("\n\n").unwrap();
+    assert!(
+        environment.contains("Working directory: /repo"),
+        "{content}"
+    );
+    assert_eq!(query, "where am I?");
+}
+
+#[test]
+fn an_input_that_ends_with_a_cut_off_answer_asks_the_model_to_continue_it() {
+    let history = [
+        message("r1", query("count to ten")),
+        message("r1", output("one, two, thr")),
+    ];
+
+    assert_eq!(
+        chat_messages("system".to_owned(), &history),
+        [
+            system(),
+            user("count to ten"),
+            assistant("one, two, thr"),
+            user(prompt::CUT_OFF_REMINDER),
         ]
     );
 }
@@ -101,6 +148,7 @@ fn tool_messages_from_older_conversations_are_left_out() {
         ),
         message("r2", output("Two files.")),
         api::Message::default(),
+        message("r3", query("thanks")),
     ];
 
     assert_eq!(
@@ -108,8 +156,8 @@ fn tool_messages_from_older_conversations_are_left_out() {
         [
             system(),
             user("list files"),
-            assistant("Running ls."),
-            assistant("Two files."),
+            assistant("Running ls.\n\nTwo files."),
+            user("thanks"),
         ]
     );
 }
