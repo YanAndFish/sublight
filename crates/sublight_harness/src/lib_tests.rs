@@ -1295,6 +1295,29 @@ fn code_review_input() -> api::request::Input {
 }
 
 #[test]
+fn a_request_refused_before_any_model_call_leaves_the_conversation_unpinned() {
+    let cases = [
+        ("", None),
+        ("3f1c-server-token", Some("3f1c-server-token")),
+        ("native-harness:earlier", Some("native-harness:earlier")),
+    ];
+    for (token, kept) in cases {
+        let harness = Harness::new(Vec::new());
+
+        let events = harness.run(request(vec![], token, code_review_input()));
+
+        let conversation_id = &init(&events).conversation_id;
+        match kept {
+            Some(kept) => assert_eq!(conversation_id, kept),
+            None => {
+                assert!(!conversation_id.is_empty());
+                assert!(!is_harness_conversation(conversation_id));
+            }
+        }
+    }
+}
+
+#[test]
 fn refuse_reports_an_input_that_no_endpoint_could_answer() {
     let harness = Harness::new(Vec::new());
 

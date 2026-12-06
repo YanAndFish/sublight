@@ -17,6 +17,7 @@ mod transcript;
 mod transport;
 mod turn;
 
+use std::iter;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
+use api::client_action::Action;
 use api::message::Message as MessageKind;
 use turn::{Root, Turn, TurnInput};
 use warp_multi_agent_api as api;
@@ -64,12 +66,7 @@ pub fn run(
     env: HarnessEnv,
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
-        let turn = Turn::from_request(request);
-        let conversation_id = match &turn.conversation_token {
-            Some(token) if is_harness_conversation(token) => token.clone(),
-            Some(_) | None => format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id()),
-        };
-        let (opening, opened) = open(turn, conversation_id, &env);
+        let (opening, opened) = open(Turn::from_request(request), true /* pin */, &env);
         for event in opening {
             yield event;
         }
@@ -164,12 +161,7 @@ pub fn refuse(
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
         log::debug!("Refusing a request: {error}");
-        let turn = Turn::from_request(request);
-        let conversation_id = turn
-            .conversation_token
-            .clone()
-            .unwrap_or_else(|| env.ids.new_id());
-        let (opening, opened) = open(turn, conversation_id, &env);
+        let (opening, opened) = open(Turn::from_request(request), false /* pin */, &env);
         for event in opening {
             yield event;
         }
@@ -207,37 +199,60 @@ struct Opened {
 
 /// The events that open every stream: `StreamInit`, the root task on a first request, and the new
 /// inputs written back to the root task. Returns them with what the model call needs, or with the
-/// reason the request cannot be answered.
+/// reason the request cannot be answered. With `pin`, a request the harness can answer carries a
+/// harness token; any other keeps its token, or gets one without the mark.
 fn open(
     turn: Turn,
-    conversation_id: String,
+    pin: bool,
     env: &HarnessEnv,
 ) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+    let Turn {
+        conversation_token,
+        root,
+        input,
+    } = turn;
     let request_id = env.ids.new_id();
-    let mut opening = vec![events::stream_init(conversation_id, request_id.clone())];
-    let (task_id, mut history) = match turn.root {
+    let (actions, opened) = prepare(root, input, &request_id, env);
+    let conversation_id = match (conversation_token, pin && opened.is_ok()) {
+        (Some(token), true) if is_harness_conversation(&token) => token,
+        (Some(_) | None, true) => format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id()),
+        (Some(token), false) => token,
+        (None, false) => env.ids.new_id(),
+    };
+    let opening = iter::once(events::stream_init(conversation_id, request_id))
+        .chain(actions.into_iter().map(events::action))
+        .collect();
+    (opening, opened)
+}
+
+/// The actions that set up the root task for the model call.
+fn prepare(
+    root: Root,
+    input: TurnInput,
+    request_id: &str,
+    env: &HarnessEnv,
+) -> (Vec<Action>, Result<Opened, Refusal>) {
+    let mut actions = Vec::new();
+    let (task_id, mut history) = match root {
         Root::New => {
             let task_id = env.ids.new_id();
-            opening.push(events::action(events::create_root_task(&task_id)));
+            actions.push(events::create_root_task(&task_id));
             (task_id, Vec::new())
         }
         Root::Existing { id, history } => (id, history),
-        Root::Missing => return (opening, Err(Refusal::MissingRootTask)),
+        Root::Missing => return (actions, Err(Refusal::MissingRootTask)),
     };
     let stamp = Stamp {
         task_id,
-        request_id,
+        request_id: request_id.to_owned(),
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    match turn.input {
+    match input {
         TurnInput::New { items, context } => {
             let written = events::written_back(items, context, &stamp);
             log_ignored_context(&written);
-            opening.push(events::action(events::add_messages(
-                &stamp.task_id,
-                written.clone(),
-            )));
+            actions.push(events::add_messages(&stamp.task_id, written.clone()));
             history.extend(written);
         }
         TurnInput::Resume => {
@@ -246,15 +261,15 @@ fn open(
                 .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
             if !has_query {
                 log::debug!("Refusing to resume a conversation that holds no query");
-                return (opening, Err(Refusal::NothingToResume));
+                return (actions, Err(Refusal::NothingToResume));
             }
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
-            return (opening, Err(Refusal::UnsupportedInput(kind)));
+            return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
     }
-    (opening, Ok(Opened { stamp, history }))
+    (actions, Ok(Opened { stamp, history }))
 }
 
 fn log_ignored_context(written: &[api::Message]) {
