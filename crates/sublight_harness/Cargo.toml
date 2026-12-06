@@ -11,6 +11,7 @@ async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
+instant.workspace = true
 log.workspace = true
 prost-types.workspace = true
 serde.workspace = true

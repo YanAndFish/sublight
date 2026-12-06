@@ -922,7 +922,7 @@ fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
         json!({ "error": { "code": "Unauthorized", "message": echo } }),
     ];
     for payload in cases {
-        let harness = Harness::new(vec![Canned::sse(&[payload.clone()]); 4]);
+        let harness = Harness::new(vec![Canned::sse(std::slice::from_ref(&payload)); 4]);
 
         let events = harness.run(first_request("hi"));
 

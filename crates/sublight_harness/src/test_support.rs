@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use api::client_action::Action;
 use api::request::settings::custom_model_providers::{
@@ -17,6 +17,7 @@ use bytes::Bytes;
 use field_mask::FieldMaskOperation;
 use futures::executor::block_on;
 use futures::{Stream, StreamExt as _, stream};
+use instant::Instant;
 use prost::Message as _;
 use serde_json::Value;
 use warp_multi_agent_api as api;

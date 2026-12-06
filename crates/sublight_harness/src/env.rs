@@ -1,7 +1,8 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use instant::Instant;
 
 use crate::Transport;
 

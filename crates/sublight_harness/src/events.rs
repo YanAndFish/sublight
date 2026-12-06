@@ -2,12 +2,12 @@
 //! takes later actions down with it.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
+use instant::Instant;
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };

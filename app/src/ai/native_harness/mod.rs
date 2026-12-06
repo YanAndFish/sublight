@@ -4,11 +4,12 @@ pub mod engine;
 mod transport;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use instant::Instant;
 use sublight_harness::{Clock, HarnessEnv, IdSource, endpoint};
 use transport::HttpTransport;
 use uuid::Uuid;
