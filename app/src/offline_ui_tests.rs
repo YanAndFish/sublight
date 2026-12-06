@@ -4,10 +4,14 @@ use warp_core::offline::override_offline;
 use warpui::{App, ViewHandle};
 
 use super::*;
+use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationDriver};
+use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
+use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::custom_endpoints;
+use crate::ai::llms::LLMId;
 use crate::ai::native_harness::engine::override_engine_setting;
 use crate::menu::MenuItemFields;
 use crate::terminal::TerminalView;
@@ -359,7 +363,7 @@ impl PaneConversation {
         }
     }
 
-    fn show_in(self, app: &mut App, pane: &ViewHandle<TerminalView>) -> Option<AIConversationId> {
+    fn conversation(self) -> Option<AIConversation> {
         let mut conversation = match self {
             Self::None => return None,
             Self::Unanswered => AIConversation::with_driver(ConversationDriver::Native),
@@ -371,16 +375,71 @@ impl PaneConversation {
         if let Self::AnsweredByTheHarness = self {
             conversation.set_server_conversation_token(HARNESS_TOKEN.to_owned());
         }
-        let id = conversation.id();
-        let surface = pane.id();
-        app.update(|ctx| {
-            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
-                history.restore_conversations(surface, vec![conversation], ctx);
-                history.set_active_conversation_id(id, surface, ctx);
-            });
-        });
-        Some(id)
+        Some(conversation)
     }
+
+    fn show_in(self, app: &mut App, pane: &ViewHandle<TerminalView>) -> Option<AIConversationId> {
+        Some(open_in_agent_view(app, pane, self.conversation()?))
+    }
+}
+
+/// An exchange of the conversation so far; leaving an agent view whose conversation has none
+/// deletes the conversation.
+fn earlier_exchange() -> AIAgentExchange {
+    AIAgentExchange {
+        id: AIAgentExchangeId::new(),
+        input: vec![],
+        output_status: AIAgentOutputStatus::Streaming { output: None },
+        added_message_ids: Default::default(),
+        start_time: chrono::Local::now(),
+        finish_time: None,
+        time_to_first_token_ms: None,
+        working_directory: None,
+        model_id: LLMId::from("model"),
+        request_cost: None,
+        coding_model_id: LLMId::from("model"),
+        cli_agent_model_id: LLMId::from("model"),
+        computer_use_model_id: LLMId::from("model"),
+        response_initiator: None,
+    }
+}
+
+/// Opens `conversation` in the pane's agent view, the way selecting it does in a pane the app
+/// tracks.
+fn open_in_agent_view(
+    app: &mut App,
+    pane: &ViewHandle<TerminalView>,
+    conversation: AIConversation,
+) -> AIConversationId {
+    let id = conversation.id();
+    let surface = pane.id();
+    app.update(|ctx| {
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.restore_conversations(surface, vec![conversation], ctx);
+        });
+    });
+    let (controller, session) = pane.read(app, |view, _| {
+        (
+            view.agent_view_controller().clone(),
+            view.active_session().clone(),
+        )
+    });
+    ActiveAgentViewsModel::handle(&*app).update(app, |views, ctx| {
+        views.register_agent_view_controller(&controller, &session, surface, ctx);
+    });
+    controller.update(app, |controller, ctx| {
+        controller
+            .try_enter_agent_view(Some(id), AgentViewEntryOrigin::ConversationSelector, ctx)
+            .expect("the agent view opens")
+    })
+}
+
+fn close_agent_view(app: &mut App, pane: &ViewHandle<TerminalView>) {
+    pane.update(app, |view, ctx| {
+        view.agent_view_controller().update(ctx, |controller, ctx| {
+            controller.exit_agent_view_without_confirmation(ctx);
+        });
+    });
 }
 
 /// What each gate the engine decides shows in a pane.
@@ -509,6 +568,50 @@ fn the_gates_a_pane_shows_follow_the_engine_of_its_conversation() {
                 }
             }
         }
+    });
+}
+
+/// The terminal's gates for a pane: the block paperclip, the block menu's Ask and the `@` menu's
+/// blocks.
+fn terminal_gates(app: &mut App, pane: &ViewHandle<TerminalView>) -> (bool, bool, bool) {
+    focus(app, pane);
+    let gates = gates(app, pane);
+    (
+        !gates.takes_text_only,
+        gates.ask_in_block_menu,
+        gates.blocks_in_at_menu,
+    )
+}
+
+#[test]
+fn a_pane_that_left_its_agent_view_follows_the_setting() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let leave = |app: &mut App, answered: PaneConversation| {
+            let pane = add_window_with_terminal(app, None);
+            let mut conversation = answered.conversation().expect("a conversation");
+            conversation.append_root_exchange_for_test(earlier_exchange());
+            open_in_agent_view(app, &pane, conversation);
+            close_agent_view(app, &pane);
+            pane
+        };
+        let left_external = leave(&mut app, PaneConversation::AnsweredByTheExternalAgent);
+        let left_harness = leave(&mut app, PaneConversation::AnsweredByTheHarness);
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert_eq!(
+            terminal_gates(&mut app, &left_external),
+            (true, true, true),
+            "the next prompt starts a conversation the harness answers"
+        );
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert_eq!(
+            terminal_gates(&mut app, &left_harness),
+            (false, false, false),
+            "the next prompt starts a conversation the external agent answers"
+        );
     });
 }
 
