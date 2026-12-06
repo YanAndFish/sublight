@@ -284,6 +284,14 @@ pub(crate) fn unsupported_input(kind: &str) -> Card {
     )
 }
 
+pub(crate) fn nothing_to_resume() -> Card {
+    Card::new(
+        "nothing_to_resume",
+        "Nothing to retry",
+        "This conversation has no question for the model yet. Ask one to continue.".to_owned(),
+    )
+}
+
 pub(crate) fn missing_root_task() -> Card {
     Card::new(
         "missing_root_task",

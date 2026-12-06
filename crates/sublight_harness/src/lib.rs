@@ -31,6 +31,7 @@ use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
+use api::message::Message as MessageKind;
 use turn::{Root, Turn, TurnInput};
 use warp_multi_agent_api as api;
 
@@ -154,7 +155,8 @@ pub fn run(
 }
 
 /// The stream for a request that cannot start. It keeps the conversation's token, or mints one
-/// without the harness mark, so the conversation stays unpinned.
+/// without the harness mark, so the conversation stays unpinned. A request that no endpoint could
+/// answer ends with the card that says so rather than the one for `error`.
 pub fn refuse(
     request: api::Request,
     error: ResolveError,
@@ -167,11 +169,14 @@ pub fn refuse(
             .conversation_token
             .clone()
             .unwrap_or_else(|| env.ids.new_id());
-        let (opening, _) = open(turn, conversation_id, &env);
+        let (opening, opened) = open(turn, conversation_id, &env);
         for event in opening {
             yield event;
         }
-        let card = cards::for_resolve_error(&error, env.settings_url.as_ref());
+        let card = match opened {
+            Ok(_) => cards::for_resolve_error(&error, env.settings_url.as_ref()),
+            Err(refusal) => refusal.card(),
+        };
         yield events::finished(Finish::Card(card), Vec::new());
     }
 }
@@ -179,6 +184,9 @@ pub fn refuse(
 enum Refusal {
     MissingRootTask,
     UnsupportedInput(&'static str),
+    /// A resume on a root task that holds no user query, which would call the model on the system
+    /// prompt alone.
+    NothingToResume,
 }
 
 impl Refusal {
@@ -186,6 +194,7 @@ impl Refusal {
         match self {
             Self::MissingRootTask => cards::missing_root_task(),
             Self::UnsupportedInput(kind) => cards::unsupported_input(kind),
+            Self::NothingToResume => cards::nothing_to_resume(),
         }
     }
 }
@@ -231,7 +240,15 @@ fn open(
             )));
             history.extend(written);
         }
-        TurnInput::Resume => {}
+        TurnInput::Resume => {
+            let has_query = history
+                .iter()
+                .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
+            if !has_query {
+                log::debug!("Refusing to resume a conversation that holds no query");
+                return (opening, Err(Refusal::NothingToResume));
+            }
+        }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (opening, Err(Refusal::UnsupportedInput(kind)));

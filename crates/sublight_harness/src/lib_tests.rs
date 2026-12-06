@@ -1287,6 +1287,46 @@ fn a_request_without_a_root_task_is_refused() {
     assert!(harness.transport.requests().is_empty());
 }
 
+fn code_review_input() -> api::request::Input {
+    api::request::Input {
+        context: None,
+        r#type: Some(InputType::CodeReview(Default::default())),
+    }
+}
+
+#[test]
+fn refuse_reports_an_input_that_no_endpoint_could_answer() {
+    let harness = Harness::new(Vec::new());
+
+    let events = collect(refuse(
+        request(vec![], "", code_review_input()),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unsupported_input.code_review");
+    assert!(action_names(card).is_empty());
+}
+
+#[test]
+fn resuming_a_conversation_without_a_query_ends_in_band_without_calling_the_endpoint() {
+    let root = api::Task {
+        id: "root".to_owned(),
+        ..Default::default()
+    };
+    for tasks in [vec![], vec![root]] {
+        let harness = Harness::new(vec![answer(&["unprompted"])]);
+
+        let events = harness.run(request(tasks, "", resume_input()));
+
+        let card = card(&events);
+        assert_eq!(card.code, "nothing_to_resume");
+        assert!(action_names(card).is_empty());
+        assert!(harness.transport.requests().is_empty());
+    }
+}
+
 #[test]
 fn the_stream_is_lazy_and_dropping_it_drops_the_body() {
     let harness = Harness::new(vec![

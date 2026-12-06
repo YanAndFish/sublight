@@ -9,8 +9,8 @@ use crate::prompt;
 
 const PART_SEPARATOR: &str = "\n\n";
 
-/// The model input for `history`: the system message, then user and assistant messages in turn,
-/// ending with a user message.
+/// The model input for `history`, which holds a user query: the system message, then user and
+/// assistant messages in turn, ending with a user message.
 ///
 /// A later request's input repeats an earlier one's, less a closing cut-off reminder, and may add
 /// text to the end of the last message it repeats: a query after a failed turn joins the failed
@@ -83,9 +83,9 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     alternate(messages)
 }
 
-/// Joins adjacent messages of one role and makes a user message last. Strict chat templates and
-/// some endpoints reject two user or two assistant messages in a row, or an input that ends with
-/// the assistant's.
+/// Joins adjacent messages of one role and follows a closing assistant message with a user message.
+/// Strict chat templates and some endpoints reject two user or two assistant messages in a row, or
+/// an input that ends with the assistant's.
 fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut alternating: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
     for message in messages {
