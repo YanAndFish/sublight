@@ -1409,6 +1409,21 @@ fn a_refused_first_request_still_creates_the_root_and_keeps_the_query() {
 }
 
 #[test]
+fn a_key_that_cannot_be_sent_ends_with_a_card_about_the_key() {
+    let harness = Harness::new(Vec::new());
+
+    let events = collect(refuse(
+        first_request("hello?"),
+        ResolveError::InvalidApiKey,
+        harness.env(),
+    ));
+
+    let card = card(&events);
+    assert_eq!(card.code, "invalid_api_key");
+    assert_eq!(action_names(card), ["open_settings", "retry"]);
+}
+
+#[test]
 fn cards_offer_settings_only_when_the_app_can_open_them() {
     let mut harness = Harness::new(vec![Canned::status(401, "")]);
     harness.settings_url = None;

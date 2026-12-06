@@ -142,6 +142,30 @@ fn each_unusable_selection_has_its_own_error_and_still_strips_every_key() {
             ),
             ResolveError::InvalidBaseUrl,
         ),
+        (
+            settings(
+                vec![provider(
+                    "https://a.example.com/v1",
+                    "sk-fake-\u{200B}pasted-key",
+                    chat,
+                    &[("m", "k")],
+                )],
+                "k",
+            ),
+            ResolveError::InvalidApiKey,
+        ),
+        (
+            settings(
+                vec![provider(
+                    "https://a.example.com/v1",
+                    "sk-fake-pasted\nkey",
+                    chat,
+                    &[("m", "k")],
+                )],
+                "k",
+            ),
+            ResolveError::InvalidApiKey,
+        ),
     ];
     for (settings, expected) in cases {
         let mut request = request_with(settings);

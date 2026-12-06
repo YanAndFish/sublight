@@ -1,5 +1,6 @@
 use ::ai::api_keys::{
-    CustomEndpoint, CustomEndpointSchema, custom_endpoint_is_usable, validate_custom_endpoint_url,
+    CustomEndpoint, CustomEndpointSchema, custom_endpoint_is_usable, validate_custom_endpoint_key,
+    validate_custom_endpoint_url,
 };
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
@@ -102,6 +103,7 @@ pub struct CustomEndpointModal {
     remove_endpoint_button: ViewHandle<ActionButton>,
     editing_index: Option<usize>,
     url_has_error: bool,
+    api_key_error: Option<&'static str>,
     scroll_state: ClippedScrollStateHandle,
 }
 
@@ -233,6 +235,8 @@ impl CustomEndpointModal {
         // Validate initial URL (if any) so the error state is accurate on open.
         let initial_url = endpoint_url_editor.as_ref(ctx).buffer_text(ctx);
         let url_has_error = !initial_url.trim().is_empty() && validate_url(&initial_url).is_err();
+        let api_key_error =
+            validate_custom_endpoint_key(&api_key_editor.as_ref(ctx).buffer_text(ctx)).err();
         ctx.subscribe_to_view(&api_key_editor, |me, _, event, ctx| {
             me.handle_api_key_event(event, ctx);
         });
@@ -267,6 +271,7 @@ impl CustomEndpointModal {
             remove_endpoint_button,
             editing_index,
             url_has_error,
+            api_key_error,
             scroll_state: Default::default(),
         }
     }
@@ -346,6 +351,8 @@ impl CustomEndpointModal {
         self.api_key_editor.update(ctx, |editor, ctx| {
             editor.set_buffer_text(endpoint.map(|e| e.api_key.as_str()).unwrap_or(""), ctx);
         });
+        self.api_key_error =
+            validate_custom_endpoint_key(&self.api_key_editor.as_ref(ctx).buffer_text(ctx)).err();
         self.schema_dropdown.update(ctx, |dropdown, ctx| {
             dropdown.set_items(
                 schema_items(endpoint.map(|endpoint| endpoint.schema).unwrap_or_default()),
@@ -681,6 +688,9 @@ impl CustomEndpointModal {
                 self.cancel(ctx);
             }
             EditorEvent::Edited(_) => {
+                self.api_key_error =
+                    validate_custom_endpoint_key(&self.api_key_editor.as_ref(ctx).buffer_text(ctx))
+                        .err();
                 ctx.notify();
             }
             _ => {}
@@ -833,6 +843,11 @@ impl View for CustomEndpointModal {
                 .with_margin_bottom(4.)
                 .finish(),
         );
+        let api_key_border_fill = if self.api_key_error.is_some() {
+            theme.ui_error_color().into()
+        } else {
+            theme.outline()
+        };
         column.add_child(
             SavePosition::new(
                 Container::new(
@@ -843,12 +858,27 @@ impl View for CustomEndpointModal {
                         .build()
                         .finish(),
                 )
-                .with_margin_bottom(16.)
+                .with_border(Border::all(1.).with_border_fill(api_key_border_fill))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                .with_margin_bottom(if self.api_key_error.is_some() { 4. } else { 16. })
                 .finish(),
                 API_KEY_SCROLL_POSITION_ID,
             )
             .finish(),
         );
+        // The field is masked, so the user cannot see what is wrong with the key.
+        if let Some(error) = self.api_key_error {
+            column.add_child(
+                Container::new(
+                    Text::new(error, appearance.ui_font_family(), LABEL_FONT_SIZE)
+                        .with_color(theme.ui_error_color())
+                        .soft_wrap(true)
+                        .finish(),
+                )
+                .with_margin_bottom(16.)
+                .finish(),
+            );
+        }
 
         // Model rows
         let has_remove_model_button = self.model_rows.len() > 1;
@@ -1089,6 +1119,7 @@ fn validate_url(url: &str) -> Result<(), &'static str> {
 fn is_endpoint_form_valid(name: &str, url: &str, api_key: &str, has_models: bool) -> bool {
     !name.trim().is_empty()
         && custom_endpoint_is_usable(url, api_key)
+        && validate_custom_endpoint_key(api_key).is_ok()
         && has_models
         && validate_url(url).is_ok()
 }

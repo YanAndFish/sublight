@@ -67,6 +67,8 @@ pub enum ResolveError {
     },
     #[error("the endpoint address is not a valid http or https URL")]
     InvalidBaseUrl,
+    #[error("the API key has characters an HTTP header cannot carry")]
+    InvalidApiKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,9 +134,15 @@ fn resolve(provider: CustomModelProvider, model: String) -> Result<ResolvedEndpo
         });
     }
     let base_url = base_url.ok_or(ResolveError::InvalidBaseUrl)?;
-    let api_key = Some(provider.api_key.trim())
-        .filter(|key| !key.is_empty())
-        .map(Secret::new);
+    let api_key = Some(provider.api_key.trim()).filter(|key| !key.is_empty());
+    // The key goes out in an HTTP header, which carries visible ASCII, spaces and tabs only.
+    if api_key.is_some_and(|key| {
+        !key.bytes()
+            .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+    }) {
+        return Err(ResolveError::InvalidApiKey);
+    }
+    let api_key = api_key.map(Secret::new);
     Ok(ResolvedEndpoint {
         base_url,
         api_key,

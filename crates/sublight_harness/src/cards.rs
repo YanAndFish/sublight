@@ -278,6 +278,13 @@ pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&Stri
              settings."
                 .to_owned(),
         ),
+        ResolveError::InvalidApiKey => Card::new(
+            "invalid_api_key",
+            "The API key cannot be sent",
+            "The API key saved for the selected endpoint contains a line break, an invisible \
+             character or a non-ASCII character. Enter the key again in settings."
+                .to_owned(),
+        ),
     }
     .settings(settings_url)
     .retry()

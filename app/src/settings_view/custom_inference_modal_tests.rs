@@ -459,3 +459,43 @@ fn endpoint_form_valid_needs_a_key_only_for_endpoints_off_this_computer_and_priv
         true
     ));
 }
+
+#[test]
+fn endpoint_form_valid_refuses_a_key_an_http_header_cannot_carry() {
+    for key in ["sk-fake-\u{200B}key", "sk-fake\nkey", "sk-fake-\u{43a}\u{43b}\u{44e}\u{447}"] {
+        assert!(
+            !is_endpoint_form_valid("Endpoint", "https://api.example.com/v1", key, true),
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_an_http_header_cannot_carry_is_pointed_out_in_the_form() {
+    App::test((), |mut app| async move {
+        init_modal_test_models(&mut app);
+        let endpoint = CustomEndpoint {
+            api_key: "sk-fake-\u{200B}key".to_string(),
+            ..endpoint_with_models(1)
+        };
+        let (_window_id, modal) = app.add_window(WindowStyle::NotStealFocus, move |ctx| {
+            CustomEndpointModal::new(None, None, ctx)
+        });
+
+        modal.update(&mut app, |modal, ctx| modal.prefill(Some(&endpoint), Some(0), ctx));
+        modal.read(&app, |modal, ctx| {
+            assert!(modal.api_key_error.is_some());
+            assert!(!modal.is_valid(ctx));
+        });
+
+        modal.update(&mut app, |modal, ctx| {
+            modal.api_key_editor.update(ctx, |editor, ctx| {
+                editor.set_buffer_text("sk-fake-key", ctx);
+            });
+        });
+        modal.read(&app, |modal, ctx| {
+            assert_eq!(modal.api_key_error, None);
+            assert!(modal.is_valid(ctx));
+        });
+    })
+}

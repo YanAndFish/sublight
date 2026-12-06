@@ -444,6 +444,19 @@ pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
     }
 }
 
+/// The key is sent in an HTTP header, which carries visible ASCII characters, spaces and tabs only.
+/// A pasted key can bring along a line break or an invisible character that the user cannot see.
+pub fn validate_custom_endpoint_key(key: &str) -> Result<(), &'static str> {
+    if key
+        .bytes()
+        .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err("The API key contains a line break, an invisible character or a non-ASCII character.")
+    }
+}
+
 /// Local model servers usually take no API key; endpoints elsewhere always need one.
 pub fn custom_endpoint_allows_empty_key(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| is_local_url(&url))
