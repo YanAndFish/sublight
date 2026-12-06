@@ -4,6 +4,7 @@ use ai::api_keys::{
 };
 use settings::Setting;
 use uuid::Uuid;
+use warp_core::offline::is_offline;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::LaunchMode;
@@ -85,7 +86,9 @@ impl CustomEndpointSettingsModel {
             set_active_definitions(setting.value().clone(), ctx);
             return;
         }
-        if !CloudPreferencesSyncer::as_ref(ctx).has_completed_initial_load() {
+        // Cloud sync may still bring the setting from another device. It never runs offline, so there
+        // is nothing to wait for.
+        if !is_offline() && !CloudPreferencesSyncer::as_ref(ctx).has_completed_initial_load() {
             return;
         }
         let legacy = ApiKeyManager::as_ref(ctx).keys().custom_endpoints.clone();
