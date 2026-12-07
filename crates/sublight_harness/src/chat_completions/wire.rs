@@ -299,7 +299,7 @@ fn chunk(value: &Value) -> Chunk {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .map(tool_call_delta)
+            .filter_map(tool_call_delta)
             .collect(),
         finish_reason: non_empty_str(&choice["finish_reason"])
             .as_deref()
@@ -316,7 +316,9 @@ fn non_empty_str(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_call_delta(delta: &Value) -> ToolCallDelta {
+/// The piece `delta` carries, or `None` for one with no id, name or arguments, which would
+/// otherwise start a call of its own.
+fn tool_call_delta(delta: &Value) -> Option<ToolCallDelta> {
     let function = &delta["function"];
     // Some servers send the arguments as an object rather than as its JSON text.
     let arguments = match &function["arguments"] {
@@ -324,12 +326,14 @@ fn tool_call_delta(delta: &Value) -> ToolCallDelta {
         object @ Value::Object(_) => Some(object.to_string()),
         _ => None,
     };
-    ToolCallDelta {
+    let id = non_empty_str(&delta["id"]);
+    let name = non_empty_str(&function["name"]);
+    (id.is_some() || name.is_some() || arguments.is_some()).then(|| ToolCallDelta {
         index: delta["index"].as_u64(),
-        id: non_empty_str(&delta["id"]),
-        name: non_empty_str(&function["name"]),
+        id,
+        name,
         arguments,
-    }
+    })
 }
 
 fn finish_reason(reason: &str) -> FinishReason {

@@ -237,18 +237,13 @@ impl Reading {
         (deltas, end)
     }
 
-    /// Adds `delta` to the call it continues. Pieces of different calls may interleave. A piece
-    /// belongs to the latest call with its index, unless it names another id; a server that omits
-    /// the index is matched by id, and a piece with neither continues the latest call.
+    /// Adds `delta` to the call it continues, or starts a call with it. Pieces of different calls
+    /// may interleave. A piece continues the latest call with its index; without an index, the
+    /// latest call with its id, or the latest call when it has no id either. A piece with another
+    /// id, or with a name once the arguments have begun and no matching id, starts a call: servers
+    /// that send no ids put parallel calls under one index.
     fn accept_call(&mut self, delta: ToolCallDelta) {
-        let continued = match (delta.index, delta.id.as_deref()) {
-            (Some(index), id) => self.calls.iter().rposition(|call| {
-                call.index == Some(index) && id.is_none_or(|id| call.id.is_empty() || call.id == id)
-            }),
-            (None, Some(id)) => self.calls.iter().rposition(|call| call.id == id),
-            (None, None) => self.calls.len().checked_sub(1),
-        };
-        let position = continued.unwrap_or_else(|| {
+        let position = self.continued(&delta).unwrap_or_else(|| {
             self.calls.push(StreamedCall {
                 index: delta.index,
                 ..Default::default()
@@ -256,15 +251,40 @@ impl Reading {
             self.calls.len() - 1
         });
         let call = &mut self.calls[position];
-        if call.id.is_empty() {
-            call.id = delta.id.unwrap_or_default();
+        let repeats_the_id = delta.id.as_deref().is_some_and(|id| id == call.id);
+        if call.id.is_empty()
+            && let Some(id) = delta.id
+        {
+            call.id = id;
         }
-        if call.name.is_empty() {
-            call.name = delta.name.unwrap_or_default();
+        // A server that repeats the call's id and name with every piece sends the name whole again.
+        if let Some(name) = delta.name
+            && call.arguments.is_empty()
+            && !(repeats_the_id && name == call.name)
+        {
+            call.name.push_str(&name);
         }
         if let Some(arguments) = delta.arguments {
             call.arguments.push_str(&arguments);
         }
+    }
+
+    fn continued(&self, delta: &ToolCallDelta) -> Option<usize> {
+        let position = match (delta.index, delta.id.as_deref()) {
+            (Some(index), _) => self
+                .calls
+                .iter()
+                .rposition(|call| call.index == Some(index)),
+            (None, Some(id)) => self.calls.iter().rposition(|call| call.id == id),
+            (None, None) => self.calls.len().checked_sub(1),
+        }?;
+        let call = &self.calls[position];
+        let id = delta.id.as_deref();
+        let other_id = id.is_some_and(|id| !call.id.is_empty() && call.id != id);
+        let same_id = id.is_some_and(|id| call.id == id);
+        let name_after_arguments =
+            delta.name.is_some() && !call.arguments.is_empty() && !same_id;
+        (!other_id && !name_after_arguments).then_some(position)
     }
 
     fn finish(&mut self, end: End) -> Step {

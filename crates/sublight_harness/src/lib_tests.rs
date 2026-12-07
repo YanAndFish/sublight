@@ -2273,6 +2273,95 @@ fn calls_streamed_without_an_index_are_put_together_by_id() {
 }
 
 #[test]
+fn calls_are_put_together_however_the_server_splits_them() {
+    let cases = [
+        (
+            "the name in pieces",
+            vec![
+                call_pieces(&[(Some(0), Some("c1"), Some("read_"), None)]),
+                call_pieces(&[(Some(0), None, Some("files"), None)]),
+                call_pieces(&[(Some(0), None, None, Some(r#"{"files": ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "the id and name repeated with every piece",
+            vec![
+                call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#"{"files":"#))]),
+                call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#" ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "calls without ids under one index",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/a"]}"#),
+                )]),
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+        (
+            "calls without ids or indexes",
+            vec![
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/a"]}"#))]),
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/b"]}"#))]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+    ];
+    for (case, mut payloads, expected) in cases {
+        payloads.push(finish("tool_calls"));
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(with_read_files(first_request("read")));
+
+        assert_eq!(harness.transport.requests().len(), 1, "{case}: no repair call");
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(call, recorded)| (recorded.unwrap(), files_read(call)[0].0.clone()))
+            .collect();
+        assert_eq!(calls.len(), expected.len(), "{case}: {calls:?}");
+        for ((recorded, path), (id, expected_path)) in calls.iter().zip(expected) {
+            assert_eq!(recorded.name, "read_files", "{case}");
+            assert_eq!(path, expected_path, "{case}");
+            if !id.is_empty() {
+                assert_eq!(recorded.id, id, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pieces_that_carry_nothing_start_no_call() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        text("Hello."),
+        json!({ "choices": [{ "delta": { "tool_calls": [{}] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "id": "", "function": { "name": "", "arguments": "" } }
+        ] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [null, 7] } }] }),
+        finish("stop"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("hi")));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Hello.");
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(harness.transport.requests().len(), 1, "no repair call");
+}
+
+#[test]
 fn calls_the_server_gave_no_id_get_one_each() {
     let harness = Harness::new(vec![Canned::sse(&[
         call_pieces(&[
