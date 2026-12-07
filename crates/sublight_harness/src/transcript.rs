@@ -1,26 +1,56 @@
 //! Rebuilds the model input from stored task messages alone. Nothing else feeds it, so a restored
 //! conversation rebuilds the same input.
 
+use std::collections::{HashMap, HashSet};
+
 use api::message::Message as Kind;
+use serde_json::Value;
 use warp_multi_agent_api as api;
 
-use crate::chat_completions::wire::ChatMessage;
-use crate::prompt;
+use crate::chat_completions::wire::{ChatMessage, Reasoning, ReasoningField, ToolCall};
+use crate::server_data::{ModelCall, ServerData};
+use crate::{prompt, tools};
 
 const PART_SEPARATOR: &str = "\n\n";
 
-/// The model input for `history`, which holds a user query: the system message, then user and
-/// assistant messages in turn, ending with a user message.
+/// The name a rejected call goes back under when the model's own name is one that strict
+/// endpoints refuse in a request.
+const PLACEHOLDER_NAME: &str = "invalid_tool_name";
+
+/// The model input for `history`: the system message, then user and assistant messages in turn.
+/// An assistant message holds a round's text and tool calls; one `tool` message per call follows
+/// it, in call order, carrying the call's first result wherever that sits in the history. Texts a
+/// request stored as separate messages join with a blank line, as the client shows them apart. The
+/// input ends with a user message or with `tool` messages.
 ///
-/// A later request's input repeats an earlier one's, less a closing cut-off reminder, and may add
-/// text to the end of the last message it repeats: a query after a failed turn joins the failed
-/// turn's user message, and a resumed answer joins the answer it continues.
+/// The input of a request's first model call repeats that of the previous request's first model
+/// call, less a closing cut-off reminder, and may add text to the end of the last message it
+/// repeats: a query after a failed turn joins the failed turn's user message, and a resumed answer
+/// joins the answer it continues. The input of a later model call of a request, which adds a
+/// rejected round, is not repeated: the round's calls are not stored, and the texts of all the
+/// request's rounds join into one assistant message.
+///
+/// Calls stored without the model's own call, by another engine or an older version, are left out
+/// together with their results.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::System {
-        content: system_prompt,
-    }];
+    let mut results: HashMap<&str, &api::message::ToolCallResult> = HashMap::new();
+    for message in history {
+        if let Some(Kind::ToolCallResult(result)) = &message.message {
+            results.entry(&result.tool_call_id).or_insert(result);
+        }
+    }
+    let mut walk = Walk {
+        messages: vec![ChatMessage::System {
+            content: system_prompt,
+        }],
+        pending_results: Vec::new(),
+    };
     // The request whose output the last assistant message holds, while nothing else followed it.
     let mut assistant_request: Option<&str> = None;
+    // The request whose calls the last assistant message holds.
+    let mut calls_request: Option<&str> = None;
+    let mut reasoning: Option<RoundReasoning> = None;
+    let mut called = HashSet::new();
     let mut skipped = 0;
     for message in history {
         let Some(kind) = &message.message else {
@@ -30,35 +60,83 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
         match kind {
             Kind::UserQuery(query) => {
                 assistant_request = None;
+                calls_request = None;
+                reasoning = None;
                 if let Some(environment) =
                     query.context.as_ref().and_then(prompt::environment_message)
                 {
-                    messages.push(ChatMessage::User {
+                    walk.push(ChatMessage::User {
                         content: environment,
                     });
                 }
-                messages.push(ChatMessage::User {
+                walk.push(ChatMessage::User {
                     content: prompt::query_message(query),
                 });
             }
             Kind::AgentOutput(output) if output.text.is_empty() => {}
-            Kind::AgentOutput(output) => match (assistant_request, messages.last_mut()) {
-                (Some(request_id), Some(ChatMessage::Assistant { content }))
-                    if request_id == message.request_id =>
-                {
-                    content.push_str(&output.text);
+            Kind::AgentOutput(output) => match (assistant_request, walk.messages.last_mut()) {
+                (
+                    Some(request_id),
+                    Some(ChatMessage::Assistant {
+                        content,
+                        tool_calls,
+                        ..
+                    }),
+                ) if request_id == message.request_id && tool_calls.is_empty() => {
+                    join(content, &output.text);
                 }
                 _ => {
-                    messages.push(ChatMessage::Assistant {
-                        content: output.text.clone(),
-                    });
+                    walk.push(ChatMessage::assistant(output.text.clone()));
                     assistant_request = Some(&message.request_id);
+                    calls_request = None;
                 }
             },
-            Kind::AgentReasoning(_) => {}
-            Kind::ToolCall(_)
-            | Kind::ToolCallResult(_)
-            | Kind::ServerEvent(_)
+            Kind::AgentReasoning(agent_reasoning) => {
+                let field = ServerData::read(&message.server_message_data)
+                    .reasoning_field
+                    .as_deref()
+                    .and_then(ReasoningField::parse);
+                match &mut reasoning {
+                    Some(round) if round.request_id == message.request_id => {
+                        round.text.push_str(PART_SEPARATOR);
+                        round.text.push_str(&agent_reasoning.reasoning);
+                    }
+                    _ => {
+                        reasoning = Some(RoundReasoning {
+                            request_id: &message.request_id,
+                            field,
+                            text: agent_reasoning.reasoning.clone(),
+                        });
+                    }
+                }
+            }
+            Kind::ToolCall(call) => {
+                let Some(model_call) = ServerData::read(&message.server_message_data).model_call
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                let round_reasoning = reasoning
+                    .as_ref()
+                    .filter(|round| round.request_id == message.request_id)
+                    .and_then(RoundReasoning::to_wire);
+                walk.add_call(
+                    model_call,
+                    results.get(call.tool_call_id.as_str()).copied(),
+                    round_reasoning,
+                    calls_request == Some(&message.request_id),
+                );
+                called.insert(call.tool_call_id.as_str());
+                calls_request = Some(&message.request_id);
+                assistant_request = None;
+            }
+            // A result follows its call, which carries it into the input.
+            Kind::ToolCallResult(result) => {
+                if !called.contains(result.tool_call_id.as_str()) {
+                    skipped += 1;
+                }
+            }
+            Kind::ServerEvent(_)
             | Kind::SystemQuery(_)
             | Kind::UpdateTodos(_)
             | Kind::Summarization(_)
@@ -80,23 +158,164 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     if skipped > 0 {
         log::debug!("Left {skipped} stored message(s) out of the model input");
     }
-    alternate(messages)
+    alternate(walk.finish())
+}
+
+/// The model input of a round whose calls cannot run: the round's assistant message, then the
+/// text the model reads for each call. Some servers parse the arguments of earlier calls and check
+/// their names, and refuse the whole request over one that fails: arguments that are no JSON
+/// object go back as `{}`, and a name outside `^[a-zA-Z0-9_-]{1,64}$` as [`PLACEHOLDER_NAME`].
+/// The text for the call names what the model sent.
+pub(crate) fn rejected_round(
+    text: String,
+    reasoning: Option<Reasoning>,
+    calls: &[ModelCall],
+    errors: Vec<String>,
+) -> Vec<ChatMessage> {
+    let tool_calls = calls
+        .iter()
+        .map(|call| ToolCall {
+            id: call.id.clone(),
+            name: if is_valid_name(&call.name) {
+                call.name.clone()
+            } else {
+                PLACEHOLDER_NAME.to_owned()
+            },
+            arguments: match serde_json::from_str::<Value>(&call.arguments) {
+                Ok(Value::Object(_)) => call.arguments.clone(),
+                Ok(_) | Err(_) => "{}".to_owned(),
+            },
+        })
+        .collect();
+    let mut messages = vec![ChatMessage::Assistant {
+        content: text,
+        reasoning,
+        tool_calls,
+    }];
+    messages.extend(
+        calls
+            .iter()
+            .zip(errors)
+            .map(|(call, error)| ChatMessage::Tool {
+                tool_call_id: call.id.clone(),
+                content: error,
+            }),
+    );
+    messages
+}
+
+fn is_valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// The reasoning a request's output holds so far.
+struct RoundReasoning<'a> {
+    request_id: &'a str,
+    /// `None` when the stored message does not say which field the reasoning arrived in, so it
+    /// cannot go back.
+    field: Option<ReasoningField>,
+    text: String,
+}
+
+impl RoundReasoning<'_> {
+    fn to_wire(&self) -> Option<Reasoning> {
+        Some(Reasoning {
+            field: self.field?,
+            text: self.text.clone(),
+        })
+    }
+}
+
+/// The model input as the history is walked.
+struct Walk {
+    messages: Vec<ChatMessage>,
+    /// The `tool` messages owed to the calls of the last message.
+    pending_results: Vec<ChatMessage>,
+}
+
+impl Walk {
+    fn push(&mut self, message: ChatMessage) {
+        self.messages.append(&mut self.pending_results);
+        self.messages.push(message);
+    }
+
+    /// Adds `call` to the last assistant message when it holds no calls yet, or holds those of the
+    /// same request (`same_request`); otherwise to a new one.
+    fn add_call(
+        &mut self,
+        call: ModelCall,
+        result: Option<&api::message::ToolCallResult>,
+        round_reasoning: Option<Reasoning>,
+        same_request: bool,
+    ) {
+        let result = ChatMessage::Tool {
+            tool_call_id: call.id.clone(),
+            content: tools::result_text(
+                &call.name,
+                result.and_then(|result| result.result.as_ref()),
+            ),
+        };
+        let wire = ToolCall {
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+        };
+        if let Some(ChatMessage::Assistant {
+            tool_calls,
+            reasoning,
+            ..
+        }) = self.messages.last_mut()
+            && (tool_calls.is_empty() || same_request)
+        {
+            tool_calls.push(wire);
+            if reasoning.is_none() {
+                *reasoning = round_reasoning;
+            }
+        } else {
+            self.push(ChatMessage::Assistant {
+                content: String::new(),
+                reasoning: round_reasoning,
+                tool_calls: vec![wire],
+            });
+        }
+        self.pending_results.push(result);
+    }
+
+    fn finish(mut self) -> Vec<ChatMessage> {
+        self.messages.append(&mut self.pending_results);
+        self.messages
+    }
 }
 
 /// Joins adjacent messages of one role and follows a closing assistant message with a user message.
 /// Strict chat templates and some endpoints reject two user or two assistant messages in a row, or
-/// an input that ends with the assistant's.
+/// an input that ends with the assistant's. `tool` messages are never joined, and an assistant
+/// message before them keeps its calls to itself.
 fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut alternating = Vec::with_capacity(messages.len() + 1);
     for message in messages {
         match (alternating.last_mut(), message) {
-            (Some(ChatMessage::User { content }), ChatMessage::User { content: part })
-            | (
-                Some(ChatMessage::Assistant { content }),
-                ChatMessage::Assistant { content: part },
-            ) => {
-                content.push_str(PART_SEPARATOR);
-                content.push_str(&part);
+            (Some(ChatMessage::User { content }), ChatMessage::User { content: part }) => {
+                join(content, &part);
+            }
+            (
+                Some(ChatMessage::Assistant {
+                    content,
+                    reasoning,
+                    tool_calls,
+                }),
+                ChatMessage::Assistant {
+                    content: part,
+                    reasoning: part_reasoning,
+                    tool_calls: part_calls,
+                },
+            ) if tool_calls.is_empty() => {
+                join(content, &part);
+                *reasoning = part_reasoning;
+                *tool_calls = part_calls;
             }
             (_, message) => alternating.push(message),
         }
@@ -109,6 +328,13 @@ fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         });
     }
     alternating
+}
+
+fn join(content: &mut String, part: &str) {
+    if !content.is_empty() && !part.is_empty() {
+        content.push_str(PART_SEPARATOR);
+    }
+    content.push_str(part);
 }
 
 #[cfg(test)]

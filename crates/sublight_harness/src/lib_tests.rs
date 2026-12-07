@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use warp_multi_agent_api as api;
 
 use super::*;
+use crate::server_data::ModelCall;
 use crate::test_support::*;
 
 fn first_request(query: &str) -> api::Request {
@@ -321,7 +322,7 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
     };
     let cases = [
         (
-            "tool_call_result",
+            "empty_tool_call_result",
             inputs(
                 vec![UserInputKind::ToolCallResult(Default::default())],
                 None,
@@ -342,7 +343,7 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
             ),
         ),
         (
-            "tool_call_result",
+            "empty_tool_call_result",
             inputs(
                 vec![
                     user_query,
@@ -2085,4 +2086,876 @@ fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
     assert!(is_done(&events));
     assert_eq!(streamed_text(&events), "Let me look.");
     assert_eq!(added_messages(&events).len(), 2);
+}
+
+#[test]
+fn an_answer_of_only_tool_calls_while_no_tools_are_offered_ends_with_a_card() {
+    for opening in [
+        None,
+        Some(reasoning("reasoning", "I should list the files.")),
+    ] {
+        let mut payloads: Vec<Value> = opening.into_iter().collect();
+        payloads.extend([
+            text(" \n"),
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "index": 0, "id": "call_1", "type": "function",
+                  "function": { "name": "ls", "arguments": "{}" } }
+            ] } }] }),
+            finish("tool_calls"),
+            usage(9, 4),
+        ]);
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(first_request("what is here?"));
+
+        let card = card(&events);
+        assert_eq!(card.code, "tool_not_offered");
+        assert!(card.message.contains(MODEL), "{}", card.message);
+        assert_eq!(action_names(card), ["retry"]);
+        assert_eq!(harness.transport.requests().len(), 1);
+        let usage = &finished(&events).token_usage;
+        assert_eq!((usage[0].total_input, usage[0].output), (9, 4));
+    }
+}
+
+const READ_ARGS: &str = r#"{"files": [{"path": "/repo/a.rs", "ranges": ["1-20"]}]}"#;
+
+fn with_read_files(request: api::Request) -> api::Request {
+    declaring(request, &[api::ToolType::ReadFiles])
+}
+
+/// A round that streams "Let me look." and then `calls`, each `(id, name, arguments)` in one
+/// piece, ending with `finish_reason`.
+fn calling(calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
+    let mut payloads = vec![text("Let me look.")];
+    for (index, (id, name, arguments)) in (0u64..).zip(calls) {
+        payloads.push(call_pieces(&[(
+            Some(index),
+            Some(id),
+            Some(name),
+            Some(arguments),
+        )]));
+    }
+    payloads.push(finish(finish_reason));
+    payloads.push(usage(20, 5));
+    Canned::sse(&payloads)
+}
+
+fn model_call(id: &str, name: &str, arguments: &str) -> ModelCall {
+    ModelCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+    }
+}
+
+/// The text of each answer message `events` store, in order.
+fn stored_texts(events: &[api::ResponseEvent]) -> Vec<String> {
+    let mut store = Store::default();
+    store.apply(events);
+    store
+        .root()
+        .messages
+        .iter()
+        .filter_map(|message| match &message.message {
+            Some(Kind::AgentOutput(output)) => Some(output.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_messages(messages: &[Value]) -> Vec<&Value> {
+    messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect()
+}
+
+#[test]
+fn a_streamed_read_files_call_goes_out_last_as_a_read_files_action() {
+    let harness = Harness::new(vec![read_files_round("call_x", "Let me look.", READ_ARGS)]);
+
+    let events = harness.run(with_read_files(first_request("what is in a.rs?")));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Let me look.");
+    let shape = shape(&events);
+    assert_eq!(shape[shape.len() - 2..], ["add_messages", "finished"]);
+    let Some(Action::AddMessagesToTask(add)) = actions(&events).last().copied() else {
+        panic!("the calls are the last action");
+    };
+    assert_eq!(add.messages.len(), 1);
+    let calls = added_calls(&events);
+    let [(call, recorded)] = calls.as_slice() else {
+        panic!("expected one call, got {calls:?}");
+    };
+    assert!(!call.tool_call_id.is_empty());
+    assert_eq!(files_read(call), [("/repo/a.rs".to_owned(), vec![(1, 21)])]);
+    assert_eq!(
+        recorded.as_ref(),
+        Some(&model_call("call_x", "read_files", READ_ARGS)),
+        "the call is recorded as the model sent it"
+    );
+    let usage = &finished(&events).token_usage;
+    assert_eq!((usage[0].total_input, usage[0].output), (20, 5));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["function"]["name"], "read_files");
+    assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+}
+
+#[test]
+fn interleaved_calls_are_dispatched_together_in_call_order() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        call_pieces(&[
+            (
+                Some(0),
+                Some("call_a"),
+                Some("read_files"),
+                Some(r#"{"files": [{"pa"#),
+            ),
+            (
+                Some(1),
+                Some("call_b"),
+                Some("read_files"),
+                Some(r#"{"files""#),
+            ),
+        ]),
+        call_pieces(&[(Some(1), None, None, Some(r#": [{"path": "/b"}]}"#))]),
+        call_pieces(&[(Some(0), None, None, Some(r#"th": "/a"}]}"#))]),
+        finish("tool_calls"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("read a and b")));
+
+    assert!(is_done(&events));
+    let Some(Action::AddMessagesToTask(add)) = actions(&events).last().copied() else {
+        panic!("the calls are the last action");
+    };
+    assert_eq!(add.messages.len(), 2, "both calls go out in one action");
+    let calls = added_calls(&events);
+    let read: Vec<_> = calls.iter().map(|(call, _)| files_read(call)).collect();
+    assert_eq!(
+        read,
+        [
+            [("/a".to_owned(), Vec::new())],
+            [("/b".to_owned(), Vec::new())]
+        ]
+    );
+    assert_eq!(
+        calls[0].1,
+        Some(model_call(
+            "call_a",
+            "read_files",
+            r#"{"files": [{"path": "/a"}]}"#
+        ))
+    );
+    assert_ne!(calls[0].0.tool_call_id, calls[1].0.tool_call_id);
+}
+
+#[test]
+fn calls_streamed_without_an_index_are_put_together_by_id() {
+    let cases = [
+        (
+            "every piece carries the id",
+            vec![
+                call_pieces(&[(None, Some("c1"), Some("read_files"), Some(r#"{"files":"#))]),
+                call_pieces(&[(
+                    None,
+                    Some("c2"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+                call_pieces(&[(None, Some("c1"), None, Some(r#" ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a"), ("c2", "/b")],
+        ),
+        (
+            "only the first piece carries the id",
+            vec![
+                call_pieces(&[(None, Some("c1"), Some("read_files"), Some(r#"{"fil"#))]),
+                call_pieces(&[(None, None, None, Some(r#"es": ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "one index reused for calls with different ids",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    Some("c1"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/a"]}"#),
+                )]),
+                call_pieces(&[(
+                    Some(0),
+                    Some("c2"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+            ],
+            vec![("c1", "/a"), ("c2", "/b")],
+        ),
+    ];
+    for (case, mut payloads, expected) in cases {
+        payloads.push(finish("tool_calls"));
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(with_read_files(first_request("read")));
+
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(call, recorded)| (recorded.unwrap().id, files_read(call)[0].0.clone()))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(id, path)| (id.to_owned(), path.to_owned()))
+            .collect();
+        assert_eq!(calls, expected, "{case}");
+    }
+}
+
+#[test]
+fn calls_are_put_together_however_the_server_splits_them() {
+    let cases = [
+        (
+            "the name in pieces",
+            vec![
+                call_pieces(&[(Some(0), Some("c1"), Some("read_"), None)]),
+                call_pieces(&[(Some(0), None, Some("files"), None)]),
+                call_pieces(&[(Some(0), None, None, Some(r#"{"files": ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "the id and name repeated with every piece",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    Some("c1"),
+                    Some("read_files"),
+                    Some(r#"{"files":"#),
+                )]),
+                call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#" ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "calls without ids under one index",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/a"]}"#),
+                )]),
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+        (
+            "calls without ids or indexes",
+            vec![
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/a"]}"#))]),
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/b"]}"#))]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+    ];
+    for (case, mut payloads, expected) in cases {
+        payloads.push(finish("tool_calls"));
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(with_read_files(first_request("read")));
+
+        assert_eq!(
+            harness.transport.requests().len(),
+            1,
+            "{case}: no repair call"
+        );
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(call, recorded)| (recorded.unwrap(), files_read(call)[0].0.clone()))
+            .collect();
+        assert_eq!(calls.len(), expected.len(), "{case}: {calls:?}");
+        for ((recorded, path), (id, expected_path)) in calls.iter().zip(expected) {
+            assert_eq!(recorded.name, "read_files", "{case}");
+            assert_eq!(path, expected_path, "{case}");
+            if !id.is_empty() {
+                assert_eq!(recorded.id, id, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pieces_that_carry_nothing_start_no_call() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        text("Hello."),
+        json!({ "choices": [{ "delta": { "tool_calls": [{}] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "id": "", "function": { "name": "", "arguments": "" } }
+        ] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [null, 7] } }] }),
+        finish("stop"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("hi")));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Hello.");
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(harness.transport.requests().len(), 1, "no repair call");
+}
+
+#[test]
+fn calls_the_server_gave_no_id_get_one_each() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        call_pieces(&[
+            (
+                Some(0),
+                None,
+                Some("read_files"),
+                Some(r#"{"files": ["/a"]}"#),
+            ),
+            (
+                Some(1),
+                None,
+                Some("read_files"),
+                Some(r#"{"files": ["/b"]}"#),
+            ),
+        ]),
+        finish("tool_calls"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    let ids: Vec<_> = added_calls(&events)
+        .into_iter()
+        .map(|(_, recorded)| recorded.unwrap().id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn a_request_that_declares_no_offered_tool_sends_no_tools() {
+    for declared in [vec![], vec![api::ToolType::RunShellCommand]] {
+        let harness = Harness::new(vec![answer(&["ok"])]);
+
+        harness.run(declaring(first_request("hi"), &declared));
+
+        let body = &harness.transport.bodies()[0];
+        assert!(body.get("tools").is_none(), "{declared:?}: {body}");
+    }
+}
+
+#[test]
+fn calls_that_cannot_run_are_not_dispatched_and_the_model_hears_why() {
+    let cases = [
+        (
+            "invalid JSON",
+            calling(&[("call_x", "read_files", r#"{"files": ["#)], "tool_calls"),
+            "not valid JSON",
+            "{}",
+            "read_files",
+        ),
+        (
+            "an unknown tool",
+            calling(&[("call_x", "write_files", READ_ARGS)], "tool_calls"),
+            "no tool named `write_files`",
+            READ_ARGS,
+            "write_files",
+        ),
+        (
+            "a missing field",
+            calling(&[("call_x", "read_files", "{}")], "tool_calls"),
+            "`files` is missing",
+            "{}",
+            "read_files",
+        ),
+        (
+            "an answer cut off at the output limit",
+            calling(&[("call_x", "read_files", READ_ARGS)], "length"),
+            "output token limit",
+            READ_ARGS,
+            "read_files",
+        ),
+    ];
+    for (case, round, error, echoed, name) in cases {
+        let harness = Harness::new(vec![round, answer(&["Sorry."])]);
+
+        let events = harness.run(with_read_files(first_request("read a.rs")));
+
+        assert!(is_done(&events), "{case}");
+        assert!(
+            added_calls(&events).is_empty(),
+            "{case}: nothing is dispatched"
+        );
+        assert_eq!(stored_texts(&events), ["Let me look.", "Sorry."], "{case}");
+        let first = chat_messages_sent(&harness, 0);
+        let second = chat_messages_sent(&harness, 1);
+        assert_eq!(second[..first.len()], first[..], "{case}");
+        assert_eq!(
+            second[first.len()],
+            json!({
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [{
+                    "id": "call_x",
+                    "type": "function",
+                    "function": { "name": name, "arguments": echoed }
+                }]
+            }),
+            "{case}"
+        );
+        assert_eq!(second.len(), first.len() + 2, "{case}");
+        let reply = &second[first.len() + 1];
+        assert_eq!(reply["role"], "tool", "{case}");
+        assert_eq!(reply["tool_call_id"], "call_x", "{case}");
+        assert!(
+            reply["content"].as_str().unwrap().contains(error),
+            "{case}: {reply}"
+        );
+        let usage = &finished(&events).token_usage;
+        assert_eq!(
+            (usage[0].total_input, usage[0].output),
+            (31, 12),
+            "{case}: usage is summed over both model calls"
+        );
+    }
+}
+
+#[test]
+fn a_valid_call_in_a_rejected_batch_is_asked_for_again() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", READ_ARGS),
+                ("call_b", "read_files", "{}"),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Sorry."]),
+    ]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    assert!(added_calls(&events).is_empty());
+    let second = chat_messages_sent(&harness, 1);
+    let replies = tool_messages(&second);
+    assert_eq!(
+        replies[0],
+        &json!({
+            "role": "tool",
+            "tool_call_id": "call_a",
+            "content": "Not run: another call in this batch was invalid. Send this call again."
+        })
+    );
+    assert_eq!(replies[1]["tool_call_id"], "call_b");
+    assert!(
+        replies[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("`files` is missing")
+    );
+}
+
+#[test]
+fn a_round_after_a_rejected_one_dispatches_its_calls() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{}")], "tool_calls"),
+        read_files_round("call_b", "Again.", READ_ARGS),
+    ]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    assert!(is_done(&events));
+    let calls = added_calls(&events);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        Some(model_call("call_b", "read_files", READ_ARGS))
+    );
+    assert_eq!(stored_texts(&events), ["Let me look.", "Again."]);
+}
+
+/// A rejected round lives only in the memory of its request: its calls and their errors are not
+/// stored, and its text joins the text of the round that follows. So the next request's input
+/// extends the first model input of the request before it, but not the input of its repair call.
+#[test]
+fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_rejected_calls() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{}")], "tool_calls"),
+        read_files_round("call_b", "Again.", READ_ARGS),
+        answer(&["It holds alpha."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    ))));
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[2][..sent[0].len()], sent[0][..]);
+    assert!(
+        !sent[2].starts_with(&sent[1]),
+        "the repair call's input is not repeated"
+    );
+    assert_eq!(
+        sent[2][sent[0].len()..],
+        [
+            json!({
+                "role": "assistant",
+                "content": "Let me look.\n\nAgain.",
+                "tool_calls": [{
+                    "id": "call_b",
+                    "type": "function",
+                    "function": { "name": "read_files", "arguments": READ_ARGS }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /repo/a.rs\n1|alpha" }),
+        ]
+    );
+}
+
+#[test]
+fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
+    let bad = || calling(&[("call_x", "read_files", "{}")], "tool_calls");
+    let harness = Harness::new(vec![bad(), bad(), bad()]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unusable_tool_calls");
+    assert!(card.message.contains(MODEL), "{}", card.message);
+    assert_eq!(action_names(card), ["retry"]);
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(harness.transport.requests().len(), 3);
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_eq!(pair[1][..pair[0].len()], pair[0][..]);
+        assert_eq!(pair[1].len(), pair[0].len() + 2);
+    }
+    let usage = &finished(&events).token_usage;
+    assert_eq!((usage[0].total_input, usage[0].output), (60, 15));
+}
+
+#[test]
+fn cancels_go_back_first_then_the_results_then_the_query() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", r#"{"files": ["/a"]}"#),
+                ("call_b", "read_files", r#"{"files": ["/b"]}"#),
+                ("call_c", "read_files", r#"{"files": ["/c"]}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Done."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("read three files")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    store.apply(&first);
+    let sent_context = context("/repo", 200);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![
+            read_files_result(&ids[0], &[("/a", "alpha\n")]),
+            read_files_result(&ids[1], &[("/b", "beta\n")]),
+            UserInputKind::UserQuery(api::request::input::UserQuery {
+                query: "and the third?".to_owned(),
+                ..Default::default()
+            }),
+        ],
+        Some(sent_context.clone()),
+    ))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(result)) => (
+                result.tool_call_id.clone(),
+                match &result.result {
+                    Some(api::message::tool_call_result::Result::ReadFiles(_)) => "read_files",
+                    Some(api::message::tool_call_result::Result::Cancel(())) => "cancel",
+                    other => panic!("unexpected result {other:?}"),
+                },
+                result.context.clone(),
+            ),
+            Some(Kind::UserQuery(query)) => (query.query.clone(), "query", query.context.clone()),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            (ids[2].clone(), "cancel", None),
+            (ids[0].clone(), "read_files", Some(sent_context.clone())),
+            (ids[1].clone(), "read_files", Some(sent_context.clone())),
+            ("and the third?".to_owned(), "query", Some(sent_context)),
+        ]
+    );
+
+    let sent = chat_messages_sent(&harness, 1);
+    let tail = &sent[sent.len() - 5..];
+    assert_eq!(
+        tail[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["call_a", "call_b", "call_c"]
+    );
+    assert_eq!(
+        tail[1..4],
+        [
+            json!({ "role": "tool", "tool_call_id": "call_a", "content": "File: /a\n1|alpha" }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /b\n1|beta" }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_c",
+                "content": "The call was cancelled and did not run."
+            }),
+        ]
+    );
+    assert_eq!(tail[4]["role"], "user");
+    assert!(
+        tail[4]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("and the third?")
+    );
+}
+
+/// The messages the opening `AddMessagesToTask` writes back, in order.
+fn written_inputs(events: &[api::ResponseEvent]) -> Vec<&api::Message> {
+    let Some(Action::AddMessagesToTask(add)) = actions(events).first().copied() else {
+        panic!("the inputs are written back first");
+    };
+    add.messages.iter().collect()
+}
+
+#[test]
+fn results_alone_go_back_after_the_cancels_so_the_last_input_is_a_result() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", r#"{"files": ["/a"]}"#),
+                ("call_b", "read_files", r#"{"files": ["/b"]}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Done."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("read both")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&ids[0], &[("/a", "alpha\n")])],
+        None,
+    ))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+                ..
+            })) => format!("cancel {tool_call_id}"),
+            Some(Kind::ToolCallResult(result)) => format!("result {}", result.tool_call_id),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [format!("cancel {}", ids[1]), format!("result {}", ids[0])]
+    );
+}
+
+#[test]
+fn a_call_stored_without_the_models_own_call_is_neither_cancelled_nor_sent() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["Hello."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("read"))));
+    for message in &mut store.tasks[0].messages {
+        if let Some(Kind::ToolCall(_)) = message.message {
+            message.server_message_data.clear();
+        }
+    }
+
+    let events = harness.run(with_read_files(store.request(query_input("hi", None))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| matches!(message.message, Some(Kind::UserQuery(_))))
+        .collect();
+    assert_eq!(written, [true], "only the query is written back");
+    let sent = chat_messages_sent(&harness, 1);
+    assert!(
+        sent.iter()
+            .all(|message| message.get("tool_calls").is_none() && message["role"] != "tool"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_resume_cancels_the_calls_left_without_a_result() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["Never mind."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("read"))));
+
+    let events = harness.run(with_read_files(store.request(resume_input())));
+
+    assert!(matches!(
+        &added_messages(&events)[0].message,
+        Some(Kind::ToolCallResult(api::message::ToolCallResult {
+            result: Some(api::message::tool_call_result::Result::Cancel(())),
+            ..
+        }))
+    ));
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        sent.last(),
+        Some(&json!({
+            "role": "tool",
+            "tool_call_id": "call_x",
+            "content": "The call was cancelled and did not run."
+        }))
+    );
+}
+
+#[test]
+fn a_tool_round_rebuilds_the_same_input_after_a_restore_and_later_inputs_extend_it() {
+    let canned = || {
+        vec![
+            read_files_round("call_x", "Let me look.", READ_ARGS),
+            answer(&["It holds alpha."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+    store.apply(&harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(with_read_files(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[2..].to_vec());
+    after_restore.run(with_read_files(
+        restored.request(query_input("thanks", None)),
+    ));
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[1][..sent[0].len()], sent[0][..]);
+    assert_eq!(sent[2][..sent[1].len()], sent[1][..]);
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[2],
+        "a restored conversation rebuilds the same input"
+    );
+    assert_eq!(
+        sent[1][sent[0].len()..],
+        [
+            json!({
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [{
+                    "id": "call_x",
+                    "type": "function",
+                    "function": { "name": "read_files", "arguments": READ_ARGS }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_x", "content": "File: /repo/a.rs\n1|alpha" }),
+        ]
+    );
+    assert_eq!(tool_messages(&sent[2]).len(), 1, "one result per call");
+}
+
+#[test]
+fn reasoning_goes_back_on_the_tool_call_message_and_not_on_plain_answers() {
+    let harness = Harness::new(vec![
+        Canned::sse(&[
+            reasoning("reasoning", "I should read it."),
+            text("Let me look."),
+            call_pieces(&[(Some(0), Some("call_x"), Some("read_files"), Some(READ_ARGS))]),
+            finish("tool_calls"),
+        ]),
+        Canned::sse(&[
+            reasoning("reasoning", "That settles it."),
+            text("It holds alpha."),
+            finish("stop"),
+        ]),
+        answer(&["Bye."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+    store.apply(&harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    )))));
+    harness.run(with_read_files(store.request(query_input("bye", None))));
+
+    for index in [1, 2] {
+        let sent = chat_messages_sent(&harness, index);
+        let with_calls = sent
+            .iter()
+            .find(|message| message.get("tool_calls").is_some())
+            .unwrap();
+        assert_eq!(
+            with_calls["reasoning"], "I should read it.",
+            "request {index}"
+        );
+    }
+    let third = chat_messages_sent(&harness, 2);
+    let answer = third
+        .iter()
+        .find(|message| message["content"] == "It holds alpha.")
+        .unwrap();
+    assert_eq!(
+        answer,
+        &json!({ "role": "assistant", "content": "It holds alpha." }),
+        "a plain answer sends no reasoning back"
+    );
 }

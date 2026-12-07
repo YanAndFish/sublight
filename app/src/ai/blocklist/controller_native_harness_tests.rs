@@ -6,9 +6,8 @@
 //! Streams are test doubles, and every command the canned responses queue waits for approval
 //! instead of running and reporting back. Reads of a command's output need no approval, so they
 //! run against the pane's terminal model, where a test can start and finish a command by hand.
-//! The one test without doubles,
-//! `harness_answers_persist_restore_and_extend_the_same_model_input`, sends its requests through
-//! the harness to a scripted endpoint on loopback.
+//! The tests that drive the harness itself have no doubles: they send their requests through it to
+//! a scripted endpoint on loopback.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,11 +20,12 @@ use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
+use instant::Instant;
 use parking_lot::FairMutex;
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
-use warp_core::offline::override_offline;
+use warp_core::offline::{override_offline, override_offline_on_all_threads};
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
@@ -35,6 +35,9 @@ use warp_multi_agent_api::message::Message as Kind;
 use warp_multi_agent_api::message::tool_call::Tool;
 use warp_multi_agent_api::message::tool_call::read_shell_command_output::Delay;
 use warp_multi_agent_api::message::tool_call::run_shell_command::WaitUntilCompleteValue;
+use warp_multi_agent_api::read_shell_command_output_result::Result as ReadOutcome;
+use warp_multi_agent_api::request::input::tool_call_result::Result as SentResult;
+use warp_multi_agent_api::request::input::user_inputs::user_input::Input as SentInput;
 use warp_multi_agent_api::response_event::{self, StreamFinished, StreamInit, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent};
 use warpui::r#async::Timer;
@@ -47,21 +50,23 @@ use crate::ai::agent::conversation::{AIConversation, AIConversationId, Conversat
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, CancellationReason, FinishedAIAgentOutput, PassiveSuggestionTrigger,
-    ReadShellCommandOutputResult, RequestCommandOutputResult, RunningCommand, ShellCommandDelay,
-    UserQueryMode,
+    AIAgentOutputStatus, AnyFileContent, CancellationReason, FileContext, FinishedAIAgentOutput,
+    PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult,
+    RequestCommandOutputResult, RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
-    ControllerHarness, controller_harness, conversation_status, has_unfinished_actions,
-    let_background_work_settle, settle,
+    ControllerHarness, controller_harness, conversation_status, exchange_count,
+    has_unfinished_actions, let_background_work_settle, record_statuses, settle,
 };
 use crate::ai::blocklist::{
     AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RecordingController,
     RequestInput, ResponseStream, ResponseStreamId, ShellCommandExecutor,
 };
 use crate::ai::custom_endpoints;
+use crate::ai::execution_profiles::ActionPermission;
+use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::LLMId;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
@@ -2170,13 +2175,13 @@ fn chat_answer(parts: &[&str]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Sends `query` on the conversation through the agent request path while offline, and applies the
+/// Sends `input` on the conversation through the agent request path while offline, and applies the
 /// events the harness answers with the way the controller applies a server response.
-async fn harness_turn(
+async fn harness_request(
     app: &mut App,
     harness: &ControllerHarness,
     conversation_id: AIConversationId,
-    query: &str,
+    input: Vec<AIAgentInput>,
 ) {
     let mut params = harness.update_controller(app, |controller, ctx| {
         controller
@@ -2189,7 +2194,9 @@ async fn harness_turn(
             .expect("the request params build")
             .1
     });
-    params.input = vec![user_query_input(query)];
+    params.input = input.clone();
+    // The request declares the tools the pane supports, as the controller's own requests do.
+    params.supported_tools_override = None;
     let (_cancel, cancellation_rx) = oneshot::channel();
     let events = generate_multi_agent_output(
         ServerApiProvider::new_for_test().get(),
@@ -2204,14 +2211,19 @@ async fn harness_turn(
     .await;
 
     let root = optimistic_root_id(app, conversation_id);
-    let (_, stream) = start_request(
-        app,
-        harness,
-        conversation_id,
-        vec![(root, vec![user_query_input(query)])],
-    );
+    let (_, stream) = start_request(app, harness, conversation_id, vec![(root, input)]);
     emit(app, &stream, events);
     end_stream(app, &stream);
+}
+
+/// Sends `query` through [`harness_request`] and waits for the turn to succeed.
+async fn harness_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    query: &str,
+) {
+    harness_request(app, harness, conversation_id, vec![user_query_input(query)]).await;
     settle(app, |app| {
         conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
     })
@@ -2318,6 +2330,415 @@ fn harness_answers_persist_restore_and_extend_the_same_model_input() {
             "the second model input extends the first:\n{first:#?}\n{second:#?}"
         );
         assert_eq!(second.len(), first.len() + 2, "{second:#?}");
+    });
+}
+
+/// A Chat Completions stream that says `text`, then calls `read_files` with `arguments`, sent in
+/// two pieces.
+fn chat_read_files_call(text: &str, arguments: &str) -> Vec<u8> {
+    let (head, tail) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
+    [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": text } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0, "id": "call_read", "type": "function",
+            "function": { "name": "read_files", "arguments": head }
+        }] } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0, "function": { "arguments": tail }
+        }] } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect::<String>()
+    .into_bytes()
+}
+
+/// The harness's real events for a `read_files` round go through the controller: the call becomes
+/// a ReadFiles action that runs against the file, its result goes out as the next request's input
+/// and reaches the model as a tool message, and a restored conversation sends the same history and
+/// rebuilds the same model input.
+#[test]
+fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
+    App::test((), |mut app| async move {
+        // The controller sends the follow-up with the result from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let file = tempfile::Builder::new()
+            .suffix(".txt")
+            .tempfile()
+            .expect("a temporary file");
+        std::fs::write(file.path(), "hello\nworld\n").expect("the file is written");
+        let path = file.path().to_str().expect("a UTF-8 path").to_owned();
+        let arguments = serde_json::json!({ "files": [{ "path": path }] }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = bodies.clone();
+        let call_arguments = arguments.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let after_results = body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .is_some_and(|last| last["role"] == "tool");
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(body);
+                match (bodies.len(), after_results) {
+                    (1, _) => chat_read_files_call("Let me look.", &call_arguments),
+                    (_, true) => chat_answer(&["It says hello."]),
+                    (_, false) => chat_answer(&["You are welcome."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "what is in the file?").await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().count() == 2
+            }) && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        let (call_id, read_result) = with_conversation(&app, conversation_id, |conversation| {
+            let exchanges: Vec<_> = conversation.root_task_exchanges().collect();
+            let output = exchanges[0].output_status.output().expect("output").get();
+            let action = output.actions().next().expect("the call is an action");
+            let AIAgentActionType::ReadFiles(ReadFilesRequest { locations }) = &action.action
+            else {
+                panic!("expected a ReadFiles action, got {:?}", action.action);
+            };
+            assert_eq!(
+                locations
+                    .iter()
+                    .map(|location| (location.name.as_str(), location.lines.is_empty()))
+                    .collect::<Vec<_>>(),
+                [(path.as_str(), true)]
+            );
+            let sent = exchanges[1].input[0]
+                .action_result()
+                .expect("the follow-up carries the call's result");
+            assert_eq!(sent.id, action.id);
+            (action.id.clone(), sent.result.clone())
+        });
+        assert!(
+            matches!(
+                &read_result,
+                AIAgentActionResultType::ReadFiles(ReadFilesResult::Success { files, .. })
+                    if files.len() == 1
+            ),
+            "{read_result:?}"
+        );
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        let call_id = call_id.to_string();
+        let history: Vec<_> = lines(&next_request_task(&app, conversation_id, &root))
+            .into_iter()
+            .map(|line| line.replace(&call_id, "<call>"))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                "user_query:what is in the file?",
+                "output:Let me look.",
+                "tool_call:<call>",
+                "tool_result:<call>",
+                "output:It says hello."
+            ]
+        );
+
+        {
+            let bodies = bodies.lock().unwrap();
+            let [first, second] = bodies.as_slice() else {
+                panic!("expected two model calls, got {}", bodies.len());
+            };
+            assert_eq!(first["tools"][0]["function"]["name"], "read_files");
+            let first = first["messages"].as_array().unwrap();
+            let second = second["messages"].as_array().unwrap();
+            assert!(second.starts_with(first), "{second:#?}");
+            assert_eq!(
+                second[first.len()..],
+                [
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": "Let me look.",
+                        "tool_calls": [{
+                            "id": "call_read",
+                            "type": "function",
+                            "function": { "name": "read_files", "arguments": arguments }
+                        }]
+                    }),
+                    serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": "call_read",
+                        "content": format!("File: {path}\n1|hello\n2|world")
+                    }),
+                ]
+            );
+        }
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+        let terminal_id = harness.terminal_id();
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                history.restore_conversations(terminal_id, vec![restored], ctx);
+            });
+        });
+        harness_turn(&mut app, &harness, conversation_id, "thanks").await;
+
+        let bodies = bodies.lock().unwrap();
+        let [_, second, third] = bodies.as_slice() else {
+            panic!("expected three model calls, got {}", bodies.len());
+        };
+        let second = second["messages"].as_array().unwrap();
+        let third = third["messages"].as_array().unwrap();
+        assert!(
+            third.starts_with(second),
+            "the restored conversation extends the model input:\n{second:#?}\n{third:#?}"
+        );
+        assert_eq!(third.len(), second.len() + 2, "{third:#?}");
+    });
+}
+
+/// How long a wait that spans requests the controller sends on its own may take. Those go out from
+/// a background thread to a server on loopback, which a loaded machine can hold up for seconds.
+const SLOW_SETTLE: Duration = Duration::from_secs(60);
+
+/// Polls `done` until it returns true, for up to [`SLOW_SETTLE`].
+async fn settle_slowly(app: &mut App, mut done: impl FnMut(&mut App) -> bool) {
+    let deadline = Instant::now() + SLOW_SETTLE;
+    while !done(app) {
+        assert!(
+            Instant::now() < deadline,
+            "condition was not met within {SLOW_SETTLE:?}"
+        );
+        Timer::after(Duration::from_millis(5)).await;
+    }
+}
+
+/// A Chat Completions stream that calls `read_files` once for each of `paths`, each call in one
+/// piece.
+fn chat_read_files_calls(paths: &[&str]) -> Vec<u8> {
+    let calls: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            serde_json::json!({
+                "index": index, "id": format!("call_{index}"), "type": "function",
+                "function": {
+                    "name": "read_files",
+                    "arguments": serde_json::json!({ "files": [{ "path": path }] }).to_string()
+                }
+            })
+        })
+        .collect();
+    [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": calls } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect::<String>()
+    .into_bytes()
+}
+
+/// The result of a `read_files` call that read `path` whole.
+fn file_read_input(
+    action_id: &AIAgentActionId,
+    task_id: &TaskId,
+    path: &str,
+    content: &str,
+) -> AIAgentInput {
+    AIAgentInput::ActionResult {
+        result: AIAgentActionResult {
+            id: action_id.clone(),
+            task_id: task_id.clone(),
+            result: AIAgentActionResultType::ReadFiles(ReadFilesResult::Success {
+                files: vec![FileContext::new(
+                    path.to_owned(),
+                    AnyFileContent::StringContent(content.to_owned()),
+                    None,
+                    None,
+                )],
+                failed_files: Vec::new(),
+            }),
+        },
+        context: Arc::new([]),
+    }
+}
+
+/// A follow-up that answers one call of a round and leaves the other without a result, as when the
+/// user rejects one of two reads, is restored as an answered turn rather than a cancelled one. A
+/// third turn follows it, because the restore judges an exchange by its last input only when a
+/// later exchange follows.
+#[test]
+fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                let mut calls = counted.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => chat_read_files_calls(&["/repo/a.txt", "/repo/b.txt"]),
+                    2 => chat_answer(&["Only a.txt was read."]),
+                    _ => chat_answer(&["You are welcome."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        // Reads then wait for approval, so the test decides which call gets a result.
+        let terminal_view_id = harness.terminal_id();
+        app.update(|ctx| {
+            AIExecutionProfilesModel::handle(ctx).update(ctx, |profiles, ctx| {
+                profiles.set_read_files(
+                    profiles.active_profile(Some(terminal_view_id), ctx).id(),
+                    &ActionPermission::AlwaysAsk,
+                    ctx,
+                );
+            });
+        });
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("read a.txt and b.txt")],
+        )
+        .await;
+        let (read, unanswered) = with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation
+                .root_task_exchanges()
+                .next()
+                .expect("the first exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let ids: Vec<_> = output.actions().map(|action| action.id.clone()).collect();
+            let [read, unanswered] = ids.as_slice() else {
+                panic!("expected two calls, got {ids:?}");
+            };
+            (read.clone(), unanswered.clone())
+        });
+        let root = optimistic_root_id(&app, conversation_id);
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![file_read_input(&read, &root, "/repo/a.txt", "alpha\n")],
+        )
+        .await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation
+                    .root_task_exchanges()
+                    .nth(1)
+                    .is_some_and(|exchange| {
+                        matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                    })
+            })
+        })
+        .await;
+
+        let history: Vec<_> = lines(&next_request_task(&app, conversation_id, &root.to_string()))
+            .into_iter()
+            .map(|line| {
+                line.replace(&read.to_string(), "<read>")
+                    .replace(&unanswered.to_string(), "<unanswered>")
+            })
+            .collect();
+        assert_eq!(
+            history[history.len() - 3..],
+            [
+                "tool_result:<unanswered>",
+                "tool_result:<read>",
+                "output:Only a.txt was read."
+            ]
+        );
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("thanks")],
+        )
+        .await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation
+                    .root_task_exchanges()
+                    .nth(2)
+                    .is_some_and(|exchange| {
+                        matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                    })
+            })
+        })
+        .await;
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        let exchanges: Vec<_> = restored.root_task_exchanges().collect();
+        let [_, answered_one, _] = exchanges.as_slice() else {
+            panic!("expected three exchanges, got {}", exchanges.len());
+        };
+        assert!(
+            matches!(
+                &answered_one.output_status,
+                AIAgentOutputStatus::Finished {
+                    finished_output: FinishedAIAgentOutput::Success { .. }
+                }
+            ),
+            "{:?}",
+            answered_one.output_status
+        );
     });
 }
 
@@ -2436,7 +2857,6 @@ fn a_rollback_withdraws_the_round_from_the_task_the_block_the_snapshot_and_the_n
     App::test((), |mut app| async move {
         let harness = controller_harness(&mut app);
         let mut persistence = PersistenceLog::install(&mut app);
-        let (_recorder, events) = record_task_events(&mut app);
         let conversation_id = new_conversation(&mut app, &harness);
         let optimistic_root = optimistic_root_id(&app, conversation_id);
         let (_, stream) = start_request(
@@ -2479,15 +2899,9 @@ fn a_rollback_withdraws_the_round_from_the_task_the_block_the_snapshot_and_the_n
         assert!(before.contains("WITHDRAWN thought goes on"), "{before}");
         assert!(before.contains("WITHDRAWN text goes on"), "{before}");
 
-        events.lock().unwrap().clear();
         emit(&mut app, &stream, vec![actions(vec![rollback()])]);
         let after = rendered_output(&app, conversation_id, 0);
         assert!(!after.contains("WITHDRAWN"), "{after}");
-        let recorded = events.lock().unwrap().clone();
-        assert!(
-            recorded.is_empty(),
-            "the rollback tells no view to redraw: {recorded:?}"
-        );
         assert_eq!(
             lines(&next_request_task(&app, conversation_id, ROOT)),
             vec!["user_query:clean up"]
@@ -2594,8 +3008,117 @@ fn a_rollback_withdraws_the_round_from_the_task_the_block_the_snapshot_and_the_n
     });
 }
 
-/// Calls are picked up for execution when the stream ends, not when they arrive, so a call a
-/// rollback withdraws before then never runs.
+/// A request whose stream has sent the query and then, inside a transaction, a round of output.
+fn stream_a_round_in_a_transaction(
+    app: &mut App,
+    harness: &ControllerHarness,
+) -> ModelHandle<ResponseStream> {
+    let conversation_id = new_conversation(app, harness);
+    let optimistic_root = optimistic_root_id(app, conversation_id);
+    let (_, stream) = start_request(
+        app,
+        harness,
+        conversation_id,
+        vec![(optimistic_root, vec![user_query_input("clean up")])],
+    );
+    emit(
+        app,
+        &stream,
+        vec![
+            init("req-1"),
+            actions(vec![
+                create_root(ROOT),
+                add(
+                    ROOT,
+                    vec![message("m-uq-1", ROOT, "req-1", user_query("clean up"))],
+                ),
+            ]),
+            actions(vec![begin()]),
+            actions(vec![add(
+                ROOT,
+                vec![message("m-out-1", ROOT, "req-1", output("WITHDRAWN text"))],
+            )]),
+        ],
+    );
+    stream
+}
+
+/// The withdrawn text stays on screen until a later event redraws the block.
+#[test]
+fn a_rollback_does_not_redraw_the_block() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (_recorder, events) = record_task_events(&mut app);
+        let stream = stream_a_round_in_a_transaction(&mut app, &harness);
+
+        events.lock().unwrap().clear();
+        emit(&mut app, &stream, vec![actions(vec![rollback()])]);
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            recorded.is_empty(),
+            "the rollback tells no view to redraw: {recorded:?}"
+        );
+    });
+}
+
+/// The events that take withdrawn text off the screen: the next message the stream adds, and the
+/// end of the stream. Opening the next round's transaction is not one of them.
+#[test]
+fn after_a_rollback_the_next_message_and_the_stream_end_redraw_the_block() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (_recorder, events) = record_task_events(&mut app);
+        let stream = stream_a_round_in_a_transaction(&mut app, &harness);
+        emit(&mut app, &stream, vec![actions(vec![rollback()])]);
+
+        events.lock().unwrap().clear();
+        emit(&mut app, &stream, vec![actions(vec![begin()])]);
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            recorded.is_empty(),
+            "opening a transaction tells no view to redraw: {recorded:?}"
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![actions(vec![add(
+                ROOT,
+                vec![message("m-out-2", ROOT, "req-1", output("KEPT text"))],
+            )])],
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["updated_exchange"],
+            "the next message redraws the block"
+        );
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![commit()]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-3", ROOT, "req-1", output("WITHDRAWN again"))],
+                )]),
+                actions(vec![rollback()]),
+            ],
+        );
+        events.lock().unwrap().clear();
+        emit(&mut app, &stream, vec![done()]);
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["updated_exchange"],
+            "the end of the stream redraws the block"
+        );
+    });
+}
+
+/// Why a rollback is enough to withdraw a command the harness decides not to send: nothing runs a
+/// call until the transport ends the stream, after `StreamFinished`.
 #[test]
 fn calls_are_picked_up_when_the_stream_ends_so_a_rolled_back_call_never_runs() {
     App::test((), |mut app| async move {
@@ -2796,7 +3319,8 @@ fn a_rollback_restores_each_task_as_the_first_add_inside_the_transaction_found_i
             vec!["user_query:say hello", "output:Hello, appended"],
             "an append alone leaves nothing to restore"
         );
-        assert!(rendered_output(&app, conversation_id, 0).contains("Hello, appended"));
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("Hello, appended"), "{rendered}");
 
         emit(
             &mut app,
@@ -2869,7 +3393,8 @@ fn replacing_a_streamed_message_redraws_the_block_and_changes_the_next_request_a
                 ]),
             ],
         );
-        assert!(rendered_output(&app, conversation_id, 0).contains("ORIGINAL text"));
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("ORIGINAL text"), "{rendered}");
 
         events.lock().unwrap().clear();
         emit(
@@ -3046,7 +3571,8 @@ fn stopping_mid_transaction_keeps_the_streamed_round_and_closes_the_transaction(
             lines(&next_request_task(&app, conversation_id, ROOT)),
             vec!["user_query:say hello", "output:PARTIAL"]
         );
-        assert!(rendered_output(&app, conversation_id, 0).contains("PARTIAL"));
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("PARTIAL"), "{rendered}");
 
         let (_, stream) = start_request(
             &mut app,
@@ -3113,7 +3639,7 @@ fn read_call(tool_call_id: &str, command_id: &str) -> Kind {
     })
 }
 
-fn read_result(tool_call_id: &str, result: api::read_shell_command_output_result::Result) -> Kind {
+fn read_result(tool_call_id: &str, result: ReadOutcome) -> Kind {
     Kind::ToolCallResult(api::message::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
         context: None,
@@ -3215,15 +3741,19 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
             let exchange = conversation.root_task_exchanges().next().expect("exchange");
             let output = exchange.output_status.output().expect("output").get();
             let action = output.actions().next().expect("the command is an action");
-            assert!(matches!(
-                &action.action,
-                AIAgentActionType::RequestCommandOutput {
-                    is_risky: Some(true),
-                    is_read_only: Some(false),
-                    wait_until_completion: true,
-                    ..
-                }
-            ));
+            assert!(
+                matches!(
+                    &action.action,
+                    AIAgentActionType::RequestCommandOutput {
+                        is_risky: Some(true),
+                        is_read_only: Some(false),
+                        wait_until_completion: true,
+                        ..
+                    }
+                ),
+                "{:?}",
+                action.action
+            );
         });
 
         root_turn(
@@ -3259,13 +3789,17 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
             let output = exchange.output_status.output().expect("output").get();
             let action = output.actions().next().expect("the read is an action");
             assert_eq!(action.task_id, TaskId::new(ROOT.to_owned()));
-            assert!(matches!(
-                &action.action,
-                AIAgentActionType::ReadShellCommandOutput {
-                    block_id,
-                    delay: Some(ShellCommandDelay::OnCompletion),
-                } if *block_id == BlockId::from(COMMAND_ID.to_owned())
-            ));
+            assert!(
+                matches!(
+                    &action.action,
+                    AIAgentActionType::ReadShellCommandOutput {
+                        block_id,
+                        delay: Some(ShellCommandDelay::OnCompletion),
+                    } if *block_id == BlockId::from(COMMAND_ID.to_owned())
+                ),
+                "{:?}",
+                action.action
+            );
         });
 
         root_turn(
@@ -3292,7 +3826,7 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
                     "req-3",
                     read_result(
                         "read-1",
-                        api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(
+                        ReadOutcome::LongRunningCommandSnapshot(
                             api::LongRunningShellCommandSnapshot {
                                 output: "still listening".to_owned(),
                                 command_id: COMMAND_ID.to_owned(),
@@ -3330,15 +3864,13 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
                     "req-4",
                     read_result(
                         "read-2",
-                        api::read_shell_command_output_result::Result::CommandFinished(
-                            api::ShellCommandFinished {
-                                output: "bye\n".to_owned(),
-                                exit_code: 0,
-                                command_id: COMMAND_ID.to_owned(),
-                                start_ts: None,
-                                finish_ts: None,
-                            },
-                        ),
+                        ReadOutcome::CommandFinished(api::ShellCommandFinished {
+                            output: "bye\n".to_owned(),
+                            exit_code: 0,
+                            command_id: COMMAND_ID.to_owned(),
+                            start_ts: None,
+                            finish_ts: None,
+                        }),
                     ),
                 ),
                 message("m-out-4", ROOT, "req-4", output("The server stopped.")),
@@ -3369,39 +3901,47 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
         );
         let exchanges = restored.root_task_exchanges().collect::<Vec<_>>();
         assert_eq!(exchanges.len(), 4);
+        let restored_read = exchanges[1].output_status.output().expect("output").get();
         assert!(
-            exchanges[1]
-                .output_status
-                .output()
-                .expect("output")
-                .get()
-                .actions()
-                .any(|action| matches!(
-                    action.action,
-                    AIAgentActionType::ReadShellCommandOutput {
-                        delay: Some(ShellCommandDelay::OnCompletion),
-                        ..
-                    }
-                ))
-        );
-        assert!(matches!(
-            &exchanges[2].input[0]
-                .action_result()
-                .expect("a result")
-                .result,
-            AIAgentActionResultType::ReadShellCommandOutput(
-                ReadShellCommandOutputResult::LongRunningCommandSnapshot {
-                    is_preempted: true,
+            restored_read.actions().any(|action| matches!(
+                action.action,
+                AIAgentActionType::ReadShellCommandOutput {
+                    delay: Some(ShellCommandDelay::OnCompletion),
                     ..
                 }
-            )
-        ));
-        assert!(matches!(
-            &exchanges[3].input[0].action_result().expect("a result").result,
-            AIAgentActionResultType::ReadShellCommandOutput(
-                ReadShellCommandOutputResult::CommandFinished { output, .. }
-            ) if output == "bye\n"
-        ));
+            )),
+            "the restored read still waits for completion: {:?}",
+            restored_read.actions().collect::<Vec<_>>()
+        );
+        let snapshot = &exchanges[2].input[0]
+            .action_result()
+            .expect("a result")
+            .result;
+        assert!(
+            matches!(
+                snapshot,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::LongRunningCommandSnapshot {
+                        is_preempted: true,
+                        ..
+                    }
+                )
+            ),
+            "{snapshot:?}"
+        );
+        let finished = &exchanges[3].input[0]
+            .action_result()
+            .expect("a result")
+            .result;
+        assert!(
+            matches!(
+                finished,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::CommandFinished { output, .. }
+                ) if output == "bye\n"
+            ),
+            "{finished:?}"
+        );
     });
 }
 
@@ -3409,9 +3949,6 @@ fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
 /// result, while a cancelled read sends nothing, so its call reaches the harness unanswered.
 #[test]
 fn read_results_reach_the_harness_as_call_results_except_a_cancelled_read() {
-    use api::read_shell_command_output_result::Result as ReadOutcome;
-    use api::request::input::tool_call_result::Result as SentResult;
-
     let sent_snapshot =
         SentResult::try_from(ReadShellCommandOutputResult::LongRunningCommandSnapshot {
             command: "npm run dev".to_owned(),
@@ -3422,13 +3959,16 @@ fn read_results_reach_the_harness_as_call_results_except_a_cancelled_read() {
             is_preempted: true,
             activity: None,
         });
-    assert!(matches!(
-        sent_snapshot,
-        Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
-            result: Some(ReadOutcome::LongRunningCommandSnapshot(snapshot)),
-            ..
-        })) if snapshot.is_preempted && snapshot.command_id == "blk-1"
-    ));
+    assert!(
+        matches!(
+            &sent_snapshot,
+            Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+                result: Some(ReadOutcome::LongRunningCommandSnapshot(snapshot)),
+                ..
+            })) if snapshot.is_preempted && snapshot.command_id == "blk-1"
+        ),
+        "{sent_snapshot:?}"
+    );
 
     let sent_finished = SentResult::try_from(ReadShellCommandOutputResult::CommandFinished {
         command: "npm run dev".to_owned(),
@@ -3438,18 +3978,22 @@ fn read_results_reach_the_harness_as_call_results_except_a_cancelled_read() {
         start_ts: None,
         completed_ts: None,
     });
-    assert!(matches!(
-        sent_finished,
-        Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
-            result: Some(ReadOutcome::CommandFinished(finished)),
-            ..
-        })) if finished.exit_code == 3 && finished.output == "bye\n"
-    ));
+    assert!(
+        matches!(
+            &sent_finished,
+            Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+                result: Some(ReadOutcome::CommandFinished(finished)),
+                ..
+            })) if finished.exit_code == 3 && finished.output == "bye\n"
+        ),
+        "{sent_finished:?}"
+    );
 
-    assert!(matches!(
-        SentResult::try_from(ReadShellCommandOutputResult::Cancelled),
-        Err(ConvertToAPITypeError::Ignore)
-    ));
+    let sent_cancelled = SentResult::try_from(ReadShellCommandOutputResult::Cancelled);
+    assert!(
+        matches!(sent_cancelled, Err(ConvertToAPITypeError::Ignore)),
+        "{sent_cancelled:?}"
+    );
 }
 
 /// Starts a command in the pane's terminal that is still running, as an agent's command is once
@@ -3458,6 +4002,7 @@ fn start_long_running_command(
     app: &mut App,
     harness: &ControllerHarness,
 ) -> (Arc<FairMutex<TerminalModel>>, BlockId) {
+    // A read that sees its command finish reports to this singleton, which only the app registers.
     if !app.read(|ctx| ctx.has_singleton_model::<RecordingController>()) {
         app.add_singleton_model(|_| RecordingController::new());
     }
@@ -3553,43 +4098,45 @@ fn report_precmd(app: &mut App, harness: &ControllerHarness) {
     });
 }
 
-/// The read runs without approval and with no CLI subtask, waits past the deadline at which a
-/// command call returns its snapshot while the user's typing still reaches the command, and its
-/// result goes back in the root task.
+/// A conversation whose read of a running command has started waiting, which it does without
+/// approval.
+async fn read_waiting_on_a_running_command(
+    app: &mut App,
+    harness: &ControllerHarness,
+) -> (
+    Arc<FairMutex<TerminalModel>>,
+    BlockId,
+    AIConversationId,
+    AIAgentActionId,
+) {
+    let (terminal_model, block_id) = start_long_running_command(app, harness);
+    let conversation_id = new_conversation(app, harness);
+    read_turn(app, harness, conversation_id, &block_id);
+    let read = AIAgentActionId::from("read-1".to_owned());
+    settle(app, |app| {
+        matches!(
+            action_status(app, harness, &read),
+            Some(AIActionStatus::RunningAsync)
+        )
+    })
+    .await;
+    (terminal_model, block_id, conversation_id, read)
+}
+
+/// The read keeps waiting past the deadline at which a command call returns its snapshot.
 #[test]
 fn a_read_in_the_root_task_waits_for_the_running_command_and_reports_it_finished() {
     App::test((), |mut app| async move {
         let harness = controller_harness(&mut app);
-        let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
-        let conversation_id = new_conversation(&mut app, &harness);
-        read_turn(&mut app, &harness, conversation_id, &block_id);
-        let read = AIAgentActionId::from("read-1".to_owned());
-        settle(&mut app, |app| {
-            matches!(
-                action_status(app, &harness, &read),
-                Some(AIActionStatus::RunningAsync)
-            )
-        })
-        .await;
+        let (terminal_model, block_id, conversation_id, read) =
+            read_waiting_on_a_running_command(&mut app, &harness).await;
 
         Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION + Duration::from_millis(500)).await;
         let_background_work_settle(&mut app).await;
-        assert!(matches!(
-            action_status(&app, &harness, &read),
-            Some(AIActionStatus::RunningAsync)
-        ));
+        let status = action_status(&app, &harness, &read);
         assert!(
-            !terminal_model
-                .lock()
-                .block_list()
-                .active_block()
-                .is_agent_in_control()
-        );
-        assert!(
-            harness.terminal.update(&mut app, |view, ctx| {
-                view.write_user_bytes_to_pty(b"y".to_vec(), ctx)
-            }),
-            "what the user types goes to the command while the read waits"
+            matches!(status, Some(AIActionStatus::RunningAsync)),
+            "{status:?}"
         );
 
         terminal_model.lock().finish_block();
@@ -3632,24 +4179,32 @@ fn a_read_in_the_root_task_waits_for_the_running_command_and_reports_it_finished
     });
 }
 
-/// Cancelling the conversation during a read ends the wait but leaves the command running in the
-/// terminal. A follow-up query cancels this way. The Stop button does not while a command runs: it
-/// interrupts the command instead.
+/// While a read waits, the terminal's data layer still writes the user's bytes to the command. Only
+/// the data layer: the view keeps keystrokes in the agent input while a read waits, so what the
+/// user types does not reach the command.
+#[test]
+fn a_waiting_read_leaves_the_command_writable_at_the_data_layer() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        read_waiting_on_a_running_command(&mut app, &harness).await;
+
+        assert!(
+            harness.terminal.update(&mut app, |view, ctx| {
+                view.write_user_bytes_to_pty(b"y".to_vec(), ctx)
+            }),
+            "the data layer writes the bytes to the command while the read waits"
+        );
+    });
+}
+
+/// A manual cancellation marks the conversation cancelled and leaves the read's call in the history
+/// without a result, which the harness has to answer before the next model call.
 #[test]
 fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
     App::test((), |mut app| async move {
         let harness = controller_harness(&mut app);
-        let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
-        let conversation_id = new_conversation(&mut app, &harness);
-        read_turn(&mut app, &harness, conversation_id, &block_id);
-        let read = AIAgentActionId::from("read-1".to_owned());
-        settle(&mut app, |app| {
-            matches!(
-                action_status(app, &harness, &read),
-                Some(AIActionStatus::RunningAsync)
-            )
-        })
-        .await;
+        let (terminal_model, block_id, conversation_id, read) =
+            read_waiting_on_a_running_command(&mut app, &harness).await;
 
         harness.update_controller(&mut app, |controller, ctx| {
             controller.cancel_conversation_progress(
@@ -3662,14 +4217,17 @@ fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
             action_result(app, &harness, &read).is_some()
         })
         .await;
-        assert!(matches!(
-            action_result(&app, &harness, &read)
-                .expect("the read ended")
-                .result,
-            AIAgentActionResultType::ReadShellCommandOutput(
-                ReadShellCommandOutputResult::Cancelled
-            )
-        ));
+        let ended = action_result(&app, &harness, &read).expect("the read ended");
+        assert!(
+            matches!(
+                ended.result,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::Cancelled
+                )
+            ),
+            "{:?}",
+            ended.result
+        );
         {
             let model = terminal_model.lock();
             assert_eq!(model.active_block_id(), &block_id);
@@ -3690,5 +4248,76 @@ fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
             vec!["user_query:wait for the server", "tool_call:read-1"],
             "the next request carries the read without a result"
         );
+    });
+}
+
+/// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and the
+/// follow-up's request does not answer the read's call either.
+#[test]
+fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
+    App::test((), |mut app| async move {
+        // Online, a prompt while a command runs becomes a question about it, in a CLI subtask.
+        let _offline = override_offline_on_all_threads(true);
+        let harness = controller_harness(&mut app);
+        let (terminal_model, block_id, conversation_id, read) =
+            read_waiting_on_a_running_command(&mut app, &harness).await;
+        let (_recorder, statuses) = record_statuses(&mut app, conversation_id);
+
+        harness.send_prompt_in(&mut app, conversation_id, "never mind");
+        settle(&mut app, |app| {
+            action_result(app, &harness, &read).is_some()
+        })
+        .await;
+        let ended = action_result(&app, &harness, &read).expect("the read ended");
+        assert!(
+            matches!(
+                ended.result,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::Cancelled
+                )
+            ),
+            "{:?}",
+            ended.result
+        );
+        {
+            let model = terminal_model.lock();
+            assert_eq!(model.active_block_id(), &block_id);
+            assert!(model.block_list().active_block().is_executing());
+        }
+        let_background_work_settle(&mut app).await;
+        let statuses = statuses.lock().unwrap().clone();
+        assert!(
+            !statuses.contains(&ConversationStatus::Cancelled),
+            "{statuses:?}"
+        );
+        assert_eq!(
+            exchange_count(&app, conversation_id),
+            2,
+            "the follow-up goes out, and no request answers the read"
+        );
+        with_conversation(&app, conversation_id, |conversation| {
+            let follow_up = &conversation
+                .root_task_exchanges()
+                .nth(1)
+                .expect("the follow-up's exchange")
+                .input;
+            assert!(
+                follow_up.iter().any(|input| matches!(
+                    input,
+                    AIAgentInput::UserQuery { query, .. } if query == "never mind"
+                )),
+                "{follow_up:?}"
+            );
+            let sent_for_read = follow_up
+                .iter()
+                .filter_map(AIAgentInput::action_result)
+                .filter(|result| result.id == read)
+                .filter_map(|result| SentInput::try_from(result.clone()).ok())
+                .collect::<Vec<_>>();
+            assert!(
+                sent_for_read.is_empty(),
+                "the follow-up's request answers the read: {sent_for_read:?}"
+            );
+        });
     });
 }

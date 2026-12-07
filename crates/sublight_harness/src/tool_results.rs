@@ -1,0 +1,123 @@
+//! Tool call results: from the request into the task history, and the calls still waiting for one.
+
+use std::collections::HashSet;
+
+use api::message::Message as Kind;
+use api::message::tool_call_result::Result as Stored;
+use api::request::input::tool_call_result::Result as Sent;
+use warp_multi_agent_api as api;
+
+use crate::server_data::ServerData;
+
+/// The history's form of a result the client sent. The two oneofs number their fields
+/// differently, so they are matched by name.
+#[allow(deprecated)]
+pub(crate) fn to_history(result: Sent) -> Stored {
+    match result {
+        Sent::RunShellCommand(result) => Stored::RunShellCommand(result),
+        Sent::ReadFiles(result) => Stored::ReadFiles(result),
+        Sent::SearchCodebase(result) => Stored::SearchCodebase(result),
+        Sent::ApplyFileDiffs(result) => Stored::ApplyFileDiffs(result),
+        Sent::SuggestPlan(result) => Stored::SuggestPlan(result),
+        Sent::SuggestCreatePlan(result) => Stored::SuggestCreatePlan(result),
+        Sent::Grep(result) => Stored::Grep(result),
+        Sent::FileGlob(result) => Stored::FileGlob(result),
+        Sent::ReadMcpResource(result) => Stored::ReadMcpResource(result),
+        Sent::CallMcpTool(result) => Stored::CallMcpTool(result),
+        Sent::WriteToLongRunningShellCommand(result) => {
+            Stored::WriteToLongRunningShellCommand(result)
+        }
+        Sent::SuggestNewConversation(result) => Stored::SuggestNewConversation(result),
+        Sent::FileGlobV2(result) => Stored::FileGlobV2(result),
+        Sent::SuggestPrompt(result) => Stored::SuggestPrompt(result),
+        Sent::OpenCodeReview(result) => Stored::OpenCodeReview(result),
+        Sent::InitProject(result) => Stored::InitProject(result),
+        Sent::ReadDocuments(result) => Stored::ReadDocuments(result),
+        Sent::EditDocuments(result) => Stored::EditDocuments(result),
+        Sent::CreateDocuments(result) => Stored::CreateDocuments(result),
+        Sent::ReadShellCommandOutput(result) => Stored::ReadShellCommandOutput(result),
+        Sent::UseComputer(result) => Stored::UseComputer(result),
+        Sent::InsertReviewComments(result) => Stored::InsertReviewComments(result),
+        Sent::RequestComputerUse(result) => Stored::RequestComputerUseResult(result),
+        Sent::ReadSkill(result) => Stored::ReadSkill(result),
+        Sent::FetchConversation(result) => Stored::FetchConversation(result),
+        Sent::SendMessageToAgent(result) => Stored::SendMessageToAgent(result),
+        Sent::TransferShellCommandControlToUser(result) => {
+            Stored::TransferShellCommandControlToUser(result)
+        }
+        Sent::AskUserQuestion(result) => Stored::AskUserQuestion(result),
+        Sent::UploadFileArtifact(result) => Stored::UploadFileArtifact(result),
+        Sent::RunAgentsResult(result) => Stored::RunAgentsResult(result),
+        Sent::WaitForEvents(result) => Stored::WaitForEvents(result),
+        Sent::StartRecording(result) => Stored::StartRecording(result),
+        Sent::StopRecording(result) => Stored::StopRecording(result),
+        Sent::DeniedByHook(result) => Stored::DeniedByHook(result),
+    }
+}
+
+/// The ids of the calls in `history` that no result answers, in call order. Only calls that record
+/// the model's own call count: the model input leaves out the others together with their results.
+pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
+    let answered: HashSet<&str> = history
+        .iter()
+        .filter_map(|message| match message.message.as_ref()? {
+            Kind::ToolCallResult(result) => Some(result.tool_call_id.as_str()),
+            Kind::UserQuery(_)
+            | Kind::AgentOutput(_)
+            | Kind::AgentReasoning(_)
+            | Kind::ToolCall(_)
+            | Kind::ServerEvent(_)
+            | Kind::SystemQuery(_)
+            | Kind::UpdateTodos(_)
+            | Kind::Summarization(_)
+            | Kind::CodeReview(_)
+            | Kind::UpdateReviewComments(_)
+            | Kind::WebSearch(_)
+            | Kind::WebFetch(_)
+            | Kind::DebugOutput(_)
+            | Kind::ArtifactEvent(_)
+            | Kind::InvokeSkill(_)
+            | Kind::MessagesReceivedFromAgents(_)
+            | Kind::ModelUsed(_)
+            | Kind::EventsFromAgents(_)
+            | Kind::PassiveSuggestionResult(_)
+            | Kind::OrchestrationConfigSnapshot(_)
+            | Kind::RequestMetadata(_) => None,
+        })
+        .collect();
+    history
+        .iter()
+        .filter_map(|message| match message.message.as_ref()? {
+            Kind::ToolCall(call)
+                if !answered.contains(call.tool_call_id.as_str())
+                    && ServerData::read(&message.server_message_data)
+                        .model_call
+                        .is_some() =>
+            {
+                Some(call.tool_call_id.clone())
+            }
+            Kind::ToolCall(_)
+            | Kind::ToolCallResult(_)
+            | Kind::UserQuery(_)
+            | Kind::AgentOutput(_)
+            | Kind::AgentReasoning(_)
+            | Kind::ServerEvent(_)
+            | Kind::SystemQuery(_)
+            | Kind::UpdateTodos(_)
+            | Kind::Summarization(_)
+            | Kind::CodeReview(_)
+            | Kind::UpdateReviewComments(_)
+            | Kind::WebSearch(_)
+            | Kind::WebFetch(_)
+            | Kind::DebugOutput(_)
+            | Kind::ArtifactEvent(_)
+            | Kind::InvokeSkill(_)
+            | Kind::MessagesReceivedFromAgents(_)
+            | Kind::ModelUsed(_)
+            | Kind::EventsFromAgents(_)
+            | Kind::PassiveSuggestionResult(_)
+            | Kind::OrchestrationConfigSnapshot(_)
+            | Kind::RequestMetadata(_) => None,
+        })
+        .collect()
+}

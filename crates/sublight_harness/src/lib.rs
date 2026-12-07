@@ -13,10 +13,14 @@ mod events;
 mod prompt;
 mod reason;
 mod secret;
+mod server_data;
+mod tool_results;
+mod tools;
 mod transcript;
 mod transport;
 mod turn;
 
+use std::collections::HashSet;
 use std::iter;
 use std::pin::pin;
 use std::time::Duration;
@@ -25,21 +29,26 @@ use api::client_action::Action;
 use api::message::Message as MessageKind;
 use async_stream::stream;
 use cards::{Card, CardContext};
-use chat_completions::client::{self, Step};
+use chat_completions::client::{self, Delta, Finished, Step};
 use chat_completions::error::Failure;
+use chat_completions::wire::{Reasoning, Usage};
 use endpoint::{ResolveError, ResolvedEndpoint};
 pub use env::{Clock, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
+use server_data::ModelCall;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
-use turn::{Root, Turn, TurnInput};
+use turn::{NewInput, Root, Turn, TurnInput};
 use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
 
-/// How often a transient failure is retried before any output has streamed.
+/// How many more times one request calls the model after a round whose tool calls could not run.
+const MAX_REJECTED_ROUNDS: u32 = 2;
+
+/// How often a transient failure is retried before any output of the model call has streamed.
 const MAX_RETRIES: u32 = 3;
 /// How long after a model call's first attempt began a retry may still start. Retries are for
 /// failures that come back quickly; a slow one is reported rather than waited out again.
@@ -56,11 +65,16 @@ pub fn is_harness_conversation(token: &str) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// Answers `request` with the model at `endpoint`.
+/// Answers `request` with the model at `endpoint`, offering the tools the request declares.
+///
+/// When the model calls tools, the calls go out as the stream's last messages, before
+/// `StreamFinished`, and only when every call of the round can run; otherwise the model is told
+/// what was wrong and called again, a bounded number of times.
 ///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
-/// when the turn finishes after a response from the endpoint. Transient responses later replaced
-/// by an unreachable retry, or cancelled before any output, leave the conversation unpinned.
+/// when a model call finishes after a response from the endpoint. Transient responses later
+/// replaced by an unreachable retry, or cancelled before any output, leave the conversation
+/// unpinned.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
@@ -75,6 +89,7 @@ pub fn run(
             .conversation_token
             .as_deref()
             .is_some_and(is_harness_conversation);
+        let offered = tools::offered(&turn.supported_tools);
         let (opening, opened) = open(turn, &env);
         for event in opening {
             yield event;
@@ -96,78 +111,220 @@ pub fn run(
             product_name: &env.product_name,
             model_name: endpoint.model(),
         });
-        let messages = transcript::chat_messages(system_prompt, &history);
-        let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
+        let definitions = tools::definitions(&offered);
+        let mut messages = transcript::chat_messages(system_prompt, &history);
         let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
-        let mut writer = OutputWriter::new(stamp);
-        let started = env.clock.instant();
-        let mut retries = 0;
-        let (outcome, final_attempt_responded) = loop {
-            let mut steps = pin!(client::attempt(
-                env.transport.clone(),
-                env.clock.clone(),
-                http_request.clone(),
+        let mut writer = OutputWriter::new(stamp.clone());
+        let mut usage: Option<Usage> = None;
+        let mut rejected_rounds = 0;
+        let ending = loop {
+            let http_request =
+                client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
+            let mut call = pin!(model_call(
+                &env,
+                http_request,
                 endpoint.api_key().cloned(),
+                card_context.host.clone(),
             ));
-            let mut attempt_responded = false;
-            let mut outcome = Err(Failure::Incomplete);
-            while let Some(step) = steps.next().await {
-                match step {
-                    Step::Responded => attempt_responded = true,
-                    Step::Delta(delta) => {
+            let mut round = RoundOutput::default();
+            let mut end = None;
+            while let Some(event) = call.next().await {
+                match event {
+                    CallEvent::Delta(delta) => {
                         if let Some(request_id) = pending_pin.take() {
                             let token =
                                 format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
                             yield events::stream_init(token, request_id);
                         }
+                        round.record(&delta);
                         for action in writer.write(delta) {
                             yield events::action(action);
                         }
                     }
-                    Step::Finished { usage } => outcome = Ok(usage),
-                    Step::Failed(failure) => outcome = Err(failure),
+                    CallEvent::End { outcome, responded } => end = Some((outcome, responded)),
                 }
             }
-            let elapsed = env.clock.instant().duration_since(started);
-            match outcome {
-                Err(failure)
-                    if failure.is_transient()
-                        && !writer.wrote_output()
-                        && retries < MAX_RETRIES =>
-                {
-                    let delay = backoff(retries, failure.retry_after());
-                    if elapsed + delay > RETRY_WINDOW {
-                        break (Err(failure), attempt_responded);
-                    }
-                    log::debug!(
-                        "Model call to {} failed with {failure:?}; retrying in {delay:?}",
-                        card_context.host
-                    );
-                    env.clock.sleep(delay).await;
-                    retries += 1;
+            let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
+            if responded && let Some(request_id) = pending_pin.take() {
+                let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+                yield events::stream_init(token, request_id);
+            }
+            let finished = match outcome {
+                Ok(finished) => finished,
+                Err(failure) => break Ending::Failed(failure),
+            };
+            usage = match (usage, finished.usage) {
+                (Some(total), Some(more)) => Some(total + more),
+                (total, more) => total.or(more),
+            };
+            if finished.calls.is_empty() {
+                break Ending::Done(Vec::new());
+            }
+            if offered.is_empty() {
+                log::debug!(
+                    "Ignored {} tool call(s) the model streamed without being offered tools",
+                    finished.calls.len()
+                );
+                if round.text.trim().is_empty() {
+                    break Ending::ToolNotOffered;
                 }
-                outcome => break (outcome, attempt_responded),
+                break Ending::Done(Vec::new());
+            }
+            let calls = tools::model_calls(finished.calls, &*env.ids);
+            match tools::check(&offered, &calls, finished.finish_reason) {
+                Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
+                Err(errors) => {
+                    if rejected_rounds == MAX_REJECTED_ROUNDS {
+                        break Ending::Unusable;
+                    }
+                    rejected_rounds += 1;
+                    log::debug!(
+                        "Calling the model again: a round of {} tool call(s) could not run",
+                        calls.len()
+                    );
+                    messages.extend(transcript::rejected_round(
+                        round.text,
+                        round.reasoning,
+                        &calls,
+                        errors,
+                    ));
+                    for action in writer.close() {
+                        yield events::action(action);
+                    }
+                }
             }
         };
-        if final_attempt_responded && let Some(request_id) = pending_pin.take() {
-            let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
-            yield events::stream_init(token, request_id);
-        }
         for action in writer.close() {
             yield events::action(action);
         }
-        match outcome {
-            Ok(usage) => {
-                let usage = usage
-                    .map(|usage| events::token_usage(endpoint.model(), usage))
-                    .into_iter()
-                    .collect();
+        let usage = usage
+            .map(|usage| events::token_usage(endpoint.model(), usage))
+            .into_iter()
+            .collect();
+        match ending {
+            Ending::Done(calls) => {
+                if !calls.is_empty() {
+                    yield events::action(events::tool_calls(calls, &stamp));
+                }
                 yield events::finished(Finish::Done, usage);
             }
-            Err(failure) => {
+            Ending::Failed(failure) => {
                 log::warn!("Model call to {} failed: {failure:?}", card_context.host);
                 let card = cards::for_failure(failure, &card_context);
-                yield events::finished(Finish::Card(card), Vec::new());
+                yield events::finished(Finish::Card(card), usage);
+            }
+            Ending::Unusable => {
+                log::warn!("The model kept sending tool calls that could not run");
+                let card = cards::unusable_tool_calls(&card_context);
+                yield events::finished(Finish::Card(card), usage);
+            }
+            Ending::ToolNotOffered => {
+                let card = cards::tool_not_offered(&card_context);
+                yield events::finished(Finish::Card(card), usage);
+            }
+        }
+    }
+}
+
+/// How a request's model calls ended.
+enum Ending {
+    /// With the calls to run, which may be none.
+    Done(Vec<(ModelCall, api::message::tool_call::Tool)>),
+    Failed(Failure),
+    /// The model sent calls that could not run once too often.
+    Unusable,
+    /// The model answered only with calls while no tool was offered.
+    ToolNotOffered,
+}
+
+/// What one model call streamed, for the model input of a round that is called again.
+#[derive(Default)]
+struct RoundOutput {
+    text: String,
+    reasoning: Option<Reasoning>,
+}
+
+impl RoundOutput {
+    fn record(&mut self, delta: &Delta) {
+        match delta {
+            Delta::Text(text) => self.text.push_str(text),
+            Delta::Reasoning(field, text) => match &mut self.reasoning {
+                Some(reasoning) => reasoning.text.push_str(text),
+                None => {
+                    self.reasoning = Some(Reasoning {
+                        field: *field,
+                        text: text.clone(),
+                    });
+                }
+            },
+        }
+    }
+}
+
+enum CallEvent {
+    Delta(Delta),
+    /// The model call's last event.
+    End {
+        outcome: Result<Finished, Failure>,
+        /// Whether the endpoint answered the call's last attempt.
+        responded: bool,
+    },
+}
+
+/// One model call: its first attempt, and up to [`MAX_RETRIES`] retries of a transient failure
+/// that came before any output of this call.
+fn model_call(
+    env: &HarnessEnv,
+    request: HttpRequest,
+    key: Option<Secret>,
+    host: String,
+) -> impl Stream<Item = CallEvent> + Send + 'static {
+    let transport = env.transport.clone();
+    let clock = env.clock.clone();
+    stream! {
+        let started = clock.instant();
+        let mut retries = 0;
+        let mut wrote_output = false;
+        loop {
+            let mut steps = pin!(client::attempt(
+                transport.clone(),
+                clock.clone(),
+                request.clone(),
+                key.clone(),
+            ));
+            let mut responded = false;
+            let mut outcome = Err(Failure::Incomplete);
+            while let Some(step) = steps.next().await {
+                match step {
+                    Step::Responded => responded = true,
+                    Step::Delta(delta) => {
+                        wrote_output = true;
+                        yield CallEvent::Delta(delta);
+                    }
+                    Step::Finished(finished) => outcome = Ok(finished),
+                    Step::Failed(failure) => outcome = Err(failure),
+                }
+            }
+            let elapsed = clock.instant().duration_since(started);
+            match outcome {
+                Err(failure)
+                    if failure.is_transient() && !wrote_output && retries < MAX_RETRIES =>
+                {
+                    let delay = backoff(retries, failure.retry_after());
+                    if elapsed + delay > RETRY_WINDOW {
+                        yield CallEvent::End { outcome: Err(failure), responded };
+                        return;
+                    }
+                    log::debug!(
+                        "Model call to {host} failed with {failure:?}; retrying in {delay:?}"
+                    );
+                    clock.sleep(delay).await;
+                    retries += 1;
+                }
+                outcome => {
+                    yield CallEvent::End { outcome, responded };
+                    return;
+                }
             }
         }
     }
@@ -225,6 +382,7 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
         conversation_token,
         root,
         input,
+        supported_tools: _,
     } = turn;
     let request_id = env.ids.new_id();
     let (actions, opened) = prepare(root, input, &request_id, env);
@@ -235,7 +393,10 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
     (opening, opened)
 }
 
-/// The actions that set up the root task for the model call.
+/// The actions that set up the root task for the model call. A cancel result goes in first for
+/// every call that neither the history nor the new results answer, so each call has exactly one;
+/// the new results follow, and the queries go in last. The client restores an exchange whose last
+/// input is a cancel result as cancelled.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -260,10 +421,27 @@ fn prepare(
     };
     match input {
         TurnInput::New { items, context } => {
-            let written = events::written_back(items, context, &stamp);
+            let (results, queries): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
+            let answered: HashSet<&str> = results
+                .iter()
+                .filter_map(|item| match item {
+                    NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                    NewInput::UserQuery(_) => None,
+                })
+                .collect();
+            let unanswered = tool_results::unanswered(&history)
+                .into_iter()
+                .filter(|id| !answered.contains(id.as_str()))
+                .collect();
+            let start = history.len();
+            history.extend(events::cancelled(unanswered, &stamp));
+            history.extend(events::written_back(results, context.as_deref(), &stamp));
+            history.extend(events::written_back(queries, context.as_deref(), &stamp));
+            let written = history[start..].to_vec();
             log_ignored_context(&written);
-            actions.push(events::add_messages(&stamp.task_id, written.clone()));
-            history.extend(written);
+            actions.push(events::add_messages(&stamp.task_id, written));
         }
         TurnInput::Resume => {
             let has_query = history
@@ -272,6 +450,11 @@ fn prepare(
             if !has_query {
                 log::debug!("Refusing to resume a conversation that holds no query");
                 return (actions, Err(Refusal::NothingToResume));
+            }
+            let cancels = events::cancelled(tool_results::unanswered(&history), &stamp);
+            if !cancels.is_empty() {
+                actions.push(events::add_messages(&stamp.task_id, cancels.clone()));
+                history.extend(cancels);
             }
         }
         TurnInput::Unsupported(kind) => {

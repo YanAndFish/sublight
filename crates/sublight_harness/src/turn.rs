@@ -1,13 +1,17 @@
 //! Reads what one request asks for: which conversation, which root task, and which input.
 
-use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use api::request::input::{ToolCallResult, Type as InputType};
 use warp_multi_agent_api as api;
+
+use crate::tool_results;
 
 pub(crate) struct Turn {
     pub(crate) conversation_token: Option<String>,
     pub(crate) root: Root,
     pub(crate) input: TurnInput,
+    /// The tools the client declared, as `ToolType` values.
+    pub(crate) supported_tools: Vec<i32>,
 }
 
 pub(crate) enum Root {
@@ -35,7 +39,11 @@ pub(crate) enum TurnInput {
 }
 
 pub(crate) enum NewInput {
-    UserQuery(api::request::input::UserQuery),
+    UserQuery(Box<api::request::input::UserQuery>),
+    ToolCallResult {
+        tool_call_id: String,
+        result: Box<api::message::tool_call_result::Result>,
+    },
 }
 
 impl Turn {
@@ -44,6 +52,10 @@ impl Turn {
             .metadata
             .map(|metadata| metadata.conversation_id)
             .filter(|token| !token.is_empty());
+        let supported_tools = request
+            .settings
+            .map(|settings| settings.supported_tools)
+            .unwrap_or_default();
         let tasks = request
             .task_context
             .map(|context| context.tasks)
@@ -56,6 +68,7 @@ impl Turn {
             conversation_token,
             root: root(tasks),
             input: turn_input(input_type, context),
+            supported_tools,
         }
     }
 }
@@ -123,9 +136,16 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
     let mut items = Vec::with_capacity(user_inputs.inputs.len());
     for user_input in user_inputs.inputs {
         let item = match user_input.input {
-            Some(UserInputKind::UserQuery(query)) => NewInput::UserQuery(query),
-            Some(UserInputKind::ToolCallResult(_)) => {
-                return TurnInput::Unsupported("tool_call_result");
+            Some(UserInputKind::UserQuery(query)) => NewInput::UserQuery(Box::new(query)),
+            Some(UserInputKind::ToolCallResult(ToolCallResult {
+                tool_call_id,
+                result: Some(result),
+            })) => NewInput::ToolCallResult {
+                tool_call_id,
+                result: Box::new(tool_results::to_history(result)),
+            },
+            Some(UserInputKind::ToolCallResult(ToolCallResult { result: None, .. })) => {
+                return TurnInput::Unsupported("empty_tool_call_result");
             }
             Some(UserInputKind::CliAgentUserQuery(_)) => {
                 return TurnInput::Unsupported("cli_agent_user_query");

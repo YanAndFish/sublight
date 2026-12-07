@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -82,7 +83,12 @@ SCENARIOS = {
     "stream-error": "200 whose stream carries an error object after a few content chunks",
     "overflow": "400 context_length_exceeded",
     "markdown": "a canned answer with a path=/start= code block, a table and a file:line path",
+    "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
+                  "absolute path in the user's last query (default /etc/hosts); when the input ends "
+                  "with a tool message, a final text about that result",
 }
+
+READ_FILES_DEFAULT_PATH = "/etc/hosts"
 
 
 class Disconnected(Exception):
@@ -109,6 +115,38 @@ def last_user_text(messages):
         if isinstance(message, dict) and message.get("role") == "user":
             return text_of(message.get("content"))
     return ""
+
+
+def last_tool_text(messages):
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "tool":
+            return text_of(message.get("content"))
+    return None
+
+
+def offers_tool(request, name):
+    tools = request.get("tools") if isinstance(request.get("tools"), list) else []
+    return any(isinstance(tool, dict) and (tool.get("function") or {}).get("name") == name
+               for tool in tools)
+
+
+ENVIRONMENT_BLOCKS = re.compile(r"<environment>.*?</environment>|<system-reminder>.*?</system-reminder>",
+                                re.DOTALL)
+
+
+def last_absolute_path(text):
+    """The last absolute path in the user's query, leaving out the environment facts and reminders
+    the client puts in the same message, whose tags and working directory are no answer."""
+    for word in reversed(ENVIRONMENT_BLOCKS.sub(" ", text).split()):
+        word = word.strip("`'\"()[],;.:!?")
+        if word.startswith("/"):
+            return word
+    return None
+
+
+def pieces(text, count):
+    size = max(1, -(-len(text) // count))
+    return [text[start:start + size] for start in range(0, len(text), size)]
 
 
 def tokens(text):
@@ -265,6 +303,7 @@ class Handler(BaseHTTPRequestHandler):
         user = last_user_text(messages)
         reply = MARKDOWN_ANSWER if model == "markdown" else f"You said: {user}" if user else "You said nothing."
         include_usage = (request.get("stream_options") or {}).get("include_usage")
+        finish_reason = "stop"
         chunk({"role": "assistant", "content": ""})
 
         if model == "slow":
@@ -290,13 +329,37 @@ class Handler(BaseHTTPRequestHandler):
             event("[DONE]")
             self.wfile.write(b"0\r\n\r\n")
             return "200 streamed an error object"
+        elif model == "read-files":
+            # Only a result that closes the input is answered, so a later query calls the tool again.
+            last = messages[-1] if messages else None
+            closes_with_result = isinstance(last, dict) and last.get("role") == "tool"
+            tool_text = last_tool_text(messages) if closes_with_result else None
+            if tool_text is not None:
+                first_line = next((line for line in tool_text.splitlines() if line.strip()), "")
+                reply = (f"I read it. The result was {len(tool_text)} characters long and began with: "
+                         f"{first_line}")
+                stream_tokens(tokens(reply))
+            elif not offers_tool(request, "read_files"):
+                reply = "This request offers no read_files tool, so there is nothing to call."
+                stream_tokens(tokens(reply))
+            else:
+                reply = "Let me read that file."
+                stream_tokens(tokens(reply))
+                path = last_absolute_path(user) or READ_FILES_DEFAULT_PATH
+                arguments = json.dumps({"files": [{"path": path}]})
+                chunk({"tool_calls": [{"index": 0, "id": "call_mock_read", "type": "function",
+                                       "function": {"name": "read_files", "arguments": ""}}]})
+                for piece in pieces(arguments, 4):
+                    chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
+                    time.sleep(CHUNK_DELAY)
+                finish_reason = "tool_calls"
         else:
             if model == "reasoning":
                 stream_tokens(tokens(f"The user wrote {len(user)} characters. I will repeat them back."),
                               field="reasoning_content")
             stream_tokens(tokens(reply))
         if model != "no-finish":
-            chunk({}, "stop")
+            chunk({}, finish_reason)
         if include_usage:
             prompt_tokens = sum(len(text_of(m.get("content")).split()) for m in messages if isinstance(m, dict))
             completion_tokens = len(reply.split())

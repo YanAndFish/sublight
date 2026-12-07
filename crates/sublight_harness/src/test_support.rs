@@ -23,6 +23,7 @@ use serde_json::Value;
 use warp_multi_agent_api as api;
 
 use crate::endpoint::{ResolvedEndpoint, take_selected};
+use crate::server_data::{ModelCall, ServerData};
 use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -363,6 +364,130 @@ pub(crate) fn usage(input: u64, output: u64) -> Value {
         "choices": [],
         "usage": { "prompt_tokens": input, "completion_tokens": output }
     })
+}
+
+/// One piece of a streamed tool call: `(index, id, name, arguments)`, where a `None` leaves the
+/// member out.
+pub(crate) type CallPiece<'a> = (
+    Option<u64>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+/// The files a `ReadFiles` call asks for, each with its protocol ranges as `(start, end)`.
+pub(crate) type FilesRead = Vec<(String, Vec<(u32, u32)>)>;
+
+/// A chunk carrying pieces of tool calls.
+pub(crate) fn call_pieces(pieces: &[CallPiece]) -> Value {
+    let deltas: Vec<Value> = pieces
+        .iter()
+        .map(|(index, id, name, arguments)| {
+            let mut delta = serde_json::json!({ "type": "function", "function": {} });
+            if let Some(index) = index {
+                delta["index"] = (*index).into();
+            }
+            if let Some(id) = id {
+                delta["id"] = (*id).into();
+            }
+            if let Some(name) = name {
+                delta["function"]["name"] = (*name).into();
+            }
+            if let Some(arguments) = arguments {
+                delta["function"]["arguments"] = (*arguments).into();
+            }
+            delta
+        })
+        .collect();
+    serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": deltas } }] })
+}
+
+/// A complete round that calls `read_files` once with `arguments`, sent in two pieces after the
+/// text `before`.
+pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canned {
+    let (head, tail) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
+    Canned::sse(&[
+        text(before),
+        call_pieces(&[(Some(0), Some(id), Some("read_files"), Some(""))]),
+        call_pieces(&[(Some(0), None, None, Some(head))]),
+        call_pieces(&[(Some(0), None, None, Some(tail))]),
+        finish("tool_calls"),
+        usage(20, 5),
+    ])
+}
+
+/// `request` with the client declaring `tools`.
+pub(crate) fn declaring(mut request: api::Request, tools: &[api::ToolType]) -> api::Request {
+    request.settings.get_or_insert_default().supported_tools =
+        tools.iter().map(|tool| *tool as i32).collect();
+    request
+}
+
+/// The calls added by `AddMessagesToTask`, in order, with the model's own call each records.
+pub(crate) fn added_calls(
+    events: &[api::ResponseEvent],
+) -> Vec<(&api::message::ToolCall, Option<ModelCall>)> {
+    added_messages(events)
+        .into_iter()
+        .filter_map(|message| match &message.message {
+            Some(api::message::Message::ToolCall(call)) => Some((
+                call,
+                ServerData::read(&message.server_message_data).model_call,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn files_read(call: &api::message::ToolCall) -> FilesRead {
+    let Some(api::message::tool_call::Tool::ReadFiles(read)) = &call.tool else {
+        panic!("expected a ReadFiles call, got {:?}", call.tool);
+    };
+    read.files
+        .iter()
+        .map(|file| {
+            (
+                file.name.clone(),
+                file.line_ranges
+                    .iter()
+                    .map(|range| (range.start, range.end))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// A `ReadFiles` result as the client sends it: each `(path, content)` read whole.
+pub(crate) fn read_files_result(
+    tool_call_id: &str,
+    files: &[(&str, &str)],
+) -> api::request::input::user_inputs::user_input::Input {
+    api::request::input::user_inputs::user_input::Input::ToolCallResult(
+        api::request::input::ToolCallResult {
+            tool_call_id: tool_call_id.to_owned(),
+            result: Some(api::request::input::tool_call_result::Result::ReadFiles(
+                api::ReadFilesResult {
+                    result: Some(api::read_files_result::Result::AnyFilesSuccess(
+                        api::read_files_result::AnyFilesSuccess {
+                            files: files
+                                .iter()
+                                .map(|(path, content)| api::AnyFileContent {
+                                    content: Some(api::any_file_content::Content::TextContent(
+                                        api::FileContent {
+                                            file_path: (*path).to_owned(),
+                                            content: (*content).to_owned(),
+                                            line_range: None,
+                                        },
+                                    )),
+                                })
+                                .collect(),
+                            failed_reads: Vec::new(),
+                        },
+                    )),
+                },
+            )),
+        },
+    )
 }
 
 /// A complete, successful answer streaming `parts` as text.

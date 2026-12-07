@@ -7,6 +7,7 @@ use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
+use api::message::tool_call::Tool;
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };
@@ -19,6 +20,7 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
+use crate::server_data::{ModelCall, ServerData};
 use crate::turn::NewInput;
 use crate::{Clock, IdSource};
 
@@ -153,24 +155,68 @@ impl Stamp {
 /// The messages that record the new inputs, each sharing the request's input context.
 pub(crate) fn written_back(
     items: Vec<NewInput>,
-    context: Option<Box<api::InputContext>>,
+    context: Option<&api::InputContext>,
     stamp: &Stamp,
 ) -> Vec<api::Message> {
     items
         .into_iter()
         .map(|item| match item {
-            NewInput::UserQuery(query) => stamp.message(Kind::UserQuery(api::message::UserQuery {
-                query: query.query,
-                context: context.as_deref().cloned(),
-                referenced_attachments: query.referenced_attachments,
-                mode: query.mode,
-                intended_agent: query.intended_agent,
-                origin: query.origin,
-                author: query.author,
-                source_message: query.source_message,
+            NewInput::UserQuery(query) => {
+                let query = *query;
+                stamp.message(Kind::UserQuery(api::message::UserQuery {
+                    query: query.query,
+                    context: context.cloned(),
+                    referenced_attachments: query.referenced_attachments,
+                    mode: query.mode,
+                    intended_agent: query.intended_agent,
+                    origin: query.origin,
+                    author: query.author,
+                    source_message: query.source_message,
+                }))
+            }
+            NewInput::ToolCallResult {
+                tool_call_id,
+                result,
+            } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                context: context.cloned(),
+                result: Some(*result),
             })),
         })
         .collect()
+}
+
+pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {
+    tool_call_ids
+        .into_iter()
+        .map(|tool_call_id| {
+            stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                context: None,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+            }))
+        })
+        .collect()
+}
+
+/// Adds the calls to run, in order, each recording the call as the model sent it.
+pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action {
+    let messages = calls
+        .into_iter()
+        .map(|(model_call, tool)| {
+            let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
+                tool_call_id: stamp.ids.new_id(),
+                tool: Some(tool),
+            }));
+            message.server_message_data = ServerData {
+                model_call: Some(model_call),
+                ..Default::default()
+            }
+            .encode();
+            message
+        })
+        .collect();
+    add_messages(&stamp.task_id, messages)
 }
 
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a
@@ -178,7 +224,6 @@ pub(crate) fn written_back(
 pub(crate) struct OutputWriter {
     stamp: Stamp,
     open: Option<OpenMessage>,
-    wrote_output: bool,
 }
 
 struct OpenMessage {
@@ -193,19 +238,10 @@ enum OpenKind {
 
 impl OutputWriter {
     pub(crate) fn new(stamp: Stamp) -> Self {
-        Self {
-            stamp,
-            open: None,
-            wrote_output: false,
-        }
-    }
-
-    pub(crate) fn wrote_output(&self) -> bool {
-        self.wrote_output
+        Self { stamp, open: None }
     }
 
     pub(crate) fn write(&mut self, delta: Delta) -> Vec<Action> {
-        self.wrote_output = true;
         match delta {
             Delta::Text(text) => {
                 let kind = Kind::AgentOutput(api::message::AgentOutput { text });
@@ -239,8 +275,11 @@ impl OutputWriter {
                 }
                 let mut actions = self.close();
                 let mut message = self.stamp.message(kind);
-                message.server_message_data =
-                    serde_json::json!({ "reasoning_field": field.as_str() }).to_string();
+                message.server_message_data = ServerData {
+                    reasoning_field: Some(field.as_str().to_owned()),
+                    ..Default::default()
+                }
+                .encode();
                 self.open = Some(OpenMessage {
                     id: message.id.clone(),
                     kind: OpenKind::Reasoning {
@@ -253,8 +292,8 @@ impl OutputWriter {
         }
     }
 
-    /// Ends the open message; a reasoning message gets its duration, which the client shows in
-    /// place of "Thinking".
+    /// Ends the open message, so the next delta adds a message of its own; a reasoning message
+    /// gets its duration, which the client shows in place of "Thinking".
     pub(crate) fn close(&mut self) -> Vec<Action> {
         let Some(OpenMessage {
             id,
