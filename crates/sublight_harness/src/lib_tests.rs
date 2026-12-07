@@ -2088,6 +2088,33 @@ fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
     assert_eq!(added_messages(&events).len(), 2);
 }
 
+#[test]
+fn an_answer_of_only_tool_calls_while_no_tools_are_offered_ends_with_a_card() {
+    for opening in [None, Some(reasoning("reasoning", "I should list the files."))] {
+        let mut payloads: Vec<Value> = opening.into_iter().collect();
+        payloads.extend([
+            text(" \n"),
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "index": 0, "id": "call_1", "type": "function",
+                  "function": { "name": "ls", "arguments": "{}" } }
+            ] } }] }),
+            finish("tool_calls"),
+            usage(9, 4),
+        ]);
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(first_request("what is here?"));
+
+        let card = card(&events);
+        assert_eq!(card.code, "tool_not_offered");
+        assert!(card.message.contains(MODEL), "{}", card.message);
+        assert_eq!(action_names(card), ["retry"]);
+        assert_eq!(harness.transport.requests().len(), 1);
+        let usage = &finished(&events).token_usage;
+        assert_eq!((usage[0].total_input, usage[0].output), (9, 4));
+    }
+}
+
 const READ_ARGS: &str = r#"{"files": [{"path": "/repo/a.rs", "ranges": ["1-20"]}]}"#;
 
 fn with_read_files(request: api::Request) -> api::Request {

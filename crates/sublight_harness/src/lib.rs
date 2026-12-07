@@ -164,6 +164,9 @@ pub fn run(
                     "Ignored {} tool call(s) the model streamed without being offered tools",
                     finished.calls.len()
                 );
+                if round.text.trim().is_empty() {
+                    break Ending::ToolNotOffered;
+                }
                 break Ending::Done(Vec::new());
             }
             let calls = tools::model_calls(finished.calls, &*env.ids);
@@ -214,6 +217,10 @@ pub fn run(
                 let card = cards::unusable_tool_calls(&card_context);
                 yield events::finished(Finish::Card(card), usage);
             }
+            Ending::ToolNotOffered => {
+                let card = cards::tool_not_offered(&card_context);
+                yield events::finished(Finish::Card(card), usage);
+            }
         }
     }
 }
@@ -225,6 +232,8 @@ enum Ending {
     Failed(Failure),
     /// The model sent calls that could not run once too often.
     Unusable,
+    /// The model answered only with calls while no tool was offered.
+    ToolNotOffered,
 }
 
 /// What one model call streamed, for the model input of a round that is called again.
