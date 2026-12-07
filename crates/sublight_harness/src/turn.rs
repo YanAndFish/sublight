@@ -1,7 +1,7 @@
 //! Reads what one request asks for: which conversation, which root task, and which input.
 
-use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use api::request::input::{ToolCallResult, Type as InputType};
 use warp_multi_agent_api as api;
 
 use crate::tool_results;
@@ -137,14 +137,14 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
     for user_input in user_inputs.inputs {
         let item = match user_input.input {
             Some(UserInputKind::UserQuery(query)) => NewInput::UserQuery(Box::new(query)),
-            Some(UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+            Some(UserInputKind::ToolCallResult(ToolCallResult {
                 tool_call_id,
                 result: Some(result),
             })) => NewInput::ToolCallResult {
                 tool_call_id,
                 result: Box::new(tool_results::to_history(result)),
             },
-            Some(UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+            Some(UserInputKind::ToolCallResult(ToolCallResult {
                 result: None,
                 ..
             })) => return TurnInput::Unsupported("empty_tool_call_result"),

@@ -2789,6 +2789,35 @@ fn results_alone_go_back_after_the_cancels_so_the_last_input_is_a_result() {
 }
 
 #[test]
+fn a_call_stored_without_the_models_own_call_is_neither_cancelled_nor_sent() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["Hello."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("read"))));
+    for message in &mut store.tasks[0].messages {
+        if let Some(Kind::ToolCall(_)) = message.message {
+            message.server_message_data.clear();
+        }
+    }
+
+    let events = harness.run(with_read_files(store.request(query_input("hi", None))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| matches!(message.message, Some(Kind::UserQuery(_))))
+        .collect();
+    assert_eq!(written, [true], "only the query is written back");
+    let sent = chat_messages_sent(&harness, 1);
+    assert!(
+        sent.iter()
+            .all(|message| message.get("tool_calls").is_none() && message["role"] != "tool"),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn a_resume_cancels_the_calls_left_without_a_result() {
     let harness = Harness::new(vec![
         read_files_round("call_x", "Let me look.", READ_ARGS),

@@ -263,10 +263,10 @@ impl RoundOutput {
 
 enum CallEvent {
     Delta(Delta),
-    /// The model call's last event. `responded` tells whether the endpoint answered its last
-    /// attempt.
+    /// The model call's last event.
     End {
         outcome: Result<Finished, Failure>,
+        /// Whether the endpoint answered the call's last attempt.
         responded: bool,
     },
 }

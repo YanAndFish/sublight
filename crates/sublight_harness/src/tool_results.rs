@@ -7,6 +7,8 @@ use api::message::tool_call_result::Result as Stored;
 use api::request::input::tool_call_result::Result as Sent;
 use warp_multi_agent_api as api;
 
+use crate::server_data::ServerData;
+
 /// The history's form of a result the client sent. The two oneofs number their fields
 /// differently, so they are matched by name.
 #[allow(deprecated)]
@@ -53,22 +55,69 @@ pub(crate) fn to_history(result: Sent) -> Stored {
     }
 }
 
-/// The ids of the calls in `history` that no result answers, in call order.
+/// The ids of the calls in `history` that no result answers, in call order. Only calls that record
+/// the model's own call count: the model input leaves out the others together with their results.
 pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
     let answered: HashSet<&str> = history
         .iter()
-        .filter_map(|message| match &message.message {
-            Some(Kind::ToolCallResult(result)) => Some(result.tool_call_id.as_str()),
-            _ => None,
+        .filter_map(|message| match message.message.as_ref()? {
+            Kind::ToolCallResult(result) => Some(result.tool_call_id.as_str()),
+            Kind::UserQuery(_)
+            | Kind::AgentOutput(_)
+            | Kind::AgentReasoning(_)
+            | Kind::ToolCall(_)
+            | Kind::ServerEvent(_)
+            | Kind::SystemQuery(_)
+            | Kind::UpdateTodos(_)
+            | Kind::Summarization(_)
+            | Kind::CodeReview(_)
+            | Kind::UpdateReviewComments(_)
+            | Kind::WebSearch(_)
+            | Kind::WebFetch(_)
+            | Kind::DebugOutput(_)
+            | Kind::ArtifactEvent(_)
+            | Kind::InvokeSkill(_)
+            | Kind::MessagesReceivedFromAgents(_)
+            | Kind::ModelUsed(_)
+            | Kind::EventsFromAgents(_)
+            | Kind::PassiveSuggestionResult(_)
+            | Kind::OrchestrationConfigSnapshot(_)
+            | Kind::RequestMetadata(_) => None,
         })
         .collect();
     history
         .iter()
-        .filter_map(|message| match &message.message {
-            Some(Kind::ToolCall(call)) if !answered.contains(call.tool_call_id.as_str()) => {
+        .filter_map(|message| match message.message.as_ref()? {
+            Kind::ToolCall(call)
+                if !answered.contains(call.tool_call_id.as_str())
+                    && ServerData::read(&message.server_message_data)
+                        .model_call
+                        .is_some() =>
+            {
                 Some(call.tool_call_id.clone())
             }
-            _ => None,
+            Kind::ToolCall(_)
+            | Kind::ToolCallResult(_)
+            | Kind::UserQuery(_)
+            | Kind::AgentOutput(_)
+            | Kind::AgentReasoning(_)
+            | Kind::ServerEvent(_)
+            | Kind::SystemQuery(_)
+            | Kind::UpdateTodos(_)
+            | Kind::Summarization(_)
+            | Kind::CodeReview(_)
+            | Kind::UpdateReviewComments(_)
+            | Kind::WebSearch(_)
+            | Kind::WebFetch(_)
+            | Kind::DebugOutput(_)
+            | Kind::ArtifactEvent(_)
+            | Kind::InvokeSkill(_)
+            | Kind::MessagesReceivedFromAgents(_)
+            | Kind::ModelUsed(_)
+            | Kind::EventsFromAgents(_)
+            | Kind::PassiveSuggestionResult(_)
+            | Kind::OrchestrationConfigSnapshot(_)
+            | Kind::RequestMetadata(_) => None,
         })
         .collect()
 }

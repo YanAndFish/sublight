@@ -405,7 +405,7 @@ pub(crate) fn call_pieces(pieces: &[CallPiece]) -> Value {
 /// A complete round that calls `read_files` once with `arguments`, sent in two pieces after the
 /// text `before`.
 pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canned {
-    let (head, tail) = arguments.split_at(arguments.len() / 2);
+    let (head, tail) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
     Canned::sse(&[
         text(before),
         call_pieces(&[(Some(0), Some(id), Some("read_files"), Some(""))]),
