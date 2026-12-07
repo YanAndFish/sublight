@@ -188,7 +188,7 @@ pub fn run(
                         &calls,
                         errors,
                     ));
-                    for action in writer.next_round() {
+                    for action in writer.close() {
                         yield events::action(action);
                     }
                 }

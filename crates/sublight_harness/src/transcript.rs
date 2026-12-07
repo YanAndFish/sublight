@@ -19,12 +19,16 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 
 /// The model input for `history`: the system message, then user and assistant messages in turn.
 /// An assistant message holds a round's text and tool calls; one `tool` message per call follows
-/// it, in call order, carrying the call's first result wherever that sits in the history. The
+/// it, in call order, carrying the call's first result wherever that sits in the history. Texts a
+/// request stored as separate messages join with a blank line, as the client shows them apart. The
 /// input ends with a user message or with `tool` messages.
 ///
-/// A later request's input repeats an earlier one's, less a closing cut-off reminder, and may add
-/// text to the end of the last message it repeats: a query after a failed turn joins the failed
-/// turn's user message, and a resumed answer joins the answer it continues.
+/// The input of a request's first model call repeats that of the previous request's first model
+/// call, less a closing cut-off reminder, and may add text to the end of the last message it
+/// repeats: a query after a failed turn joins the failed turn's user message, and a resumed answer
+/// joins the answer it continues. The input of a later model call of a request, which adds a
+/// rejected round, is not repeated: the round's calls are not stored, and the texts of all the
+/// request's rounds join into one assistant message.
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
@@ -46,7 +50,6 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     // The request whose calls the last assistant message holds.
     let mut calls_request: Option<&str> = None;
     let mut reasoning: Option<RoundReasoning> = None;
-    // The calls in the input so far.
     let mut called = HashSet::new();
     let mut skipped = 0;
     for message in history {
@@ -80,7 +83,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                         ..
                     }),
                 ) if request_id == message.request_id && tool_calls.is_empty() => {
-                    content.push_str(&output.text);
+                    join(content, &output.text);
                 }
                 _ => {
                     walk.push(ChatMessage::assistant(output.text.clone()));
@@ -226,9 +229,10 @@ impl RoundReasoning<'_> {
     }
 }
 
-/// The messages so far, and the `tool` messages owed to the calls of the last one.
+/// The model input as the history is walked.
 struct Walk {
     messages: Vec<ChatMessage>,
+    /// The `tool` messages owed to the calls of the last message.
     pending_results: Vec<ChatMessage>,
 }
 

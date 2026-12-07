@@ -2146,6 +2146,21 @@ fn model_call(id: &str, name: &str, arguments: &str) -> ModelCall {
     }
 }
 
+/// The text of each answer message `events` store, in order.
+fn stored_texts(events: &[api::ResponseEvent]) -> Vec<String> {
+    let mut store = Store::default();
+    store.apply(events);
+    store
+        .root()
+        .messages
+        .iter()
+        .filter_map(|message| match &message.message {
+            Some(Kind::AgentOutput(output)) => Some(output.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn tool_messages(messages: &[Value]) -> Vec<&Value> {
     messages
         .iter()
@@ -2473,7 +2488,7 @@ fn calls_that_cannot_run_are_not_dispatched_and_the_model_hears_why() {
             added_calls(&events).is_empty(),
             "{case}: nothing is dispatched"
         );
-        assert_eq!(streamed_text(&events), "Let me look.\n\nSorry.", "{case}");
+        assert_eq!(stored_texts(&events), ["Let me look.", "Sorry."], "{case}");
         let first = chat_messages_sent(&harness, 0);
         let second = chat_messages_sent(&harness, 1);
         assert_eq!(second[..first.len()], first[..], "{case}");
@@ -2558,7 +2573,52 @@ fn a_round_after_a_rejected_one_dispatches_its_calls() {
         calls[0].1,
         Some(model_call("call_b", "read_files", READ_ARGS))
     );
-    assert_eq!(streamed_text(&events), "Let me look.\n\nAgain.");
+    assert_eq!(stored_texts(&events), ["Let me look.", "Again."]);
+}
+
+/// A rejected round lives only in the memory of its request: its calls and their errors are not
+/// stored, and its text joins the text of the round that follows. So the next request's input
+/// extends the first model input of the request before it, but not the input of its repair call.
+#[test]
+fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_rejected_calls() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{}")], "tool_calls"),
+        read_files_round("call_b", "Again.", READ_ARGS),
+        answer(&["It holds alpha."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    ))));
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[2][..sent[0].len()], sent[0][..]);
+    assert!(
+        !sent[2].starts_with(&sent[1]),
+        "the repair call's input is not repeated"
+    );
+    assert_eq!(
+        sent[2][sent[0].len()..],
+        [
+            json!({
+                "role": "assistant",
+                "content": "Let me look.\n\nAgain.",
+                "tool_calls": [{
+                    "id": "call_b",
+                    "type": "function",
+                    "function": { "name": "read_files", "arguments": READ_ARGS }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /repo/a.rs\n1|alpha" }),
+        ]
+    );
 }
 
 #[test]

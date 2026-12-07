@@ -152,8 +152,8 @@ fn adjacent_messages_of_one_role_become_one() {
                 finished_duration: None,
             }),
         ),
-        message("r1", output("Hello")),
-        message("r1", output(", world")),
+        message("r1", output("Hello.")),
+        message("r1", output("Here it is.")),
         message("r2", output("A resumed answer")),
         message("r2", output("")),
         message("r3", query("second")),
@@ -165,7 +165,7 @@ fn adjacent_messages_of_one_role_become_one() {
         [
             system(),
             user("first"),
-            assistant("Hello, world\n\nA resumed answer"),
+            assistant("Hello.\n\nHere it is.\n\nA resumed answer"),
             user("second\n\nthird, after a failed turn"),
         ]
     );

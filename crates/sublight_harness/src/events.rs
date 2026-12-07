@@ -186,7 +186,6 @@ pub(crate) fn written_back(
         .collect()
 }
 
-/// A cancel result for each of `tool_call_ids`.
 pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {
     tool_call_ids
         .into_iter()
@@ -225,9 +224,6 @@ pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action
 pub(crate) struct OutputWriter {
     stamp: Stamp,
     open: Option<OpenMessage>,
-    wrote_text: bool,
-    /// Whether the next text opens a later round of the request and follows earlier text.
-    separate_next_text: bool,
 }
 
 struct OpenMessage {
@@ -242,30 +238,12 @@ enum OpenKind {
 
 impl OutputWriter {
     pub(crate) fn new(stamp: Stamp) -> Self {
-        Self {
-            stamp,
-            open: None,
-            wrote_text: false,
-            separate_next_text: false,
-        }
-    }
-
-    /// Ends the open message before the model is called again in the same request. The next
-    /// round's text is set apart from this one's by a blank line, as separate answers are in the
-    /// model input.
-    pub(crate) fn next_round(&mut self) -> Vec<Action> {
-        self.separate_next_text = self.wrote_text;
-        self.close()
+        Self { stamp, open: None }
     }
 
     pub(crate) fn write(&mut self, delta: Delta) -> Vec<Action> {
         match delta {
-            Delta::Text(mut text) => {
-                if self.separate_next_text {
-                    self.separate_next_text = false;
-                    text.insert_str(0, "\n\n");
-                }
-                self.wrote_text = true;
+            Delta::Text(text) => {
                 let kind = Kind::AgentOutput(api::message::AgentOutput { text });
                 if let Some(OpenMessage {
                     id,
@@ -314,8 +292,8 @@ impl OutputWriter {
         }
     }
 
-    /// Ends the open message; a reasoning message gets its duration, which the client shows in
-    /// place of "Thinking".
+    /// Ends the open message, so the next delta adds a message of its own; a reasoning message
+    /// gets its duration, which the client shows in place of "Thinking".
     pub(crate) fn close(&mut self) -> Vec<Action> {
         let Some(OpenMessage {
             id,
