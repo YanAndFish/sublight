@@ -13,7 +13,8 @@ pub(crate) struct ServerData {
     pub(crate) model_call: Option<ModelCall>,
 }
 
-/// A tool call as the model sent it, repeated byte for byte in every later model input.
+/// A tool call as the model sent it, empty arguments as `{}`, repeated byte for byte in every later
+/// model input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelCall {
     pub(crate) id: String,

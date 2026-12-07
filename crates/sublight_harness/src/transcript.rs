@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use api::message::Message as Kind;
+use serde_json::Value;
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{ChatMessage, Reasoning, ReasoningField, ToolCall};
@@ -11,6 +12,10 @@ use crate::server_data::{ModelCall, ServerData};
 use crate::{prompt, tools};
 
 const PART_SEPARATOR: &str = "\n\n";
+
+/// The name a rejected call goes back under when the model's own name is one that strict
+/// endpoints refuse in a request.
+const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 
 /// The model input for `history`: the system message, then user and assistant messages in turn.
 /// An assistant message holds a round's text and tool calls; one `tool` message per call follows
@@ -154,8 +159,10 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
 }
 
 /// The model input of a round whose calls cannot run: the round's assistant message, then the
-/// text the model reads for each call. Arguments that are no JSON object go back as `{}`: some
-/// servers parse the arguments of earlier calls and refuse a request whose arguments do not parse.
+/// text the model reads for each call. Some servers parse the arguments of earlier calls and check
+/// their names, and refuse the whole request over one that fails: arguments that are no JSON
+/// object go back as `{}`, and a name outside `^[a-zA-Z0-9_-]{1,64}$` as [`PLACEHOLDER_NAME`].
+/// The text for the call names what the model sent.
 pub(crate) fn rejected_round(
     text: String,
     reasoning: Option<Reasoning>,
@@ -166,9 +173,13 @@ pub(crate) fn rejected_round(
         .iter()
         .map(|call| ToolCall {
             id: call.id.clone(),
-            name: call.name.clone(),
-            arguments: match serde_json::from_str::<serde_json::Value>(&call.arguments) {
-                Ok(serde_json::Value::Object(_)) => call.arguments.clone(),
+            name: if is_valid_name(&call.name) {
+                call.name.clone()
+            } else {
+                PLACEHOLDER_NAME.to_owned()
+            },
+            arguments: match serde_json::from_str::<Value>(&call.arguments) {
+                Ok(Value::Object(_)) => call.arguments.clone(),
                 Ok(_) | Err(_) => "{}".to_owned(),
             },
         })
@@ -188,6 +199,13 @@ pub(crate) fn rejected_round(
             }),
     );
     messages
+}
+
+fn is_valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// The reasoning a request's output holds so far.

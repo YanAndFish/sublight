@@ -57,7 +57,13 @@ impl Serialize for ChatMessage {
                 tool_calls,
             } => {
                 map.serialize_entry("role", "assistant")?;
-                map.serialize_entry("content", content)?;
+                // An empty text part next to tool calls is refused by some proxies to providers
+                // that reject empty text blocks; `null` is what the API documents.
+                if content.is_empty() && !tool_calls.is_empty() {
+                    map.serialize_entry("content", &None::<&str>)?;
+                } else {
+                    map.serialize_entry("content", content)?;
+                }
                 if let Some(Reasoning { field, text }) = reasoning {
                     map.serialize_entry(field.as_str(), text)?;
                 }

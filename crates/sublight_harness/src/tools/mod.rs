@@ -60,7 +60,9 @@ pub(crate) fn definitions(offered: &[&Tool]) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// The streamed calls, each with an id no other call in the batch has.
+/// The streamed calls, each with an id no other call in the batch has. Empty arguments become
+/// `{}`: some servers send them for a call without any, and strict ones refuse them in a later
+/// request.
 pub(crate) fn model_calls(streamed: Vec<StreamedCall>, ids: &dyn IdSource) -> Vec<ModelCall> {
     let mut seen = HashSet::new();
     streamed
@@ -72,10 +74,15 @@ pub(crate) fn model_calls(streamed: Vec<StreamedCall>, ids: &dyn IdSource) -> Ve
                 call.id
             };
             seen.insert(id.clone());
+            let arguments = if call.arguments.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                call.arguments
+            };
             ModelCall {
                 id,
                 name: call.name,
-                arguments: call.arguments,
+                arguments,
             }
         })
         .collect()
@@ -124,12 +131,7 @@ fn check_one(
     })
 }
 
-/// The arguments as a JSON object. An empty string reads as no arguments, as some servers send it
-/// for a call without any.
 fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
     match serde_json::from_str(arguments) {
         Ok(Value::Object(object)) => Ok(object),
         Ok(_) => Err(

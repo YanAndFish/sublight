@@ -54,7 +54,7 @@ pub(crate) struct Finished {
 /// A tool call put together from its streamed pieces. Any part may be empty.
 #[derive(Debug, Default)]
 pub(crate) struct StreamedCall {
-    index: Option<u64>,
+    pub(crate) index: Option<u64>,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: String,

@@ -6,8 +6,11 @@ fn grep_parameters() -> Value {
     json!({ "type": "object" })
 }
 
-fn grep_parse(_: &Map<String, Value>) -> Result<Action, String> {
-    Ok(Action::Grep(Default::default()))
+fn grep_parse(arguments: &Map<String, Value>) -> Result<Action, String> {
+    Ok(Action::Grep(api::message::tool_call::Grep {
+        queries: arguments.get("q").map(Value::to_string).into_iter().collect(),
+        path: String::new(),
+    }))
 }
 
 fn grep_render(_: &Outcome) -> Option<String> {
@@ -68,12 +71,41 @@ fn a_tool_the_client_did_not_declare_is_refused_like_an_unknown_one() {
 }
 
 #[test]
+fn empty_arguments_are_kept_as_an_empty_object() {
+    let streamed = |arguments: &str| StreamedCall {
+        index: None,
+        id: String::new(),
+        name: "grep".to_owned(),
+        arguments: arguments.to_owned(),
+    };
+    let ids = crate::test_support::CountingIds::default();
+
+    let calls = model_calls(
+        vec![streamed(""), streamed(" \n"), streamed(r#"{"q": 1}"#)],
+        &ids,
+    );
+
+    let arguments: Vec<_> = calls.iter().map(|call| call.arguments.as_str()).collect();
+    assert_eq!(arguments, ["{}", "{}", r#"{"q": 1}"#]);
+}
+
+#[test]
 fn calls_that_all_parse_become_their_actions_in_order() {
-    let calls = [call("grep", ""), call("grep", "{}")];
+    let calls = [
+        call("grep", r#"{"q": "first"}"#),
+        call("grep", r#"{"q": "second"}"#),
+    ];
 
     let actions = check(&[&GREP], &calls, None).unwrap();
 
-    assert_eq!(actions.len(), 2);
+    let queries: Vec<_> = actions
+        .iter()
+        .map(|action| match action {
+            Action::Grep(grep) => grep.queries[0].as_str(),
+            other => panic!("expected a Grep action, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(queries, [r#""first""#, r#""second""#]);
 }
 
 #[test]

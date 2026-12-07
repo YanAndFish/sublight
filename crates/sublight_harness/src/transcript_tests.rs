@@ -477,3 +477,53 @@ fn a_rejected_round_echoes_the_calls_and_answers_each_with_its_error() {
         ])
     );
 }
+
+#[test]
+fn a_rejected_call_with_a_name_strict_endpoints_refuse_goes_back_under_a_placeholder() {
+    let long = "a".repeat(65);
+    let names = [
+        ("", "invalid_tool_name"),
+        ("functions.read_files", "invalid_tool_name"),
+        ("multi_tool_use.parallel", "invalid_tool_name"),
+        (long.as_str(), "invalid_tool_name"),
+        ("write-files_2", "write-files_2"),
+    ];
+    let calls: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| ModelCall {
+            id: format!("call_{index}"),
+            name: (*name).to_owned(),
+            arguments: "{}".to_owned(),
+        })
+        .collect();
+    let errors = vec!["no such tool".to_owned(); calls.len()];
+
+    let messages = rejected_round(String::new(), None, &calls, errors);
+
+    let ChatMessage::Assistant { tool_calls, .. } = &messages[0] else {
+        panic!("the round opens with its assistant message, got {messages:?}");
+    };
+    let sent: Vec<_> = tool_calls.iter().map(|call| call.name.as_str()).collect();
+    let expected: Vec<_> = names.iter().map(|(_, sent)| *sent).collect();
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn an_assistant_message_with_calls_and_no_text_sends_null_content() {
+    let history = [
+        message("r1", query("read it")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        result("r2", "p-a", file_read("/repo/a.rs", "a")),
+    ];
+
+    let sent = serde_json::to_value(chat_messages("system".to_owned(), &history)).unwrap();
+
+    assert_eq!(sent[2]["content"], serde_json::Value::Null);
+    assert_eq!(sent[2]["tool_calls"][0]["id"], "call_a");
+    assert_eq!(
+        serde_json::to_value(assistant("")).unwrap()["content"],
+        "",
+        "an assistant message without calls keeps its text"
+    );
+}
