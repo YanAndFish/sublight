@@ -1,5 +1,6 @@
 use rudder_message::Track;
 use virtual_fs::VirtualFS;
+use warp_core::offline::override_offline;
 
 use super::*;
 
@@ -47,6 +48,34 @@ fn test_persist_events_doesnt_include_ugc_events() {
 
             let track = file_content[0].unwrap_track();
             assert_eq!(track.event, "non UGC event name");
+        },
+    );
+}
+
+#[test]
+fn test_persist_events_writes_nothing_offline() {
+    let _offline = override_offline(true);
+    let telemetry_api = TelemetryApi::new();
+
+    VirtualFS::test(
+        "test_persist_events_writes_nothing_offline",
+        |dirs, _sandbox| {
+            warpui::telemetry::record_event(
+                Some("user".into()),
+                "anonymous_id".to_owned(),
+                "event name".into(),
+                None,  /* payload */
+                false, /* contains_ugc  */
+                warpui::time::get_current_time(),
+            );
+
+            let file_path = dirs.root().join("rudderstack");
+
+            telemetry_api
+                .flush_and_persist_events_at_path(10, PrivacySettingsSnapshot::mock(), &file_path)
+                .expect("Should not fail when telemetry is disabled");
+
+            assert!(!file_path.exists());
         },
     );
 }

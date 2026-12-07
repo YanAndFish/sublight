@@ -64,6 +64,7 @@
 | 服务器配置清空（无 `warp.dev` 地址、无 Firebase key） | 完成 | `offline.rs` 及其单元测试；Sublight 代码中已无 `production()` 引用 |
 | 依赖服务端的功能开关强制关闭 | 完成 | `DISABLED_FEATURES`，包括更新、更新日志、崩溃上报、引导与账号、会话共享、Drive、计费、云端 Agent、代码库索引、托管 MCP、SSH 远端辅助程序 |
 | 登录、Firebase 换 token、实验、设置同步、遥测、公共模型列表在离线时不发请求 | 完成 | `auth_state.rs`、`session.rs`、`server_api.rs`、`lib.rs`、`cloud_preferences_syncer.rs`、`telemetry/mod.rs`、`llms.rs` |
+| 离线时退出不再把遥测队列写进本机的 `rudder_telemetry_events.json` | 部分验证 | `settings/privacy.rs` 的 `should_disable_telemetry` 离线时一律返回 true，组织强制开启和 `AgentModeAnalytics` 都不能再打开；单元测试 `test_persist_events_writes_nothing_offline`（修复前失败）。写这个文件的只有 `flush_and_persist_events_at_path`。实机退出后文件不再出现，**未验证**。修复前留下的旧文件：release 包下次启动时读出（不外发）后删除，debug 版不删 |
 | 第三方请求不再带 `X-Warp-*` 头；MCP、LSP 的 User-Agent 改为 Sublight | 完成 | `http_client/src/lib.rs`、`mcp/src/runtime.rs`、`lsp/src/install.rs` |
 | 首次启动直接进终端，不显示引导和登录页 | 完成（本机） | 2026-12-01 用空 HOME 启动 debug 版：直接进入终端，没有引导页和登录页 |
 | 隐藏登录、Drive、团队、计费、AI 入口（设置页、用户菜单、macOS 菜单栏、命令面板、区块菜单、左侧面板） | 部分验证 | 2026-12-01 实机走查（后台操作模式）：设置侧栏、设置搜索、用户菜单、macOS 菜单栏、命令面板、左侧面板均已确认。走查中发现并修正了三处：命令面板仍有 "Enable Settings Sync"、"Enable AI"、"Disable App Analytics/Crash Reporting" 等开关项（改为在 `offline_ui.rs` 按名称隐藏）；View 菜单仍有 "Left Panel: Agent Conversations"；关于页两行版权声明连在一起（M1 遗留）。区块溢出菜单和通知收件箱在后台模式下打不开，**未验证** |
@@ -442,6 +443,8 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - MCP 只透传配置文件里的服务器，按代理通告的传输能力过滤。
 
 已决定（M2，2026-12-01）：离线模式下首次启动直接进终端，引导流程到 M3 重做；AI 入口在 M2 一律隐藏，M3 再按 OpenCode 的需要打开；出口验证采用单元测试加 `lsof` 监视脚本，发布前人工用 tcpdump 或 Little Snitch 复核，不做拦截代理式的集成测试；关闭 SSH 远端辅助程序（`SshRemoteServer`），因为它从 Warp 服务器下载。
+
+已决定（遥测队列文件，2026-12-06）：离线时 `should_disable_telemetry` 只看 `is_offline()`，不加 `ChannelState::is_telemetry_available()`。Sublight 的两个入口（`app/src/bin/oss.rs`、`crates/warp_tui/src/bin/oss.rs`）里两者同时成立；加上它会改变上游没有遥测配置的非离线构建的行为（测试默认就没有遥测配置，上游的 `test_persist_events_doesnt_include_ugc_events` 会因此失败）；发送路径的 `send_rudder_request` 已经检查它。
 
 已决定：产品名 Sublight；不注册域名、不建站，Bundle ID 前缀固定为 `io.github.yanandfish`，文档与反馈链接指向 GitHub 仓库；`TERM_PROGRAM` 改为 `Sublight`；fork 放在个人账号下；不做 Linux 目标；只在本仓库分发，不上 Homebrew 等渠道（均为 2026-12-01）。（计划 3.1 第 3 项"注册域名和 GitHub 组织"据此调整。）
 
