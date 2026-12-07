@@ -192,7 +192,7 @@ PR 评审修正（2026-12-01）：
 | 读码：接缝、事件契约、工具与执行器、长命令、权限、密钥与端点、引擎开关、压缩 | 已做，结果在 native-harness.md 第 3 节。其中四块是子代理读的，回源码抽查了 17 条要紧的结论（查出并改正一条），没抽查到的不保证没有错 |
 | 参考材料 | OpenCode v2.4.5 组请求、读流式响应、错误分类与重试的做法已读，第 1 步照做法自己实现。上游服务端发给模型的内容抓了一轮包（native-harness.md 第 4 节），只覆盖问答、只读命令、压缩、计划、编排；第二轮做不做待定 |
 | 0 技术验证 | V1–V5 已用单元测试验过，其中 V2（子任务顺序）只验了数据模型这一半；V3（端点门槛）2026-12-06 用假端点实机验过。V6 用探针对一个云端端点测过（native-harness.md 7.3 节），本机端点没测 |
-| 1 最小对话闭环 | 代码完成，部分验证（假端点和真实端点实机通过；评审后的修复只有单元测试；余下未验证的见下面"第 1 步"） |
+| 1 最小对话闭环 | 代码完成，部分验证（假端点和真实端点实机通过；评审后的修复部分实机通过；余下未验证的见下面"第 1 步"） |
 | 2 工具与权限 | 未开始。动工前要过 V12、V13 |
 | 3 要交互的长命令 | 未开始。动工前要过 V9 |
 | 之后各自单列，不算 M4（其余两种协议、压缩、MCP、SSH 面板、按对话选引擎） | 未开始 |
@@ -249,7 +249,15 @@ PR 评审修正（2026-12-01）：
   - 14 的另两条不成立：模型芯片只在 Agent 视图底栏显示，进入视图的每条路径都发出 `SetActiveConversation`，所以清空或删除历史后过时的芯片不会出现在屏幕上；直连引擎下芯片打开的是行内选择器，不是那个停在 `Scrollable` 的下拉菜单。
   - 9.4（复用 id 的端点拿到孤立的密钥）：修复时一度在每次读设置时删掉没有条目的密钥，后来撤掉了，因为手工注释掉一个条目会让它的密钥永久丢失。改法见"已决定"。
 - 实机现象的核对：第 1、2、3 项（命令输出自动发给模型、Stop 后连接留着、退出时写遥测文件）没有改代码，记进待决事项；第 4 项见上面的脚本修复；第 5 项（密钥的安全边界）对应 7、9.3、9.4。
-- **未实机**：以上修复都只有单元测试和脚本自测，修复后的 debug 版没有跑过，包括切引擎后的 Retry、旧卡片不显示 Retry、流进行中切到外部代理、在另一个面板打开对话、设置页按 id 编辑和出错时置灰、`@` 菜单的悬停、离开 Agent 视图后的门槛。`check_egress` 的新判定没有对真实应用跑过，Fake-IP 警告只在这台机器的 TUN 代理上见过一次。CI 的新步骤没在 Ubuntu 上跑过。
+- 复核后补的两处（分支 `m4-step1-review-residuals`，各有先失败后通过的测试）：流里只有一句话、不带错误码的认证错误原先被引用到卡片上并重试，现在按信息里的短语认作认证错误，卡片引用的原因含密钥两端的片段时也不引用；首轮连不上端点的对话原先已经钉在直连引擎上，现在端点作了应答才钉住（做法见 native-harness.md 3.1 和 5.3）。
+- 实机（2026-12-07，`020263d4` 的 debug 版对假端点，外部代理是本机已登录的 OpenCode）：
+  - 首轮连不上端点（卡片 "Could not reach the model endpoint"）→ 命令面板切到外部代理 → 点 Retry：外部代理重发那条提问并作答，模型芯片换成外部代理的；旧卡片上的 Retry 消失，只剩 Open settings。
+  - 一直 500 的端点：四次请求间隔 2、4、8 秒后出卡片；在 Retry 上连点两下只多出一轮（假端点一共收到 8 次请求），进行中按钮消失，没有崩溃；再发一条提问后两张旧卡片都不显示 Retry。
+  - 命令面板的引擎条目只列另一个引擎，切换后立刻换成反方向的那条。
+  - `@` 菜单：外部代理下没有条目；切到直连后同一个输入框里出现 Files and folders 和 Blocks，键盘选 Blocks 能列出命令块。鼠标点这两行的结果在后台点击下不可信（点 Blocks 没反应，点 Files and folders 菜单关闭），鼠标悬停和点击仍算**未实机**，只有单元测试。
+  - 设置文件有语法错误时：Models 页不列端点，Add endpoint 置灰、点了没有弹窗，页面写明原因；改回后几秒内恢复，三个端点都在。
+  - 直连的流进行中切到外部代理，再在 Agent 视图里用 `/agent <提问>` 开新对话：新对话由外部代理作答，原来那条流在后台继续（到端点的连接一直开着，直到退出应用）。读码确认上游在直连路径上也是这样：这条路径先建好并激活新对话再发提问，取消的对象是新对话自己。修复覆盖的入口（`send_user_query_in_new_conversation`）没能用手走到，只有测试。日志里没有 `UnexpectedUpgrade`、`TaskNotFound`、panic 或断言。
+- **未实机**：在另一个面板打开对话、设置页按 id 编辑和移除、离开 Agent 视图后的门槛、端点应答之后切引擎对话仍归直连、流里的认证错误卡片（假端点没有这个剧本），都只有单元测试。`check_egress` 的新判定没有对真实应用跑过，Fake-IP 警告只在这台机器的 TUN 代理上见过一次。CI 的新步骤没在 Ubuntu 上跑过。
 - 校验（本机 macOS arm64）：合并后 `cargo clippy -p warp -p sublight_harness -p ai -p warp_core` 通过。各修复分支上：`sublight_harness` 87 个测试全部通过（原 71 个，加 17 个，删掉 1 个只测私有函数的）；`ai` 675 个全部通过；应用侧控制器相关的 207 个定向测试通过；`check_egress --self-test`、`chat_probe --self-test` 通过；`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`check_license_config_sync`、`cargo deny` 通过（harness 新依赖 `instant`）。合并后（2026-12-06）：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace -E "not package(integration)"` 跑了 14,420 个，11 个失败，都在测试基线里（`declarations_writer_*` ×5、`remote_server` 的 `file_operations` ×5、`standby_command_bootstrap_subprocess`）；此前分包运行时超时过两次的 `local_agent` 两个测试（`pressing_stop_during_unsolicited_updates_cancels_the_agent`、`releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`）这次通过，单独运行也通过。全量测试跑在最后三个只改注释、导入和文档的提交之前；那三个提交之后 `cargo clippy -p warp -p ai -p sublight_harness -p warp_core --all-targets --tests -- -D warnings`、`cargo build --bin sublight`、`format --check`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、两个脚本的自测和 shellcheck 都通过。
 
 已知的副作用和没做的：
