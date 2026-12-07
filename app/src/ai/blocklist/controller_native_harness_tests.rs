@@ -14,13 +14,14 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
+use instant::Instant;
 use parking_lot::FairMutex;
 use prost::Message as _;
 use prost_types::FieldMask;
@@ -2587,7 +2588,9 @@ fn file_read_input(action_id: &AIAgentActionId, task_id: &TaskId, path: &str, co
 }
 
 /// A follow-up that answers one call of a round and leaves the other without a result, as when the
-/// user rejects one of two reads, is restored as an answered turn rather than a cancelled one.
+/// user rejects one of two reads, is restored as an answered turn rather than a cancelled one. A
+/// third turn follows it, because the restore judges an exchange by its last input only when a
+/// later exchange follows.
 #[test]
 fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
     App::test((), |mut app| async move {
@@ -2603,7 +2606,8 @@ fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
                 *calls += 1;
                 match *calls {
                     1 => chat_read_files_calls(&["/repo/a.txt", "/repo/b.txt"]),
-                    _ => chat_answer(&["Only a.txt was read."]),
+                    2 => chat_answer(&["Only a.txt was read."]),
+                    _ => chat_answer(&["You are welcome."]),
                 }
             })
             .create();
@@ -2695,18 +2699,36 @@ fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
                 "output:Only a.txt was read."
             ]
         );
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("thanks")],
+        )
+        .await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().nth(2).is_some_and(|exchange| {
+                    matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                })
+            })
+        })
+        .await;
+
         let restored = restore(persistence.latest(&mut app, conversation_id).await);
         let exchanges: Vec<_> = restored.root_task_exchanges().collect();
-        let last = exchanges.last().expect("the restored conversation has exchanges");
+        let [_, answered_one, _] = exchanges.as_slice() else {
+            panic!("expected three exchanges, got {}", exchanges.len());
+        };
         assert!(
             matches!(
-                &last.output_status,
+                &answered_one.output_status,
                 AIAgentOutputStatus::Finished {
                     finished_output: FinishedAIAgentOutput::Success { .. }
                 }
             ),
             "{:?}",
-            last.output_status
+            answered_one.output_status
         );
     });
 }
