@@ -2090,7 +2090,10 @@ fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
 
 #[test]
 fn an_answer_of_only_tool_calls_while_no_tools_are_offered_ends_with_a_card() {
-    for opening in [None, Some(reasoning("reasoning", "I should list the files."))] {
+    for opening in [
+        None,
+        Some(reasoning("reasoning", "I should list the files.")),
+    ] {
         let mut payloads: Vec<Value> = opening.into_iter().collect();
         payloads.extend([
             text(" \n"),
@@ -2329,7 +2332,12 @@ fn calls_are_put_together_however_the_server_splits_them() {
         (
             "the id and name repeated with every piece",
             vec![
-                call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#"{"files":"#))]),
+                call_pieces(&[(
+                    Some(0),
+                    Some("c1"),
+                    Some("read_files"),
+                    Some(r#"{"files":"#),
+                )]),
                 call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#" ["/a"]}"#))]),
             ],
             vec![("c1", "/a")],
@@ -2367,7 +2375,11 @@ fn calls_are_put_together_however_the_server_splits_them() {
 
         let events = harness.run(with_read_files(first_request("read")));
 
-        assert_eq!(harness.transport.requests().len(), 1, "{case}: no repair call");
+        assert_eq!(
+            harness.transport.requests().len(),
+            1,
+            "{case}: no repair call"
+        );
         let calls: Vec<_> = added_calls(&events)
             .into_iter()
             .map(|(call, recorded)| (recorded.unwrap(), files_read(call)[0].0.clone()))

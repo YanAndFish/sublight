@@ -144,10 +144,9 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
                 tool_call_id,
                 result: Box::new(tool_results::to_history(result)),
             },
-            Some(UserInputKind::ToolCallResult(ToolCallResult {
-                result: None,
-                ..
-            })) => return TurnInput::Unsupported("empty_tool_call_result"),
+            Some(UserInputKind::ToolCallResult(ToolCallResult { result: None, .. })) => {
+                return TurnInput::Unsupported("empty_tool_call_result");
+            }
             Some(UserInputKind::CliAgentUserQuery(_)) => {
                 return TurnInput::Unsupported("cli_agent_user_query");
             }

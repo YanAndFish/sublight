@@ -87,12 +87,24 @@ fn overlapping_ranges_are_merged_and_sorted() {
 
 #[test]
 fn line_numbers_go_up_to_the_last_line_a_protocol_range_can_hold() {
-    assert_eq!(ranges_of(json!(["4294967294"])), [(4_294_967_294, u32::MAX)]);
-    assert_eq!(ranges_of(json!(["4294967294-"])), [(4_294_967_294, u32::MAX)]);
+    assert_eq!(
+        ranges_of(json!(["4294967294"])),
+        [(4_294_967_294, u32::MAX)]
+    );
+    assert_eq!(
+        ranges_of(json!(["4294967294-"])),
+        [(4_294_967_294, u32::MAX)]
+    );
     assert_eq!(ranges_of(json!(["1-4294967294"])), [(1, u32::MAX)]);
-    for range in ["4294967295", "4294967295-", "1-4294967295", "4294967296", "1-4294967296"] {
-        let error = parsed(json!({ "files": [{ "path": "/a", "ranges": [range] }] }))
-            .expect_err(range);
+    for range in [
+        "4294967295",
+        "4294967295-",
+        "1-4294967295",
+        "4294967296",
+        "1-4294967296",
+    ] {
+        let error =
+            parsed(json!({ "files": [{ "path": "/a", "ranges": [range] }] })).expect_err(range);
         assert!(
             error.contains("line numbers go up to 4294967294"),
             "{range}: {error}"
@@ -269,10 +281,8 @@ fn results_at_the_highest_line_numbers_render() {
         ),
         "File: /a\n4294967294|x"
     );
-    let stored_by_an_older_version = rendered(
-        vec![text_file("/a", "", Some((u32::MAX, u32::MAX)))],
-        &[],
-    );
+    let stored_by_an_older_version =
+        rendered(vec![text_file("/a", "", Some((u32::MAX, u32::MAX)))], &[]);
     assert!(
         stored_by_an_older_version.starts_with("File: /a\n"),
         "{stored_by_an_older_version}"
@@ -382,7 +392,10 @@ fn a_line_longer_than_a_result_can_hold_is_named_and_skipped() {
 #[test]
 fn a_cut_between_two_reads_of_one_file_names_the_read_left_out() {
     let fills_the_result = format!("1|{}", "x".repeat(49_981));
-    assert_eq!("File: /repo/b.rs\n".len() + fills_the_result.len(), MAX_RESULT_BYTES);
+    assert_eq!(
+        "File: /repo/b.rs\n".len() + fills_the_result.len(),
+        MAX_RESULT_BYTES
+    );
 
     let text = rendered(
         vec![

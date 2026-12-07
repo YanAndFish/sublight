@@ -8,7 +8,11 @@ fn grep_parameters() -> Value {
 
 fn grep_parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     Ok(Action::Grep(api::message::tool_call::Grep {
-        queries: arguments.get("q").map(Value::to_string).into_iter().collect(),
+        queries: arguments
+            .get("q")
+            .map(Value::to_string)
+            .into_iter()
+            .collect(),
         path: String::new(),
     }))
 }

@@ -2568,7 +2568,12 @@ fn chat_read_files_calls(paths: &[&str]) -> Vec<u8> {
 }
 
 /// The result of a `read_files` call that read `path` whole.
-fn file_read_input(action_id: &AIAgentActionId, task_id: &TaskId, path: &str, content: &str) -> AIAgentInput {
+fn file_read_input(
+    action_id: &AIAgentActionId,
+    task_id: &TaskId,
+    path: &str,
+    content: &str,
+) -> AIAgentInput {
     AIAgentInput::ActionResult {
         result: AIAgentActionResult {
             id: action_id.clone(),
@@ -2673,24 +2678,23 @@ fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
         .await;
         settle_slowly(&mut app, |app| {
             with_conversation(app, conversation_id, |conversation| {
-                conversation.root_task_exchanges().nth(1).is_some_and(|exchange| {
-                    matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
-                })
+                conversation
+                    .root_task_exchanges()
+                    .nth(1)
+                    .is_some_and(|exchange| {
+                        matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                    })
             })
         })
         .await;
 
-        let history: Vec<_> = lines(&next_request_task(
-            &app,
-            conversation_id,
-            &root.to_string(),
-        ))
-        .into_iter()
-        .map(|line| {
-            line.replace(&read.to_string(), "<read>")
-                .replace(&unanswered.to_string(), "<unanswered>")
-        })
-        .collect();
+        let history: Vec<_> = lines(&next_request_task(&app, conversation_id, &root.to_string()))
+            .into_iter()
+            .map(|line| {
+                line.replace(&read.to_string(), "<read>")
+                    .replace(&unanswered.to_string(), "<unanswered>")
+            })
+            .collect();
         assert_eq!(
             history[history.len() - 3..],
             [
@@ -2708,9 +2712,12 @@ fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
         .await;
         settle_slowly(&mut app, |app| {
             with_conversation(app, conversation_id, |conversation| {
-                conversation.root_task_exchanges().nth(2).is_some_and(|exchange| {
-                    matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
-                })
+                conversation
+                    .root_task_exchanges()
+                    .nth(2)
+                    .is_some_and(|exchange| {
+                        matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                    })
             })
         })
         .await;

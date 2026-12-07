@@ -282,8 +282,7 @@ impl Reading {
         let id = delta.id.as_deref();
         let other_id = id.is_some_and(|id| !call.id.is_empty() && call.id != id);
         let same_id = id.is_some_and(|id| call.id == id);
-        let name_after_arguments =
-            delta.name.is_some() && !call.arguments.is_empty() && !same_id;
+        let name_after_arguments = delta.name.is_some() && !call.arguments.is_empty() && !same_id;
         (!other_id && !name_after_arguments).then_some(position)
     }
 

@@ -104,7 +104,10 @@ fn file_to_read(index: usize, file: &Value) -> Result<File, String> {
     let (path, ranges) = match file {
         Value::String(path) => (Some(path.as_str()), None),
         Value::Object(file) => {
-            if let Some(unknown) = file.keys().find(|key| !ITEM_MEMBERS.contains(&key.as_str())) {
+            if let Some(unknown) = file
+                .keys()
+                .find(|key| !ITEM_MEMBERS.contains(&key.as_str()))
+            {
                 return Err(format!(
                     "`files[{index}].{unknown}` is not a member of an item, which has only \
                      `path` and `ranges`"
@@ -154,7 +157,9 @@ fn lines(index: usize, range: &Value) -> Result<Lines, String> {
             .ok()
             .filter(|number| *number <= MAX_LINE)
             .ok_or_else(|| {
-                format!("`files[{index}].ranges` holds {range}, but line numbers go up to {MAX_LINE}")
+                format!(
+                    "`files[{index}].ranges` holds {range}, but line numbers go up to {MAX_LINE}"
+                )
             })
     };
     let text = range.as_str().ok_or_else(invalid)?.trim();
