@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use about_page::AboutPageView;
+use agent_models_page::{AgentModelsPageAction, AgentModelsPageEvent, AgentModelsPageView};
 use agent_profiles_page::{AgentProfilesPageAction, AgentProfilesPageEvent, AgentProfilesPageView};
 use appearance_page::{AppearancePageAction, AppearanceSettingsPageView};
 use billing_and_usage_dispatch::BillingAndUsageDispatchView;
@@ -79,6 +80,7 @@ use crate::{GlobalResourceHandlesProvider, TelemetryEvent, offline_ui};
 mod about_page;
 mod admin_actions;
 mod agent_assisted_environment_modal;
+mod agent_models_page;
 mod agent_profiles_page;
 mod ai_shared;
 mod appearance_page;
@@ -127,6 +129,7 @@ mod warp_drive_page;
 mod warpify_page;
 
 pub(crate) use admin_actions::AdminActions;
+pub(crate) use agent_models_page::agent_engine_context_flag;
 #[cfg(feature = "tui")]
 pub(crate) use billing_and_usage::billing_cycle_usage_common::{format_cost_cents, format_credits};
 pub use billing_and_usage_page::create_discount_badge;
@@ -327,6 +330,7 @@ pub enum SettingsSection {
     Warpify,
     // ── Agents umbrella subpages ──
     WarpAgent,
+    AgentModels,
     AgentProfiles,
     AgentMCPServers,
     Knowledge,
@@ -353,6 +357,7 @@ impl Display for SettingsSection {
             SettingsSection::WarpDrive => write!(f, "Drive"),
             SettingsSection::Warpify => write!(f, "Shell integration"),
             SettingsSection::WarpAgent => write!(f, "Agent"),
+            SettingsSection::AgentModels => write!(f, "Models"),
             SettingsSection::AgentProfiles => write!(f, "Profiles"),
             SettingsSection::AgentMCPServers => write!(f, "MCP servers"),
             SettingsSection::Knowledge => write!(f, "Knowledge"),
@@ -396,6 +401,7 @@ impl SettingsSection {
             Self::WarpDrive => "Warp Drive",
             Self::Warpify => "Warpify",
             Self::WarpAgent => "Warp Agent",
+            Self::AgentModels => "Models",
             Self::AgentProfiles => "Profiles",
             Self::AgentMCPServers => "MCP servers",
             Self::Knowledge => "Knowledge",
@@ -433,6 +439,7 @@ impl SettingsSection {
             "Warpify" => Self::Warpify,
             // "Oz" and "AI" are older names for what is now the Warp Agent page.
             "Warp Agent" | "Oz" | "AI" => Self::WarpAgent,
+            "Models" => Self::AgentModels,
             "Profiles" | "AgentProfiles" => Self::AgentProfiles,
             // "MCP Servers" named the standalone page before it moved under the
             // Agents umbrella; it differs from the current slug only by casing.
@@ -579,6 +586,8 @@ pub mod flags {
     pub const THINKING_DISPLAY_SHOW_AND_COLLAPSE: &str = "Thinking_Display_ShowAndCollapse";
     pub const THINKING_DISPLAY_ALWAYS_SHOW: &str = "Thinking_Display_AlwaysShow";
     pub const THINKING_DISPLAY_NEVER_SHOW: &str = "Thinking_Display_NeverShow";
+    pub const AGENT_ENGINE_DIRECT_MODEL: &str = "Agent_Engine_DirectModel";
+    pub const AGENT_ENGINE_EXTERNAL_AGENT: &str = "Agent_Engine_ExternalAgent";
     pub const ORCHESTRATION_MESSAGE_DISPLAY_SHOW_AND_COLLAPSE: &str =
         "Orchestration_Message_Display_ShowAndCollapse";
     pub const ORCHESTRATION_MESSAGE_DISPLAY_ALWAYS_SHOW: &str =
@@ -688,6 +697,7 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     warpify_page::init_actions_from_parent_view(app, context, builder);
     privacy_page::init_actions_from_parent_view(app, context, builder);
     warp_agent_page::init_actions_from_parent_view(app, context, builder);
+    agent_models_page::init_actions_from_parent_view(app, context, builder);
     agent_profiles_page::init_actions_from_parent_view(app, context, builder);
     knowledge_page::init_actions_from_parent_view(app, context, builder);
     cli_agents_page::init_actions_from_parent_view(app, context, builder);
@@ -998,6 +1008,7 @@ pub enum SettingsAction {
     FeaturesPageToggle(FeaturesPageAction),
     PrivacyPageToggle(PrivacyPageAction),
     WarpAgent(WarpAgentPageAction),
+    AgentModels(AgentModelsPageAction),
     AgentProfiles(AgentProfilesPageAction),
     Knowledge(KnowledgePageAction),
     CLIAgents(CLIAgentsPageAction),
@@ -1158,6 +1169,7 @@ macro_rules! update_page {
             SettingsPageViewHandle::Referrals(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::Scripting(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::WarpAgent(handle) => $ctx.update_view(handle, $update),
+            SettingsPageViewHandle::AgentModels(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::AgentProfiles(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::Knowledge(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::CLIAgents(handle) => $ctx.update_view(handle, $update),
@@ -1248,6 +1260,11 @@ impl SettingsView {
         let warp_agent_page_handle = ctx.add_typed_action_view(WarpAgentPageView::new);
         ctx.subscribe_to_view(&warp_agent_page_handle, |me, _, event, ctx| {
             me.handle_warp_agent_page_event(event, ctx);
+        });
+
+        let agent_models_page_handle = ctx.add_typed_action_view(AgentModelsPageView::new);
+        ctx.subscribe_to_view(&agent_models_page_handle, |_, _, event, ctx| match event {
+            AgentModelsPageEvent::ModalVisibilityChanged => ctx.notify(),
         });
 
         // Agent profiles page, under the Agents umbrella
@@ -1379,6 +1396,7 @@ impl SettingsView {
         let mut settings_pages = vec![
             SettingsPage::new(main_page_handle),
             SettingsPage::new(warp_agent_page_handle),
+            SettingsPage::new(agent_models_page_handle),
             SettingsPage::new(agent_profiles_page_handle),
             SettingsPage::new(knowledge_page_handle),
             SettingsPage::new(cli_agents_page_handle),
@@ -2137,6 +2155,7 @@ impl SettingsView {
             SettingsPageViewHandle::Referrals(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Scripting(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::WarpAgent(v) => v.as_ref(app).should_render(app),
+            SettingsPageViewHandle::AgentModels(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::AgentProfiles(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Knowledge(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::CLIAgents(v) => v.as_ref(app).should_render(app),
@@ -2372,6 +2391,9 @@ impl SettingsView {
                 view.read(app, |view, _| view.get_modal_content(app))
             }
             SettingsPageViewHandle::WarpAgent(view) => {
+                view.read(app, |view, _| view.get_modal_content(app))
+            }
+            SettingsPageViewHandle::AgentModels(view) => {
                 view.read(app, |view, _| view.get_modal_content(app))
             }
             SettingsPageViewHandle::Teams(view) => {
@@ -2787,6 +2809,13 @@ impl TypedActionView for SettingsView {
                     view.update(ctx, |view, ctx| {
                         view.handle_action(ai_action, ctx);
                     })
+                }
+            }
+            SettingsAction::AgentModels(action) => {
+                if let Some(page) = self.settings_page(SettingsSection::AgentModels)
+                    && let SettingsPageViewHandle::AgentModels(view) = &page.view_handle
+                {
+                    view.update(ctx, |view, ctx| view.handle_action(action, ctx));
                 }
             }
             SettingsAction::AgentProfiles(profiles_action) => {

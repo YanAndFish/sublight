@@ -11,10 +11,10 @@ use std::rc::Rc;
 
 use ai::api_keys::{
     ApiKeyManager, CustomEndpointDefinitions, CustomEndpointParams, CustomEndpointSchema,
-    validate_custom_endpoint_url,
 };
 use settings::Setting as _;
 use settings_value::SettingsValue as _;
+use uuid::Uuid;
 use warp_core::offline::override_offline;
 use warp_multi_agent_api::request::settings::custom_model_providers::CustomEndpointSchema as WireSchema;
 use warpui::{App, SingletonEntity as _};
@@ -24,6 +24,7 @@ use crate::ai::agent::PassiveSuggestionTrigger;
 use crate::ai::agent::api::RequestParams;
 use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, controller_harness};
 use crate::ai::custom_endpoints;
+use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::{LLMId, LLMPreferences};
 use crate::auth::AuthStateProvider;
 use crate::settings::{AISettings, CustomEndpoints, init_and_register_user_preferences};
@@ -34,6 +35,8 @@ const ENDPOINT_URL: &str = "https://models.example.invalid/v1";
 const MODEL_NAME: &str = "fake-model";
 const CONFIG_KEY: &str = "00000000-0000-4000-8000-00000000c0de";
 const LOCAL_URL: &str = "http://localhost:11434/v1";
+const LOCAL_CONFIG_KEY: &str = "00000000-0000-4000-8000-0000000010ca";
+const PUBLIC_HTTP_URL: &str = "http://models.example.invalid/v1";
 
 fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
     CustomEndpointParams {
@@ -46,7 +49,7 @@ fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
 }
 
 /// A pane whose user has no account, as in Sublight.
-fn logged_out_pane(app: &mut App) -> ControllerHarness {
+pub(super) fn logged_out_pane(app: &mut App) -> ControllerHarness {
     let harness = controller_harness(app);
     app.read(|ctx| {
         let auth = AuthStateProvider::as_ref(ctx).get();
@@ -58,7 +61,20 @@ fn logged_out_pane(app: &mut App) -> ControllerHarness {
 }
 
 fn add_endpoint(app: &mut App, url: &str, config_key: &str) -> anyhow::Result<usize> {
-    app.update(|ctx| custom_endpoints::add(endpoint_params(url, config_key), ctx))
+    add_endpoint_with_key(app, url, config_key, FAKE_KEY)
+}
+
+fn add_endpoint_with_key(
+    app: &mut App,
+    url: &str,
+    config_key: &str,
+    api_key: &str,
+) -> anyhow::Result<usize> {
+    let params = CustomEndpointParams {
+        api_key: api_key.to_owned(),
+        ..endpoint_params(url, config_key)
+    };
+    app.update(|ctx| custom_endpoints::add(params, ctx))
 }
 
 fn agent_mode_choices(app: &App) -> Vec<String> {
@@ -70,7 +86,7 @@ fn agent_mode_choices(app: &App) -> Vec<String> {
     })
 }
 
-fn select_model(app: &mut App, harness: &ControllerHarness, id: &str) {
+pub(super) fn select_model(app: &mut App, harness: &ControllerHarness, id: &str) {
     let terminal_id = harness.terminal_id();
     LLMPreferences::handle(&*app).update(app, |prefs, ctx| {
         prefs.update_preferred_agent_mode_llm(
@@ -151,15 +167,21 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         let _offline = override_offline(true);
         let pane = logged_out_pane(&mut app);
 
-        assert_eq!(agent_mode_choices(&app), ["auto"]);
-        assert!(
-            request_params(&mut app, &pane)
-                .custom_model_providers
-                .is_none()
+        assert_eq!(
+            agent_mode_choices(&app),
+            ["auto"],
+            "without a custom model the server default is the only choice"
         );
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), "auto");
+        assert!(params.custom_model_providers.is_none());
 
         add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
-        assert_eq!(agent_mode_choices(&app), ["auto", CONFIG_KEY]);
+        assert_eq!(
+            agent_mode_choices(&app),
+            [CONFIG_KEY],
+            "the server choices are left out once a custom model exists"
+        );
         app.read(|ctx| {
             let info = LLMPreferences::as_ref(ctx)
                 .custom_llm_info_for_id(&LLMId::from(CONFIG_KEY))
@@ -171,8 +193,8 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         let params = request_params(&mut app, &pane);
         assert_eq!(
             params.model.as_str(),
-            "auto",
-            "adding an endpoint does not select it"
+            CONFIG_KEY,
+            "with nothing selected the first custom model is the base model"
         );
         assert!(
             params.custom_model_providers.is_some(),
@@ -184,9 +206,10 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         assert_eq!(params.model.as_str(), CONFIG_KEY);
         assert_eq!(
             params.coding_model.as_str(),
-            "auto",
-            "only the base model follows the pane's choice"
+            CONFIG_KEY,
+            "no server model is usable offline, so the coding model falls back to the custom one"
         );
+        assert_eq!(params.cli_agent_model.as_str(), CONFIG_KEY);
         assert!(
             params.api_keys.is_none(),
             "no provider keys are sent offline"
@@ -216,50 +239,121 @@ fn offline_an_endpoint_without_a_given_config_key_gets_a_generated_one_as_its_mo
         let _pane = logged_out_pane(&mut app);
         add_endpoint(&mut app, ENDPOINT_URL, "").expect("a valid endpoint is saved");
         let choices = agent_mode_choices(&app);
-        let [_, generated] = choices.as_slice() else {
-            panic!("expected auto and the custom model: {choices:?}");
+        let [generated] = choices.as_slice() else {
+            panic!("expected only the custom model: {choices:?}");
         };
+        assert!(Uuid::parse_str(generated).is_ok(), "{generated} is a UUID");
+    });
+}
+
+#[test]
+fn offline_an_explicit_server_model_selection_gives_way_to_the_first_custom_model() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+
+        select_model(&mut app, &pane, "auto");
+        assert_eq!(request_params(&mut app, &pane).model.as_str(), CONFIG_KEY);
+    });
+}
+
+/// Reconciliation runs on every key or endpoint change and clears a stored choice that names a
+/// server model, since none is usable offline.
+#[test]
+fn offline_a_profile_that_names_a_server_model_is_reset_when_the_endpoints_change() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let terminal_id = pane.terminal_id();
+        let profile_base_model = |app: &App| {
+            app.read(|ctx| {
+                AIExecutionProfilesModel::as_ref(ctx)
+                    .active_profile(Some(terminal_id), ctx)
+                    .data()
+                    .base_model
+                    .clone()
+            })
+        };
+        LLMPreferences::handle(&app).update(&mut app, |prefs, ctx| {
+            prefs.update_active_profile_base_model(&LLMId::from("auto"), Some(terminal_id), ctx);
+        });
+        assert_eq!(profile_base_model(&app), Some(LLMId::from("auto")));
+
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        assert_eq!(profile_base_model(&app), None);
+        assert_eq!(request_params(&mut app, &pane).model.as_str(), CONFIG_KEY);
+    });
+}
+
+#[test]
+fn offline_a_local_http_endpoint_without_a_key_is_listed_selectable_and_sent_with_an_empty_key() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint_with_key(&mut app, LOCAL_URL, LOCAL_CONFIG_KEY, "")
+            .expect("a local http endpoint without a key is saved");
         assert!(
-            uuid::Uuid::parse_str(generated).is_ok(),
-            "{generated} is a UUID"
+            agent_mode_choices(&app).contains(&LOCAL_CONFIG_KEY.to_owned()),
+            "the local model is listed"
+        );
+
+        select_model(&mut app, &pane, LOCAL_CONFIG_KEY);
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), LOCAL_CONFIG_KEY);
+        let providers = params
+            .custom_model_providers
+            .expect("the request carries the local endpoint")
+            .providers;
+        let [provider] = providers.as_slice() else {
+            panic!("expected one provider, got {}", providers.len());
+        };
+        assert_eq!(provider.base_url, LOCAL_URL);
+        assert_eq!(provider.api_key, "");
+        assert_eq!(provider.models[0].config_key, LOCAL_CONFIG_KEY);
+    });
+}
+
+#[test]
+fn offline_a_public_endpoint_without_a_key_is_neither_listed_nor_sent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        add_endpoint_with_key(&mut app, ENDPOINT_URL, CONFIG_KEY, "")
+            .expect("the definition is saved; only the dialog asks for a key");
+        assert!(!agent_mode_choices(&app).contains(&CONFIG_KEY.to_owned()));
+        assert!(
+            request_params(&mut app, &pane)
+                .custom_model_providers
+                .is_none()
         );
     });
 }
 
 #[test]
-fn a_local_http_endpoint_is_rejected_when_added_and_the_valid_one_stays() {
-    assert_eq!(
-        validate_custom_endpoint_url(LOCAL_URL),
-        Err("URL must use HTTPS")
-    );
-    assert_eq!(
-        validate_custom_endpoint_url("https://localhost:11434/v1"),
-        Err("URL must not use a local or private host")
-    );
-    assert_eq!(
-        validate_custom_endpoint_url("https://192.168.1.2/v1"),
-        Err("URL must not use a local or private host")
-    );
-    assert_eq!(validate_custom_endpoint_url(ENDPOINT_URL), Ok(()));
-
+fn a_public_http_endpoint_is_rejected_when_added_and_the_others_stay() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         let pane = logged_out_pane(&mut app);
         add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
-        let error = add_endpoint(&mut app, LOCAL_URL, "00000000-0000-4000-8000-0000000010ca")
-            .expect_err("a local http endpoint is refused");
-        assert_eq!(error.to_string(), "invalid custom endpoint definition");
+        add_endpoint_with_key(&mut app, LOCAL_URL, LOCAL_CONFIG_KEY, "")
+            .expect("a local http endpoint is saved");
+        add_endpoint(
+            &mut app,
+            PUBLIC_HTTP_URL,
+            "00000000-0000-4000-8000-00000000b0b0",
+        )
+        .expect_err("a public http endpoint is refused");
 
         app.read(|ctx| {
-            assert_eq!(AISettings::as_ref(ctx).custom_endpoints.value().len(), 1);
+            assert_eq!(AISettings::as_ref(ctx).custom_endpoints.value().len(), 2);
         });
-        assert_eq!(agent_mode_choices(&app), ["auto", CONFIG_KEY]);
         let providers = request_params(&mut app, &pane)
             .custom_model_providers
-            .expect("the valid endpoint is still sent")
+            .expect("the saved endpoints are still sent")
             .providers;
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].base_url, ENDPOINT_URL);
+        let base_urls: Vec<_> = providers.iter().map(|p| p.base_url.as_str()).collect();
+        assert_eq!(base_urls, [ENDPOINT_URL, LOCAL_URL]);
     });
 }
 
@@ -283,19 +377,25 @@ fn definitions_file_value(urls: &[(&str, &str)]) -> serde_json::Value {
 }
 
 #[test]
-fn one_invalid_endpoint_in_the_settings_file_discards_the_whole_collection() {
-    let valid_only = definitions_file_value(&[(ENDPOINT_URL, CONFIG_KEY)]);
-    let with_local = definitions_file_value(&[
+fn an_invalid_endpoint_in_the_settings_file_is_dropped_and_the_others_load() {
+    let file_value = definitions_file_value(&[
         (ENDPOINT_URL, CONFIG_KEY),
-        (LOCAL_URL, "00000000-0000-4000-8000-0000000010ca"),
+        (PUBLIC_HTTP_URL, "00000000-0000-4000-8000-00000000b0b0"),
+        (LOCAL_URL, LOCAL_CONFIG_KEY),
     ]);
+    let base_urls = |definitions: &CustomEndpointDefinitions| -> Vec<String> {
+        definitions
+            .definitions()
+            .map(|(_, definition)| definition.base_url.clone())
+            .collect()
+    };
 
-    assert_eq!(
-        CustomEndpointDefinitions::from_file_value(&valid_only).map(|d| d.len()),
-        Some(1)
-    );
-    assert!(CustomEndpointDefinitions::from_file_value(&with_local).is_none());
-    assert!(serde_json::from_value::<CustomEndpointDefinitions>(with_local).is_err());
+    let loaded =
+        CustomEndpointDefinitions::from_file_value(&file_value).expect("the valid entries load");
+    assert_eq!(base_urls(&loaded), [ENDPOINT_URL, LOCAL_URL]);
+    let deserialized = serde_json::from_value::<CustomEndpointDefinitions>(file_value)
+        .expect("the valid entries deserialize");
+    assert_eq!(deserialized, loaded);
 }
 
 /// A settings file the loader rejects for `custom_endpoints` invalidates the definitions; this is

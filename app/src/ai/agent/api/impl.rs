@@ -9,6 +9,7 @@ use super::convert_to::convert_input;
 use super::{ConvertToAPITypeError, RequestParams, ResponseStream};
 use crate::ai::agent::redaction;
 use crate::ai::blocklist::video_recording_enabled;
+use crate::ai::native_harness::{self, Route};
 use crate::server::server_api::{AIApiError, ServerApi};
 use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::model::session::SessionType;
@@ -147,6 +148,10 @@ pub async fn generate_multi_agent_output(
             .existing_suggestions
             .map(|suggestions| suggestions.into()),
         mcp_context: params.mcp_context.map(Into::into),
+    };
+    let request = match native_harness::route(request) {
+        Route::Local(events) => return Ok(Box::pin(events.map(Ok).take_until(cancellation_rx))),
+        Route::Server(request) => *request,
     };
 
     let response_stream = warp_multi_agent_client::generate_multi_agent_output(

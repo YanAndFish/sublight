@@ -1,5 +1,6 @@
 use settings::macros::define_settings_group;
 use settings::{RespectUserSyncSetting, Setting, SupportedPlatforms, SyncToCloud};
+use warp_core::offline::is_offline;
 use warpui::{AppContext, SingletonEntity};
 
 use crate::terminal::model::ObfuscateSecrets;
@@ -73,7 +74,8 @@ impl SecretDisplayMode {
 define_settings_group!(SafeModeSettings, settings: [
     safe_mode_enabled: SafeModeEnabled {
         type: bool,
-        default: false,
+        // See `crate::settings::offline_secret_redaction`.
+        default: is_offline(),
         supported_platforms: SupportedPlatforms::ALL,
         sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::Yes),
         surface: settings::SettingSurfaces::GUI,

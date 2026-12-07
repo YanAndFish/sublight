@@ -12,22 +12,43 @@
 # hit other than the startup configuration line means some code path still tried to reach the
 # closed backend, and fails the check.
 #
+# A proxy on this computer would make every proxied connection look like loopback. So the app is
+# started without proxy variables and with NO_PROXY=*, which makes clients that honour them connect
+# directly and show their real peer, and a connection to a loopback port that the system proxy
+# settings name fails the check: its destination cannot be seen.
+#
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
 #   - DNS lookups go through mDNSResponder on macOS and are not attributed to the app.
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
 #   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
+#   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
+#   - With NO_PROXY=* an agent or endpoint that is only reachable through the proxy is not reached
+#     during the check.
+#   - A proxy auto-config (PAC) or a transparent proxy (TUN mode) is only warned about: peers then
+#     show whatever address the proxy hands out, and an allowed Fake-IP address (198.18.0.0/15)
+#     proves only that the app reached the proxy.
 # Before a release, also watch the whole session with tcpdump or Little Snitch (see
 # docs/fork/compliance.md).
 #
 # Usage: ./script/sublight/check_egress [--duration <seconds>] [--home <dir>]
-#                                      [--agent-program <name>[,<name>...]] [<sublight binary>]
+#                                      [--agent-program <name>[,<name>...]]
+#                                      [--allow-peer <ip|cidr>[:port]] [<sublight binary>]
+#        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
 #   instead of a fresh one; that directory is never deleted.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
+#   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
+#   harness turn connects to from the app process) as allowed endpoint traffic instead of failing
+#   on them; repeatable. lsof runs with -n, so give numeric addresses, not hostnames (resolve the
+#   endpoint's host first, e.g. with `dig +short`). Bracket an IPv6 address or prefix to add a
+#   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443. A spec that covers
+#   loopback is refused: loopback peers are only recorded when they are a local proxy. So is a
+#   prefix that covers Fake-IP addresses (198.18.0.0/15): one such address stands for any host.
+#   --self-test checks the --allow-peer matcher against a table of cases and exits.
 
 set -euo pipefail
 
@@ -52,6 +73,208 @@ SINK_PATTERN='127\.0\.0\.1:9([^0-9]|$)'
 CONFIG_DUMP_PATTERN='Starting .* with channel state ChannelState \{'
 # warp_core::brand::LOG_FILE_NAME; the GUI writes it to $HOME/Library/Logs when stdout is not a tty.
 LOG_FILE_NAME="sublight.log"
+ALLOW_PEERS=()
+
+# Matches peers against --allow-peer specs. With specs as arguments, reads "<peer> (<command>)" lines
+# and prints each with "allowed " or "denied " in front; with --check <spec>, validates one spec; with
+# --self-test, checks its own table. A spec that does not parse exits 2.
+read -r -d '' PEER_MATCHER <<'PY' || true
+import ipaddress, re, sys
+
+IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+# RFC 2544 benchmarking range, where Fake-IP proxies hand out one address per resolved host name.
+FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+
+def parse_spec(spec):
+    bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", spec)
+    if bracketed:
+        network, port = bracketed.groups()
+    elif spec.count(":") == 1:
+        network, port = spec.split(":")
+    else:
+        network, port = spec, None
+    if port is not None and not 0 < int(port) < 65536:
+        raise ValueError(f"bad port {port}")
+    network = ipaddress.ip_network(network, strict=False)
+    # Peers are matched as IPv4 once unwrapped, so a mapped spec must be too.
+    if network.version == 6 and network.subnet_of(IPV4_MAPPED):
+        network = ipaddress.ip_network(f"{network.network_address.ipv4_mapped}/{network.prefixlen - 96}")
+    # The only loopback peers recorded are system proxy ports, whose destination cannot be seen.
+    if any(network.overlaps(loopback) for loopback in LOOPBACK):
+        raise ValueError(f"{network} covers loopback; a local model endpoint needs no allowance, "
+                         "and a connection to a local proxy must not be allowed")
+    if network.overlaps(FAKE_IP) and network.prefixlen != 32:
+        raise ValueError(f"{network} covers Fake-IP addresses ({FAKE_IP}), which stand for any host a "
+                         "proxy resolves; give the single address the endpoint's host resolved to")
+    return network, int(port) if port else None
+
+def fake_ip_warning(spec):
+    network, _ = parse_spec(spec)
+    if network.overlaps(FAKE_IP):
+        return (f"warning: --allow-peer {spec} is a Fake-IP address: the check sees the app reach the "
+                "proxy, not where the proxy sends it")
+    return None
+
+def parse_peer(peer):
+    found = re.fullmatch(r"\[([^\]]+)\]:(\d+|\*)", peer) or re.fullmatch(r"([^:\[\]]+):(\d+|\*)", peer)
+    try:
+        address = ipaddress.ip_address(found.group(1).split("%")[0])
+    except (AttributeError, ValueError):
+        return None, None
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address, None if found.group(2) == "*" else int(found.group(2))
+
+def allowed(specs, peer):
+    address, port = parse_peer(peer)
+    return address is not None and any(
+        address.version == network.version and address in network and (want is None or want == port)
+        for network, want in specs)
+
+def self_test():
+    cases = [
+        ("203.0.113.7", "203.0.113.7:443", True),
+        ("203.0.113.7", "203.0.113.8:443", False),
+        ("203.0.113.7:443", "203.0.113.7:443", True),
+        ("203.0.113.7:443", "203.0.113.7:80", False),
+        ("203.0.113.0/24", "203.0.113.200:8443", True),
+        ("203.0.113.0/24:443", "203.0.114.1:443", False),
+        ("203.0.113.0/24", "[::ffff:203.0.113.9]:443", True),
+        ("::ffff:203.0.113.9", "203.0.113.9:443", True),
+        ("[::ffff:203.0.113.0/120]:443", "[::ffff:203.0.113.9]:443", True),
+        ("::ffff:203.0.113.9", "203.0.113.10:443", False),
+        ("2001:db8::1", "[2001:db8::1]:443", True),
+        ("2001:db8::/32", "[2001:db8:ffff::5]:443", True),
+        ("2001:db8::/32", "[2001:db9::5]:443", False),
+        ("[2001:db8::1]:443", "[2001:db8::1]:443", True),
+        ("[2001:db8::1]:443", "[2001:db8::1]:8443", False),
+        ("[2001:db8::/32]:443", "[2001:db8::7%en0]:443", True),
+        ("2001:db8::/32", "203.0.113.7:443", False),
+        ("203.0.113.7", "api.example.com:443", False),
+        ("198.18.0.7:443", "198.18.0.7:443", True),
+    ]
+    failures = 0
+    for spec, peer, expected in cases:
+        result = allowed([parse_spec(spec)], peer)
+        failures += result != expected
+        print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} {peer:28} -> {result}")
+    for spec in ("api.example.com", "203.0.113.7:99999", "300.1.1.1",
+                 "127.0.0.1", "127.0.0.0/8:7890", "[::1]:7890", "::ffff:127.0.0.1", "0.0.0.0/0", "::/0",
+                 "198.18.0.0/15", "198.18.0.0/16:443", "198.0.0.0/8", "[::ffff:198.18.0.0/111]:443"):
+        try:
+            parse_spec(spec)
+            failures += 1
+            print(f"FAIL {spec:22} accepted")
+        except ValueError:
+            print(f"ok   {spec:22} rejected")
+    for spec, expected in (("198.18.0.7:443", True), ("203.0.113.7", False), ("2001:db8::1", False)):
+        result = fake_ip_warning(spec) is not None
+        failures += result != expected
+        print(f"{'ok  ' if result == expected else 'FAIL'} {spec:22} Fake-IP warning -> {result}")
+    sys.exit(1 if failures else 0)
+
+if sys.argv[1:] == ["--self-test"]:
+    self_test()
+if len(sys.argv) == 3 and sys.argv[1] == "--check":
+    try:
+        warning = fake_ip_warning(sys.argv[2])
+    except ValueError as error:
+        sys.exit(f"error: --allow-peer {sys.argv[2]}: {error}")
+    if warning:
+        print(warning, file=sys.stderr)
+    sys.exit(0)
+specs = []
+for spec in sys.argv[1:]:
+    try:
+        specs.append(parse_spec(spec))
+    except ValueError as error:
+        sys.exit(f"error: --allow-peer {spec}: {error}")
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    print(("allowed " if allowed(specs, line.split(" ", 1)[0]) else "denied ") + line)
+PY
+
+# Reads `scutil --proxy` output and prints the port of each enabled HTTP, HTTPS or SOCKS proxy that
+# listens on this computer. A proxy on another host needs no entry: its address is not loopback.
+local_proxy_ports() {
+  awk '
+    { key = $1; value = $3 }
+    key ~ /^(HTTP|HTTPS|SOCKS)Enable$/ { sub(/Enable$/, "", key); enabled[key] = (value == 1) }
+    key ~ /^(HTTP|HTTPS|SOCKS)Proxy$/ { sub(/Proxy$/, "", key); host[key] = tolower(value) }
+    key ~ /^(HTTP|HTTPS|SOCKS)Port$/ { sub(/Port$/, "", key); port[key] = value }
+    END {
+      for (kind in enabled) {
+        if (enabled[kind] && port[kind] != "" \
+            && host[kind] ~ /^\[?(127\.[0-9.]+|localhost\.?|::1|::ffff:127\.[0-9.]+|0\.0\.0\.0)\]?$/) {
+          print port[kind]
+        }
+      }
+    }
+  ' | sort -un
+}
+
+proxy_parser_self_test() {
+  local got
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+  }
+  HTTPEnable : 1
+  HTTPPort : 8118
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 8118
+  HTTPSProxy : localhost
+  SOCKSEnable : 0
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+  FTPEnable : 1
+  FTPPort : 2121
+  FTPProxy : 127.0.0.1
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "8118" ]]; then
+    echo "FAIL local proxy ports: expected 8118, got '${got}'"
+    return 1
+  fi
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 3128
+  HTTPProxy : 192.0.2.10
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "1080" ]]; then
+    echo "FAIL local proxy ports: expected 1080, got '${got}'"
+    return 1
+  fi
+  got="$(local_proxy_ports <<'SCUTIL' | paste -sd' ' -
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : LocalHost
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : ::ffff:127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7892
+  SOCKSProxy : 0.0.0.0
+}
+SCUTIL
+  )"
+  if [[ "${got}" != "7890 7891 7892" ]]; then
+    echo "FAIL local proxy ports: expected 7890 7891 7892, got '${got}'"
+    return 1
+  fi
+  echo "ok   local proxy ports"
+}
 
 # Arguments are parsed before any directory change so relative paths resolve against the caller's
 # working directory.
@@ -90,6 +313,19 @@ while (( "$#" )); do
       done
       shift 2
       ;;
+    --allow-peer)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --allow-peer needs <ip|cidr>[:port], e.g. 203.0.113.0/24:443 or [2001:db8::1]:443" >&2
+        exit 2
+      fi
+      python3 -c "${PEER_MATCHER}" --check "$2" || exit 2
+      ALLOW_PEERS+=("$2")
+      shift 2
+      ;;
+    --self-test)
+      proxy_parser_self_test || exit 1
+      exec python3 -c "${PEER_MATCHER}" --self-test
+      ;;
     -h|--help)
       # The header comment, up to the first blank line.
       sed -n '2,/^$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -118,8 +354,9 @@ cd "${REPO_ROOT}"
 WORK_DIR="$(mktemp -d -t sublight-egress)"
 HITS_FILE="${WORK_DIR}/hits"
 AGENT_HITS_FILE="${WORK_DIR}/agent-hits"
+ALLOWED_HITS_FILE="${WORK_DIR}/allowed-hits"
 PROCESSES_FILE="${WORK_DIR}/processes"
-touch "${HITS_FILE}" "${AGENT_HITS_FILE}" "${PROCESSES_FILE}"
+touch "${HITS_FILE}" "${AGENT_HITS_FILE}" "${ALLOWED_HITS_FILE}" "${PROCESSES_FILE}"
 if [[ -z "${APP_HOME}" ]]; then
   APP_HOME="${WORK_DIR}/home"
   mkdir -p "${APP_HOME}"
@@ -145,7 +382,11 @@ for file in "${LOG_FILE}"*; do
   fi
 done >"${LOGS_BEFORE}"
 
-HOME="${APP_HOME}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+LOCAL_PROXY_PORTS="$(scutil --proxy 2>/dev/null | local_proxy_ports | paste -sd' ' - || true)"
+
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" \
+  "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
 # Prints the pid of each agent the app started: a direct child of the app that runs an agent
@@ -258,7 +499,17 @@ is_loopback_peer() {
   esac
 }
 
-# Appends "<peer> (<command>)" to $2 for every non-loopback socket of the comma-separated pids in $1.
+# Whether the loopback peer $1 is a proxy the system settings name.
+is_local_proxy_peer() {
+  local port
+  for port in ${LOCAL_PROXY_PORTS}; do
+    [[ "$1" == *":${port}" ]] && return 0
+  done
+  return 1
+}
+
+# Appends "<peer> (<command>)" to $2 for every socket of the comma-separated pids in $1 whose peer is
+# not loopback or is a local proxy.
 record_peers() {
   local pids="$1" out="$2" field command=""
   [[ -n "${pids}" ]] || return 0
@@ -270,8 +521,12 @@ record_peers() {
       n*)
         local name="${field#n}" peer
         peer="${name#*->}"
-        if [[ "${peer}" != "${name}" ]] && ! is_loopback_peer "${peer}"; then
+        if [[ "${peer}" == "${name}" ]]; then
+          continue
+        elif ! is_loopback_peer "${peer}"; then
           echo "${peer} (${command})" >>"${out}"
+        elif is_local_proxy_peer "${peer}"; then
+          echo "${peer} (${command}, through the local proxy: destination unknown)" >>"${out}"
         fi
         ;;
     esac
@@ -296,6 +551,21 @@ sink_hits() {
 
 echo "Watching ${BINARY} (pid ${APP_PID}) for ${DURATION}s with HOME=${APP_HOME}"
 echo "Agent programs (the subtree of one the app starts is not checked): ${AGENT_PROGRAMS[*]}"
+echo "Started without proxy variables and with NO_PROXY=*"
+if [[ -n "${LOCAL_PROXY_PORTS}" ]]; then
+  echo "Local proxy ports from the system settings (a connection to one fails): ${LOCAL_PROXY_PORTS}"
+fi
+if scutil --proxy 2>/dev/null | grep -Eq 'ProxyAutoConfigEnable : 1'; then
+  echo "warning: a proxy auto-config is set; connections it proxies cannot be recognised" >&2
+fi
+FAKE_IP_INTERFACE="$(route -n get 198.18.0.1 2>/dev/null | awk '$1 == "interface:" { print $2 }' || true)"
+if [[ "${FAKE_IP_INTERFACE}" == utun* ]]; then
+  echo "warning: 198.18.0.0/15 is routed through ${FAKE_IP_INTERFACE}, so a TUN-mode proxy is" \
+    "probably on; a peer in that range is an address it handed out, not the destination" >&2
+fi
+if (( ${#ALLOW_PEERS[@]} > 0 )); then
+  echo "Allowed endpoint peers (listed, not checked): ${ALLOW_PEERS[*]}"
+fi
 END_TIME=$(( $(date +%s) + DURATION ))
 while (( $(date +%s) < END_TIME )); do
   if ! kill -0 "${APP_PID}" 2>/dev/null; then
@@ -310,6 +580,11 @@ while (( $(date +%s) < END_TIME )); do
   sleep "${POLL_INTERVAL}"
 done
 SINK_HITS="$(sink_hits)"
+if (( ${#ALLOW_PEERS[@]} > 0 )) && [[ -s "${HITS_FILE}" ]]; then
+  MATCHED="$(sort -u "${HITS_FILE}" | python3 -c "${PEER_MATCHER}" "${ALLOW_PEERS[@]}")"
+  sed -n 's/^allowed //p' <<<"${MATCHED}" >"${ALLOWED_HITS_FILE}"
+  sed -n 's/^denied //p' <<<"${MATCHED}" >"${HITS_FILE}"
+fi
 
 echo "Processes observed (review for network tools):"
 sort -u "${PROCESSES_FILE}" | sed 's/^/  /'
@@ -319,9 +594,14 @@ if [[ -s "${AGENT_HITS_FILE}" ]]; then
   sort -u "${AGENT_HITS_FILE}" | sed 's/^/  /'
 fi
 
+if [[ -s "${ALLOWED_HITS_FILE}" ]]; then
+  echo "Allowed endpoint traffic, not checked:"
+  sed 's/^/  /' "${ALLOWED_HITS_FILE}"
+fi
+
 FAILED=0
 if [[ -s "${HITS_FILE}" ]]; then
-  echo "FAIL: non-loopback connections observed:"
+  echo "FAIL: connections beyond loopback observed:"
   sort -u "${HITS_FILE}" | sed 's/^/  /'
   FAILED=1
 fi
@@ -339,7 +619,7 @@ if (( FAILED )); then
   exit 1
 fi
 echo "No offline-sink lines in the app's logs"
-echo "PASS: no non-loopback connections observed in ${DURATION}s"
+echo "PASS: no connections beyond loopback observed in ${DURATION}s"
 cleanup
 trap - EXIT
 rm -rf "${WORK_DIR}"

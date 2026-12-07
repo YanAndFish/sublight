@@ -19,6 +19,7 @@ use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonE
 
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
+use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane};
 
 /// What a setting controls.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -373,9 +374,11 @@ impl LocalAgentOptions {
 }
 
 /// What the model chip of the pane `terminal_view_id` offers for the pane's active conversation,
-/// or `None` when the local agent offers it no model.
+/// or `None` when the local agent offers it no model or does not answer it.
 pub(crate) fn model_menu(terminal_view_id: EntityId, ctx: &AppContext) -> Option<OptionMenu> {
-    if !ctx.has_singleton_model::<LocalAgentOptions>() {
+    if !ctx.has_singleton_model::<LocalAgentOptions>()
+        || engine_for_pane(Some(terminal_view_id), ctx) == AgentEngine::DirectModel
+    {
         return None;
     }
     let conversation =

@@ -875,6 +875,17 @@ fn test_settings_section_for_simple_subpage() {
     assert!(settings_section_for_simple_subpage("not_a_subpage").is_none());
 }
 
+#[test]
+fn the_agent_settings_link_opens_the_models_page() {
+    let url = Url::parse(&crate::ai::native_harness::settings_url()).unwrap();
+    assert!(matches!(validate_custom_uri(&url), Ok(UriHost::Settings)));
+    let subpage = url.path_segments().and_then(Iterator::last).unwrap();
+    assert_eq!(
+        settings_section_for_simple_subpage(subpage),
+        Some(SettingsSection::AgentModels),
+    );
+}
+
 // -- post-checkout desktop hand-off ------------------------------------------
 
 /// Regression coverage for REV-1952: the confirmation page reports a completed

@@ -6599,9 +6599,13 @@ impl TypedActionView for AIBlock {
                 ctx.notify();
             }
             AIBlockAction::ResumeConversation => {
-                ctx.emit(AIBlockEvent::ResumeConversation {
-                    conversation_id: self.client_ids.conversation_id,
-                });
+                // The button may have been drawn before a later turn started; the redraw drops it.
+                if self.model.can_resume_conversation(ctx) {
+                    ctx.emit(AIBlockEvent::ResumeConversation {
+                        conversation_id: self.client_ids.conversation_id,
+                    });
+                }
+                ctx.notify();
             }
             AIBlockAction::ContinueWithWarpCredits => {
                 ctx.emit(AIBlockEvent::ContinueWithWarpCredits {

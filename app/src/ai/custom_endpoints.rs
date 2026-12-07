@@ -4,6 +4,7 @@ use ai::api_keys::{
 };
 use settings::Setting;
 use uuid::Uuid;
+use warp_core::offline::is_offline;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::LaunchMode;
@@ -85,7 +86,9 @@ impl CustomEndpointSettingsModel {
             set_active_definitions(setting.value().clone(), ctx);
             return;
         }
-        if !CloudPreferencesSyncer::as_ref(ctx).has_completed_initial_load() {
+        // Cloud sync may still bring the setting from another device. It never runs offline, so there
+        // is nothing to wait for.
+        if !is_offline() && !CloudPreferencesSyncer::as_ref(ctx).has_completed_initial_load() {
             return;
         }
         let legacy = ApiKeyManager::as_ref(ctx).keys().custom_endpoints.clone();
@@ -124,20 +127,12 @@ pub(crate) fn init(launch_mode: &LaunchMode, ctx: &mut AppContext) {
 }
 
 pub(crate) fn add(params: CustomEndpointParams, ctx: &mut AppContext) -> anyhow::Result<usize> {
-    let mut definitions = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+    let previous = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+    let mut definitions = previous.clone();
     let id = CustomEndpointId::generated();
     let key = params.api_key.clone();
     definitions.insert(id.clone(), definition_from_params(params))?;
-    ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
-        manager.persist_custom_endpoint_key(id.clone(), Some(key), ctx)
-    })?;
-    if let Err(error) = write_definitions(definitions.clone(), ctx) {
-        let _ = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
-            manager.persist_custom_endpoint_key(id, None, ctx)
-        });
-        return Err(error);
-    }
-    set_active_definitions(definitions, ctx);
+    write(&previous, definitions, Some((id, key)), ctx)?;
     Ok(AISettings::as_ref(ctx).custom_endpoints.value().len() - 1)
 }
 
@@ -146,40 +141,102 @@ pub(crate) fn save(
     params: CustomEndpointParams,
     ctx: &mut AppContext,
 ) -> anyhow::Result<()> {
-    let mut definitions = AISettings::as_ref(ctx).custom_endpoints.value().clone();
-    let id = definitions
-        .id_at(index)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))?;
-    definitions.insert(id.clone(), definition_from_params(params.clone()))?;
-    let old_key = ApiKeyManager::as_ref(ctx)
-        .custom_endpoint_key(&id)
-        .map(ToOwned::to_owned);
-    ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
-        manager.persist_custom_endpoint_key(id.clone(), Some(params.api_key), ctx)
-    })?;
-    if let Err(error) = write_definitions(definitions.clone(), ctx) {
-        let _ = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
-            manager.persist_custom_endpoint_key(id, old_key, ctx)
-        });
-        return Err(error);
-    }
-    set_active_definitions(definitions, ctx);
-    Ok(())
+    let id = id_at(index, ctx)?;
+    save_endpoint(&id, params, ctx)
+}
+
+/// Fails, rather than adding the endpoint back, if `id` is no longer in the settings.
+pub(crate) fn save_endpoint(
+    id: &CustomEndpointId,
+    params: CustomEndpointParams,
+    ctx: &mut AppContext,
+) -> anyhow::Result<()> {
+    let previous = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+    anyhow::ensure!(
+        previous.get(id).is_some(),
+        "the custom endpoint is no longer in the settings"
+    );
+    let mut definitions = previous.clone();
+    let key = params.api_key.clone();
+    definitions.insert(id.clone(), definition_from_params(params))?;
+    write(&previous, definitions, Some((id.clone(), key)), ctx)
 }
 
 pub(crate) fn remove(index: usize, ctx: &mut AppContext) -> anyhow::Result<()> {
-    let mut definitions = AISettings::as_ref(ctx).custom_endpoints.value().clone();
-    let id = definitions
+    let id = id_at(index, ctx)?;
+    remove_endpoint(&id, ctx)
+}
+
+pub(crate) fn remove_endpoint(id: &CustomEndpointId, ctx: &mut AppContext) -> anyhow::Result<()> {
+    let previous = AISettings::as_ref(ctx).custom_endpoints.value().clone();
+    let mut definitions = previous.clone();
+    definitions
+        .remove(id)
+        .ok_or_else(|| anyhow::anyhow!("the custom endpoint is no longer in the settings"))?;
+    write(&previous, definitions, None, ctx)
+}
+
+fn id_at(index: usize, ctx: &AppContext) -> anyhow::Result<CustomEndpointId> {
+    AISettings::as_ref(ctx)
+        .custom_endpoints
+        .value()
         .id_at(index)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))?;
-    definitions.remove(&id);
-    write_definitions(definitions.clone(), ctx)?;
-    set_active_definitions(definitions, ctx);
-    let _ = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
-        manager.persist_custom_endpoint_key(id, None, ctx)
+        .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))
+}
+
+/// Writes `definitions` over `previous`, with `key` as its endpoint's key. The keys of the entries
+/// the write takes out of the file go too, ignored entries included, so no key is left for an
+/// endpoint that later reuses the id. Keys are written first, so a failure there changes nothing,
+/// except that a removal still goes ahead and leaves the keys behind; a failed settings write puts
+/// the old keys back.
+fn write(
+    previous: &CustomEndpointDefinitions,
+    definitions: CustomEndpointDefinitions,
+    key: Option<(CustomEndpointId, String)>,
+    ctx: &mut AppContext,
+) -> anyhow::Result<()> {
+    let is_removal = key.is_none();
+    // A write to a settings file with errors is dropped without an error, which would lose the
+    // endpoint and leave its key behind.
+    anyhow::ensure!(
+        ApiKeyManager::as_ref(ctx).custom_endpoint_settings_valid(),
+        "the settings file has errors, so endpoints cannot be written to it"
+    );
+    let old_keys = ApiKeyManager::as_ref(ctx).custom_endpoint_keys().clone();
+    let mut keys = old_keys.clone();
+    for id in previous.stored_ids() {
+        if definitions.get(id).is_none() {
+            keys.remove(id);
+        }
+    }
+    if let Some((id, key)) = key {
+        if key.trim().is_empty() {
+            keys.remove(&id);
+        } else {
+            keys.insert(id, key);
+        }
+    }
+    let persisted = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
+        manager.persist_custom_endpoint_keys(keys, ctx)
     });
+    match persisted {
+        Ok(()) => {}
+        Err(error) if is_removal => {
+            log::warn!("Could not delete the keys of removed custom endpoints: {error:#}");
+        }
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = write_definitions(definitions.clone(), ctx) {
+        let restored = ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
+            manager.persist_custom_endpoint_keys(old_keys, ctx)
+        });
+        if let Err(restore_error) = restored {
+            log::warn!("Could not restore custom endpoint keys: {restore_error:#}");
+        }
+        return Err(error);
+    }
+    set_active_definitions(definitions, ctx);
     Ok(())
 }
 

@@ -871,6 +871,11 @@ impl AnyMenuItemFields {
         self.element.label().unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub fn key_shortcut_label(&self) -> Option<&str> {
+        self.key_shortcut_label.as_deref()
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.disabled
     }
