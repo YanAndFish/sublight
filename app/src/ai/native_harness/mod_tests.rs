@@ -1,3 +1,4 @@
+use std::iter;
 use std::sync::{Arc, Mutex};
 
 use api::request::input::Type as InputType;
@@ -15,9 +16,14 @@ use warp_core::offline::override_offline;
 
 use super::*;
 use crate::ai::agent::api::{RequestParams, generate_multi_agent_output};
-use crate::ai::agent::{AIAgentInput, UserQueryMode};
+use crate::ai::agent::{AIAgentContext, AIAgentInput, UserQueryMode};
+use crate::ai::block_context::BlockContext;
+use crate::ai::llms::LLMId;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
+use crate::settings::CustomSecretRegex;
+use crate::settings::offline_secret_redaction::default_custom_secret_regex_list;
+use crate::terminal::model::set_user_and_enterprise_secret_regexes;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 
 const SELECTED_KEY: &str = "sk-fake-selected-endpoint-key";
@@ -276,6 +282,10 @@ fn user_query_input(query: &str) -> AIAgentInput {
 fn request_path_events() -> Vec<Result<api::ResponseEvent, String>> {
     let mut params = RequestParams::new_for_test();
     params.input = vec![user_query_input("hello")];
+    request_path_events_for(params)
+}
+
+fn request_path_events_for(params: RequestParams) -> Vec<Result<api::ResponseEvent, String>> {
     let (_cancel, cancellation_rx) = oneshot::channel();
     block_on(async {
         generate_multi_agent_output(
@@ -326,4 +336,94 @@ fn the_request_path_calls_the_server_online_and_answers_in_process_offline() {
         ),
         "{events:?}"
     );
+}
+
+fn query_with_command_output(query: &str, command: &str, output: &str) -> AIAgentInput {
+    let block = BlockContext {
+        id: "block-with-a-key".to_owned().into(),
+        index: 0.into(),
+        command: command.to_owned(),
+        output: output.to_owned(),
+        exit_code: 0.into(),
+        is_auto_attached: true,
+        started_ts: None,
+        finished_ts: None,
+        pwd: None,
+        shell: None,
+        username: None,
+        hostname: None,
+        git_branch: None,
+        os: None,
+        session_id: None,
+    };
+    AIAgentInput::UserQuery {
+        query: query.to_owned(),
+        context: Arc::from([AIAgentContext::Block(Box::new(block))]),
+        static_query_type: None,
+        referenced_attachments: Default::default(),
+        user_query_mode: UserQueryMode::default(),
+        running_command: None,
+        intended_agent: None,
+        base: None,
+    }
+}
+
+/// Redaction runs before the request reaches the harness, so the body the endpoint gets is the
+/// redacted one. The offline defaults are tested in `crate::settings::offline_secret_redaction`.
+#[test]
+fn offline_a_key_in_attached_command_output_reaches_the_endpoint_masked() {
+    const FAKE_SECRET: &str = "sk-fake-attached-output-key";
+    let _offline = override_offline(true);
+    let patterns = default_custom_secret_regex_list();
+    set_user_and_enterprise_secret_regexes(
+        patterns.iter().map(CustomSecretRegex::pattern),
+        iter::empty(),
+    );
+    let mut endpoint = mockito::Server::new();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let recorded = bodies.clone();
+    let _endpoint = endpoint
+        .mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.utf8_lossy_body().unwrap().into_owned());
+            answer("Hello")
+        })
+        .create();
+    let mut params = RequestParams::new_for_test();
+    params.set_should_redact_secrets_for_test(true);
+    params.model = LLMId::from(SELECTED_MODEL);
+    params.custom_model_providers = Some(api::request::settings::CustomModelProviders {
+        providers: vec![provider(
+            &format!("{}/v1", endpoint.url()),
+            SELECTED_KEY,
+            SELECTED_MODEL,
+        )],
+    });
+    params.input = vec![query_with_command_output(
+        "what is in .env?",
+        "cat .env",
+        &format!("OPENAI_API_KEY={FAKE_SECRET}\nHOST=10.0.0.1"),
+    )];
+
+    let events = request_path_events_for(params);
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(event) if is_done(Some(event)))),
+        "{events:?}"
+    );
+    let bodies = bodies.lock().unwrap();
+    let [body] = bodies.as_slice() else {
+        panic!("expected one call, got {}", bodies.len());
+    };
+    assert!(
+        body.contains("HOST=10.0.0.1"),
+        "the output was not sent: {body}"
+    );
+    assert!(!body.contains(FAKE_SECRET), "the key was sent: {body}");
 }
