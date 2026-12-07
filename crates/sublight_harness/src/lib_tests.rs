@@ -924,6 +924,8 @@ fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
         json!({ "error": { "type": "authentication_error", "message": echo } }),
         json!({ "error": { "type": "permission_error", "message": echo } }),
         json!({ "error": { "code": "Unauthorized", "message": echo } }),
+        json!({ "error": echo }),
+        json!({ "error": { "message": echo } }),
     ];
     for payload in cases {
         let harness = Harness::new(vec![Canned::sse(std::slice::from_ref(&payload)); 4]);
@@ -938,6 +940,49 @@ fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
              in settings."
         );
         assert_eq!(harness.transport.requests().len(), 1, "{payload}");
+    }
+}
+
+#[test]
+fn a_client_error_whose_message_rejects_the_key_is_unauthorized() {
+    let harness = Harness::new(vec![Canned::status(
+        400,
+        &error_body("Incorrect API key provided: sk-ab***wxyz"),
+    )]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unauthorized");
+    assert_eq!(
+        card.message,
+        "127.0.0.1:8123 refused the request without an API key (HTTP 400). Add a key for this \
+         endpoint in settings."
+    );
+    assert_eq!(harness.transport.requests().len(), 1);
+}
+
+#[test]
+fn a_retryable_failure_that_mentions_the_key_is_still_retried() {
+    let cases = [
+        (
+            429,
+            "Rate limit reached for API key sk-ab***wxyz: 3 requests per minute.",
+            "rate_limited",
+        ),
+        (
+            503,
+            "Upstream authentication failed; try again.",
+            "unavailable",
+        ),
+    ];
+    for (status, message, code) in cases {
+        let harness = Harness::new(vec![Canned::status(status, &error_body(message)); 4]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, code);
+        assert_eq!(harness.transport.requests().len(), 4, "{code}");
     }
 }
 
@@ -1003,6 +1048,59 @@ fn a_reason_that_contains_the_key_is_left_off_the_card() {
         assert_eq!(card(&echoed).message, card(&plain).message);
         assert!(!format!("{echoed:?}").contains(KEY));
     }
+}
+
+#[test]
+fn a_reason_that_repeats_an_end_of_the_key_is_left_off_the_card() {
+    const KEY: &str = "sk-fixture-0a1b2c3d4e5f-Qz7X";
+    let keyed = || {
+        request_to(
+            provider(
+                BASE_URL,
+                KEY,
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[(MODEL, CONFIG_KEY)],
+            ),
+            vec![],
+            "",
+            query_input("hi", None),
+        )
+    };
+    let cases = [
+        (
+            Canned::status(400, &error_body("Key sk-fi****Qz7X cannot use test-model")),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::status(400, &error_body("Key sk-fixtu**** cannot use test-model")),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::sse(&[json!({
+                "error": { "message": "Key ****Qz7X is over its budget", "code": 400 }
+            })]),
+            Canned::sse(&[json!({ "error": { "code": 400 } })]),
+        ),
+    ];
+    for (echoing, silent) in cases {
+        let echoed = Harness::new(vec![echoing]).run(keyed());
+        let plain = Harness::new(vec![silent]).run(keyed());
+
+        assert_eq!(card(&echoed).code, "rejected");
+        assert_eq!(card(&echoed).message, card(&plain).message);
+        assert!(!format!("{echoed:?}").contains("****"));
+    }
+
+    let unrelated = Harness::new(vec![Canned::status(
+        400,
+        &error_body("Key budget is used up"),
+    )])
+    .run(keyed());
+
+    assert_eq!(
+        quoted_reason(card(&unrelated)),
+        Some("Key budget is used up")
+    );
 }
 
 #[test]

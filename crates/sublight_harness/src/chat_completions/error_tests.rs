@@ -161,6 +161,85 @@ fn stream_errors_use_a_numeric_code_as_the_status() {
     assert!(from_stream_error(&error(None, "overloaded"), None).is_transient());
 }
 
+fn stream_error(status: Option<u16>, message: &str) -> WireError {
+    WireError {
+        status,
+        message: message.to_owned(),
+        ..Default::default()
+    }
+}
+
+fn error_body(message: &str) -> String {
+    serde_json::json!({ "error": { "message": message } }).to_string()
+}
+
+#[test]
+fn a_message_that_rejects_the_credentials_is_unauthorized() {
+    let messages = [
+        "Incorrect API key provided: sk-ab***wxyz",
+        "Invalid API Key",
+        "The API key is not valid. Check it and try again.",
+        "invalid x-api-key",
+        "Authentication failed for this request",
+        "Unauthorized",
+    ];
+    for message in messages {
+        assert_eq!(
+            from_stream_error(&stream_error(None, message), None),
+            Failure::Unauthorized { status: None },
+            "{message}"
+        );
+        assert_eq!(
+            classify(400, &error_body(message)),
+            Failure::Unauthorized { status: Some(400) },
+            "{message}"
+        );
+        assert_eq!(
+            classify(400, message),
+            Failure::Unauthorized { status: Some(400) },
+            "unstructured: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_retryable_status_keeps_its_class_whatever_the_message_says() {
+    let message = "Invalid API key for the upstream provider; authentication failed";
+    for status in [408, 429, 500, 503] {
+        let failure = classify(status, &error_body(message));
+        assert!(failure.is_transient(), "{status}: {failure:?}");
+        let failure = from_stream_error(&stream_error(Some(status), message), None);
+        assert!(failure.is_transient(), "stream {status}: {failure:?}");
+    }
+}
+
+#[test]
+fn a_message_that_only_mentions_a_key_is_not_unauthorized() {
+    let messages = [
+        "Rate limit reached for API key sk-ab***wxyz: 3 requests per minute.",
+        "Quota exceeded for this API key; it resets in an hour.",
+        "The service is overloaded; requests with your key are queued.",
+    ];
+    for message in messages {
+        assert_eq!(
+            from_stream_error(&stream_error(None, message), None),
+            Failure::Unavailable {
+                status: None,
+                retry_after: None,
+                reason: said(message),
+            },
+            "{message}"
+        );
+    }
+    assert_eq!(
+        classify(402, &error_body("This API key has no credits left.")),
+        Failure::Rejected {
+            status: 402,
+            reason: said("This API key has no credits left."),
+        }
+    );
+}
+
 #[test]
 fn debug_output_leaves_the_reason_out() {
     let failure = classify(400, r#"{"error":{"message":"detail-only-for-the-card"}}"#);

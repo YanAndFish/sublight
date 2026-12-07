@@ -10,7 +10,7 @@ const MAX_CHARS: usize = 300;
 
 impl EndpointReason {
     /// Flattens whitespace and control characters to single spaces and caps the length. `None` when
-    /// nothing is left, or when `text` contains `key`.
+    /// nothing is left, or when `text` repeats `key`.
     pub(crate) fn new(text: &str, key: Option<&Secret>) -> Option<Self> {
         if key.is_some_and(|key| key.appears_in(text)) {
             return None;
