@@ -129,8 +129,9 @@ def offers_tool(request, name):
                for tool in tools)
 
 
-def first_absolute_path(text):
-    for word in text.split():
+def last_absolute_path(text):
+    """The path the user asked about: the query closes the user text, after the environment facts."""
+    for word in reversed(text.split()):
         word = word.strip("`'\"()[]<>,;")
         if word.startswith("/"):
             return word.rstrip(".:!?")
@@ -323,7 +324,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             return "200 streamed an error object"
         elif model == "read-files":
-            tool_text = last_tool_text(messages)
+            # Only a result that closes the input is answered, so a later query calls the tool again.
+            last = messages[-1] if messages else None
+            closes_with_result = isinstance(last, dict) and last.get("role") == "tool"
+            tool_text = last_tool_text(messages) if closes_with_result else None
             if tool_text is not None:
                 first_line = next((line for line in tool_text.splitlines() if line.strip()), "")
                 reply = (f"I read it. The result was {len(tool_text)} characters long and began with: "
@@ -335,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 reply = "Let me read that file."
                 stream_tokens(tokens(reply))
-                path = first_absolute_path(user) or READ_FILES_DEFAULT_PATH
+                path = last_absolute_path(user) or READ_FILES_DEFAULT_PATH
                 arguments = json.dumps({"files": [{"path": path}]})
                 chunk({"tool_calls": [{"index": 0, "id": "call_mock_read", "type": "function",
                                        "function": {"name": "read_files", "arguments": ""}}]})
