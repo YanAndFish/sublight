@@ -2,7 +2,7 @@
 
 计划原文见 [landing-plan.md](landing-plan.md)。本文件记录实际进度、未验证项和待办，每完成一步或发现新问题就更新这里。
 
-- 最后更新：2026-12-06
+- 最后更新：2026-12-07
 - 上游基线：`686a64a2`（2026-12-01）。每次同步上游后更新这一行，并在下方"上游同步记录"追加一条。
 
 ## 里程碑总览
@@ -248,9 +248,10 @@ PR 评审修正（2026-12-01）：
   - 评审里不成立的小项：空的 `Secret` 不会出现（空密钥不构造 `Secret`）；系统提示的代码块里没有标题；没有路径会发出空选区；测试里一处闭包的参数类型标注是必需的；`add()` 返回 `len() - 1` 没有错（新条目在末尾，调用方只拿它判断成功）；编码和命令行两处模型取值不经可用性检查，但 harness 不读它们（15.2 的另一半）。
   - 14 的另两条不成立：模型芯片只在 Agent 视图底栏显示，进入视图的每条路径都发出 `SetActiveConversation`，所以清空或删除历史后过时的芯片不会出现在屏幕上；直连引擎下芯片打开的是行内选择器，不是那个停在 `Scrollable` 的下拉菜单。
   - 9.4（复用 id 的端点拿到孤立的密钥）：修复时一度在每次读设置时删掉没有条目的密钥，后来撤掉了，因为手工注释掉一个条目会让它的密钥永久丢失。改法见"已决定"。
-- 实机现象的核对：第 1、2、3 项（命令输出自动发给模型、Stop 后连接留着、退出时写遥测文件）没有改代码，记进待决事项；第 4 项见上面的脚本修复；第 5 项（密钥的安全边界）对应 7、9.3、9.4。
+- 实机现象的核对：第 1、2、3 项（命令输出自动发给模型、Stop 后连接留着、退出时写遥测文件）没有改代码，记进待决事项。第 1 项之后按用户的选择改为离线时默认开密钥脱敏（2026-12-07，分支 `m4-offline-secret-redaction`，见已决定）；第 4 项见上面的脚本修复；第 5 项（密钥的安全边界）对应 7、9.3、9.4。
 - **未实机**：以上修复都只有单元测试和脚本自测，修复后的 debug 版没有跑过，包括切引擎后的 Retry、旧卡片不显示 Retry、流进行中切到外部代理、在另一个面板打开对话、设置页按 id 编辑和出错时置灰、`@` 菜单的悬停、离开 Agent 视图后的门槛。`check_egress` 的新判定没有对真实应用跑过，Fake-IP 警告只在这台机器的 TUN 代理上见过一次。CI 的新步骤没在 Ubuntu 上跑过。
 - 校验（本机 macOS arm64）：合并后 `cargo clippy -p warp -p sublight_harness -p ai -p warp_core` 通过。各修复分支上：`sublight_harness` 87 个测试全部通过（原 71 个，加 17 个，删掉 1 个只测私有函数的）；`ai` 675 个全部通过；应用侧控制器相关的 207 个定向测试通过；`check_egress --self-test`、`chat_probe --self-test` 通过；`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`check_license_config_sync`、`cargo deny` 通过（harness 新依赖 `instant`）。合并后（2026-12-06）：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace -E "not package(integration)"` 跑了 14,420 个，11 个失败，都在测试基线里（`declarations_writer_*` ×5、`remote_server` 的 `file_operations` ×5、`standby_command_bootstrap_subprocess`）；此前分包运行时超时过两次的 `local_agent` 两个测试（`pressing_stop_during_unsolicited_updates_cancels_the_agent`、`releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`）这次通过，单独运行也通过。全量测试跑在最后三个只改注释、导入和文档的提交之前；那三个提交之后 `cargo clippy -p warp -p ai -p sublight_harness -p warp_core --all-targets --tests -- -D warnings`、`cargo build --bin sublight`、`format --check`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、两个脚本的自测和 shellcheck 都通过。
+- 离线默认开脱敏的校验（2026-12-07，本机 macOS arm64）：新测试在去掉两处默认值后先失败（离线那条），改回后通过。`cargo nextest run -p warp` 跑了 8,472 个，11 个失败：9 个在测试基线里，另 2 个是 `local_agent` 那两个 30 秒超时的测试（见测试基线），单独运行通过；`ai::blocklist::controller`、`ai::agent_sdk::driver::harness`、`ai::native_harness` 和新模块的 755 个测试连跑两次全部通过。`cargo clippy -p warp --all-targets --tests -- -D warnings`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check` 通过。**未实机**：删除线显示和 MCP 配置存不了都是读码得出的。
 
 已知的副作用和没做的：
 
@@ -267,7 +268,7 @@ PR 评审修正（2026-12-01）：
 - **debug 版会把键入的字符记进日志。** 上游的动作日志在 debug 构建里打印输入内容，设置页里逐字键入的密钥能从 `~/Library/Logs/sublight.log` 拼出来；粘贴不带内容。发布版读码看不打印，没有跑过。debug 版里密钥要用粘贴（compliance.md C5）。
 - 日志里有没有密钥，真实端点那一轮只能按形状查：我不经手密钥，不知道它的值。除记录键入字符的那些行（没有看）以外，几份日志、设置文件、应用数据目录里没有形如密钥的串，没有 `Authorization` 或 `Bearer` 字样，也没有端点的主机名。
 - Stop 之后到端点的连接还留着（连接复用）。假端点上 Stop 会断开连接；真实端点上请求流应当是被单独取消的（推断，没有抓包），端点那边是否停止生成从本机看不到。评审读码的结论相同：HTTP/2 上丢弃响应只取消这一条流，连接留在连接池里。要不要调连接池见待决事项。
-- 在对话里跑的 shell 命令，命令和输出会自动带进下一条提问发给模型（上游行为，界面上那条提问旁没有提示）。离线下密钥脱敏默认关着，所以输出里的密钥原样发出，见待决事项。
+- 在对话里跑的 shell 命令，命令和输出会自动带进下一条提问发给模型（上游行为，界面上那条提问旁没有提示）。离线下密钥脱敏默认开（2026-12-07 起），但只认有固定格式的密钥和令牌（`sk-`、`ghp_`、AWS、Slack、JWT 等）：没有前缀的随机串、数据库密码这类仍原样发出。脱敏开着时，终端里认出的密钥显示为删除线；含密钥的 MCP 服务器配置在设置里存不了（上游行为，提示去隐私页）。
 - 退出时上游把遥测事件写进应用数据目录的 `rudder_telemetry_events.json`。离线下不外发（出口检查没有看到连接），文件里没有端点地址、提问内容和密钥；要不要连文件也不写，见待决事项。
 - 默认模型的次序是端点内部 id 的字典序，新加一个端点可能改变默认；在模型选择里按 ⌘↵ 可以把默认存进配置。
 - 模型选择的列表里，不同端点的同名模型分不清（选中后芯片上有端点名）。列表里还留着上游的文案（"consumes credits"、"Full Terminal Use" 页签）。
@@ -344,6 +345,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）。2026-12-02 复核：机器有其他编译负载时，单独运行也失败 2–4 个，每次子集不同，都是 `assert_eventually!` 超时
 - `ai::blocklist::controller::native_harness_tests::*` 里等落盘的测试（分叉自己加的契约测试）：全量并行运行时偶发失败，等写入的辅助函数按"连续几轮没有新写入"判断落盘结束，负载高时会读早。2026-12-06 全量运行失败 1 个（`message_ids_are_not_checked_and_request_ids_group_restored_exchanges`），单独运行 6 次都过
 - `terminal::view::tests::drag_drop_image_in_cli_agent_long_running_command_pastes_via_clipboard`：用系统剪贴板，全量运行时偶发失败，单独运行通过（2026-12-02）
+- `ai::blocklist::controller::local_agent::tests::pressing_stop_during_unsolicited_updates_cancels_the_agent` 和 `releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`（分叉自己加的）：分包或全量并行运行时偶发等满 30 秒超时，单独运行约 2 秒通过。2026-12-06 前超时过两次，2026-12-07 `-p warp` 全量又超时一次，同模块连跑两次都过
 
 已知上游问题：单独构建某些包（如 `cargo test -p warp_tui`）时 `warpui` 因特性组合缺少 `get_cursor_shape` 而编译失败；按工作区构建（`--workspace`）正常。
 
@@ -363,7 +365,6 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 | 上游的代码审查功能会在仓库目录里运行用户自己的 `gh` 查询 PR 信息（`app/src/util/git.rs`）。不是 `warp.dev` 请求，`check_egress` 用真实 HOME 时在子进程清单里看到了它，没有抓到连接。是否保留待定 | M3 出口检查 |
 | 新图标（`>` 加一条带圆点的横线）是否采用 | M3；改方向只动 `script/sublight/generate_logo_svgs` |
 | M4 的待定事项：U13（M3 遗留问题与 M4 的关系）挡第 1 步验收；U19（思考内容回不回传）挡第 2 步动工；U8（压缩）、U9（套餐类端点）、U15（面板选用的权限配置不保留）、U20（`*.local` 与 100.64/10 算不算本机类）、第二轮抓包可以后移 | native-harness.md 第 6 节 |
-| Agent 视图里跑的命令，输出随下一条提问自动发给模型（上游功能开关 `AgentViewBlockContext`，默认开，离线时没有关），界面上没有提示；离线下密钥脱敏 `privacy.secret_redaction.enabled` 默认关。所以在对话里 `cat .env`，内容不经脱敏就发给端点，并作为历史在之后每一轮重发。可选的做法：离线时关掉这个开关，只在用户点回形针或 `@` 时附带；离线默认打开脱敏；在提问旁加提示 | M4 第 1 步评审（实机第 1 项） |
 | Stop 之后到端点的连接留在连接池里复用。没有证据表明复用的连接会让下一轮卡住，所以没有调连接池的空闲时限和保活。要不要预先调 | M4 第 1 步评审（实机第 2 项） |
 | 上游退出时仍写本机遥测文件：`PrivacySettingsSnapshot::should_disable_telemetry` 不看是否离线。不外发。提议另开一个 PR 在离线时连文件也不写，不放进 PR #24 | M4 第 1 步评审（实机第 3 项） |
 | M3 现有问题（见 M4 一节末尾；#17–#19 的修复已合入，#16、#20 是 OpenCode 的缺陷、仍然存在）与 M4 第 1 步验收的关系（U13）；后台服务续跑这一条是否向 OpenCode 反馈 | M3，2026-12-04 实测 |
@@ -396,6 +397,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 
 已决定（M4 第 1 步评审修复，2026-12-06）：
 
+- 离线时密钥脱敏默认开（`privacy.secret_redaction.enabled`），默认规则是上游推荐规则里认密钥和令牌的那些，不含 IPv4、IPv6、电话、MAC 地址和 Firebase 域名。用户自己设过的开关和规则列表照旧生效，什么都不写进设置文件。理由：Agent 视图里跑的命令，输出随下一条提问自动发给端点，`cat .env` 会把密钥发出去并在之后每一轮重发；离线下没有别的东西会打开脱敏（上游在首次与服务器同步后才加推荐规则，新用户还要自己点）。去掉地址和电话：它们不是凭据，打码会让用户和模型都看不到终端输出里的每个地址。自动附带本身保留，提问旁也不加提示。用户在评审后的三个做法里选了这一个。
 - harness 在调模型之前就拒绝的请求（不支持的输入、没有可重试的提问、找不到根任务）不钉住对话，和"没有端点"那张卡片一样；请求到了端点就钉住，不论成败。
 - 根任务里没有用户提问时，Resume 以一张 "Nothing to retry" 卡片结束，不调模型。外部代理接手的对话上点 Retry，外部代理重发还没有回答的那条提问；没有这样的提问，也以这张卡片结束。
 - 只有最新一轮、且不在进行中的卡片显示 Retry。
