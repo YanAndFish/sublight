@@ -16,8 +16,16 @@ Exits non-zero only when the probe itself failed (bad arguments, the endpoint un
 scenario crashed); an error the endpoint returns is a result and is recorded.
 
 Scenarios: text, reasoning, tool_call, parallel_tool_calls, tool_roundtrip, reasoning_replay,
-cancel, bad_key, bad_model, and the opt-in oversized (sends about --oversized-tokens tokens; most
-endpoints reject it before billing, but some may bill it).
+reasoning_tool_roundtrip, cancel, bad_key, bad_model, and the opt-in oversized (sends about
+--oversized-tokens tokens; most endpoints reject it before billing, but some may bill it).
+
+reasoning_tool_roundtrip answers U19: whether the reasoning streamed with a tool call must be sent
+back on that assistant message. It needs a first answer that streams both, trying a few prompts in
+turn, and otherwise reports itself not measured. It then sends the tool result back without the
+reasoning, with it, with it empty, and under reasoning_content when it streamed under another field;
+repeats the comparison after a second, dependent tool call (all, none, or only the latest assistant
+message carrying its reasoning); and asks a new question after the turn, with and without the
+finished turn's reasoning. At most 12 requests.
 
 Examples:
   read -rs PROBE_KEY && export PROBE_KEY
@@ -39,7 +47,7 @@ import urllib.parse
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text", "reasoning_details")
 SCENARIOS = ("text", "reasoning", "tool_call", "parallel_tool_calls", "tool_roundtrip",
-             "reasoning_replay", "cancel", "bad_key", "bad_model", "oversized")
+             "reasoning_replay", "reasoning_tool_roundtrip", "cancel", "bad_key", "bad_model", "oversized")
 BAD_KEY = "sk-sublight-probe-invalid-key"
 ERROR_EXCERPT = 400
 
@@ -56,6 +64,31 @@ WEATHER_TOOL = {
     },
 }
 WEATHER_RESULT = '{"temperature_c": 18, "condition": "cloudy"}'
+CITY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "find_city",
+        "description": "Returns the city a landmark stands in.",
+        "parameters": {
+            "type": "object",
+            "properties": {"landmark": {"type": "string", "description": "Landmark name"}},
+            "required": ["landmark"],
+        },
+    },
+}
+TOOL_RESULTS = {"find_city": '{"city": "Lyon"}', "get_weather": WEATHER_RESULT}
+# The towers are made up, so the model has to reason out the tallest one, then look up its city
+# before it can ask for the weather: two dependent tool calls in one turn.
+TOWERS_PROMPT = ("The North Tower is 120 m tall, the East Tower is 35 m taller than the North Tower, and "
+                 "the West Tower is 30 m shorter than the East Tower. Work out which tower is the tallest, "
+                 "look up its city with find_city (you cannot know it otherwise), then get that city's "
+                 "weather with get_weather, and tell me whether to take an umbrella there.")
+PLAN_FIRST = " Before you call any tool, think step by step about the plan."
+# Tried in order until a first answer streams both reasoning and a tool call. Qwen3-style hybrid
+# models switch thinking on with /think in the prompt.
+REASONING_TOOL_PROMPTS = (("towers", TOWERS_PROMPT), ("plan_first", TOWERS_PROMPT + PLAN_FIRST),
+                          ("think_tag", TOWERS_PROMPT + PLAN_FIRST + " /think"))
+NEXT_TURN_PROMPT = "Thanks. Is it warmer there than 10 degrees Celsius? Answer only yes or no."
 REASONING_PROMPT = ("A bat and a ball cost 1.10 in total. The bat costs 1.00 more than the ball. "
                     "How much does the ball cost? Think it through, then give only the number.")
 
@@ -324,6 +357,26 @@ def with_reasoning(message, field, value):
     return {**message, field or "reasoning_content": value if value is not None else "(probe placeholder reasoning)"}
 
 
+def assistant_message(exchange, calls):
+    """The assistant message that sends a streamed answer back, without its reasoning."""
+    content = "".join((choice.get("delta") or {}).get("content") or "" for _, choice in deltas(exchange))
+    message = {"role": "assistant", "content": content or None}
+    if calls:
+        message["tool_calls"] = [{"id": call["id"], "type": "function",
+                                  "function": {"name": call["name"], "arguments": call["arguments"]}}
+                                 for call in calls]
+    return message
+
+
+def outcome(exchange):
+    result = accepted(exchange)
+    finish = result["finish_reasons"] or [None]
+    result["finished"] = result["accepted"] and finish[-1] in ("stop", "tool_calls")
+    result["calls"] = len(tool_calls(exchange)[0])
+    result["reasoning_field"] = reasoning_of(exchange)[0]
+    return result
+
+
 def run_tool_roundtrip(endpoint):
     first, first_summary = first_tool_call(endpoint, "What is the weather in Paris? Use the get_weather tool.")
     summary = {"first": {k: first_summary.get(k) for k in ("status", "finish_reasons", "calls", "error")}}
@@ -333,10 +386,7 @@ def run_tool_roundtrip(endpoint):
     if not first_summary["calls"]:
         summary["skipped"] = "the first answer had no tool call"
         return [first], summary
-    content = "".join((choice.get("delta") or {}).get("content") or "" for _, choice in deltas(first))
-    assistant = {"role": "assistant", "content": content or None, "tool_calls": [
-        {"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}}
-        for call in first_summary["calls"]]}
+    assistant = assistant_message(first, first_summary["calls"])
     results = [{"role": "tool", "tool_call_id": call["id"], "content": WEATHER_RESULT}
                for call in first_summary["calls"]]
     field, value = reasoning_of(first)
@@ -374,6 +424,86 @@ def run_reasoning_replay(endpoint):
         exchange["variant"] = variant
         exchanges.append(exchange)
         summary[variant] = accepted(exchange)
+    return exchanges, summary
+
+
+def replay(question, steps, echoed, field=None, value=None):
+    """The turn so far: the question, then each step's assistant message and tool results. The
+    assistant messages whose index is in `echoed` carry the reasoning they streamed, under `field`
+    and as `value` when those are given."""
+    messages = [question]
+    for index, step in enumerate(steps):
+        message = step["message"]
+        if index in echoed and step["field"]:
+            message = {**message, field or step["field"]: step["reasoning"] if value is None else value}
+        messages += [message, *step["results"]]
+    return messages
+
+
+def run_reasoning_tool_roundtrip(endpoint):
+    tools = [CITY_TOOL, WEATHER_TOOL]
+    exchanges, attempts = [], []
+    for prompt_name, prompt in REASONING_TOOL_PROMPTS:
+        question = {"role": "user", "content": prompt}
+        answer = endpoint.post({"messages": [question], "tools": tools})
+        answer["variant"] = f"first:{prompt_name}"
+        exchanges.append(answer)
+        field, calls = reasoning_of(answer)[0], tool_calls(answer)[0]
+        attempts.append({"prompt": prompt_name, "status": answer.get("status"), "reasoning_field": field,
+                         "calls": len(calls)})
+        if accepted(answer)["accepted"] and field and calls:
+            break
+    else:
+        reason = "no first answer streamed both reasoning and a tool call"
+        return exchanges, {"first": attempts, "not_measured": reason,
+                           **{section: {"not_measured": reason} for section in ("step1", "step2", "next_turn")}}
+
+    summary = {"first": attempts, "prompt": prompt_name, "reasoning_field": field, "continued_from": {}}
+    steps, reason = [], None
+    for section in ("step1", "step2"):
+        calls = tool_calls(answer)[0]
+        if not calls:
+            summary[section] = {"not_measured": "the model made no further tool call"}
+            break
+        field, reasoning = reasoning_of(answer)
+        steps.append({"message": assistant_message(answer, calls), "field": field, "reasoning": reasoning,
+                      "results": [{"role": "tool", "tool_call_id": call["id"],
+                                   "content": TOOL_RESULTS.get(call["name"], '{"error": "unknown tool"}')}
+                                  for call in calls]})
+        every = range(len(steps))
+        variants = [("without_reasoning", {"echoed": ()}), ("with_reasoning", {"echoed": every})]
+        if section == "step1":
+            variants.append(("empty_reasoning", {"echoed": every, "value": ""}))
+            if field != "reasoning_content" and isinstance(reasoning, str):
+                variants.append(("as_reasoning_content", {"echoed": every, "field": "reasoning_content"}))
+        elif field:
+            variants.append(("latest_only", {"echoed": (len(steps) - 1,)}))
+        answers = {}
+        for variant, options in variants:
+            exchange = endpoint.post({"messages": replay(question, steps, **options), "tools": tools})
+            exchange["variant"] = f"{section}:{variant}"
+            exchanges.append(exchange)
+            answers[variant] = exchange
+        summary[section] = {variant: outcome(exchange) for variant, exchange in answers.items()}
+        base = next((v for v in ("with_reasoning", "without_reasoning") if summary[section][v]["accepted"]), None)
+        if base is None:
+            reason = f"{section} was rejected both with and without reasoning"
+            break
+        summary["continued_from"][section] = base
+        answer = answers[base]
+
+    if reason is None and tool_calls(answer)[0]:
+        reason = "the turn needed more than two tool calls in a row"
+    if reason is None:
+        follow_up = [assistant_message(answer, []), {"role": "user", "content": NEXT_TURN_PROMPT}]
+        summary["next_turn"] = {}
+        for variant, echoed in (("with_reasoning", range(len(steps))), ("without_reasoning", ())):
+            exchange = endpoint.post({"messages": [*replay(question, steps, echoed), *follow_up], "tools": tools})
+            exchange["variant"] = f"next_turn:{variant}"
+            exchanges.append(exchange)
+            summary["next_turn"][variant] = outcome(exchange)
+    for section in ("step2", "next_turn"):
+        summary.setdefault(section, {"not_measured": reason})
     return exchanges, summary
 
 
@@ -466,6 +596,22 @@ def short_line(name, summary):
                  for v in ("without_reasoning", "with_reasoning")]
         return f"{name:20} {' '.join(parts)} (echoed {summary['reasoning_echoed']['field']}, " \
                f"{summary['reasoning_echoed']['source']})"
+    if name == "reasoning_tool_roundtrip":
+        if "not_measured" in summary:
+            tried = "; ".join(f"{a['prompt']}: status={a['status']} reasoning={a['reasoning_field']} calls={a['calls']}"
+                              for a in summary["first"])
+            return f"{name:20} NOT MEASURED: {summary['not_measured']} ({tried})"
+        parts = [f"prompt={summary['prompt']} field={summary['reasoning_field']}"]
+        for section in ("step1", "step2", "next_turn"):
+            variants = summary[section]
+            if "not_measured" in variants:
+                parts.append(f"{section}: not measured ({variants['not_measured']})")
+                continue
+            verdicts = [f"{variant}=" + (f"ok({(result['finish_reasons'] or ['no finish'])[-1]})" if result["accepted"]
+                                         else f"REJECTED {result['status']}")
+                        for variant, result in variants.items()]
+            parts.append(f"{section}: {' '.join(verdicts)}")
+        return f"{name:20} {' | '.join(parts)}"
     if name == "cancel":
         return f"{name:20} status={summary['status']} closed={summary['closed']} after first " \
                f"{summary['closed_after_first']} at {summary['closed_at']}s, close took " \
