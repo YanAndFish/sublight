@@ -251,6 +251,11 @@ impl RequestParams {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_should_redact_secrets_for_test(&mut self, should_redact_secrets: bool) {
+        self.should_redact_secrets = should_redact_secrets;
+    }
+
     pub(crate) fn new(
         terminal_view_id: Option<EntityId>,
         session_context: SessionContext,
