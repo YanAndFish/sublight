@@ -815,9 +815,6 @@ fn text_turn_renders_is_sent_as_history_persists_and_restores() {
     });
 }
 
-/// The harness opens a turn with the conversation's own token and, once the endpoint responds,
-/// sends a second `StreamInit` with the token that pins the conversation: after the query is
-/// written back, before any output.
 #[test]
 fn a_second_stream_init_replaces_the_token_and_keeps_the_turn() {
     const OPENING_TOKEN: &str = "opening-token";

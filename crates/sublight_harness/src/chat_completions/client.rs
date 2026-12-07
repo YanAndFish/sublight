@@ -80,9 +80,9 @@ pub(crate) fn chat_request(
     }
 }
 
-/// Sends `request` and streams what the model produces, after [`Step::Responded`] when the
-/// endpoint answers, ending with exactly one [`Step::Finished`] or [`Step::Failed`]. `key` is the
-/// key `request` carries, which a failure's reason must not repeat.
+/// Sends `request` and streams what the model produces, after [`Step::Responded`] when the endpoint
+/// answers, ending with exactly one [`Step::Finished`] or [`Step::Failed`]. `key` is the key
+/// `request` carries, which a failure's reason must not repeat.
 pub(crate) fn attempt(
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,

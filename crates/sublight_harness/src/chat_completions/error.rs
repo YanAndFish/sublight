@@ -112,16 +112,7 @@ pub(crate) fn from_status(
         401 | 403 => Failure::Unauthorized {
             status: Some(status),
         },
-        429 => Failure::Unavailable {
-            status: Some(status),
-            retry_after,
-            reason,
-        },
-        400 | 413 if says_context_overflow(error) => Failure::ContextOverflow { reason },
-        404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
-        404 => Failure::EndpointNotFound { reason },
-        400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
-        408 | 409 | 500..=599 => Failure::Unavailable {
+        408 | 409 | 429 | 500..=599 => Failure::Unavailable {
             status: Some(status),
             retry_after,
             reason,
@@ -129,6 +120,10 @@ pub(crate) fn from_status(
         400..=499 if says_unauthorized(error) => Failure::Unauthorized {
             status: Some(status),
         },
+        400 | 413 if says_context_overflow(error) => Failure::ContextOverflow { reason },
+        404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
+        404 => Failure::EndpointNotFound { reason },
+        400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
         _ => Failure::Rejected { status, reason },
     }
 }
@@ -191,9 +186,11 @@ const UNAUTHORIZED_PHRASES: &[&str] = &[
     "invalid api key",
     "incorrect api key",
     "invalid_api_key",
+    "api_key_invalid",
     "api key is invalid",
     "api key is not valid",
     "api key not valid",
+    "api key expired",
     "invalid x-api-key",
     "authentication fail",
     "invalid authentication",

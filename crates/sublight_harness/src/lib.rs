@@ -58,9 +58,9 @@ pub fn is_harness_conversation(token: &str) -> bool {
 
 /// Answers `request` with the model at `endpoint`.
 ///
-/// The conversation is pinned to the harness once the endpoint responds, with any status: a
-/// conversation without a harness token then gets a second `StreamInit` carrying one, before any
-/// output.
+/// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
+/// when the turn finishes after a response from the endpoint. Transient responses later replaced
+/// by an unreachable retry, or cancelled before any output, leave the conversation unpinned.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
@@ -102,24 +102,24 @@ pub fn run(
         let mut writer = OutputWriter::new(stamp);
         let started = env.clock.instant();
         let mut retries = 0;
-        let outcome = loop {
+        let (outcome, final_attempt_responded) = loop {
             let mut steps = pin!(client::attempt(
                 env.transport.clone(),
                 env.clock.clone(),
                 http_request.clone(),
                 endpoint.api_key().cloned(),
             ));
+            let mut attempt_responded = false;
             let mut outcome = Err(Failure::Incomplete);
             while let Some(step) = steps.next().await {
                 match step {
-                    Step::Responded => {
+                    Step::Responded => attempt_responded = true,
+                    Step::Delta(delta) => {
                         if let Some(request_id) = pending_pin.take() {
                             let token =
                                 format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
                             yield events::stream_init(token, request_id);
                         }
-                    }
-                    Step::Delta(delta) => {
                         for action in writer.write(delta) {
                             yield events::action(action);
                         }
@@ -137,7 +137,7 @@ pub fn run(
                 {
                     let delay = backoff(retries, failure.retry_after());
                     if elapsed + delay > RETRY_WINDOW {
-                        break Err(failure);
+                        break (Err(failure), attempt_responded);
                     }
                     log::debug!(
                         "Model call to {} failed with {failure:?}; retrying in {delay:?}",
@@ -146,9 +146,13 @@ pub fn run(
                     env.clock.sleep(delay).await;
                     retries += 1;
                 }
-                outcome => break outcome,
+                outcome => break (outcome, attempt_responded),
             }
         };
+        if final_attempt_responded && let Some(request_id) = pending_pin.take() {
+            let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+            yield events::stream_init(token, request_id);
+        }
         for action in writer.close() {
             yield events::action(action);
         }
@@ -215,10 +219,7 @@ struct Opened {
     history: Vec<api::Message>,
 }
 
-/// The events that open every stream: `StreamInit`, the root task on a first request, and the new
-/// inputs written back to the root task. Returns them with what the model call needs, or with the
-/// reason the request cannot be answered. The `StreamInit` keeps the conversation's token, or gives
-/// it one without the harness mark.
+/// Builds the opening events for `turn` and either the context for the model call or a refusal.
 fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
     let Turn {
         conversation_token,

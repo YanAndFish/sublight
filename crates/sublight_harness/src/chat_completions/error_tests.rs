@@ -1,5 +1,7 @@
 use std::time::{Duration, SystemTime};
 
+use serde_json::json;
+
 use super::{Failure, from_status, from_stream_error, parse_error_body, retry_after};
 use crate::chat_completions::wire::WireError;
 use crate::reason::EndpointReason;
@@ -134,31 +136,25 @@ fn statuses_and_bodies_map_to_failures() {
 
 #[test]
 fn stream_errors_use_a_numeric_code_as_the_status() {
-    let error = |status: Option<u16>, message: &str| WireError {
-        status,
-        message: message.to_owned(),
-        ..Default::default()
-    };
-
     assert_eq!(
-        from_stream_error(&error(Some(401), "bad key"), None),
+        from_stream_error(&stream_error(Some(401), "bad key"), None),
         Failure::Unauthorized { status: Some(401) }
     );
     assert_eq!(
-        from_stream_error(&error(None, "prompt is too long"), None),
+        from_stream_error(&stream_error(None, "prompt is too long"), None),
         Failure::ContextOverflow {
             reason: said("prompt is too long"),
         }
     );
     assert_eq!(
-        from_stream_error(&error(Some(1001), "provider error"), None),
+        from_stream_error(&stream_error(Some(1001), "provider error"), None),
         Failure::Unavailable {
             status: None,
             retry_after: None,
             reason: said("provider error"),
         }
     );
-    assert!(from_stream_error(&error(None, "overloaded"), None).is_transient());
+    assert!(from_stream_error(&stream_error(None, "overloaded"), None).is_transient());
 }
 
 fn stream_error(status: Option<u16>, message: &str) -> WireError {
@@ -170,7 +166,7 @@ fn stream_error(status: Option<u16>, message: &str) -> WireError {
 }
 
 fn error_body(message: &str) -> String {
-    serde_json::json!({ "error": { "message": message } }).to_string()
+    json!({ "error": { "message": message } }).to_string()
 }
 
 #[test]
@@ -179,6 +175,8 @@ fn a_message_that_rejects_the_credentials_is_unauthorized() {
         "Incorrect API key provided: sk-ab***wxyz",
         "Invalid API Key",
         "The API key is not valid. Check it and try again.",
+        "API key expired. Please renew the API key.",
+        "Request rejected: API_KEY_INVALID",
         "invalid x-api-key",
         "Authentication failed for this request",
         "Unauthorized",
@@ -189,15 +187,49 @@ fn a_message_that_rejects_the_credentials_is_unauthorized() {
             Failure::Unauthorized { status: None },
             "{message}"
         );
+        for status in [400, 404, 413, 422] {
+            assert_eq!(
+                classify(status, &error_body(message)),
+                Failure::Unauthorized {
+                    status: Some(status),
+                },
+                "{status}: {message}"
+            );
+            assert_eq!(
+                classify(status, message),
+                Failure::Unauthorized {
+                    status: Some(status),
+                },
+                "unstructured {status}: {message}"
+            );
+        }
+    }
+
+    let overlapping = [
+        (
+            400,
+            r#"{"error":{"code":"invalid_api_key","message":"prompt is too long"}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"type":"authentication_error","message":"prompt is too long"}}"#,
+        ),
+        (
+            404,
+            r#"{"error":{"code":"invalid_api_key","message":"The model does not exist"}}"#,
+        ),
+        (
+            422,
+            r#"{"error":{"type":"permission_error","message":"The model does not exist"}}"#,
+        ),
+    ];
+    for (status, body) in overlapping {
         assert_eq!(
-            classify(400, &error_body(message)),
-            Failure::Unauthorized { status: Some(400) },
-            "{message}"
-        );
-        assert_eq!(
-            classify(400, message),
-            Failure::Unauthorized { status: Some(400) },
-            "unstructured: {message}"
+            classify(status, body),
+            Failure::Unauthorized {
+                status: Some(status),
+            },
+            "{status}: {body}"
         );
     }
 }
@@ -205,7 +237,7 @@ fn a_message_that_rejects_the_credentials_is_unauthorized() {
 #[test]
 fn a_retryable_status_keeps_its_class_whatever_the_message_says() {
     let message = "Invalid API key for the upstream provider; authentication failed";
-    for status in [408, 429, 500, 503] {
+    for status in [408, 409, 429, 500, 503] {
         let failure = classify(status, &error_body(message));
         assert!(failure.is_transient(), "{status}: {failure:?}");
         let failure = from_stream_error(&stream_error(Some(status), message), None);

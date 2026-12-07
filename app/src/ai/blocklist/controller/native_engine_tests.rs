@@ -6,7 +6,8 @@
 //! harness answers without an endpoint ends with the harness's card. Model endpoints are scripted
 //! loopback servers.
 
-use std::net::TcpListener;
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -800,12 +801,101 @@ fn retry_after_a_turn_that_never_reached_the_endpoint_goes_to_the_external_agent
     });
 }
 
+/// Accepts one HTTP request and holds the socket open without writing response headers until
+/// dropped.
+struct SilentEndpoint {
+    addr: SocketAddr,
+    connected: Arc<AtomicBool>,
+    release: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SilentEndpoint {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel();
+        let seen = connected.clone();
+        let thread = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut byte = [0u8; 1];
+            if stream.read(&mut byte).unwrap_or(0) > 0 {
+                seen.store(true, Ordering::SeqCst);
+                let _ = released.recv();
+            }
+        });
+        Self {
+            addr,
+            connected,
+            release: Some(release),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SilentEndpoint {
+    fn drop(&mut self) {
+        self.release.take();
+        if !self.connected() {
+            let _ = TcpStream::connect(self.addr);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn stopping_before_response_headers_leaves_the_conversation_for_the_engine_set_next() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let silent = SilentEndpoint::start();
+        let pane = Pane::new(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        add_endpoint(&mut app, &pane, silent.url());
+
+        let id = pane.prompt_new_conversation(&mut app, "first");
+        wait_until(&app, "the request reaches the endpoint", |ctx| {
+            silent.connected() && token(id, ctx).is_some()
+        })
+        .await;
+        pane.press_stop(&mut app);
+        wait_until(&app, "the turn is cancelled", |ctx| {
+            conversation(id, ctx).status() == &ConversationStatus::Cancelled
+        })
+        .await;
+        app.read(|ctx| {
+            let opening = token(id, ctx).expect("the opening StreamInit set a token");
+            assert!(!sublight_harness::is_harness_conversation(&opening));
+        });
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        pane.prompt(&mut app, id, "second");
+        assert_eq!(card_of_turn(&app, id, 2).await, EXTERNAL_AGENT_CARD);
+        app.read(|ctx| {
+            assert_eq!(task_count(id, ctx), 1);
+            assert_eq!(transcript(id, ctx), ["user: first", "user: second"]);
+        });
+    });
+}
+
 #[test]
 fn a_conversation_the_endpoint_answered_stays_with_the_harness_when_the_setting_changes() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
-        let _refused_once = endpoint
+        let refused_once = endpoint
             .mock("POST", "/v1/chat/completions")
             .with_status(401)
             .with_body("{}")
@@ -822,18 +912,16 @@ fn a_conversation_the_endpoint_answered_stays_with_the_harness_when_the_setting_
         set_engine(&mut app, AgentEngine::DirectModel);
         let refused = pane.prompt_new_conversation(&mut app, "first");
         assert_eq!(card_of_turn(&app, refused, 1).await, KEY_NEEDED_CARD);
+        refused_once.assert();
         set_engine(&mut app, AgentEngine::ExternalAgent);
-        pane.prompt(&mut app, refused, "second");
-        wait_until(&app, "the follow-up is answered", |ctx| {
+        pane.click_retry(&mut app, refused, 1);
+        wait_until(&app, "the retried turn is answered", |ctx| {
             conversation(refused, ctx).exchange_count() == 2
                 && conversation(refused, ctx).status() == &ConversationStatus::Success
         })
         .await;
         app.read(|ctx| {
-            assert_eq!(
-                transcript(refused, ctx),
-                ["user: first", "user: second", "agent: Answer"]
-            );
+            assert_eq!(transcript(refused, ctx), ["user: first", "agent: Answer"]);
         });
 
         set_engine(&mut app, AgentEngine::DirectModel);
