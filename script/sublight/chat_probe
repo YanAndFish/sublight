@@ -21,15 +21,15 @@ reasoning_tool_roundtrip, cancel, bad_key, bad_model, and the opt-in oversized (
 
 reasoning_tool_roundtrip answers U19: whether the reasoning streamed with a tool call must be sent
 back on that assistant message. It needs a first answer that streams both and finishes normally
-(not timed out, not empty, not cut off by length), trying a few prompts in turn, and otherwise
-reports itself not measured. It then sends the tool result back without the reasoning, with every
-reasoning field the answer streamed, with those fields empty, and as reasoning_content alone when
-the text streamed under another field; repeats the comparison after a second, dependent tool call
-(all, none, or only the latest assistant message carrying its reasoning); and asks a new question
-after the turn, with and without the reasoning of the turn's tool-call messages (the final text
-answer goes back without its reasoning in both). Each step builds on an answer that finished
-normally; without one, the rest is not measured and not sent. A request whose history starts with
-one the endpoint rejected is skipped. At most 12 requests.
+(not timed out, not empty, not cut off by length, every call's arguments a JSON object), trying a
+few prompts in turn, and otherwise reports itself not measured. It then sends the tool result back
+without the reasoning, with every reasoning field the answer streamed, with those fields empty,
+and as reasoning_content alone when the text streamed under another field; repeats the comparison
+after a second, dependent tool call (all, none, or only the latest assistant message carrying its
+reasoning); and asks a new question after the turn, with and without the reasoning of the turn's
+tool-call messages (the final text answer goes back without its reasoning in both). Each step
+builds on an answer that finished normally; without one, the rest is not measured and not sent. A
+request whose history starts with one the endpoint rejected is skipped. At most 12 requests.
 
 Examples:
   read -rs PROBE_KEY && export PROBE_KEY
@@ -383,6 +383,13 @@ def assistant_message(exchange, calls):
     return message
 
 
+def parses_as_object(arguments):
+    try:
+        return isinstance(json.loads(arguments), dict)
+    except ValueError:
+        return False
+
+
 def outcome(exchange):
     """What a request of a multi-step scenario got back. `ending` names how the answer ended from a
     fixed set of labels, so it is safe to print; only a `usable` answer is built on."""
@@ -397,9 +404,12 @@ def outcome(exchange):
         ending = "empty"
     elif finish is None:
         ending = "no finish reason"
+    elif not all(parses_as_object(call["arguments"]) for call in calls):
+        ending = "unusable arguments"
     else:
         ending = finish if finish in FINISH_REASONS else "other finish reason"
-    result.update(ending=ending, usable=ending not in ("rejected", "timed out", "empty", "length"),
+    result.update(ending=ending,
+                  usable=ending not in ("rejected", "timed out", "empty", "length", "unusable arguments"),
                   calls=len(calls), reasoning_fields=list(reasoning_fields(exchange)))
     return result
 
@@ -747,6 +757,9 @@ def self_test():
         ("an answer cut off by length", ended(answer(call, finish="length")), ("length", False)),
         ("an empty answer", ended({"status": 200, "events": []}), ("empty", False)),
         ("a finished tool call", ended(answer(call)), ("tool_calls", True)),
+        ("a call whose arguments were cut off", ended(answer(
+            {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "find_city", "arguments": '{"landm'}}]},
+            finish="content_filter")), ("unusable arguments", False)),
         ("an unknown finish reason", ended(answer({"content": "x"}, finish="stop\x1b[2J")),
          ("other finish reason", True)),
     ]
