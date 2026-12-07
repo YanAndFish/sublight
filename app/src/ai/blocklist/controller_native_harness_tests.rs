@@ -3632,9 +3632,11 @@ fn a_read_in_the_root_task_waits_for_the_running_command_and_reports_it_finished
     });
 }
 
-/// Stop during a read ends the wait but leaves the command running in the terminal.
+/// Cancelling the conversation during a read ends the wait but leaves the command running in the
+/// terminal. A follow-up query cancels this way. The Stop button does not while a command runs: it
+/// interrupts the command instead.
 #[test]
-fn stopping_a_waiting_read_cancels_the_wait_and_leaves_the_command_running() {
+fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
     App::test((), |mut app| async move {
         let harness = controller_harness(&mut app);
         let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
