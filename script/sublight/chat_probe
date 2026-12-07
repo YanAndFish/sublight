@@ -491,7 +491,11 @@ def run_reasoning_tool_roundtrip(endpoint):
         the endpoint rejected."""
         if any(messages[:len(history)] == history for history in rejected):
             return {"skipped": "its history starts with one the endpoint rejected"}, None
-        exchange = endpoint.post({"messages": messages, "tools": tools})
+        try:
+            exchange = endpoint.post({"messages": messages, "tools": tools})
+        except ProbeFailure as error:
+            error.exchanges = exchanges
+            raise
         exchange["variant"] = variant
         exchanges.append(exchange)
         result = outcome(exchange)
@@ -794,6 +798,22 @@ def self_test():
         run_reasoning_tool_roundtrip(endpoint)
         cases.append((name, len(endpoint.sent), expected))
 
+    class Dropping(Scripted):
+        """Loses the connection on the fifth request."""
+
+        def post(self, body):
+            if len(self.sent) == 4:
+                raise ProbeFailure("connection lost")
+            return super().post(body)
+
+    try:
+        run_reasoning_tool_roundtrip(Dropping(1))
+        kept = None
+    except ProbeFailure as error:
+        kept = [exchange["variant"] for exchange in error.exchanges]
+    cases.append(("a lost connection keeps the exchanges recorded so far", kept,
+                  ["first:towers", "step1:without_reasoning", "step1:with_reasoning", "step1:empty_reasoning"]))
+
     for name, got, expected in cases:
         failures += got != expected
         print(f"{'ok  ' if got == expected else 'FAIL'} {name}" + ("" if got == expected else f": got {got!r}"))
@@ -863,7 +883,7 @@ def main():
         try:
             exchanges, summary = runners[name](endpoint)
         except ProbeFailure as error:
-            exchanges, summary, failed = [], {"probe_failure": str(error)}, True
+            exchanges, summary, failed = getattr(error, "exchanges", []), {"probe_failure": str(error)}, True
         except Exception as error:  # A crash in one scenario must not hide the others' results.
             exchanges, summary, failed = [], {"probe_failure": f"crashed: {error!r}"}, True
         summaries[name] = summary
