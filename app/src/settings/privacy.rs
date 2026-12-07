@@ -14,6 +14,7 @@ pub use warp_terminal::model::secrets::RegexDisplayInfo;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, UpdateModel};
 
 use super::cloud_preferences_syncer::CloudPreferencesSyncer;
+use super::offline_secret_redaction::default_custom_secret_regex_list;
 use crate::ai::blocklist::telemetry_banner::should_collect_ai_ugc_telemetry;
 use crate::auth::AuthStateProvider;
 use crate::auth::auth_state::AuthState;
@@ -122,7 +123,7 @@ define_settings_group!(WarpDrivePrivacySettings, settings: [
 
 maybe_define_setting!(CustomSecretRegexList, group: PrivacySettings, {
     type: Vec<CustomSecretRegex>,
-    default: Vec::new(),
+    default: default_custom_secret_regex_list(),
     supported_platforms: SupportedPlatforms::ALL,
     sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::No),
     surface: settings::SettingSurfaces::GUI,

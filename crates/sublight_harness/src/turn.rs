@@ -1,0 +1,157 @@
+//! Reads what one request asks for: which conversation, which root task, and which input.
+
+use api::request::input::Type as InputType;
+use api::request::input::user_inputs::user_input::Input as UserInputKind;
+use warp_multi_agent_api as api;
+
+pub(crate) struct Turn {
+    pub(crate) conversation_token: Option<String>,
+    pub(crate) root: Root,
+    pub(crate) input: TurnInput,
+}
+
+pub(crate) enum Root {
+    /// The first request of a conversation: the client's root task is optimistic, so the harness
+    /// creates it.
+    New,
+    Existing {
+        id: String,
+        history: Vec<api::Message>,
+    },
+    /// The request carries tasks but none of them is a root.
+    Missing,
+}
+
+pub(crate) enum TurnInput {
+    /// Inputs to write back to the root task before the model is called.
+    New {
+        items: Vec<NewInput>,
+        context: Option<Box<api::InputContext>>,
+    },
+    /// Call the model on the history as it stands.
+    Resume,
+    /// Anything the harness cannot answer; the name identifies the kind in logs and card codes.
+    Unsupported(&'static str),
+}
+
+pub(crate) enum NewInput {
+    UserQuery(api::request::input::UserQuery),
+}
+
+impl Turn {
+    pub(crate) fn from_request(request: api::Request) -> Self {
+        let conversation_token = request
+            .metadata
+            .map(|metadata| metadata.conversation_id)
+            .filter(|token| !token.is_empty());
+        let tasks = request
+            .task_context
+            .map(|context| context.tasks)
+            .unwrap_or_default();
+        let (context, input_type) = match request.input {
+            Some(input) => (input.context, input.r#type),
+            None => (None, None),
+        };
+        Self {
+            conversation_token,
+            root: root(tasks),
+            input: turn_input(input_type, context),
+        }
+    }
+}
+
+fn root(tasks: Vec<api::Task>) -> Root {
+    if tasks.is_empty() {
+        return Root::New;
+    }
+    let task_count = tasks.len();
+    let Some(root) = tasks.into_iter().find(|task| {
+        task.dependencies
+            .as_ref()
+            .is_none_or(|dependencies| dependencies.parent_task_id.is_empty())
+    }) else {
+        return Root::Missing;
+    };
+    if task_count > 1 {
+        log::debug!(
+            "Ignoring {} subtask(s); only the root task feeds the model",
+            task_count - 1
+        );
+    }
+    Root::Existing {
+        id: root.id,
+        history: root.messages,
+    }
+}
+
+#[allow(deprecated)]
+fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>) -> TurnInput {
+    let Some(input_type) = input_type else {
+        return TurnInput::Unsupported("missing_input");
+    };
+    let user_inputs = match input_type {
+        InputType::UserInputs(user_inputs) => user_inputs,
+        InputType::ResumeConversation(_) => return TurnInput::Resume,
+        InputType::QueryWithCannedResponse(_) => {
+            return TurnInput::Unsupported("query_with_canned_response");
+        }
+        InputType::AutoCodeDiffQuery(_) => return TurnInput::Unsupported("auto_code_diff_query"),
+        InputType::InitProjectRules(_) => return TurnInput::Unsupported("init_project_rules"),
+        InputType::GeneratePassiveSuggestions(_) => {
+            return TurnInput::Unsupported("generate_passive_suggestions");
+        }
+        InputType::CreateNewProject(_) => return TurnInput::Unsupported("create_new_project"),
+        InputType::CloneRepository(_) => return TurnInput::Unsupported("clone_repository"),
+        InputType::CodeReview(_) => return TurnInput::Unsupported("code_review"),
+        InputType::SummarizeConversation(_) => {
+            return TurnInput::Unsupported("summarize_conversation");
+        }
+        InputType::CreateEnvironment(_) => return TurnInput::Unsupported("create_environment"),
+        InputType::FetchReviewComments(_) => {
+            return TurnInput::Unsupported("fetch_review_comments");
+        }
+        InputType::StartFromAmbientRunPrompt(_) => {
+            return TurnInput::Unsupported("start_from_ambient_run_prompt");
+        }
+        InputType::InvokeSkill(_) => return TurnInput::Unsupported("invoke_skill"),
+        InputType::UserQuery(_) => return TurnInput::Unsupported("legacy_user_query"),
+        InputType::ToolCallResult(_) => return TurnInput::Unsupported("legacy_tool_call_result"),
+    };
+    if user_inputs.inputs.is_empty() {
+        return TurnInput::Unsupported("empty_user_inputs");
+    }
+    let mut items = Vec::with_capacity(user_inputs.inputs.len());
+    for user_input in user_inputs.inputs {
+        let item = match user_input.input {
+            Some(UserInputKind::UserQuery(query)) => NewInput::UserQuery(query),
+            Some(UserInputKind::ToolCallResult(_)) => {
+                return TurnInput::Unsupported("tool_call_result");
+            }
+            Some(UserInputKind::CliAgentUserQuery(_)) => {
+                return TurnInput::Unsupported("cli_agent_user_query");
+            }
+            Some(UserInputKind::MessagesReceivedFromAgents(_)) => {
+                return TurnInput::Unsupported("messages_received_from_agents");
+            }
+            Some(UserInputKind::EventsFromAgents(_)) => {
+                return TurnInput::Unsupported("events_from_agents");
+            }
+            Some(UserInputKind::PassiveSuggestionResult(_)) => {
+                return TurnInput::Unsupported("passive_suggestion_result");
+            }
+            Some(UserInputKind::OrchestrationConfigUpdate(_)) => {
+                return TurnInput::Unsupported("orchestration_config_update");
+            }
+            Some(UserInputKind::ConversationHandoff(_)) => {
+                return TurnInput::Unsupported("conversation_handoff");
+            }
+            Some(UserInputKind::AgentWake(_)) => return TurnInput::Unsupported("agent_wake"),
+            None => return TurnInput::Unsupported("unknown_user_input"),
+        };
+        items.push(item);
+    }
+    TurnInput::New {
+        items,
+        context: context.map(Box::new),
+    }
+}

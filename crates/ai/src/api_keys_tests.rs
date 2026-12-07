@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime};
 
+use settings_value::SettingsValue as _;
 #[cfg(not(target_family = "wasm"))]
 use warpui_core::App;
 
@@ -325,27 +326,247 @@ fn custom_endpoint_definitions_reject_duplicate_model_config_keys() {
     assert!(CustomEndpointDefinitions::from_legacy(&legacy).is_err());
 }
 
+const LOCAL_HOST_URLS: &[&str] = &[
+    "localhost:11434/v1",
+    "LOCALHOST/v1",
+    "localhost.:11434/v1",
+    "ollama.localhost/v1",
+    "Ollama.Localhost./v1",
+    "127.0.0.1:1234/v1",
+    "127.1.2.3/v1",
+    "0.0.0.0/v1",
+    "10.0.0.1/v1",
+    "172.16.0.1/v1",
+    "192.168.1.2:8080/v1",
+    "169.254.0.1/v1",
+    "[::1]/v1",
+    "[::]/v1",
+    "[fc00::1]/v1",
+    "[fe80::1]/v1",
+    "[::ffff:192.168.0.1]/v1",
+];
+
+const PUBLIC_HOST_URLS: &[&str] = &[
+    "api.example.com/v1",
+    "8.8.8.8/v1",
+    "100.64.0.1/v1",
+    "printer.local/v1",
+    "host.docker.internal/v1",
+    "localhost.example.com/v1",
+    "localhost../v1",
+];
+
 #[test]
-fn custom_endpoint_url_requires_public_https() {
-    for valid in [
-        "https://api.example.com/v1",
-        "https://openrouter.ai/api/v1",
-        "https://8.8.8.8/v1",
-    ] {
-        assert_eq!(validate_custom_endpoint_url(valid), Ok(()));
+fn custom_endpoint_url_accepts_https_anywhere_and_http_only_on_local_hosts() {
+    for host_and_path in LOCAL_HOST_URLS {
+        for scheme in ["https", "http"] {
+            let url = format!("{scheme}://{host_and_path}");
+            assert_eq!(validate_custom_endpoint_url(&url), Ok(()), "{url}");
+        }
+    }
+    for host_and_path in PUBLIC_HOST_URLS {
+        let https = format!("https://{host_and_path}");
+        assert_eq!(validate_custom_endpoint_url(&https), Ok(()), "{https}");
+        let http = format!("http://{host_and_path}");
+        assert!(
+            validate_custom_endpoint_url(&http).is_err(),
+            "{http} should be rejected"
+        );
     }
     for invalid in [
-        "http://api.example.com/v1",
-        "https://localhost:8080",
-        "https://127.0.0.1/v1",
-        "https://10.0.0.1/v1",
-        "https://[::1]/v1",
         "not a url",
+        "ftp://localhost/v1",
+        "file:///etc/passwd",
+        "ws://localhost/v1",
     ] {
         assert!(
             validate_custom_endpoint_url(invalid).is_err(),
             "{invalid} should be rejected"
         );
+    }
+}
+
+#[test]
+fn custom_endpoint_url_rejects_credentials_queries_and_fragments() {
+    for url in [
+        "https://user:secret@api.example.com/v1",
+        "https://user@api.example.com/v1",
+        "https://:secret@api.example.com/v1",
+        "http://user:secret@localhost:11434/v1",
+        "https://api.example.com/v1?api_key=secret",
+        "https://api.example.com/v1?",
+        "https://api.example.com/v1#secret",
+        "https://api.example.com/v1#",
+    ] {
+        assert!(
+            validate_custom_endpoint_url(url).is_err(),
+            "{url} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn only_local_endpoints_are_usable_without_a_key() {
+    for host_and_path in LOCAL_HOST_URLS {
+        let url = format!("http://{host_and_path}");
+        assert!(is_local_url(&Url::parse(&url).unwrap()), "{url}");
+        assert!(custom_endpoint_allows_empty_key(&url), "{url}");
+        assert!(custom_endpoint_is_usable(&url, ""), "{url}");
+    }
+    for host_and_path in PUBLIC_HOST_URLS {
+        let url = format!("https://{host_and_path}");
+        assert!(!is_local_url(&Url::parse(&url).unwrap()), "{url}");
+        assert!(!custom_endpoint_allows_empty_key(&url), "{url}");
+        assert!(!custom_endpoint_is_usable(&url, ""), "{url}");
+        assert!(!custom_endpoint_is_usable(&url, "   "), "{url}");
+        assert!(custom_endpoint_is_usable(&url, "key"), "{url}");
+    }
+    assert!(!custom_endpoint_is_usable("", "key"));
+    assert!(!custom_endpoint_is_usable("   ", ""));
+}
+
+fn stored_entry(url: &str, config_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "Endpoint",
+        "base_url": url,
+        "models": [{ "name": "model", "config_key": config_key }],
+    })
+}
+
+#[test]
+fn stored_definitions_keep_the_valid_entries_and_drop_the_rest() {
+    let stored = serde_json::json!({
+        "endpoint-public": stored_entry("https://api.example.com/v1", "key-public"),
+        "endpoint-local": stored_entry("http://localhost:11434/v1", "key-local"),
+        "endpoint-public-http": stored_entry("http://api.example.com/v1", "key-public-http"),
+        "endpoint-reused-key": stored_entry("https://other.example.com/v1", "key-public"),
+        "endpoint-no-models": {
+            "name": "Endpoint",
+            "base_url": "https://api.example.com/v1",
+            "models": [],
+        },
+        "endpoint-unknown-field": {
+            "name": "Endpoint",
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-should-not-be-here",
+            "models": [{ "name": "model", "config_key": "key-unknown-field" }],
+        },
+        "not a valid id": stored_entry("https://api.example.com/v1", "key-bad-id"),
+    });
+    let kept_ids = |definitions: &CustomEndpointDefinitions| {
+        definitions
+            .definitions()
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect::<HashSet<_>>()
+    };
+    let expected = HashSet::from(["endpoint-public".to_owned(), "endpoint-local".to_owned()]);
+
+    let from_file =
+        CustomEndpointDefinitions::from_file_value(&stored).expect("an object of entries loads");
+    assert_eq!(kept_ids(&from_file), expected);
+    assert_eq!(from_file.ignored_entries(), 5);
+
+    let from_serde: CustomEndpointDefinitions =
+        serde_json::from_str(&stored.to_string()).expect("an object of entries deserializes");
+    assert_eq!(from_serde, from_file);
+}
+
+#[test]
+fn changing_loaded_definitions_forgets_the_ignored_entries_count() {
+    let stored = serde_json::json!({
+        "endpoint-kept": stored_entry("https://api.example.com/v1", "key-kept"),
+        "endpoint-other": stored_entry("https://other.example.com/v1", "key-other"),
+        "endpoint-public-http": stored_entry("http://api.example.com/v1", "key-public-http"),
+    });
+    let loaded = CustomEndpointDefinitions::from_file_value(&stored).expect("the entries load");
+    assert_eq!(loaded.ignored_entries(), 1);
+    assert_eq!(
+        CustomEndpointDefinitions::from_file_value(&loaded.to_file_value())
+            .expect("the written value loads")
+            .ignored_entries(),
+        0,
+        "the ignored entry is not written back"
+    );
+
+    let mut removed = loaded.clone();
+    let id = removed.id_at(0).cloned().expect("an entry was kept");
+    removed.remove(&id);
+    assert_eq!(removed.ignored_entries(), 0);
+
+    let mut unchanged = loaded.clone();
+    let absent = CustomEndpointId::parse("endpoint-absent").expect("a valid id");
+    assert_eq!(unchanged.remove(&absent), None);
+    assert_eq!(
+        unchanged.ignored_entries(),
+        1,
+        "removing nothing changes nothing"
+    );
+
+    let mut inserted = loaded;
+    inserted
+        .insert(
+            CustomEndpointId::generated(),
+            serde_json::from_value(stored_entry("https://new.example.com/v1", "key-new"))
+                .expect("the entry reads"),
+        )
+        .expect("a valid entry is accepted");
+    assert_eq!(inserted.ignored_entries(), 0);
+}
+
+#[test]
+fn stored_definitions_drop_an_entry_that_repeats_a_config_key_within_itself() {
+    let stored = serde_json::json!({
+        "endpoint-twice": {
+            "name": "Endpoint",
+            "base_url": "https://api.example.com/v1",
+            "models": [
+                { "name": "one", "config_key": "same" },
+                { "name": "two", "config_key": "same" },
+            ],
+        },
+        "endpoint-after": stored_entry("https://other.example.com/v1", "same"),
+    });
+    let definitions: CustomEndpointDefinitions = serde_json::from_value(stored).unwrap();
+    let ids: Vec<_> = definitions
+        .definitions()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(ids, ["endpoint-after"]);
+}
+
+#[test]
+fn stored_definitions_read_the_same_from_the_settings_file_and_through_serde() {
+    // Written out of id order, with two entries claiming one config key.
+    let stored = format!(
+        r#"{{"endpoint-c": {}, "endpoint-b": {}, "endpoint-a": {}}}"#,
+        stored_entry("https://c.example.com/v1", "key-c"),
+        stored_entry("https://b.example.com/v1", "shared"),
+        stored_entry("https://a.example.com/v1", "shared"),
+    );
+    let ids = |definitions: &CustomEndpointDefinitions| {
+        definitions
+            .definitions()
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let from_file = CustomEndpointDefinitions::from_file_value(
+        &serde_json::from_str(&stored).expect("the stored entries parse"),
+    )
+    .expect("an object of entries loads");
+    let from_serde: CustomEndpointDefinitions =
+        serde_json::from_str(&stored).expect("an object of entries deserializes");
+
+    assert_eq!(ids(&from_serde), ids(&from_file));
+    assert_eq!(from_file.ignored_entries(), 1);
+    assert_eq!(from_serde.ignored_entries(), 1);
+}
+
+#[test]
+fn stored_definitions_that_are_not_a_table_do_not_load() {
+    for stored in [serde_json::json!([]), serde_json::json!("endpoint")] {
+        assert!(CustomEndpointDefinitions::from_file_value(&stored).is_none());
+        assert!(serde_json::from_value::<CustomEndpointDefinitions>(stored).is_err());
     }
 }
 
@@ -676,6 +897,67 @@ fn empty_api_key_endpoints_are_skipped() {
     let result = mgr.custom_model_providers_for_request(true).unwrap();
     assert_eq!(result.providers.len(), 1);
     assert_eq!(result.providers[0].base_url, "https://b.io");
+}
+
+#[test]
+fn local_endpoints_without_a_key_are_sent_with_an_empty_key() {
+    let mgr = make_manager(ApiKeys {
+        custom_endpoints: vec![
+            endpoint_with_keys("public", "https://a.io", "", &[("m", None, "uuid-x")]),
+            endpoint_with_keys(
+                "local",
+                "http://127.0.0.1:1234/v1",
+                "",
+                &[("m", None, "uuid-y")],
+            ),
+        ],
+        ..Default::default()
+    });
+    let result = mgr.custom_model_providers_for_request(true).unwrap();
+    let [provider] = result.providers.as_slice() else {
+        panic!("expected one provider, got {}", result.providers.len());
+    };
+    assert_eq!(provider.base_url, "http://127.0.0.1:1234/v1");
+    assert_eq!(provider.api_key, "");
+    assert_eq!(provider.models[0].config_key, "uuid-y");
+}
+
+#[test]
+fn unmigrated_endpoints_whose_url_fails_validation_are_not_sent() {
+    let manager = make_manager(ApiKeys {
+        custom_endpoints: vec![
+            endpoint_with_keys(
+                "public-http",
+                "http://api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-http")],
+            ),
+            endpoint_with_keys(
+                "user-info",
+                "https://user:secret@api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-user-info")],
+            ),
+            endpoint_with_keys(
+                "valid",
+                "https://api.example.com/v1",
+                "key",
+                &[("m", None, "cfg-valid")],
+            ),
+        ],
+        ..Default::default()
+    });
+
+    let providers = manager
+        .custom_model_providers_for_request(true)
+        .expect("the valid endpoint is sent")
+        .providers;
+    let base_urls: Vec<_> = providers.iter().map(|p| p.base_url.as_str()).collect();
+    assert_eq!(base_urls, ["https://api.example.com/v1"]);
+    assert!(!custom_endpoint_is_usable(
+        "http://api.example.com/v1",
+        "key"
+    ));
 }
 
 #[test]

@@ -1,9 +1,41 @@
+use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use settings::Setting as _;
 use warp_core::offline::override_offline;
-use warpui::App;
+use warpui::{App, ViewHandle};
 
 use super::*;
+use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
+use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationDriver};
+use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
+use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
+use crate::ai::blocklist::BlocklistAIHistoryModel;
+use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
+use crate::ai::custom_endpoints;
+use crate::ai::llms::LLMId;
+use crate::ai::native_harness::engine::override_engine_setting;
 use crate::menu::MenuItemFields;
+use crate::terminal::TerminalView;
 use crate::terminal::view::AskAISource;
+use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+
+/// A token the harness gives the conversations it answers.
+const HARNESS_TOKEN: &str = "native-harness:4a3c2e0d-1b9f-4c8e-8f6a-0d2c1b3a4e5f";
+
+fn set_engine(app: &mut App, engine: AgentEngine) {
+    AISettings::handle(&*app).update(app, |settings, ctx| {
+        settings
+            .agent_engine
+            .set_value(engine, ctx)
+            .expect("the setting is written");
+    });
+}
+
+/// An app whose new agent conversations the external agent answers, and a pane in it.
+fn external_agent_pane(app: &mut App) -> ViewHandle<TerminalView> {
+    initialize_app_for_terminal_view(app);
+    set_engine(app, AgentEngine::ExternalAgent);
+    add_window_with_terminal(app, None)
+}
 
 fn menu_item(label: &str, action: WorkspaceAction) -> MenuItem<WorkspaceAction> {
     MenuItemFields::new(label)
@@ -84,6 +116,8 @@ fn agent_entry_points_stay_available_offline() {
         "workspace:left_panel_agent_conversations",
         "workspace:new_agent_tab",
         "workspace:open_mcp_servers",
+        // Opens the models page, which stands in for the agent page offline.
+        "workspace:show_ai_settings_page",
     ] {
         assert!(
             is_binding_allowed(binding),
@@ -131,6 +165,7 @@ fn toggles_are_hidden_by_their_full_enable_description_offline() {
 
 #[test]
 fn dead_slash_commands_are_hidden_offline() {
+    let _engine = override_engine_setting(AgentEngine::ExternalAgent);
     let hidden = [
         commands::MODEL.name,
         commands::INVOKE_SKILL.name,
@@ -157,13 +192,48 @@ fn dead_slash_commands_are_hidden_offline() {
 }
 
 #[test]
+fn compact_is_hidden_offline_only_under_the_direct_engine() {
+    for (offline, engine, hidden) in [
+        (false, AgentEngine::DirectModel, false),
+        (false, AgentEngine::ExternalAgent, false),
+        (true, AgentEngine::DirectModel, true),
+        (true, AgentEngine::ExternalAgent, false),
+    ] {
+        let _offline = override_offline(offline);
+        let _engine = override_engine_setting(engine);
+        assert_eq!(
+            hides_slash_command(commands::COMPACT.name),
+            hidden,
+            "offline {offline}, {engine:?}"
+        );
+        assert!(!hides_slash_command(commands::AGENT.name));
+    }
+}
+
+#[test]
+fn the_slash_command_gate_follows_the_engine_setting_without_an_app_context() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        for engine in [AgentEngine::ExternalAgent, AgentEngine::DirectModel] {
+            set_engine(&mut app, engine);
+            assert_eq!(engine_setting(), engine);
+            assert_eq!(
+                hides_slash_command(commands::COMPACT.name),
+                engine == AgentEngine::DirectModel
+            );
+        }
+    });
+}
+
+#[test]
 fn terminal_menus_drop_agent_context_and_fork_entries_offline() {
     let item = |label: &str, action: TerminalAction| -> MenuItem<TerminalAction> {
         MenuItemFields::new(label)
             .with_on_select_action(action)
             .into_item()
     };
-    let menu = || {
+    let menu = move || {
         vec![
             item(
                 "Copy",
@@ -188,17 +258,45 @@ fn terminal_menus_drop_agent_context_and_fork_entries_offline() {
         ]
     };
 
-    let mut online_items = menu();
-    {
-        let _online = override_offline(false);
-        strip_hidden_terminal_menu_items(&mut online_items);
-    }
-    assert_eq!(online_items.len(), 6);
+    App::test((), move |mut app| async move {
+        let pane = external_agent_pane(&mut app);
+        let strip = |app: &App| {
+            let mut items = menu();
+            app.read(|ctx| strip_hidden_terminal_menu_items(&mut items, pane.id(), ctx));
+            items
+        };
+        {
+            let _online = override_offline(false);
+            assert_eq!(strip(&app).len(), 6);
+        }
+        let _offline = override_offline(true);
+        assert_eq!(labels(&strip(&app)), ["Copy", "---", "Paste"]);
+    });
+}
 
-    let _offline = override_offline(true);
-    let mut offline_items = menu();
-    strip_hidden_terminal_menu_items(&mut offline_items);
-    assert_eq!(labels(&offline_items), ["Copy", "---", "Paste"]);
+#[test]
+fn an_ask_entry_shown_offline_does_not_show_its_unregistered_shortcut() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let pane = add_window_with_terminal(&mut app, None);
+        let mut menu = vec![
+            MenuItemFields::new("Attach as agent context")
+                .with_on_select_action(TerminalAction::ContextMenu(ContextMenuAction::AskAI(
+                    AskAISource::SelectedBlocks,
+                )))
+                .with_key_shortcut_label(Some("⌃ ⇧ Space"))
+                .into_item(),
+        ];
+        app.read(|ctx| strip_hidden_terminal_menu_items(&mut menu, pane.id(), ctx));
+
+        assert_eq!(labels(&menu), ["Attach as agent context"]);
+        assert_eq!(
+            menu[0].fields().expect("an item").key_shortcut_label(),
+            None
+        );
+    });
 }
 
 #[test]
@@ -215,39 +313,365 @@ fn agent_toolbar_and_at_menu_drop_dead_items_offline() {
     };
     // The local agent offers no pane anything here; the model list is shown when it does (see
     // the local agent's controller tests).
-    let pane = EntityId::new();
-    let hides = |item: &AgentToolbarItemKind| {
-        let item = item.clone();
-        App::test((), move |app| async move {
-            app.read(|ctx| hides_agent_toolbar_item(&item, pane, ctx))
-        })
-    };
-    {
-        let _online = override_offline(false);
-        assert!(!hides(&AgentToolbarItemKind::ModelSelector));
-        let mut categories = at_menu();
-        retain_visible_ai_context_categories(&mut categories);
-        assert_eq!(categories, at_menu());
+    App::test((), move |mut app| async move {
+        let pane = external_agent_pane(&mut app).id();
+        let hides = |app: &App, item: &AgentToolbarItemKind| {
+            app.read(|ctx| hides_agent_toolbar_item(item, pane, ctx))
+        };
+        let visible_categories = |app: &App| {
+            let mut categories = at_menu();
+            app.read(|ctx| retain_visible_ai_context_categories(&mut categories, ctx));
+            categories
+        };
+        {
+            let _online = override_offline(false);
+            assert!(!hides(&app, &AgentToolbarItemKind::ModelSelector));
+            assert_eq!(visible_categories(&app), at_menu());
+        }
+
+        let _offline = override_offline(true);
+        for item in [
+            AgentToolbarItemKind::ModelSelector,
+            AgentToolbarItemKind::FileAttach,
+            AgentToolbarItemKind::ContextWindowUsage,
+        ] {
+            assert!(hides(&app, &item), "{item:?} should be hidden");
+        }
+        assert!(!hides(&app, &AgentToolbarItemKind::NLDToggle));
+        assert_eq!(
+            visible_categories(&app),
+            [
+                AIContextMenuCategory::RepoFiles,
+                AIContextMenuCategory::Commands
+            ]
+        );
+    });
+}
+
+/// The conversation a pane shows, in each state the engine decision tells apart.
+#[derive(Debug, Clone, Copy)]
+enum PaneConversation {
+    None,
+    Unanswered,
+    AnsweredByTheExternalAgent,
+    AnsweredByTheHarness,
+}
+
+impl PaneConversation {
+    fn conversation(self) -> Option<AIConversation> {
+        let mut conversation = match self {
+            Self::None => return None,
+            Self::Unanswered => AIConversation::with_driver(ConversationDriver::Native),
+            Self::AnsweredByTheExternalAgent => {
+                AIConversation::with_driver(ConversationDriver::ExternalHarness)
+            }
+            Self::AnsweredByTheHarness => AIConversation::with_driver(ConversationDriver::Native),
+        };
+        if let Self::AnsweredByTheHarness = self {
+            conversation.set_server_conversation_token(HARNESS_TOKEN.to_owned());
+        }
+        Some(conversation)
     }
 
-    let _offline = override_offline(true);
-    for item in [
-        AgentToolbarItemKind::ModelSelector,
-        AgentToolbarItemKind::FileAttach,
-        AgentToolbarItemKind::ContextWindowUsage,
-    ] {
-        assert!(hides(&item), "{item:?} should be hidden");
+    fn show_in(self, app: &mut App, pane: &ViewHandle<TerminalView>) -> Option<AIConversationId> {
+        Some(open_in_agent_view(app, pane, self.conversation()?))
     }
-    assert!(!hides(&AgentToolbarItemKind::NLDToggle));
-    let mut categories = at_menu();
-    retain_visible_ai_context_categories(&mut categories);
-    assert_eq!(
-        categories,
-        [
-            AIContextMenuCategory::RepoFiles,
-            AIContextMenuCategory::Commands
+}
+
+/// An exchange of the conversation so far; leaving an agent view whose conversation has none
+/// deletes the conversation.
+fn earlier_exchange() -> AIAgentExchange {
+    AIAgentExchange {
+        id: AIAgentExchangeId::new(),
+        input: vec![],
+        output_status: AIAgentOutputStatus::Streaming { output: None },
+        added_message_ids: Default::default(),
+        start_time: chrono::Local::now(),
+        finish_time: None,
+        time_to_first_token_ms: None,
+        working_directory: None,
+        model_id: LLMId::from("model"),
+        request_cost: None,
+        coding_model_id: LLMId::from("model"),
+        cli_agent_model_id: LLMId::from("model"),
+        computer_use_model_id: LLMId::from("model"),
+        response_initiator: None,
+    }
+}
+
+/// Opens `conversation` in the pane's agent view, the way selecting it does in a pane the app
+/// tracks.
+fn open_in_agent_view(
+    app: &mut App,
+    pane: &ViewHandle<TerminalView>,
+    conversation: AIConversation,
+) -> AIConversationId {
+    let id = conversation.id();
+    let surface = pane.id();
+    app.update(|ctx| {
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.restore_conversations(surface, vec![conversation], ctx);
+        });
+    });
+    let (controller, session) = pane.read(app, |view, _| {
+        (
+            view.agent_view_controller().clone(),
+            view.active_session().clone(),
+        )
+    });
+    ActiveAgentViewsModel::handle(&*app).update(app, |views, ctx| {
+        views.register_agent_view_controller(&controller, &session, surface, ctx);
+    });
+    controller.update(app, |controller, ctx| {
+        controller
+            .try_enter_agent_view(Some(id), AgentViewEntryOrigin::ConversationSelector, ctx)
+            .expect("the agent view opens")
+    })
+}
+
+fn close_agent_view(app: &mut App, pane: &ViewHandle<TerminalView>) {
+    pane.update(app, |view, ctx| {
+        view.agent_view_controller().update(ctx, |controller, ctx| {
+            controller.exit_agent_view_without_confirmation(ctx);
+        });
+    });
+}
+
+/// What each gate the engine decides shows in a pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Gates {
+    takes_text_only: bool,
+    ask_in_block_menu: bool,
+    blocks_in_at_menu: bool,
+    model_chip: bool,
+    external_model_menu: bool,
+}
+
+fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
+    let surface = pane.id();
+    app.read(|ctx| {
+        let mut menu = vec![
+            MenuItemFields::new("Ask")
+                .with_on_select_action(TerminalAction::ContextMenu(ContextMenuAction::AskAI(
+                    AskAISource::SelectedBlocks,
+                )))
+                .into_item(),
+        ];
+        strip_hidden_terminal_menu_items(&mut menu, surface, ctx);
+        let mut categories = vec![AIContextMenuCategory::Blocks];
+        retain_visible_ai_context_categories(&mut categories, ctx);
+        Gates {
+            takes_text_only: agent_takes_text_only(Some(surface), ctx),
+            ask_in_block_menu: !menu.is_empty(),
+            blocks_in_at_menu: !categories.is_empty(),
+            model_chip: !hides_agent_toolbar_item(
+                &AgentToolbarItemKind::ModelSelector,
+                surface,
+                ctx,
+            ),
+            external_model_menu: model_menu(surface, ctx).is_some(),
+        }
+    })
+}
+
+/// Records the pane as the focused one, as focusing it does; the `@` menu asks about it.
+fn focus(app: &mut App, pane: &ViewHandle<TerminalView>) {
+    let terminal = pane.downgrade();
+    FocusedTerminalInfo::handle(&*app).update(app, |info, ctx| {
+        info.update(terminal, false, false, ctx);
+    });
+}
+
+/// The gates of a pane whose next prompt the harness answers.
+const HARNESS: Gates = Gates {
+    takes_text_only: false,
+    ask_in_block_menu: true,
+    blocks_in_at_menu: true,
+    model_chip: true,
+    external_model_menu: false,
+};
+
+/// The gates of a pane whose next prompt the harness answers, with no endpoint configured.
+const HARNESS_WITHOUT_AN_ENDPOINT: Gates = Gates {
+    model_chip: false,
+    ..HARNESS
+};
+
+/// The gates of a pane whose next prompt the external agent answers in a conversation it offers
+/// models for.
+const EXTERNAL_AGENT: Gates = Gates {
+    takes_text_only: true,
+    ask_in_block_menu: false,
+    blocks_in_at_menu: false,
+    model_chip: true,
+    external_model_menu: true,
+};
+
+/// The gates of a pane whose next prompt the external agent answers, with no models to offer: its
+/// menu is for a conversation.
+const EXTERNAL_AGENT_WITHOUT_MODELS: Gates = Gates {
+    model_chip: false,
+    external_model_menu: false,
+    ..EXTERNAL_AGENT
+};
+
+/// A pane and the conversation it shows.
+type ShownPane = (PaneConversation, ViewHandle<TerminalView>);
+
+fn assert_gates(app: &mut App, expected: [(AgentEngine, &ShownPane, Gates); 8]) {
+    for (setting, (conversation, pane), gates_shown) in expected {
+        set_engine(app, setting);
+        focus(app, pane);
+        assert_eq!(
+            gates(app, pane),
+            gates_shown,
+            "{conversation:?} under {setting:?}"
+        );
+    }
+}
+
+#[test]
+fn the_gates_a_pane_shows_follow_the_engine_of_its_conversation() {
+    use AgentEngine::{DirectModel, ExternalAgent};
+
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let [none, unanswered, external, harness] = [
+            PaneConversation::None,
+            PaneConversation::Unanswered,
+            PaneConversation::AnsweredByTheExternalAgent,
+            PaneConversation::AnsweredByTheHarness,
         ]
-    );
+        .map(|conversation| {
+            let pane = add_window_with_terminal(&mut app, None);
+            conversation.show_in(&mut app, &pane);
+            (conversation, pane)
+        });
+        // An earlier session of the external agent announced its models, which a new conversation
+        // it answers lists.
+        let announced = SessionOptions::parse(&serde_json::json!([{
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": "provider/model-a",
+            "options": [{"value": "provider/model-a", "name": "provider/Model A"}]
+        }]))
+        .expect("the announcement parses");
+        app.update(|ctx| {
+            LocalAgentOptions::store(ctx).update(ctx, |store, ctx| {
+                store.change(ctx, |state| {
+                    state.announce(AIConversationId::new(), announced)
+                });
+            });
+        });
+
+        assert_gates(
+            &mut app,
+            [
+                (DirectModel, &none, HARNESS_WITHOUT_AN_ENDPOINT),
+                (DirectModel, &unanswered, HARNESS_WITHOUT_AN_ENDPOINT),
+                (DirectModel, &external, EXTERNAL_AGENT),
+                (DirectModel, &harness, HARNESS_WITHOUT_AN_ENDPOINT),
+                (ExternalAgent, &none, EXTERNAL_AGENT_WITHOUT_MODELS),
+                (ExternalAgent, &unanswered, EXTERNAL_AGENT),
+                (ExternalAgent, &external, EXTERNAL_AGENT),
+                (ExternalAgent, &harness, HARNESS_WITHOUT_AN_ENDPOINT),
+            ],
+        );
+
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: "http://localhost:11434/v1".to_owned(),
+                    api_key: String::new(),
+                    models: vec![(
+                        "local-model".to_owned(),
+                        None,
+                        Some("00000000-0000-4000-8000-0000000010ca".to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint is saved");
+        assert_gates(
+            &mut app,
+            [
+                (DirectModel, &none, HARNESS),
+                (DirectModel, &unanswered, HARNESS),
+                (DirectModel, &external, EXTERNAL_AGENT),
+                (DirectModel, &harness, HARNESS),
+                (ExternalAgent, &none, EXTERNAL_AGENT_WITHOUT_MODELS),
+                (ExternalAgent, &unanswered, EXTERNAL_AGENT),
+                (ExternalAgent, &external, EXTERNAL_AGENT),
+                (ExternalAgent, &harness, HARNESS),
+            ],
+        );
+    });
+}
+
+/// The terminal's gates for a pane: the block paperclip, the block menu's Ask and the `@` menu's
+/// blocks.
+fn terminal_gates(app: &mut App, pane: &ViewHandle<TerminalView>) -> (bool, bool, bool) {
+    focus(app, pane);
+    let gates = gates(app, pane);
+    (
+        !gates.takes_text_only,
+        gates.ask_in_block_menu,
+        gates.blocks_in_at_menu,
+    )
+}
+
+#[test]
+fn a_pane_that_left_its_agent_view_follows_the_setting() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let leave = |app: &mut App, answered: PaneConversation| {
+            let pane = add_window_with_terminal(app, None);
+            let mut conversation = answered.conversation().expect("a conversation");
+            conversation.append_root_exchange_for_test(earlier_exchange());
+            open_in_agent_view(app, &pane, conversation);
+            close_agent_view(app, &pane);
+            pane
+        };
+        let left_external = leave(&mut app, PaneConversation::AnsweredByTheExternalAgent);
+        let left_harness = leave(&mut app, PaneConversation::AnsweredByTheHarness);
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert_eq!(
+            terminal_gates(&mut app, &left_external),
+            (true, true, true),
+            "the next prompt starts a conversation the harness answers"
+        );
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert_eq!(
+            terminal_gates(&mut app, &left_harness),
+            (false, false, false),
+            "the next prompt starts a conversation the external agent answers"
+        );
+    });
+}
+
+#[test]
+fn online_no_gate_depends_on_the_engine() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = add_window_with_terminal(&mut app, None);
+        PaneConversation::AnsweredByTheExternalAgent.show_in(&mut app, &pane);
+        focus(&mut app, &pane);
+        for setting in [AgentEngine::DirectModel, AgentEngine::ExternalAgent] {
+            set_engine(&mut app, setting);
+            let gates = gates(&app, &pane);
+            assert!(!gates.takes_text_only);
+            assert!(gates.ask_in_block_menu);
+            assert!(gates.blocks_in_at_menu);
+            assert!(gates.model_chip);
+        }
+    });
 }
 
 #[test]
@@ -293,10 +717,96 @@ fn nav_items_drop_hidden_sections_and_empty_umbrellas_offline() {
     let SettingsNavItem::Umbrella(agents) = &nav_items[0] else {
         panic!("expected the Agents umbrella first");
     };
-    assert_eq!(agents.subpages, [SettingsSection::AgentMCPServers]);
-    assert_eq!(agents.subpage_button_states.len(), 1);
+    assert_eq!(
+        agents.subpages,
+        [
+            SettingsSection::AgentModels,
+            SettingsSection::AgentMCPServers
+        ]
+    );
+    assert_eq!(agents.subpage_button_states.len(), 2);
     assert!(matches!(
         nav_items[1],
         SettingsNavItem::Page(SettingsSection::Appearance)
     ));
+}
+
+fn agents_umbrella() -> Vec<SettingsNavItem> {
+    vec![SettingsNavItem::Umbrella(SettingsUmbrella::new(
+        "Agents",
+        vec![
+            SettingsSection::WarpAgent,
+            SettingsSection::AgentProfiles,
+            SettingsSection::AgentMCPServers,
+            SettingsSection::Knowledge,
+            SettingsSection::ThirdPartyCLIAgents,
+        ],
+    ))]
+}
+
+fn agents_subpages(nav_items: &[SettingsNavItem]) -> Vec<SettingsSection> {
+    let [SettingsNavItem::Umbrella(agents)] = nav_items else {
+        panic!("expected only the Agents umbrella");
+    };
+    agents.subpages.clone()
+}
+
+#[test]
+fn the_models_page_takes_the_agent_page_place_offline() {
+    {
+        let _online = override_offline(false);
+        let mut nav_items = agents_umbrella();
+        retain_visible_nav_items(&mut nav_items);
+        assert_eq!(
+            agents_subpages(&nav_items),
+            agents_subpages(&agents_umbrella())
+        );
+        assert_eq!(
+            visible_settings_section(SettingsSection::WarpAgent),
+            SettingsSection::WarpAgent
+        );
+    }
+
+    let _offline = override_offline(true);
+    let mut nav_items = agents_umbrella();
+    retain_visible_nav_items(&mut nav_items);
+    assert_eq!(
+        agents_subpages(&nav_items),
+        [
+            SettingsSection::AgentModels,
+            SettingsSection::AgentMCPServers,
+            SettingsSection::ThirdPartyCLIAgents,
+        ]
+    );
+    assert_eq!(
+        visible_settings_section(SettingsSection::WarpAgent),
+        SettingsSection::AgentModels
+    );
+    assert_eq!(
+        visible_settings_section(SettingsSection::AgentModels),
+        SettingsSection::AgentModels
+    );
+}
+
+#[test]
+fn the_endpoint_form_offers_chat_completions_offline_and_keeps_another_protocol() {
+    use ai::api_keys::CustomEndpointSchema::{
+        AnthropicMessages, OpenaiChatCompletions, OpenaiResponses,
+    };
+    {
+        let _online = override_offline(false);
+        assert_eq!(
+            offered_endpoint_schemas(OpenaiChatCompletions),
+            [OpenaiChatCompletions, OpenaiResponses, AnthropicMessages]
+        );
+    }
+    let _offline = override_offline(true);
+    assert_eq!(
+        offered_endpoint_schemas(OpenaiChatCompletions),
+        [OpenaiChatCompletions]
+    );
+    assert_eq!(
+        offered_endpoint_schemas(AnthropicMessages),
+        [OpenaiChatCompletions, AnthropicMessages]
+    );
 }

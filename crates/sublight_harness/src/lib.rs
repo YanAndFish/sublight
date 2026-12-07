@@ -1,0 +1,310 @@
+//! In-process agent loop: turns a protocol request into the response event stream by calling a
+//! user-configured model endpoint directly.
+//!
+//! The harness keeps no state between requests. Every call rebuilds the model input from the task
+//! history the request carries, and every stream starts with `StreamInit` and ends with
+//! `StreamFinished`, failures included.
+
+mod cards;
+mod chat_completions;
+pub mod endpoint;
+mod env;
+mod events;
+mod prompt;
+mod reason;
+mod secret;
+mod transcript;
+mod transport;
+mod turn;
+
+use std::iter;
+use std::pin::pin;
+use std::time::Duration;
+
+use api::client_action::Action;
+use api::message::Message as MessageKind;
+use async_stream::stream;
+use cards::{Card, CardContext};
+use chat_completions::client::{self, Step};
+use chat_completions::error::Failure;
+use endpoint::{ResolveError, ResolvedEndpoint};
+pub use env::{Clock, HarnessEnv, IdSource};
+use events::{Finish, OutputWriter, Stamp};
+use futures::{Stream, StreamExt as _};
+use prompt::PromptValues;
+pub use secret::Secret;
+pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
+use turn::{Root, Turn, TurnInput};
+use warp_multi_agent_api as api;
+
+const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
+
+/// How often a transient failure is retried before any output has streamed.
+const MAX_RETRIES: u32 = 3;
+/// How long after a model call's first attempt began a retry may still start. Retries are for
+/// failures that come back quickly; a slow one is reported rather than waited out again.
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
+const FIRST_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// The longest delay a server's retry-after header can impose.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether `token` was minted by the harness.
+pub fn is_harness_conversation(token: &str) -> bool {
+    token
+        .strip_prefix(HARNESS_CONVERSATION_PREFIX)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Answers `request` with the model at `endpoint`.
+///
+/// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
+/// when the turn finishes after a response from the endpoint. Transient responses later replaced
+/// by an unreachable retry, or cancelled before any output, leave the conversation unpinned.
+///
+/// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
+/// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
+pub fn run(
+    request: api::Request,
+    endpoint: ResolvedEndpoint,
+    env: HarnessEnv,
+) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
+    stream! {
+        let turn = Turn::from_request(request);
+        let pinned = turn
+            .conversation_token
+            .as_deref()
+            .is_some_and(is_harness_conversation);
+        let (opening, opened) = open(turn, &env);
+        for event in opening {
+            yield event;
+        }
+        let Opened { stamp, history } = match opened {
+            Ok(opened) => opened,
+            Err(refusal) => {
+                yield events::finished(Finish::Card(refusal.card()), Vec::new());
+                return;
+            }
+        };
+        let card_context = CardContext {
+            host: endpoint.host(),
+            model: endpoint.model().to_owned(),
+            has_key: endpoint.api_key().is_some(),
+            settings_url: env.settings_url.clone(),
+        };
+        let system_prompt = prompt::system_prompt(&PromptValues {
+            product_name: &env.product_name,
+            model_name: endpoint.model(),
+        });
+        let messages = transcript::chat_messages(system_prompt, &history);
+        let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
+        let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
+        let mut writer = OutputWriter::new(stamp);
+        let started = env.clock.instant();
+        let mut retries = 0;
+        let (outcome, final_attempt_responded) = loop {
+            let mut steps = pin!(client::attempt(
+                env.transport.clone(),
+                env.clock.clone(),
+                http_request.clone(),
+                endpoint.api_key().cloned(),
+            ));
+            let mut attempt_responded = false;
+            let mut outcome = Err(Failure::Incomplete);
+            while let Some(step) = steps.next().await {
+                match step {
+                    Step::Responded => attempt_responded = true,
+                    Step::Delta(delta) => {
+                        if let Some(request_id) = pending_pin.take() {
+                            let token =
+                                format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+                            yield events::stream_init(token, request_id);
+                        }
+                        for action in writer.write(delta) {
+                            yield events::action(action);
+                        }
+                    }
+                    Step::Finished { usage } => outcome = Ok(usage),
+                    Step::Failed(failure) => outcome = Err(failure),
+                }
+            }
+            let elapsed = env.clock.instant().duration_since(started);
+            match outcome {
+                Err(failure)
+                    if failure.is_transient()
+                        && !writer.wrote_output()
+                        && retries < MAX_RETRIES =>
+                {
+                    let delay = backoff(retries, failure.retry_after());
+                    if elapsed + delay > RETRY_WINDOW {
+                        break (Err(failure), attempt_responded);
+                    }
+                    log::debug!(
+                        "Model call to {} failed with {failure:?}; retrying in {delay:?}",
+                        card_context.host
+                    );
+                    env.clock.sleep(delay).await;
+                    retries += 1;
+                }
+                outcome => break (outcome, attempt_responded),
+            }
+        };
+        if final_attempt_responded && let Some(request_id) = pending_pin.take() {
+            let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+            yield events::stream_init(token, request_id);
+        }
+        for action in writer.close() {
+            yield events::action(action);
+        }
+        match outcome {
+            Ok(usage) => {
+                let usage = usage
+                    .map(|usage| events::token_usage(endpoint.model(), usage))
+                    .into_iter()
+                    .collect();
+                yield events::finished(Finish::Done, usage);
+            }
+            Err(failure) => {
+                log::warn!("Model call to {} failed: {failure:?}", card_context.host);
+                let card = cards::for_failure(failure, &card_context);
+                yield events::finished(Finish::Card(card), Vec::new());
+            }
+        }
+    }
+}
+
+/// The stream for a request that cannot start. It keeps the conversation's token, or mints one
+/// without the harness mark, so the conversation stays unpinned. A request that no endpoint could
+/// answer ends with the card that says so rather than the one for `error`.
+pub fn refuse(
+    request: api::Request,
+    error: ResolveError,
+    env: HarnessEnv,
+) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
+    stream! {
+        log::debug!("Refusing a request: {error}");
+        let (opening, opened) = open(Turn::from_request(request), &env);
+        for event in opening {
+            yield event;
+        }
+        let card = match opened {
+            Ok(_) => cards::for_resolve_error(&error, env.settings_url.as_ref()),
+            Err(refusal) => refusal.card(),
+        };
+        yield events::finished(Finish::Card(card), Vec::new());
+    }
+}
+
+enum Refusal {
+    MissingRootTask,
+    UnsupportedInput(&'static str),
+    /// A resume on a root task that holds no user query, which would call the model on the system
+    /// prompt alone.
+    NothingToResume,
+}
+
+impl Refusal {
+    fn card(&self) -> Card {
+        match self {
+            Self::MissingRootTask => cards::missing_root_task(),
+            Self::UnsupportedInput(kind) => cards::unsupported_input(kind),
+            Self::NothingToResume => cards::nothing_to_resume(),
+        }
+    }
+}
+
+struct Opened {
+    stamp: Stamp,
+    /// The root task's messages, the written-back inputs included.
+    history: Vec<api::Message>,
+}
+
+/// Builds the opening events for `turn` and either the context for the model call or a refusal.
+fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+    let Turn {
+        conversation_token,
+        root,
+        input,
+    } = turn;
+    let request_id = env.ids.new_id();
+    let (actions, opened) = prepare(root, input, &request_id, env);
+    let conversation_id = conversation_token.unwrap_or_else(|| env.ids.new_id());
+    let opening = iter::once(events::stream_init(conversation_id, request_id))
+        .chain(actions.into_iter().map(events::action))
+        .collect();
+    (opening, opened)
+}
+
+/// The actions that set up the root task for the model call.
+fn prepare(
+    root: Root,
+    input: TurnInput,
+    request_id: &str,
+    env: &HarnessEnv,
+) -> (Vec<Action>, Result<Opened, Refusal>) {
+    let mut actions = Vec::new();
+    let (task_id, mut history) = match root {
+        Root::New => {
+            let task_id = env.ids.new_id();
+            actions.push(events::create_root_task(&task_id));
+            (task_id, Vec::new())
+        }
+        Root::Existing { id, history } => (id, history),
+        Root::Missing => return (actions, Err(Refusal::MissingRootTask)),
+    };
+    let stamp = Stamp {
+        task_id,
+        request_id: request_id.to_owned(),
+        ids: env.ids.clone(),
+        clock: env.clock.clone(),
+    };
+    match input {
+        TurnInput::New { items, context } => {
+            let written = events::written_back(items, context, &stamp);
+            log_ignored_context(&written);
+            actions.push(events::add_messages(&stamp.task_id, written.clone()));
+            history.extend(written);
+        }
+        TurnInput::Resume => {
+            let has_query = history
+                .iter()
+                .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
+            if !has_query {
+                log::debug!("Refusing to resume a conversation that holds no query");
+                return (actions, Err(Refusal::NothingToResume));
+            }
+        }
+        TurnInput::Unsupported(kind) => {
+            log::debug!("Refusing unsupported input: {kind}");
+            return (actions, Err(Refusal::UnsupportedInput(kind)));
+        }
+    }
+    (actions, Ok(Opened { stamp, history }))
+}
+
+fn log_ignored_context(written: &[api::Message]) {
+    for message in written {
+        if let Some(api::message::Message::UserQuery(query)) = &message.message {
+            let ignored = prompt::ignored_context(query);
+            if !ignored.is_empty() {
+                log::debug!("The model input leaves out: {}", ignored.join(", "));
+            }
+        }
+    }
+}
+
+/// The delay before retry number `retries + 1`: exponential from [`FIRST_BACKOFF`] up to
+/// [`MAX_BACKOFF`], never shorter than what the server asked for (up to [`MAX_RETRY_AFTER`]).
+fn backoff(retries: u32, retry_after: Option<Duration>) -> Duration {
+    let exponential = FIRST_BACKOFF
+        .saturating_mul(2u32.saturating_pow(retries))
+        .min(MAX_BACKOFF);
+    exponential.max(retry_after.unwrap_or_default().min(MAX_RETRY_AFTER))
+}
+
+#[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

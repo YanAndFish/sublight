@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
@@ -254,7 +254,13 @@ impl CustomEndpointDefinition {
 /// Complete ordered collection of custom endpoint definitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct CustomEndpointDefinitions(IndexMap<CustomEndpointId, CustomEndpointDefinition>);
+pub struct CustomEndpointDefinitions(
+    IndexMap<CustomEndpointId, CustomEndpointDefinition>,
+    /// The id of each stored entry left out when this value was read, `None` where the id itself
+    /// was invalid; see [`Self::ignored_entries`].
+    #[serde(skip)]
+    Vec<Option<CustomEndpointId>>,
+);
 
 impl CustomEndpointDefinitions {
     pub fn definitions(
@@ -284,7 +290,9 @@ impl CustomEndpointDefinitions {
     }
 
     pub fn remove(&mut self, id: &CustomEndpointId) -> Option<CustomEndpointDefinition> {
-        self.0.shift_remove(id)
+        let removed = self.0.shift_remove(id)?;
+        self.1.clear();
+        Some(removed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -293,6 +301,17 @@ impl CustomEndpointDefinitions {
 
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// How many entries of the stored settings this value was read from were left out as invalid.
+    /// Zero once the value is changed, since writing it back drops those entries.
+    pub fn ignored_entries(&self) -> usize {
+        self.1.len()
+    }
+
+    /// The ids of the stored entries this value was read from, the ignored ones included.
+    pub fn stored_ids(&self) -> impl Iterator<Item = &CustomEndpointId> {
+        self.0.keys().chain(self.1.iter().flatten())
     }
 
     pub fn from_legacy(
@@ -322,10 +341,49 @@ impl CustomEndpointDefinitions {
                 .flat_map(|definition| &definition.models)
                 .all(|model| config_keys.insert(model.config_key.clone()))
         {
-            Some(Self(definitions))
+            Some(Self(definitions, Vec::new()))
         } else {
             None
         }
+    }
+
+    /// Keeps each stored entry that is valid and whose model config keys no entry before it in id
+    /// order uses, so one bad entry does not take the others down with it. Id order, because the
+    /// settings file is read into a JSON map that loses the file's own order. Dropped entries are
+    /// logged by id only: their URL and fields may hold anything the user typed.
+    fn from_stored_entries(entries: BTreeMap<String, serde_json::Value>) -> Self {
+        let mut definitions = IndexMap::new();
+        let mut config_keys = HashSet::new();
+        let mut ignored = Vec::new();
+        for (raw_id, value) in entries {
+            let Some(id) = CustomEndpointId::parse(raw_id) else {
+                log::warn!("Ignoring a custom endpoint with an invalid id");
+                ignored.push(None);
+                continue;
+            };
+            let Ok(definition) = serde_json::from_value::<CustomEndpointDefinition>(value) else {
+                log::warn!("Ignoring custom endpoint {id}: unreadable definition");
+                ignored.push(Some(id));
+                continue;
+            };
+            if !definition.is_valid() {
+                log::warn!("Ignoring custom endpoint {id}: invalid name, URL or models");
+                ignored.push(Some(id));
+                continue;
+            }
+            let mut entry_keys = HashSet::new();
+            if !definition.models.iter().all(|model| {
+                !config_keys.contains(&model.config_key)
+                    && entry_keys.insert(model.config_key.clone())
+            }) {
+                log::warn!("Ignoring custom endpoint {id}: a model config key is already in use");
+                ignored.push(Some(id));
+                continue;
+            }
+            config_keys.extend(entry_keys);
+            definitions.insert(id, definition);
+        }
+        Self(definitions, ignored)
     }
 }
 
@@ -334,20 +392,16 @@ impl<'de> Deserialize<'de> for CustomEndpointDefinitions {
     where
         D: Deserializer<'de>,
     {
-        let definitions =
-            IndexMap::<CustomEndpointId, CustomEndpointDefinition>::deserialize(deserializer)?;
-        Self::validated(definitions)
-            .ok_or_else(|| serde::de::Error::custom("invalid custom endpoint definitions"))
+        BTreeMap::<String, serde_json::Value>::deserialize(deserializer)
+            .map(Self::from_stored_entries)
     }
 }
 
 impl settings_value::SettingsValue for CustomEndpointDefinitions {
     fn from_file_value(value: &serde_json::Value) -> Option<Self> {
-        let definitions = serde_json::from_value::<
-            IndexMap<CustomEndpointId, CustomEndpointDefinition>,
-        >(value.clone())
-        .ok()?;
-        Self::validated(definitions)
+        value
+            .as_object()
+            .map(|entries| Self::from_stored_entries(entries.clone().into_iter().collect()))
     }
 
     fn file_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema
@@ -368,26 +422,69 @@ impl schemars::JsonSchema for CustomEndpointDefinitions {
     }
 }
 
+/// Plain HTTP is accepted only for hosts on this computer or a private network, where local model
+/// servers usually run without TLS. The address is written to the settings file and to logs, so a
+/// user name, password or query, where credentials go, is refused, and so is a fragment, which is
+/// never sent.
 pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
     let parsed = Url::parse(value).map_err(|_| "Invalid URL")?;
-    if parsed.scheme() != "https" {
-        return Err("URL must use HTTPS");
-    }
     let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
         return Err("URL must include a host");
     };
-    if is_restricted_host(host) {
-        return Err("URL must not use a local or private host");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not include a user name or password");
     }
-    Ok(())
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("URL must not include a query or fragment");
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_restricted_host(host) => Ok(()),
+        _ => Err("URL must use HTTPS unless it points to this computer or a private network"),
+    }
 }
 
+/// The key is sent in an HTTP header, which carries visible ASCII characters, spaces and tabs only.
+/// A pasted key can bring along a line break or an invisible character that the user cannot see.
+pub fn validate_custom_endpoint_key(key: &str) -> Result<(), &'static str> {
+    if key
+        .bytes()
+        .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err("The API key contains a line break, an invisible character or a non-ASCII character.")
+    }
+}
+
+/// Local model servers usually take no API key; endpoints elsewhere always need one.
+pub fn custom_endpoint_allows_empty_key(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| is_local_url(&url))
+}
+
+/// Whether `url` points at this computer or a private network.
+pub fn is_local_url(url: &Url) -> bool {
+    url.host_str().is_some_and(is_restricted_host)
+}
+
+/// Whether an endpoint can be offered as a model and carried by a request. Endpoints read from the
+/// legacy keychain entry were never validated, so the URL is checked here as well.
+pub fn custom_endpoint_is_usable(url: &str, api_key: &str) -> bool {
+    validate_custom_endpoint_url(url).is_ok()
+        && (!api_key.trim().is_empty() || custom_endpoint_allows_empty_key(url))
+}
+
+/// Whether `host` is this computer or on a private network.
 fn is_restricted_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_restricted_ip)
+    // DNS reads one trailing dot as the root, so `localhost.` names the same host as `localhost`.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(is_restricted_ip)
 }
 
 fn is_restricted_ip(ip: IpAddr) -> bool {
@@ -701,6 +798,10 @@ impl ApiKeyManager {
 
     pub fn custom_endpoint_settings_valid(&self) -> bool {
         self.custom_endpoints.settings_valid
+    }
+
+    pub fn custom_endpoint_keys(&self) -> &HashMap<CustomEndpointId, String> {
+        &self.custom_endpoints.keys
     }
 
     pub fn custom_endpoint_key(&self, id: &CustomEndpointId) -> Option<&str> {
@@ -1120,8 +1221,8 @@ impl ApiKeyManager {
     /// to map a `ModelConfig.{base,coding,cli_agent,computer_use_agent}` selection back to a
     /// user-provided endpoint, so it MUST be the same UUID we store locally.
     ///
-    /// Returns `None` when custom models should not be included or no endpoint has both a
-    /// non-empty URL and API key.
+    /// Returns `None` when custom models should not be included or no endpoint is usable (see
+    /// [`custom_endpoint_is_usable`]).
     pub fn custom_model_providers_for_request(
         &self,
         include_custom_models: bool,
@@ -1134,7 +1235,7 @@ impl ApiKeyManager {
             .custom_endpoints
             .resolved
             .iter()
-            .filter(|endpoint| !endpoint.url.trim().is_empty() && !endpoint.api_key.is_empty())
+            .filter(|endpoint| custom_endpoint_is_usable(&endpoint.url, &endpoint.api_key))
             .map(
                 |endpoint| api::request::settings::custom_model_providers::CustomModelProvider {
                     base_url: endpoint.url.clone(),

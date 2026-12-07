@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Record how an OpenAI Chat Completions endpoint streams (design question V6 in
+docs/fork/native-harness.md).
+
+Each scenario sends one or more streaming POSTs to {base-url}/chat/completions and records, per
+request: the request body, the status, the response headers (cookies dropped), every raw response
+line with its arrival offset in seconds, and a short summary. Everything goes to --out as
+<scenario>.json, plus summary.json with all summaries; a short summary is printed.
+
+The key is read only from the environment variable named by --key-env, is sent only to --base-url,
+and is never printed or written: Authorization is recorded as "<redacted>", and every echo of the
+key (or of a prefix of 6 or more of its characters, or a suffix of 4 or more), raw or JSON-escaped,
+in recorded text is replaced. --base-url must not carry credentials, a query or a fragment.
+
+Exits non-zero only when the probe itself failed (bad arguments, the endpoint unreachable, a
+scenario crashed); an error the endpoint returns is a result and is recorded.
+
+Scenarios: text, reasoning, tool_call, parallel_tool_calls, tool_roundtrip, reasoning_replay,
+cancel, bad_key, bad_model, and the opt-in oversized (sends about --oversized-tokens tokens; most
+endpoints reject it before billing, but some may bill it).
+
+Examples:
+  read -rs PROBE_KEY && export PROBE_KEY
+  script/sublight/chat_probe --base-url https://api.example.com/v1 --model some-model --key-env PROBE_KEY
+  script/sublight/chat_probe --base-url http://127.0.0.1:11434/v1 --model qwen3:8b --scenario text,reasoning
+  script/sublight/chat_probe --base-url https://api.example.com/v1 --model m --key-env PROBE_KEY --oversized
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.parse
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text", "reasoning_details")
+SCENARIOS = ("text", "reasoning", "tool_call", "parallel_tool_calls", "tool_roundtrip",
+             "reasoning_replay", "cancel", "bad_key", "bad_model", "oversized")
+BAD_KEY = "sk-sublight-probe-invalid-key"
+ERROR_EXCERPT = 400
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Returns the current weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "City name"}},
+            "required": ["city"],
+        },
+    },
+}
+WEATHER_RESULT = '{"temperature_c": 18, "condition": "cloudy"}'
+REASONING_PROMPT = ("A bat and a ball cost 1.10 in total. The bat costs 1.00 more than the ball. "
+                    "How much does the ball cost? Think it through, then give only the number.")
+
+
+class ProbeFailure(Exception):
+    """The probe could not do its job (as opposed to the endpoint answering with an error)."""
+
+
+class Endpoint:
+    def __init__(self, base_url, model, key, timeout):
+        parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+        # Checked first so that no error message quotes a credential.
+        if parsed.username is not None or parsed.password is not None:
+            raise ProbeFailure("--base-url must not carry credentials; pass the key with --key-env")
+        if parsed.query or parsed.fragment:
+            raise ProbeFailure("--base-url must not carry a query or fragment; the probe only appends "
+                               "/chat/completions to its path")
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ProbeFailure(f"--base-url must be an http or https URL, got {base_url!r}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port
+        self.netloc = parsed.netloc
+        self.path = parsed.path + "/chat/completions"
+        self.model = model
+        self.key = key
+        self.timeout = timeout
+
+    def post(self, body, key=None, model=None, stop=None):
+        """Sends `body` as a streaming request and records the exchange. `key` and `model`
+        override the configured ones. `stop(event)` is called with each parsed SSE event; when it
+        returns true the socket is closed at once."""
+        key = self.key if key is None else key
+        body = {"model": model or self.model, "stream": True, "stream_options": {"include_usage": True}, **body}
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        connection_class = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        connection = connection_class(self.host, self.port, timeout=self.timeout)
+        exchange = {
+            "request": {"path": self.path, "headers": {**headers, **({"Authorization": "<redacted>"} if key else {})},
+                        "body": body},
+        }
+        started = time.monotonic()
+        try:
+            connection.request("POST", self.path, json.dumps(body), headers)
+            response = connection.getresponse()
+        except (OSError, http.client.HTTPException) as error:
+            connection.close()
+            raise ProbeFailure(f"POST {self.scheme}://{self.netloc}{self.path}: {error!r}") from error
+        exchange["status"] = response.status
+        exchange["headers"] = [[name, value] for name, value in response.getheaders()
+                               if name.lower() not in ("set-cookie", "cookie")]
+        exchange["seconds_to_headers"] = round(time.monotonic() - started, 3)
+        lines = exchange["lines"] = []
+        events = exchange["events"] = []
+        deadline = started + self.timeout
+        try:
+            for raw in body_lines(response):
+                if time.monotonic() > deadline:
+                    exchange["timed_out"] = True
+                    break
+                line = raw.decode("utf-8", "replace").rstrip("\r")
+                lines.append([round(time.monotonic() - started, 3), line])
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                event = "[DONE]" if data == "[DONE]" else parse_json(data)
+                events.append(event)
+                if stop and isinstance(event, dict) and stop(event):
+                    closing = time.monotonic()
+                    try:
+                        # http.client lets go of the socket once it has read the whole body.
+                        if connection.sock:
+                            connection.sock.shutdown(socket.SHUT_RDWR)
+                        connection.close()
+                        exchange["local_error_on_close"] = None
+                    except OSError as error:
+                        exchange["local_error_on_close"] = repr(error)
+                    exchange["closed_at"] = round(closing - started, 3)
+                    exchange["seconds_to_close"] = round(time.monotonic() - closing, 4)
+                    return exchange
+        except (OSError, http.client.HTTPException) as error:
+            # The endpoint answered and then broke the stream: a result, not a probe failure.
+            exchange["transport_error"] = repr(error)
+        finally:
+            connection.close()
+        if response.status != 200 or not events:
+            exchange["body"] = "\n".join(line for _, line in lines)
+            exchange["error"] = error_shape(parse_json(exchange["body"]))
+        return exchange
+
+
+def body_lines(response):
+    """Yields the body's lines without their newline. Reads with read1, because readline on a
+    chunked body ends silently when the connection drops mid-body; read1 raises IncompleteRead."""
+    buffer = b""
+    while True:
+        data = response.read1(65536)
+        if not data:
+            break
+        buffer += data
+        *complete, buffer = buffer.split(b"\n")
+        yield from complete
+    if buffer:
+        yield buffer
+
+
+def parse_json(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def error_shape(body):
+    if not isinstance(body, dict):
+        return {"not_json": str(body)[:ERROR_EXCERPT]} if body else None
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return {"top_level_keys": sorted(body), "error": str(error)[:ERROR_EXCERPT] if error else None}
+    return {"code": error.get("code"), "type": error.get("type"), "param": error.get("param"),
+            "message": str(error.get("message"))[:ERROR_EXCERPT], "keys": sorted(error)}
+
+
+def header(exchange, *names):
+    found = {name: value for name, value in exchange.get("headers", [])
+             if name.lower() in names or name.lower().startswith("x-ratelimit")}
+    return found or None
+
+
+def deltas(exchange):
+    for event in exchange.get("events", []):
+        if isinstance(event, dict):
+            for choice in event.get("choices") or []:
+                yield event, choice
+
+
+def stream_summary(exchange):
+    """The parts of a streamed answer every scenario reports."""
+    events = exchange.get("events", [])
+    chunks = [e for e in events if isinstance(e, dict)]
+    delta_fields, finish_reasons, content, phases = set(), [], "", []
+    usage_at = None
+    for index, event in enumerate(chunks):
+        if event.get("usage"):
+            usage_at = ("chunk without choices" if not event.get("choices") else
+                        "chunk with finish_reason" if any(c.get("finish_reason") for c in event["choices"]) else
+                        "chunk with choices") + f" (#{index + 1} of {len(chunks)})"
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") or {}
+            delta_fields.update(key for key, value in delta.items() if value not in (None, "", []))
+            content += delta.get("content") or ""
+            if choice.get("finish_reason"):
+                finish_reasons.append(choice["finish_reason"])
+            for key in (*REASONING_FIELDS, "content", "tool_calls"):
+                if delta.get(key) not in (None, "", []) and (not phases or phases[-1] != key):
+                    phases.append(key)
+    summary = {
+        "status": exchange.get("status"),
+        "chunks": len(chunks),
+        "done_sent": "[DONE]" in events,
+        "finish_reasons": finish_reasons,
+        "delta_fields": sorted(delta_fields),
+        "chunk_fields": sorted({key for event in chunks for key in event}),
+        "usage_at": usage_at,
+        "usage": next((e["usage"] for e in reversed(chunks) if e.get("usage")), None),
+        "phases": phases,
+        "content_excerpt": content[:200],
+        "inline_think": "<think>" in content,
+        "stream_errors": [e["error"] for e in chunks if "error" in e] or None,
+    }
+    for key in ("transport_error", "timed_out", "error"):
+        if exchange.get(key):
+            summary[key] = exchange[key]
+    if exchange.get("status") != 200:
+        summary["retry_headers"] = header(exchange, "retry-after", "retry-after-ms")
+    return summary
+
+
+def tool_calls(exchange):
+    """Assembles the streamed tool calls and describes how they were chunked."""
+    calls, pieces = {}, []
+    for _, choice in deltas(exchange):
+        for call in (choice.get("delta") or {}).get("tool_calls") or []:
+            index = call.get("index")
+            function = call.get("function") or {}
+            pieces.append({"index": index, "id": bool(call.get("id")), "type": call.get("type"),
+                           "name": function.get("name"), "arguments_chars": len(function.get("arguments") or "")})
+            slot = calls.setdefault(index, {"id": None, "name": "", "arguments": "", "chunks": 0})
+            slot["chunks"] += 1
+            slot["id"] = slot["id"] or call.get("id")
+            slot["name"] += function.get("name") or ""
+            slot["arguments"] += function.get("arguments") or ""
+    return [{"index": index, **call} for index, call in calls.items()], pieces
+
+
+def reasoning_of(exchange):
+    """Returns (field, value) of the reasoning the answer streamed, joined as the field's type
+    allows, or (None, None)."""
+    for field in REASONING_FIELDS:
+        parts = [(choice.get("delta") or {}).get(field) for _, choice in deltas(exchange)]
+        parts = [part for part in parts if part not in (None, "", [])]
+        if parts:
+            if all(isinstance(part, str) for part in parts):
+                return field, "".join(parts)
+            return field, [item for part in parts for item in (part if isinstance(part, list) else [part])]
+    return None, None
+
+
+def accepted(exchange):
+    summary = stream_summary(exchange)
+    ok = exchange.get("status") == 200 and not summary["stream_errors"] and not exchange.get("transport_error")
+    return {"accepted": ok, **{k: summary.get(k) for k in ("status", "finish_reasons", "content_excerpt",
+                                                             "error", "stream_errors", "transport_error")}}
+
+
+def first_failed(exchange):
+    """Why a scenario that builds on a first answer stopped there."""
+    return f"the first answer failed (status {exchange.get('status')})"
+
+
+def run_text(endpoint):
+    exchange = endpoint.post({"messages": [{"role": "user", "content": "Count from 1 to 20, separated by spaces."}]})
+    return [exchange], stream_summary(exchange)
+
+
+def run_reasoning(endpoint):
+    exchange = endpoint.post({"messages": [{"role": "user", "content": REASONING_PROMPT}]})
+    summary = stream_summary(exchange)
+    summary["reasoning_fields"] = [f for f in REASONING_FIELDS if f in summary["delta_fields"]]
+    summary["reasoning_before_content"] = (
+        bool(summary["phases"]) and summary["phases"][0] in REASONING_FIELDS and "content" in summary["phases"])
+    return [exchange], summary
+
+
+def first_tool_call(endpoint, prompt):
+    exchange = endpoint.post({"messages": [{"role": "user", "content": prompt}], "tools": [WEATHER_TOOL]})
+    calls, pieces = tool_calls(exchange)
+    summary = stream_summary(exchange)
+    summary["calls"] = calls
+    summary["call_chunks"] = pieces
+    summary["id_only_in_first_chunk"] = all(
+        sum(p["id"] for p in pieces if p["index"] == c["index"]) == 1 for c in calls) if calls else None
+    return exchange, summary
+
+
+def run_tool_call(endpoint):
+    exchange, summary = first_tool_call(endpoint, "What is the weather in Paris? Use the get_weather tool.")
+    return [exchange], summary
+
+
+def run_parallel_tool_calls(endpoint):
+    exchange, summary = first_tool_call(
+        endpoint, "What is the weather in Paris and in Tokyo? Call get_weather once for each city, "
+                  "both calls in this one reply.")
+    order = [p["index"] for p in summary["call_chunks"]]
+    runs = [index for n, index in enumerate(order) if n == 0 or order[n - 1] != index]
+    summary["calls_in_one_response"] = len(summary["calls"])
+    summary["index_runs"] = runs
+    summary["interleaved"] = len(runs) > len(set(runs))
+    return [exchange], summary
+
+
+def with_reasoning(message, field, value):
+    return {**message, field or "reasoning_content": value if value is not None else "(probe placeholder reasoning)"}
+
+
+def run_tool_roundtrip(endpoint):
+    first, first_summary = first_tool_call(endpoint, "What is the weather in Paris? Use the get_weather tool.")
+    summary = {"first": {k: first_summary.get(k) for k in ("status", "finish_reasons", "calls", "error")}}
+    if not accepted(first)["accepted"]:
+        summary["skipped"] = first_failed(first)
+        return [first], summary
+    if not first_summary["calls"]:
+        summary["skipped"] = "the first answer had no tool call"
+        return [first], summary
+    content = "".join((choice.get("delta") or {}).get("content") or "" for _, choice in deltas(first))
+    assistant = {"role": "assistant", "content": content or None, "tool_calls": [
+        {"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}}
+        for call in first_summary["calls"]]}
+    results = [{"role": "tool", "tool_call_id": call["id"], "content": WEATHER_RESULT}
+               for call in first_summary["calls"]]
+    field, value = reasoning_of(first)
+    summary["reasoning_echoed"] = {"field": field or "reasoning_content",
+                                   "source": "response" if field else "placeholder"}
+    exchanges = [first]
+    for variant, message in (("without_reasoning", assistant),
+                             ("with_reasoning", with_reasoning(assistant, field, value))):
+        messages = [{"role": "user", "content": "What is the weather in Paris? Use the get_weather tool."},
+                    message, *results]
+        exchange = endpoint.post({"messages": messages, "tools": [WEATHER_TOOL]})
+        exchange["variant"] = variant
+        exchanges.append(exchange)
+        summary[variant] = accepted(exchange)
+    return exchanges, summary
+
+
+def run_reasoning_replay(endpoint):
+    question = {"role": "user", "content": REASONING_PROMPT}
+    first = endpoint.post({"messages": [question]})
+    content = "".join((choice.get("delta") or {}).get("content") or "" for _, choice in deltas(first))
+    field, value = reasoning_of(first)
+    summary = {"first": {k: stream_summary(first).get(k) for k in ("status", "finish_reasons", "phases", "error")},
+               "reasoning_echoed": {"field": field or "reasoning_content",
+                                    "source": "response" if field else "placeholder"}}
+    if not accepted(first)["accepted"]:
+        summary["skipped"] = first_failed(first)
+        return [first], summary
+    assistant = {"role": "assistant", "content": content}
+    exchanges = [first]
+    for variant, message in (("without_reasoning", assistant),
+                             ("with_reasoning", with_reasoning(assistant, field, value))):
+        messages = [question, message, {"role": "user", "content": "Now add 1 to that and give only the number."}]
+        exchange = endpoint.post({"messages": messages})
+        exchange["variant"] = variant
+        exchanges.append(exchange)
+        summary[variant] = accepted(exchange)
+    return exchanges, summary
+
+
+def run_cancel(endpoint):
+    seen = {}
+
+    def first_delta(event):
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") or {}
+            for field in ("content", *REASONING_FIELDS):
+                if delta.get(field) not in (None, "", []):
+                    seen["field"] = field
+                    return True
+        return False
+
+    exchange = endpoint.post(
+        {"messages": [{"role": "user", "content": "Write a 2000-word story about a lighthouse keeper."}]},
+        stop=first_delta)
+    summary = {
+        "status": exchange.get("status"),
+        "closed_after_first": seen.get("field"),
+        "closed_at": exchange.get("closed_at"),
+        "seconds_to_close": exchange.get("seconds_to_close"),
+        "local_error_on_close": exchange.get("local_error_on_close"),
+        "closed": "closed_at" in exchange,
+    }
+    if exchange.get("error"):
+        summary["error"] = exchange["error"]
+    return [exchange], summary
+
+
+def error_scenario(exchange):
+    summary = {"status": exchange.get("status"), "error": exchange.get("error"),
+               "retry_headers": header(exchange, "retry-after", "retry-after-ms")}
+    if exchange.get("status") == 200:
+        summary.update(stream_summary(exchange))
+    return [exchange], summary
+
+
+def run_bad_key(endpoint):
+    return error_scenario(endpoint.post({"messages": [{"role": "user", "content": "Say hi."}]}, key=BAD_KEY))
+
+
+def run_bad_model(endpoint):
+    return error_scenario(endpoint.post({"messages": [{"role": "user", "content": "Say hi."}]},
+                                        model="sublight-probe-no-such-model"))
+
+
+def run_oversized(endpoint, tokens):
+    exchange = endpoint.post({"messages": [{"role": "user", "content": "token " * tokens}]})
+    exchange["request"]["body"]["messages"] = [{"role": "user", "content": f"<'token ' x {tokens}>"}]
+    return error_scenario(exchange)
+
+
+def redactor(key):
+    """Returns a function that removes the key, any prefix of it of 6 or more characters and any
+    suffix of 4 or more (as masked echoes such as "sk-abc...wxyz" carry), from every string in a
+    JSON-like value. Fragments are also found JSON-escaped, as in a raw response line."""
+    if not key:
+        return lambda value: value
+    fragments = {key} | {key[:n] for n in range(6, len(key))} | {key[-n:] for n in range(4, len(key))}
+    escaped = {json.dumps(f)[1:-1] for f in fragments}
+    fragments |= escaped | {f.replace("/", "\\/") for f in escaped}
+    pattern = re.compile("|".join(re.escape(f) for f in sorted(fragments, key=len, reverse=True)))
+
+    def redact(value):
+        if isinstance(value, str):
+            return pattern.sub("<redacted>", value)
+        if isinstance(value, dict):
+            return {redact(name): redact(item) for name, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [redact(item) for item in value]
+        return value
+
+    return redact
+
+
+def dumps(data, redact):
+    """The recorded JSON text of `data`, with the key redacted."""
+    return json.dumps(redact(data), indent=2, ensure_ascii=False)
+
+
+def short_line(name, summary):
+    if "probe_failure" in summary:
+        return f"{name:20} PROBE FAILED: {summary['probe_failure']}"
+    if name in ("tool_roundtrip", "reasoning_replay"):
+        if "skipped" in summary:
+            return f"{name:20} skipped: {summary['skipped']}"
+        parts = [f"{v}={'ok' if summary[v]['accepted'] else 'REJECTED ' + str(summary[v]['status'])}"
+                 for v in ("without_reasoning", "with_reasoning")]
+        return f"{name:20} {' '.join(parts)} (echoed {summary['reasoning_echoed']['field']}, " \
+               f"{summary['reasoning_echoed']['source']})"
+    if name == "cancel":
+        return f"{name:20} status={summary['status']} closed={summary['closed']} after first " \
+               f"{summary['closed_after_first']} at {summary['closed_at']}s, close took " \
+               f"{summary['seconds_to_close']}s, local error={summary['local_error_on_close']}"
+    status = summary.get("status")
+    if status != 200:
+        error = summary.get("error") or {}
+        return f"{name:20} status={status} code={error.get('code')} type={error.get('type')} " \
+               f"retry={summary.get('retry_headers')}"
+    text = f"{name:20} status=200 done={summary['done_sent']} finish={summary['finish_reasons']} " \
+           f"usage_at={summary['usage_at']} fields={summary['delta_fields']}"
+    if name == "reasoning":
+        text += f" reasoning={summary['reasoning_fields']} inline_think={summary['inline_think']} phases={summary['phases']}"
+    if name in ("tool_call", "parallel_tool_calls"):
+        text += f" calls={len(summary['calls'])} id_only_first={summary['id_only_in_first_chunk']}"
+    if name == "parallel_tool_calls":
+        text += f" index_runs={summary['index_runs']}"
+    if summary.get("stream_errors") or summary.get("transport_error"):
+        text += f" stream_errors={summary.get('stream_errors')} transport={summary.get('transport_error')}"
+    if summary.get("timed_out"):
+        text += " TIMED OUT"
+    return text
+
+
+def self_test():
+    """Checks the --base-url validation and the key redaction against a table of cases."""
+    failures = 0
+    for url in ("https://user:secret@api.example.com/v1", "https://api.example.com/v1?api-key=secret",
+                "https://api.example.com/v1#secret", "ftp://api.example.com/v1"):
+        try:
+            Endpoint(url, "m", None, 1)
+            result = "accepted"
+        except ProbeFailure as error:
+            result = "rejected, quoting the secret" if "secret" in str(error) else "rejected"
+        failures += result != "rejected"
+        print(f"{'ok  ' if result == 'rejected' else 'FAIL'} {url:45} {result}")
+    for url in ("https://api.example.com/v1", "http://127.0.0.1:11434/v1/"):
+        try:
+            Endpoint(url, "m", None, 1)
+            result = "accepted"
+        except ProbeFailure:
+            result = "rejected"
+        failures += result != "accepted"
+        print(f"{'ok  ' if result == 'accepted' else 'FAIL'} {url:45} {result}")
+
+    # Keys echoed raw, JSON-escaped by a server that escapes "/", and masked as prefix...last 4.
+    for key in ("sk-Ab/Cd+Ef/Gh1234wxyz", 'sk-Ab"Cd\\Ef/Gh5678wxyz'):
+        echo = {"error": {"message": f"Incorrect API key provided: {key}"}}
+        line = "data: " + json.dumps(echo).replace("/", "\\/")
+        record = {"exchanges": [{"lines": [[0.1, line], [0.2, f"masked {key[:7]}*****{key[-4:]}"]],
+                                 "events": [echo]}]}
+        text = dumps(record, redactor(key))
+        try:
+            values, leaks = list(strings(json.loads(text))), set()
+        except ValueError:
+            values, leaks = [], {"(the written text is not valid JSON)"}
+        for value in values:
+            for variant in (value, value.replace("\\/", "/").replace('\\"', '"').replace("\\\\", "\\")):
+                leaks.update(key[:n] for n in range(6, len(key) + 1) if key[:n] in variant)
+                leaks.update(key[-n:] for n in range(4, len(key) + 1) if key[-n:] in variant)
+        failures += bool(leaks)
+        print(f"{'FAIL' if leaks else 'ok  '} redact {key!r:45} {'leaks ' + repr(max(leaks, key=len)) if leaks else 'clean'}")
+    return 1 if failures else 0
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.items():
+            yield from strings(list(item))
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--base-url", required=True, help="endpoint base, e.g. https://host/v1")
+    parser.add_argument("--model", required=True, help="model id to send")
+    parser.add_argument("--key-env", metavar="NAME",
+                        help="name of the environment variable that holds the API key (omit for keyless servers)")
+    parser.add_argument("--out", metavar="DIR", help="output directory (default: docs/fork/results/chat-probe/"
+                                                     "<timestamp>-<host>-<model>/, which is gitignored)")
+    parser.add_argument("--scenario", action="append", metavar="NAME[,NAME...]",
+                        help=f"run only these; repeatable. Choices: {', '.join(SCENARIOS)}. "
+                             "Default: all but oversized")
+    parser.add_argument("--oversized", action="store_true", help="also run the oversized scenario")
+    parser.add_argument("--oversized-tokens", type=int, default=1_100_000, metavar="N",
+                        help="approximate prompt size of the oversized scenario (default: 1100000)")
+    parser.add_argument("--timeout", type=float, default=120, help="seconds per request (default: 120)")
+    args = parser.parse_args()
+
+    if args.scenario:
+        chosen = [name.strip() for value in args.scenario for name in value.split(",") if name.strip()]
+        unknown = [name for name in chosen if name not in SCENARIOS]
+        if unknown:
+            parser.error(f"unknown scenario(s): {', '.join(unknown)}")
+    else:
+        chosen = [name for name in SCENARIOS if name != "oversized"]
+    if args.oversized and "oversized" not in chosen:
+        chosen.append("oversized")
+
+    key = None
+    if args.key_env:
+        key = os.environ.get(args.key_env)
+        if not key:
+            parser.error(f"the environment variable {args.key_env} is unset or empty")
+    redact = redactor(key)
+
+    try:
+        endpoint = Endpoint(args.base_url, args.model, key, args.timeout)
+    except ProbeFailure as error:
+        parser.error(str(error))
+    out = args.out or os.path.join(
+        REPO_ROOT, "docs", "fork", "results", "chat-probe",
+        time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9._-]+", "_", f"{endpoint.host}-{args.model}"))
+    os.makedirs(out, exist_ok=True)
+
+    runners = {name: globals()[f"run_{name}"] for name in SCENARIOS if name != "oversized"}
+    runners["oversized"] = lambda e: run_oversized(e, args.oversized_tokens)
+    summaries, failed = {}, False
+    for name in chosen:
+        try:
+            exchanges, summary = runners[name](endpoint)
+        except ProbeFailure as error:
+            exchanges, summary, failed = [], {"probe_failure": str(error)}, True
+        except Exception as error:  # A crash in one scenario must not hide the others' results.
+            exchanges, summary, failed = [], {"probe_failure": f"crashed: {error!r}"}, True
+        summaries[name] = summary
+        with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8") as file:
+            file.write(dumps({"summary": summary, "exchanges": exchanges}, redact))
+        print(redact(short_line(name, summary)), flush=True)
+
+    with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as file:
+        file.write(dumps({"base_url": args.base_url, "model": args.model, "key_env": args.key_env,
+                          "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "scenarios": summaries}, redact))
+    print(f"Recorded in {out}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

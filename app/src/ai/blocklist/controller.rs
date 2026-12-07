@@ -8,6 +8,7 @@
 pub(crate) mod external_harness;
 pub mod input_context;
 mod local_agent;
+mod native_engine;
 mod pending_response_streams;
 pub mod response_stream;
 pub(super) mod shared_session;
@@ -1454,7 +1455,7 @@ impl BlocklistAIController {
         additional_attachments: HashMap<String, AIAgentAttachment>,
         ctx: &mut ModelContext<Self>,
     ) {
-        if local_agent::is_active() {
+        if self.external_agent_answers_new_conversation(ctx) {
             self.send_to_local_agent(None, query, &additional_attachments, is_queued_prompt, ctx);
             return;
         }
@@ -1658,7 +1659,7 @@ impl BlocklistAIController {
         base: Option<BaseUserQuery>,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
-        if local_agent::is_active() {
+        if self.external_agent_answers_conversation(conversation_id, ctx) {
             return self.send_to_local_agent(
                 Some(conversation_id),
                 query,
@@ -2992,6 +2993,10 @@ impl BlocklistAIController {
         additional_context: Vec<AIAgentContext>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if self.external_agent_answers_conversation(conversation_id, ctx) {
+            self.retry_on_local_agent(conversation_id, ctx);
+            return;
+        }
         let Some(conversation) =
             BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)
         else {
@@ -3391,8 +3396,11 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
-        if local_agent::is_active() {
-            log::warn!("Not sending an agent request to the server while offline");
+        if self.refuses_request_offline(&request_input, ctx) {
+            log::warn!(
+                "Not sending a passive request, or a request in a conversation the external agent \
+                 answers, while offline"
+            );
             return Err(anyhow!(
                 "agent requests to the server are disabled while offline"
             ));
@@ -4843,7 +4851,10 @@ fn validate_tool_call_results<'a>(
 
 fn get_running_command(terminal_model: &TerminalModel) -> Option<RunningCommand> {
     let active_block = terminal_model.block_list().active_block();
-    if !active_block.is_active_and_long_running() || active_block.is_agent_monitoring() {
+    if !active_block.is_active_and_long_running()
+        || active_block.is_agent_monitoring()
+        || !native_engine::prompts_can_ask_about_running_command()
+    {
         return None;
     }
     Some(running_command_snapshot(terminal_model))

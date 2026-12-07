@@ -61,6 +61,24 @@ fn override_is_scoped_to_its_guard() {
 }
 
 #[test]
+fn the_all_threads_override_reaches_other_threads_until_it_is_dropped() {
+    let on_another_thread = || thread::spawn(is_offline).join().unwrap();
+    assert!(!on_another_thread());
+    {
+        let _offline = override_offline_on_all_threads(true);
+        assert!(is_offline());
+        assert!(on_another_thread());
+        let overridden_there = thread::spawn(|| {
+            let _online = override_offline(false);
+            is_offline()
+        });
+        assert!(!overridden_there.join().unwrap());
+    }
+    assert!(!is_offline());
+    assert!(!on_another_thread());
+}
+
+#[test]
 fn disabled_features_have_no_duplicates() {
     let unique: HashSet<_> = DISABLED_FEATURES.iter().collect();
     assert_eq!(unique.len(), DISABLED_FEATURES.len());
@@ -143,4 +161,13 @@ fn override_offline_false_unforces_disabled_features_on_current_thread_only() {
     }
 
     assert!(!disabled_flag.is_enabled());
+}
+
+/// Routers pick a model on the server, so the harness cannot serve one; offline the model picker
+/// must not offer them.
+#[test]
+fn offline_custom_model_routers_are_off() {
+    let _routers = enable_globally(FeatureFlag::CustomModelRouters);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::CustomModelRouters.is_enabled());
 }

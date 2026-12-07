@@ -220,6 +220,35 @@ fn an_unreadable_link_is_ignored_until_a_new_one_is_saved_over_it() {
 }
 
 #[test]
+fn a_link_saved_or_forgotten_through_one_pane_is_known_to_every_other() {
+    let dir = TempDir::new().unwrap();
+    let saving = SessionLinks::at(dir.path().to_owned());
+    let asking = SessionLinks::at(dir.path().to_owned());
+    let conversation = AIConversationId::new();
+
+    assert!(!asking.has_link(conversation));
+    saving.save(conversation, &link(None));
+    assert!(asking.has_link(conversation));
+    saving.forget(conversation);
+    assert!(!asking.has_link(conversation));
+}
+
+#[test]
+fn whether_a_conversation_has_a_link_is_read_from_the_disk_once() {
+    let dir = TempDir::new().unwrap();
+    let links = SessionLinks::at(dir.path().to_owned());
+    let conversation = AIConversationId::new();
+    std::fs::write(links.path(conversation), b"{}").unwrap();
+
+    assert!(
+        links.has_link(conversation),
+        "a link file counts even when it cannot be read"
+    );
+    std::fs::remove_file(links.path(conversation)).unwrap();
+    assert!(links.has_link(conversation));
+}
+
+#[test]
 fn saves_racing_on_one_link_never_leave_it_unreadable() {
     let dir = TempDir::new().unwrap();
     let links = SessionLinks::at(dir.path().to_owned());

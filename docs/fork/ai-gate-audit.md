@@ -7,6 +7,8 @@ M3 要让 `AISettings::is_any_ai_enabled`（`app/src/settings/ai.rs:2277`）在�
 
 切片 S3 已处理下文全部 `hide` 行，所用机制写在 TSV 的 note 列里。下文保留审计时的建议，未逐条改写。
 
+M4 第 1 步起，下面"只接收纯文本"的判断依据只对外部代理成立：直连引擎（harness）还收附带的命令块和选中的文字。按引擎区分的入口（命令块右键的提问、回形针按钮、`@` 菜单的命令块、模型芯片）由 `offline_ui::agent_takes_text_only` 判定，见 [native-harness.md](native-harness.md) 3.6 节。TSV 里 `input.rs` 的 `@` 菜单和提交两行已按此改写；其余以纯文本为理由的行没有逐条重审。
+
 `./script/sublight/audit_ai_gates` 重新生成两个文件，结论按"文件 + 函数（或绑定名）+ 源码行"保留，与行号无关；`--check` 在任一行缺结论时退出 1。本文件中的行号以 `832a849e` 为准。
 
 判断依据：本地 Agent 只接收纯文本提示；`AIAgentInput` 的其他变体（`InvokeSkill`、`CodeReview`、`InitProjectRules`、`ResumeConversation`、`SummarizeConversation`、`CreateNewProject` 等）以及挂在提示上的块、选区、Drive、差异、图片上下文都不会传给 OpenCode。权限请求一律交给用户，不读 Agent 配置文件里的权限和模型。

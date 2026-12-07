@@ -1,4 +1,5 @@
 file	line	binding	source	verdict	note
+app/src/settings_view/agent_models_page.rs	85	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Agent engine choice (FixedBinding::empty per AgentEngine); registered only offline, each entry listed while the other engine is selected.
 app/src/settings_view/agent_profiles_page.rs	1855	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Palette toggle; suffix 'model picker in prompt' in HIDDEN_TOGGLE_SUFFIXES. Keep: the picker lists server models.
 app/src/settings_view/agent_profiles_page.rs	1869	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
 app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.

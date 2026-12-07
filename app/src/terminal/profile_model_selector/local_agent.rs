@@ -1,6 +1,9 @@
 //! The model chip of a pane whose prompts the local agent answers: it lists the models the agent
 //! offers the pane's conversation, and a choice goes to the agent.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use warpui::{AppContext, SingletonEntity as _, ViewContext};
 
 use super::{
@@ -11,19 +14,39 @@ use crate::ai::agent_sdk::driver::harness::acp::local::options::{
 };
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::menu::{MenuItem, MenuItemFields, MenuVariant};
+use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::ui_components::icons::Icon;
 
 /// The tallest the menu grows before it scrolls: an agent can offer a hundred models or more.
 const MENU_MAX_HEIGHT: f32 = 360.;
 
 impl ProfileModelSelector {
-    /// Keeps the chip in step with the local agent's settings and the pane's active conversation.
+    /// Keeps the chip in step with the local agent's settings, the pane's active conversation and
+    /// the engine that answers it.
     pub(super) fn observe_local_agent_options(ctx: &mut ViewContext<Self>) {
         let store = LocalAgentOptions::store(ctx);
-        ctx.subscribe_to_model(&store, |me, _, _, ctx| me.refresh_state(ctx));
+        let showing_local_agent = Rc::new(Cell::new(None));
+
+        let showing = showing_local_agent.clone();
+        ctx.subscribe_to_model(&store, move |me, _, _, ctx| {
+            me.sync_local_agent_state(&showing, true, ctx);
+        });
+
+        let showing = showing_local_agent.clone();
+        ctx.subscribe_to_model(&AISettings::handle(ctx), move |me, _, event, ctx| {
+            if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+                me.sync_local_agent_state(&showing, true, ctx);
+            }
+        });
+
         ctx.subscribe_to_model(
             &BlocklistAIHistoryModel::handle(ctx),
-            |me, _, event, ctx| {
+            move |me, _, event, ctx| {
+                if event.terminal_surface_id() != Some(me.terminal_view_id)
+                    || LocalAgentOptions::as_ref(ctx).state().is_empty()
+                {
+                    return;
+                }
                 let switched = matches!(
                     event,
                     BlocklistAIHistoryEvent::StartedNewConversation { .. }
@@ -31,14 +54,36 @@ impl ProfileModelSelector {
                         | BlocklistAIHistoryEvent::ClearedActiveConversation { .. }
                         | BlocklistAIHistoryEvent::AppendedExchange { .. }
                 );
-                if switched
-                    && event.terminal_surface_id() == Some(me.terminal_view_id)
-                    && !LocalAgentOptions::as_ref(ctx).state().is_empty()
-                {
-                    me.refresh_state(ctx);
+                let updated = matches!(
+                    event,
+                    BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. }
+                        | BlocklistAIHistoryEvent::UpdatedConversationStatus { .. }
+                );
+                if switched || updated {
+                    me.sync_local_agent_state(&showing_local_agent, switched, ctx);
                 }
             },
         );
+    }
+
+    fn sync_local_agent_state(
+        &mut self,
+        showing: &Cell<Option<bool>>,
+        always_refresh: bool,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let now = self.shows_local_agent_models(ctx);
+        let changed = showing.replace(Some(now)) != Some(now);
+        if !always_refresh && !changed {
+            return;
+        }
+        // Only the local agent's models are listed in this menu; the harness's are listed in the
+        // inline model selector.
+        if !now {
+            self.set_model_menu_visibility(false, ctx);
+        }
+        self.refresh_state(ctx);
+        ctx.notify();
     }
 
     fn local_agent_menu(&self, ctx: &AppContext) -> Option<OptionMenu> {
@@ -133,3 +178,7 @@ impl ProfileModelSelector {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "local_agent_tests.rs"]
+mod tests;

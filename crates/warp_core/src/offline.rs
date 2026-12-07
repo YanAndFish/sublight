@@ -113,6 +113,8 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::RevertToCheckpoints,
     FeatureFlag::FastForwardAutoexecuteButton,
     FeatureFlag::SelectionAsContext,
+    // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
+    FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
     FeatureFlag::OpenCodeNotifications,
     // Debug-only telemetry sinks.
@@ -142,9 +144,20 @@ pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
     test_override::set(offline)
 }
 
+/// Does what [`override_offline`] does on the current thread, and overrides [`is_offline`] on every
+/// other thread that has no override of its own, until the returned guard is dropped. On those
+/// other threads [`DISABLED_FEATURES`] keep their state. For tests of code that checks the mode on
+/// a background thread. Other tests that share the process see the override too, so it suits only
+/// test runners that run each test in a process of its own.
+#[cfg(any(test, feature = "test-util"))]
+pub fn override_offline_on_all_threads(offline: bool) -> test_override::AllThreadsOverrideGuard {
+    test_override::set_on_all_threads(offline)
+}
+
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_override {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::DISABLED_FEATURES;
     use crate::features::{FeatureFlag, ForceDisableOverrideGuard};
@@ -153,8 +166,42 @@ pub mod test_override {
         static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
+    const NOT_OVERRIDDEN: u8 = 0;
+    const ONLINE: u8 = 1;
+    const OFFLINE: u8 = 2;
+
+    /// The override of the threads without one of their own.
+    static ALL_THREADS: AtomicU8 = AtomicU8::new(NOT_OVERRIDDEN);
+
     pub(super) fn get() -> Option<bool> {
-        OVERRIDE.get()
+        OVERRIDE
+            .get()
+            .or(match ALL_THREADS.load(Ordering::Relaxed) {
+                ONLINE => Some(false),
+                OFFLINE => Some(true),
+                _ => None,
+            })
+    }
+
+    pub(super) fn set_on_all_threads(offline: bool) -> AllThreadsOverrideGuard {
+        let state = if offline { OFFLINE } else { ONLINE };
+        AllThreadsOverrideGuard {
+            previous: ALL_THREADS.swap(state, Ordering::Relaxed),
+            _current_thread: set(offline),
+        }
+    }
+
+    /// Restores the previous override of every thread when dropped.
+    #[must_use]
+    pub struct AllThreadsOverrideGuard {
+        previous: u8,
+        _current_thread: OfflineOverrideGuard,
+    }
+
+    impl Drop for AllThreadsOverrideGuard {
+        fn drop(&mut self) {
+            ALL_THREADS.store(self.previous, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn set(offline: bool) -> OfflineOverrideGuard {

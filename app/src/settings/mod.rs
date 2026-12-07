@@ -25,6 +25,7 @@ mod local_control;
 pub mod macros;
 pub mod manager;
 pub mod native_preference;
+pub(crate) mod offline_secret_redaction;
 mod onboarding;
 mod pane;
 mod privacy;

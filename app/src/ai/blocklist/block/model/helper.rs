@@ -31,6 +31,10 @@ pub trait AIBlockModelHelper {
         app: &AppContext,
     ) -> bool;
 
+    /// Whether resuming the conversation from this block retries the turn the block shows: the
+    /// block shows the conversation's latest exchange, and no turn of the conversation is running.
+    fn can_resume_conversation(&self, app: &AppContext) -> bool;
+
     fn is_conversation_summarization_active(&self, app: &AppContext) -> bool;
 
     fn blocked_action(
@@ -123,6 +127,16 @@ impl<T: ?Sized + AIBlockModel> AIBlockModelHelper for T {
             (Some(latest_exchange), Some(id)) => latest_exchange.id == id,
             _ => false,
         }
+    }
+
+    fn can_resume_conversation(&self, app: &AppContext) -> bool {
+        self.conversation(app).is_some_and(|conversation| {
+            !conversation.status().is_in_progress()
+                && match (conversation.latest_exchange(), self.exchange_id(app)) {
+                    (Some(latest_exchange), Some(id)) => latest_exchange.id == id,
+                    _ => false,
+                }
+        })
     }
 
     fn is_conversation_summarization_active(&self, app: &AppContext) -> bool {

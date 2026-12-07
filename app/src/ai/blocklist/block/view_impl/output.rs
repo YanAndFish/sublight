@@ -1245,6 +1245,7 @@ pub(super) fn render(props: Props, app: &AppContext) -> Box<dyn Element> {
                         chatgpt_subscription_actions: Some(ChatGPTSubscriptionActionProps {
                             handles: &props.state_handles.chatgpt_subscription_action_handles,
                             on_click: dispatch_chatgpt_subscription_action,
+                            can_retry: props.model.can_resume_conversation(app),
                         }),
                         conversation_uses_warp_credits_instead_of_chatgpt,
                         icon_right_margin: 16.,

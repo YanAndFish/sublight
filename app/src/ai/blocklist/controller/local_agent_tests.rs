@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use instant::Instant;
+use settings::Setting as _;
 use warp_core::offline::override_offline;
 use warp_files::FileModel;
 use warp_multi_agent_api::message::Message as MessageKind;
@@ -28,9 +29,11 @@ use crate::ai::blocklist::controller::RequestInput;
 use crate::ai::blocklist::controller::response_stream::RecoveryBudget;
 use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDiffView};
 use crate::ai::blocklist::{CancellationRoute, QueuedQueryOrigin};
+use crate::ai::native_harness::engine::AgentEngine;
 use crate::editor::EditorAction;
 use crate::features::FeatureFlag;
 use crate::offline_ui;
+use crate::settings::AISettings;
 use crate::terminal::TerminalView;
 use crate::terminal::profile_model_selector::{ProfileModelSelector, ProfileModelSelectorAction};
 use crate::terminal::view::queued_prompts_panel::QueuedPromptsPanelAction;
@@ -275,6 +278,7 @@ impl Pane {
     /// A pane whose prompts go to the fake agent run with `flags`.
     fn new(app: &mut App, flags: &[&str]) -> Self {
         initialize_app_for_terminal_view(app);
+        set_engine(app, AgentEngine::ExternalAgent);
         // The diff of an edit the agent made is drawn from its payload by the code views.
         app.add_singleton_model(FileModel::new);
         app.update(external_permission_prompt::init);
@@ -639,6 +643,16 @@ impl Pane {
             .iter()
             .any(|block| block.command_to_string().contains(command))
     }
+}
+
+/// Sets the engine that answers the conversations no engine has answered yet.
+fn set_engine(app: &mut App, engine: AgentEngine) {
+    AISettings::handle(&*app).update(app, |settings, ctx| {
+        settings
+            .agent_engine
+            .set_value(engine, ctx)
+            .expect("the setting is written");
+    });
 }
 
 fn fake_model(model: &str) -> OptionChoice {
