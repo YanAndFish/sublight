@@ -222,6 +222,7 @@ pub(crate) struct FakeClock {
     now: Mutex<SystemTime>,
     instant: Mutex<Instant>,
     wall_clock_stopped: AtomicBool,
+    hold_sleeps: AtomicBool,
     sleeps: Mutex<Vec<Duration>>,
 }
 
@@ -231,6 +232,7 @@ impl FakeClock {
             now: Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
             instant: Mutex::new(Instant::now()),
             wall_clock_stopped: AtomicBool::new(false),
+            hold_sleeps: AtomicBool::new(false),
             sleeps: Mutex::default(),
         })
     }
@@ -241,7 +243,13 @@ impl FakeClock {
         self.wall_clock_stopped.store(true, Ordering::SeqCst);
     }
 
-    /// Every sleep that ran to completion, in order.
+    /// Leaves later sleeps pending instead of advancing immediately, so callers can inspect or drop
+    /// a stream while it is waiting.
+    pub(crate) fn hold_sleeps(&self) {
+        self.hold_sleeps.store(true, Ordering::SeqCst);
+    }
+
+    /// Every sleep that started, in order.
     pub(crate) fn sleeps(&self) -> Vec<Duration> {
         self.sleeps.lock().unwrap().clone()
     }
@@ -266,6 +274,9 @@ impl Clock for FakeClock {
 
     async fn sleep(&self, duration: Duration) {
         self.sleeps.lock().unwrap().push(duration);
+        if self.hold_sleeps.load(Ordering::SeqCst) {
+            futures::future::pending::<()>().await;
+        }
         self.advance(duration);
     }
 }
@@ -498,6 +509,16 @@ pub(crate) fn init(events: &[api::ResponseEvent]) -> &StreamInit {
     }
 }
 
+pub(crate) fn inits(events: &[api::ResponseEvent]) -> Vec<&StreamInit> {
+    events
+        .iter()
+        .filter_map(|event| match &event.r#type {
+            Some(Type::Init(init)) => Some(init),
+            Some(Type::ClientActions(_) | Type::Finished(_)) | None => None,
+        })
+        .collect()
+}
+
 pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
     let finished: Vec<_> = events
         .iter()
@@ -594,8 +615,18 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn apply(&mut self, events: &[api::ResponseEvent]) {
-        let init = init(events);
-        self.token = Some(init.conversation_id.clone());
+        let first = init(events);
+        let inits = inits(events);
+        assert!(
+            inits.len() <= 2,
+            "a stream carries at most two StreamInit events, got {}",
+            inits.len()
+        );
+        assert!(
+            inits.iter().all(|item| item.request_id == first.request_id),
+            "every StreamInit in a stream carries the same request_id"
+        );
+        self.token = inits.last().map(|init| init.conversation_id.clone());
         finished(events);
         for action in actions(events) {
             match action {

@@ -14,8 +14,8 @@ pub(crate) enum Failure {
     ConnectionRefused,
     HostNotFound,
     ConnectFailed,
-    /// 401 or 403, or an error inside the stream that rejects the credentials. Never carries a
-    /// reason: endpoints echo parts of the key in these.
+    /// 401 or 403, or another client error or an error inside the stream whose code or message
+    /// rejects the credentials. Never carries a reason: endpoints echo parts of the key in these.
     Unauthorized {
         /// `None` for an error inside the stream.
         status: Option<u16>,
@@ -112,20 +112,18 @@ pub(crate) fn from_status(
         401 | 403 => Failure::Unauthorized {
             status: Some(status),
         },
-        429 => Failure::Unavailable {
+        408 | 409 | 429 | 500..=599 => Failure::Unavailable {
             status: Some(status),
             retry_after,
             reason,
+        },
+        400..=499 if says_unauthorized(error) => Failure::Unauthorized {
+            status: Some(status),
         },
         400 | 413 if says_context_overflow(error) => Failure::ContextOverflow { reason },
         404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
         404 => Failure::EndpointNotFound { reason },
         400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
-        408 | 409 | 500..=599 => Failure::Unavailable {
-            status: Some(status),
-            retry_after,
-            reason,
-        },
         _ => Failure::Rejected { status, reason },
     }
 }
@@ -182,12 +180,36 @@ const UNAUTHORIZED_CODES: &[&str] = &[
     "permission_denied",
 ];
 
+/// Phrases of a message that rejects the request's credentials. A rate limit or quota message that
+/// only mentions the key must not match.
+const UNAUTHORIZED_PHRASES: &[&str] = &[
+    "invalid api key",
+    "incorrect api key",
+    "invalid_api_key",
+    "api_key_invalid",
+    "api key is invalid",
+    "api key is not valid",
+    "api key not valid",
+    "api key expired",
+    "invalid x-api-key",
+    "authentication fail",
+    "invalid authentication",
+    "invalid credentials",
+    "unauthenticated",
+    "unauthorized",
+];
+
 fn says_unauthorized(error: &WireError) -> bool {
-    error.code.as_deref().is_some_and(|code| {
+    let code_says = error.code.as_deref().is_some_and(|code| {
         UNAUTHORIZED_CODES
             .iter()
             .any(|known| code.eq_ignore_ascii_case(known))
-    })
+    });
+    let message = error.message.to_lowercase();
+    code_says
+        || UNAUTHORIZED_PHRASES
+            .iter()
+            .any(|phrase| message.contains(phrase))
 }
 
 const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[

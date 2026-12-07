@@ -13,7 +13,7 @@
 | M1 改名与品牌剥离 | 代码完成，CI 部分验证；人工事项未办 | 见下文"M1" |
 | M2 切断闭源后端 | 代码已合入，部分验证 | 见下文"M2"（PR #1 及形式化验证修复 PR #6–#9 已合入） |
 | M3 OpenCode 接入 Agent 面板 | 代码已合入，部分验证 | 见下文"M3"（PR #10 及后续修复 PR #13、#14 已合入） |
-| M4 Sublight 自为 harness | 第 1 步（纯文本的对话闭环）代码完成，用假端点和一个真实云端端点在 debug 版里实机验收过（真实端点上没测错误卡片）；评审后的修复只有单元测试，没有再实机。PR #24 未合入；第 2、3 步未开始 | 见下文"M4"；设计在 [native-harness.md](native-harness.md) |
+| M4 Sublight 自为 harness | 第 1 步（纯文本的对话闭环）代码完成，用假端点和一个真实云端端点在 debug 版里实机验收过（真实端点上没测错误卡片）；评审后的修复部分实机过（2026-12-07 对 `020263d4`），之后的 PR #26 评审修复与离线默认脱敏只有单元测试，没有再实机。PR #24 未合入；第 2、3 步未开始 | 见下文"M4"；设计在 [native-harness.md](native-harness.md) |
 | M5 发布 | 未开始 | 含原 M4 的本地模型文档与冒烟 |
 
 状态用语：**完成**＝代码已合入且全部验收项已验证；**本地完成**＝本机验证通过但 CI 未全部跑通；**部分验证**＝有验收项尚未验证。
@@ -185,14 +185,14 @@ PR 评审修正（2026-12-01）：
 
 ## M4 Sublight 自为 harness
 
-设计、依据、已定的做法、待定事项、验证清单和各步验收都在 [native-harness.md](native-harness.md)，这里只记进度。**第 1 步的代码在分支 `m4-step1-chat-loop` 上，单元测试通过，2026-12-06 用假端点（`script/sublight/mock_chat_endpoint`）和一个真实云端端点在 debug 版里实机验收过。** 真实端点上跑的是正常路径，错误卡片只在假端点上测过。之后的评审修复只有单元测试和脚本自测，修复后的 debug 版没有实机跑过。
+设计、依据、已定的做法、待定事项、验证清单和各步验收都在 [native-harness.md](native-harness.md)，这里只记进度。**第 1 步的代码在分支 `m4-step1-chat-loop` 上，单元测试通过，2026-12-06 用假端点（`script/sublight/mock_chat_endpoint`）和一个真实云端端点在 debug 版里实机验收过。** 真实端点上跑的是正常路径，错误卡片只在假端点上测过。2026-12-07 用 `020263d4` 的 debug 版对假端点和本机 OpenCode 部分实机复测了评审后的修复（见下面"第 1 步"）；之后的 PR #26 评审修复和离线默认脱敏只有单元测试，没有再实机。
 
 | 步骤 | 状态 |
 |---|---|
 | 读码：接缝、事件契约、工具与执行器、长命令、权限、密钥与端点、引擎开关、压缩 | 已做，结果在 native-harness.md 第 3 节。其中四块是子代理读的，回源码抽查了 17 条要紧的结论（查出并改正一条），没抽查到的不保证没有错 |
 | 参考材料 | OpenCode v2.4.5 组请求、读流式响应、错误分类与重试的做法已读，第 1 步照做法自己实现。上游服务端发给模型的内容抓了一轮包（native-harness.md 第 4 节），只覆盖问答、只读命令、压缩、计划、编排；第二轮做不做待定 |
 | 0 技术验证 | V1–V5 已用单元测试验过，其中 V2（子任务顺序）只验了数据模型这一半；V3（端点门槛）2026-12-06 用假端点实机验过。V6 用探针对一个云端端点测过（native-harness.md 7.3 节），本机端点没测 |
-| 1 最小对话闭环 | 代码完成，部分验证（假端点和真实端点实机通过；评审后的修复只有单元测试；余下未验证的见下面"第 1 步"） |
+| 1 最小对话闭环 | 代码完成，部分验证（假端点和真实端点实机通过；评审后的修复部分实机通过；余下未验证的见下面"第 1 步"） |
 | 2 工具与权限 | 未开始。动工前要过 V12、V13 |
 | 3 要交互的长命令 | 未开始。动工前要过 V9 |
 | 之后各自单列，不算 M4（其余两种协议、压缩、MCP、SSH 面板、按对话选引擎） | 未开始 |
@@ -249,9 +249,18 @@ PR 评审修正（2026-12-01）：
   - 14 的另两条不成立：模型芯片只在 Agent 视图底栏显示，进入视图的每条路径都发出 `SetActiveConversation`，所以清空或删除历史后过时的芯片不会出现在屏幕上；直连引擎下芯片打开的是行内选择器，不是那个停在 `Scrollable` 的下拉菜单。
   - 9.4（复用 id 的端点拿到孤立的密钥）：修复时一度在每次读设置时删掉没有条目的密钥，后来撤掉了，因为手工注释掉一个条目会让它的密钥永久丢失。改法见"已决定"。
 - 实机现象的核对：第 1、2、3 项（命令输出自动发给模型、Stop 后连接留着、退出时写遥测文件）没有改代码，记进待决事项。第 1 项之后按用户的选择改为离线时默认开密钥脱敏（2026-12-07，分支 `m4-offline-secret-redaction`，见已决定）；第 4 项见上面的脚本修复；第 5 项（密钥的安全边界）对应 7、9.3、9.4。
-- **未实机**：以上修复都只有单元测试和脚本自测，修复后的 debug 版没有跑过，包括切引擎后的 Retry、旧卡片不显示 Retry、流进行中切到外部代理、在另一个面板打开对话、设置页按 id 编辑和出错时置灰、`@` 菜单的悬停、离开 Agent 视图后的门槛。`check_egress` 的新判定没有对真实应用跑过，Fake-IP 警告只在这台机器的 TUN 代理上见过一次。CI 的新步骤没在 Ubuntu 上跑过。
+- 复核后补的两处（分支 `m4-step1-review-residuals`，各有先失败后通过的测试）：流里只有一句话、不带错误码的认证错误原先被引用到卡片上并重试，现在按信息里的短语认作认证错误（含 404、413、422 及其与上下文超限、模型不存在重叠时的认证错误和过期密钥短语），卡片引用的原因含密钥两端的片段时也不引用；首轮连不上端点的对话原先已经钉在直连引擎上，现在端点产出输出、或最后一次尝试收到端点应答并结束时才钉住，瞬时失败被后续连不上或出字前 Stop 取代时不钉住（做法见 native-harness.md 3.1 和 5.3）；回合中途钉住时，打开着的外部代理模型菜单会关闭并刷新模型芯片。
+- 实机（2026-12-07，`020263d4` 的 debug 版对假端点，外部代理是本机已登录的 OpenCode）：
+  - 首轮连不上端点（卡片 "Could not reach the model endpoint"）→ 命令面板切到外部代理 → 点 Retry：外部代理重发那条提问并作答，模型芯片换成外部代理的；旧卡片上的 Retry 消失，只剩 Open settings。
+  - 一直 500 的端点：四次请求间隔 2、4、8 秒后出卡片；在 Retry 上连点两下只多出一轮（假端点一共收到 8 次请求），进行中按钮消失，没有崩溃；再发一条提问后两张旧卡片都不显示 Retry。
+  - 命令面板的引擎条目只列另一个引擎，切换后立刻换成反方向的那条。
+  - `@` 菜单：外部代理下没有条目；切到直连后同一个输入框里出现 Files and folders 和 Blocks，键盘选 Blocks 能列出命令块。鼠标点这两行的结果在后台点击下不可信（点 Blocks 没反应，点 Files and folders 菜单关闭），鼠标悬停和点击仍算**未实机**，只有单元测试。
+  - 设置文件有语法错误时：Models 页不列端点，Add endpoint 置灰、点了没有弹窗，页面写明原因；改回后几秒内恢复，三个端点都在。
+  - 直连的流进行中切到外部代理，再在 Agent 视图里用 `/agent <提问>` 开新对话：新对话由外部代理作答，原来那条流在后台继续（到端点的连接一直开着，直到退出应用）。读码确认上游在直连路径上也是这样：这条路径先建好并激活新对话再发提问，取消的对象是新对话自己。修复覆盖的入口（`send_user_query_in_new_conversation`）没能用手走到，只有测试。日志里没有 `UnexpectedUpgrade`、`TaskNotFound`、panic 或断言。
+- **未实机**：在另一个面板打开对话、设置页按 id 编辑和移除、离开 Agent 视图后的门槛、端点应答之后切引擎对话仍归直连、流里的认证错误卡片（假端点没有这个剧本），以及 PR #26 评审后的补修（404/413/422 认证错误优先级、瞬时应答后重试连不上或出字前 Stop 不钉住、回合中途钉住关闭外部代理模型下拉框），都只有单元测试。`check_egress` 的新判定没有对真实应用跑过，Fake-IP 警告只在这台机器的 TUN 代理上见过一次。CI 的新步骤没在 Ubuntu 上跑过。
 - 校验（本机 macOS arm64）：合并后 `cargo clippy -p warp -p sublight_harness -p ai -p warp_core` 通过。各修复分支上：`sublight_harness` 87 个测试全部通过（原 71 个，加 17 个，删掉 1 个只测私有函数的）；`ai` 675 个全部通过；应用侧控制器相关的 207 个定向测试通过；`check_egress --self-test`、`chat_probe --self-test` 通过；`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`check_license_config_sync`、`cargo deny` 通过（harness 新依赖 `instant`）。合并后（2026-12-06）：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace -E "not package(integration)"` 跑了 14,420 个，11 个失败，都在测试基线里（`declarations_writer_*` ×5、`remote_server` 的 `file_operations` ×5、`standby_command_bootstrap_subprocess`）；此前分包运行时超时过两次的 `local_agent` 两个测试（`pressing_stop_during_unsolicited_updates_cancels_the_agent`、`releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`）这次通过，单独运行也通过。全量测试跑在最后三个只改注释、导入和文档的提交之前；那三个提交之后 `cargo clippy -p warp -p ai -p sublight_harness -p warp_core --all-targets --tests -- -D warnings`、`cargo build --bin sublight`、`format --check`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、两个脚本的自测和 shellcheck 都通过。
 - 离线默认开脱敏的校验（2026-12-07，本机 macOS arm64）：新测试在去掉两处默认值后先失败（离线那条），改回后通过。`cargo nextest run -p warp` 跑了 8,472 个，11 个失败：9 个在测试基线里，另 2 个是 `local_agent` 那两个 30 秒超时的测试（见测试基线），单独运行通过；`ai::blocklist::controller`、`ai::agent_sdk::driver::harness`、`ai::native_harness` 和新模块的 755 个测试连跑两次全部通过。`cargo clippy -p warp --all-targets --tests -- -D warnings`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check` 通过。**未实机**：删除线显示和 MCP 配置存不了都是读码得出的。
+- 复核补修的校验（2026-12-07，本机 macOS arm64，分支 `m4-step1-review-residuals`，PR #26）：`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace -E "package(sublight_harness)"` 100 个测试全部通过；`WARP_SHELL_PATH=/bin/zsh cargo nextest run --workspace -E "package(warp) and (test(native_engine) or test(native_harness) or test(profile_model_selector::local_agent))"` 73 个测试全部通过。`cargo clippy -p warp -p sublight_harness -p ai -p warp_core --all-targets --tests -- -D warnings`、`check_branding`、`check_no_inline_test_modules`、`audit_ai_gates --check`、`./script/format --check` 全部通过。
 
 已知的副作用和没做的：
 
@@ -283,7 +292,7 @@ PR 评审修正（2026-12-01）：
 已经落进仓库的：
 
 - **产品代码改了一处**：`app/src/workspaces/user_workspaces/billing_workspace_settings.rs` 的 `is_byo_endpoint_enabled`，离线时不再因未登录返回 false。它不带来外发，现在的界面上也看不出变化（入口都还藏着）。
-- **三个测试文件，共 30 个测试**（名字都带 `native_harness`）：事件契约、命令的自动执行判定、端点门槛。harness 依赖这些行为，同步上游后它们失败就说明契约变了。它们只在上游的 `controller.rs`、`permissions.rs` 末尾各加了测试模块的引用。清单、运行方式和没覆盖的范围见 native-harness.md 7.1 节。
+- **三个测试文件，共 36 个测试**（名字都带 `native_harness`）：事件契约、命令的自动执行判定、端点门槛。harness 依赖这些行为，同步上游后它们失败就说明契约变了。它们只在上游的 `controller.rs`、`permissions.rs` 末尾各加了测试模块的引用。清单、运行方式和没覆盖的范围见 native-harness.md 7.1 节。
 - 等落盘的那几个测试在本机高负载时偶发失败过，已改成等到写入停下来为止；改后连跑 4 次都过；2026-12-06 全量并行跑时其中一个又失败了一次（见测试基线），按内容等而不是按"安静了几轮"等才是根治，没有做。
 - 抓包的整理稿和原始记录只留本机（`docs/fork/captured-prompts/`、`docs/fork/results/`，都在 `.gitignore` 里）。
 
@@ -399,14 +408,15 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 已决定（M4 第 1 步评审修复，2026-12-06）：
 
 - 离线时密钥脱敏默认开（`privacy.secret_redaction.enabled`），默认规则是上游推荐规则里认密钥和令牌的那些，不含 IPv4、IPv6、电话、MAC 地址和 Firebase 域名。用户自己设过的开关和规则列表照旧生效，什么都不写进设置文件。理由：Agent 视图里跑的命令，输出随下一条提问自动发给端点，`cat .env` 会把密钥发出去并在之后每一轮重发；离线下没有别的东西会打开脱敏（上游在首次与服务器同步后才加推荐规则，新用户还要自己点）。去掉地址和电话：它们不是凭据，打码会让用户和模型都看不到终端输出里的每个地址。自动附带本身保留，提问旁也不加提示。用户在评审后的三个做法里选了这一个。
-- harness 在调模型之前就拒绝的请求（不支持的输入、没有可重试的提问、找不到根任务）不钉住对话，和"没有端点"那张卡片一样；请求到了端点就钉住，不论成败。
+- harness 在调模型之前就拒绝的请求（不支持的输入、没有可重试的提问、找不到根任务）不钉住对话，和"没有端点"那张卡片一样。端点产出输出、或最后一次尝试收到端点应答并结束这一轮时才钉住；连接被拒、找不到主机、等不到响应头、被后续连不上的重试取代的瞬时应答，以及出字前点 Stop，都不钉住（连不上出错误卡片后切引擎可以原地重试；出字前点 Stop 取消本轮不出卡片，切引擎后发新提问走切换后的引擎）。
 - 根任务里没有用户提问时，Resume 以一张 "Nothing to retry" 卡片结束，不调模型。外部代理接手的对话上点 Retry，外部代理重发还没有回答的那条提问；没有这样的提问，也以这张卡片结束。
 - 只有最新一轮、且不在进行中的卡片显示 Retry。
 - 不是 harness 写的文字（提问、环境信息、附带的命令和输出、选中的文字）里，开或关 harness 标签（`system-reminder`、`environment`、`attached_command`、`selected_text`）的 `<` 写成 `&lt;`。系统提示让模型听从 `system-reminder`，不转义时命令输出能冒充提醒。
 - 同一个命令块既自动附带又被 `@` 引用时只发一份，留引用的那份（同上游）。
 - 流里未结束的一行最多 16 MiB，超过就以"不是流"结束这一回合。错误响应的正文最多读 10 秒、64 KiB。
 - 重试窗口管的是重试开始的时刻：等完这次的间隔时，离第一次尝试已超过 60 秒，就不再重试，直接出卡片。此前只看失败的时刻，`retry-after` 能把重试推到第 120 秒前后。计时用单调时钟。
-- 流里内嵌的错误，文字错误码（没有时看 `type`）表示认证失败的，按 401、403 对待：不引用原话，不重试，卡片上不写 HTTP 状态。数字错误码只有 400–599 才当作 HTTP 状态。
+- 流里内嵌的错误，文字错误码（没有时看 `type`）或信息里的短语表示凭据被拒的，按 401、403 对待：不引用原话，不重试，卡片上不写 HTTP 状态。408、409、429 以外的 4xx 按同样的短语认作认证错误；408、409、429、5xx 不看信息。数字错误码只有 400–599 才当作 HTTP 状态。
+- 卡片引用的原因含完整密钥，或含 16 个字符以上的密钥的前 8 个、后 4 个字符时，整条不引用。
 - 端点地址不接受用户名、密码、查询串和片段。代价：Azure 带 `?api-version=` 的旧式地址填不进来；那类地址的密钥走 `api-key` 头，harness 发的是 `Authorization: Bearer`，本来也用不了。已经存下的这类条目在读设置时被忽略，算进被忽略的条数。
 - 存储的端点在每条读取路径上都按内部 id 的次序读。
 - 端点的密钥只在应用自己写设置、去掉这个端点的条目时删除，读设置文件时从不删。理由：用户手工注释掉一个条目，不该让它的密钥永久丢失。移除端点时钥匙串删不掉密钥（比如用户拒绝了钥匙串的授权），移除照常完成，密钥留下，记一行日志，与上游相同；添加和保存时删不掉则整次写入失败。

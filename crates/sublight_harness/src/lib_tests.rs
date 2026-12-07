@@ -1,3 +1,5 @@
+use std::slice;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use api::client_action::Action;
@@ -10,6 +12,7 @@ use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::executor::block_on;
+use futures::task::noop_waker_ref;
 use serde_json::{Value, json};
 use warp_multi_agent_api as api;
 
@@ -57,6 +60,27 @@ fn streamed_text(events: &[api::ResponseEvent]) -> String {
             }
         })
         .collect()
+}
+
+fn conversation_tokens(events: &[api::ResponseEvent]) -> Vec<&str> {
+    inits(events)
+        .into_iter()
+        .map(|init| init.conversation_id.as_str())
+        .collect()
+}
+
+fn drain_until_pending(
+    stream: &mut (impl Stream<Item = api::ResponseEvent> + Unpin),
+) -> Vec<api::ResponseEvent> {
+    let mut cx = Context::from_waker(noop_waker_ref());
+    let mut events = Vec::new();
+    loop {
+        match stream.poll_next_unpin(&mut cx) {
+            Poll::Ready(Some(event)) => events.push(event),
+            Poll::Ready(None) => panic!("the stream finished instead of waiting"),
+            Poll::Pending => return events,
+        }
+    }
 }
 
 fn chat_messages_sent(harness: &Harness, index: usize) -> Vec<Value> {
@@ -115,6 +139,7 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "init",
             "create_task",
             "add_messages",
+            "init",
             "add_messages",
             "append",
             "finished"
@@ -924,9 +949,11 @@ fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
         json!({ "error": { "type": "authentication_error", "message": echo } }),
         json!({ "error": { "type": "permission_error", "message": echo } }),
         json!({ "error": { "code": "Unauthorized", "message": echo } }),
+        json!({ "error": echo }),
+        json!({ "error": { "message": echo } }),
     ];
     for payload in cases {
-        let harness = Harness::new(vec![Canned::sse(std::slice::from_ref(&payload)); 4]);
+        let harness = Harness::new(vec![Canned::sse(slice::from_ref(&payload)); 4]);
 
         let events = harness.run(first_request("hi"));
 
@@ -938,6 +965,49 @@ fn an_authentication_error_in_the_stream_is_unauthorized_and_not_retried() {
              in settings."
         );
         assert_eq!(harness.transport.requests().len(), 1, "{payload}");
+    }
+}
+
+#[test]
+fn a_client_error_whose_message_rejects_the_key_is_unauthorized() {
+    let harness = Harness::new(vec![Canned::status(
+        400,
+        &error_body("Incorrect API key provided: sk-ab***wxyz"),
+    )]);
+
+    let events = harness.run(first_request("hi"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unauthorized");
+    assert_eq!(
+        card.message,
+        "127.0.0.1:8123 refused the request without an API key (HTTP 400). Add a key for this \
+         endpoint in settings."
+    );
+    assert_eq!(harness.transport.requests().len(), 1);
+}
+
+#[test]
+fn a_retryable_failure_that_mentions_the_key_is_still_retried() {
+    let cases = [
+        (
+            429,
+            "Rate limit reached for API key sk-ab***wxyz: 3 requests per minute.",
+            "rate_limited",
+        ),
+        (
+            503,
+            "Upstream authentication failed; try again.",
+            "unavailable",
+        ),
+    ];
+    for (status, message, code) in cases {
+        let harness = Harness::new(vec![Canned::status(status, &error_body(message)); 4]);
+
+        let events = harness.run(first_request("hi"));
+
+        assert_eq!(card(&events).code, code);
+        assert_eq!(harness.transport.requests().len(), 4, "{code}");
     }
 }
 
@@ -1003,6 +1073,101 @@ fn a_reason_that_contains_the_key_is_left_off_the_card() {
         assert_eq!(card(&echoed).message, card(&plain).message);
         assert!(!format!("{echoed:?}").contains(KEY));
     }
+}
+
+#[test]
+fn a_reason_that_repeats_an_end_of_the_key_is_left_off_the_card() {
+    const KEY: &str = "sk-fixture-0a1b2c3d4e5f-Qz7X";
+    let keyed = || {
+        request_to(
+            provider(
+                BASE_URL,
+                KEY,
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[(MODEL, CONFIG_KEY)],
+            ),
+            vec![],
+            "",
+            query_input("hi", None),
+        )
+    };
+    let cases = [
+        (
+            Canned::status(400, &error_body("Key sk-fi****Qz7X cannot use test-model")),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::status(400, &error_body("Key sk-fixtu**** cannot use test-model")),
+            Canned::status(400, "{}"),
+        ),
+        (
+            Canned::sse(&[json!({
+                "error": { "message": "Key ****Qz7X is over its budget", "code": 400 }
+            })]),
+            Canned::sse(&[json!({ "error": { "code": 400 } })]),
+        ),
+    ];
+    for (echoing, silent) in cases {
+        let echoed = Harness::new(vec![echoing]).run(keyed());
+        let plain = Harness::new(vec![silent]).run(keyed());
+
+        assert_eq!(card(&echoed).code, "rejected");
+        assert_eq!(card(&echoed).message, card(&plain).message);
+        assert!(!format!("{echoed:?}").contains("****"));
+    }
+
+    let unrelated = Harness::new(vec![Canned::status(
+        400,
+        &error_body("Key budget is used up"),
+    )])
+    .run(keyed());
+
+    assert_eq!(
+        quoted_reason(card(&unrelated)),
+        Some("Key budget is used up")
+    );
+}
+
+#[test]
+fn key_fragment_suppression_applies_only_to_keys_of_16_characters_or_more() {
+    let quoted = |key: &str, message: &str| {
+        let request = request_to(
+            provider(
+                BASE_URL,
+                key,
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[(MODEL, CONFIG_KEY)],
+            ),
+            vec![],
+            "",
+            query_input("hi", None),
+        );
+        let events = Harness::new(vec![Canned::status(400, &error_body(message))]).run(request);
+        quoted_reason(card(&events)).map(str::to_owned)
+    };
+
+    const LONG: &str = "sk-fixture-0a1b2c3d4e5f-Qz7X";
+    for text in [
+        "Key sk-fixt****",
+        "Key ****z7X",
+        "Key ****qz7x",
+        "Key ****0a1b2c3d",
+    ] {
+        assert_eq!(quoted(LONG, text).as_deref(), Some(text), "{text}");
+    }
+
+    assert_eq!(quoted("0123456789abQz7X", "Key ****Qz7X"), None);
+
+    const SHORT: &str = "123456789abQz7X";
+    assert_eq!(
+        quoted(SHORT, "Key ****Qz7X").as_deref(),
+        Some("Key ****Qz7X")
+    );
+    assert_eq!(
+        quoted(SHORT, "Key 12345678****").as_deref(),
+        Some("Key 12345678****")
+    );
+    assert_eq!(quoted(SHORT, "Key 123456789abQz7X"), None);
 }
 
 #[test]
@@ -1320,24 +1485,168 @@ fn neither_the_key_nor_the_address_leaks_into_events_or_debug_output() {
 }
 
 #[test]
-fn run_mints_a_harness_token_unless_the_conversation_already_has_one() {
-    let cases = [
-        ("", None),
-        ("native-harness:earlier", Some("native-harness:earlier")),
-        ("3f1c-server-token", None),
+fn a_turn_the_endpoint_never_responds_to_leaves_the_conversation_unpinned() {
+    let no_response = [
+        (
+            Canned::Error(TransportError::ConnectionRefused),
+            "connection_refused",
+        ),
+        (
+            Canned::Error(TransportError::HostNotFound),
+            "host_not_found",
+        ),
+        (
+            Canned::Error(TransportError::ConnectFailed),
+            "connect_failed",
+        ),
+        (Canned::Hang, "timeout"),
     ];
-    for (token, kept) in cases {
-        let harness = Harness::new(vec![answer(&["ok"])]);
+    for (canned, code) in no_response {
+        for token in ["", "3f1c-server-token"] {
+            let harness = Harness::new(vec![canned.clone()]);
 
-        let events = harness.run(request(vec![], token, query_input("hi", None)));
+            let events = harness.run(request(vec![], token, query_input("hi", None)));
 
-        let conversation_id = &init(&events).conversation_id;
-        assert!(is_harness_conversation(conversation_id));
-        match kept {
-            Some(kept) => assert_eq!(conversation_id, kept),
-            None => assert_ne!(conversation_id, token),
+            assert_eq!(card(&events).code, code);
+            let tokens = conversation_tokens(&events);
+            assert_eq!(tokens.len(), 1, "{code}: {tokens:?}");
+            assert!(!is_harness_conversation(tokens[0]), "{code}: {tokens:?}");
+            assert!(!tokens[0].is_empty());
+            if !token.is_empty() {
+                assert_eq!(tokens[0], token, "{code}");
+            }
         }
     }
+}
+
+#[test]
+fn the_first_response_of_the_endpoint_pins_the_conversation_once() {
+    let responded = [
+        (vec![answer(&["ok"])], "done"),
+        (vec![Canned::status(401, "")], "unauthorized"),
+        (vec![Canned::status(503, ""); 4], "unavailable"),
+        (
+            vec![Canned::Error(TransportError::Timeout), answer(&["ok"])],
+            "done",
+        ),
+    ];
+    for (canned, outcome) in responded {
+        for token in ["", "3f1c-server-token"] {
+            let harness = Harness::new(canned.clone());
+
+            let events = harness.run(request(vec![], token, query_input("hi", None)));
+
+            let ended = if is_done(&events) {
+                "done"
+            } else {
+                card(&events).code.as_str()
+            };
+            assert_eq!(ended, outcome);
+            let tokens = conversation_tokens(&events);
+            assert_eq!(tokens.len(), 2, "{outcome}: {tokens:?}");
+            assert!(!is_harness_conversation(tokens[0]), "{outcome}: {tokens:?}");
+            if !token.is_empty() {
+                assert_eq!(tokens[0], token, "{outcome}");
+            }
+            assert!(is_harness_conversation(tokens[1]), "{outcome}: {tokens:?}");
+            let inits = inits(&events);
+            assert_eq!(inits[0].request_id, inits[1].request_id);
+        }
+    }
+}
+
+#[test]
+fn a_pinned_conversation_gets_one_stream_init_whatever_the_endpoint_does() {
+    let outcomes = [
+        answer(&["ok"]),
+        Canned::status(401, ""),
+        Canned::Error(TransportError::ConnectionRefused),
+    ];
+    for canned in outcomes {
+        let harness = Harness::new(vec![canned]);
+
+        let events = harness.run(request(
+            vec![],
+            "native-harness:earlier",
+            query_input("hi", None),
+        ));
+
+        assert_eq!(conversation_tokens(&events), ["native-harness:earlier"]);
+    }
+}
+
+#[test]
+fn a_transient_response_replaced_by_an_unreachable_retry_leaves_the_conversation_unpinned() {
+    let harness = Harness::new(vec![
+        Canned::status(503, ""),
+        Canned::Error(TransportError::ConnectionRefused),
+    ]);
+
+    let events = harness.run(first_request("hi"));
+
+    assert_eq!(card(&events).code, "connection_refused");
+    assert_eq!(harness.transport.requests().len(), 2);
+    let tokens = conversation_tokens(&events);
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(!is_harness_conversation(tokens[0]), "{tokens:?}");
+}
+
+#[test]
+fn dropping_before_output_leaves_the_conversation_unpinned() {
+    let cases = [
+        ("awaiting headers", Canned::Hang, 0, vec![secs(300)]),
+        (
+            "during retry backoff",
+            Canned::status(503, ""),
+            1,
+            vec![secs(2)],
+        ),
+        (
+            "after 200 headers before first delta",
+            Canned::ok(Vec::new()).hanging(),
+            1,
+            vec![secs(900)],
+        ),
+    ];
+    for (label, canned, opened_bodies, expected_sleeps) in cases {
+        let harness = Harness::new(vec![canned]);
+        harness.clock.hold_sleeps();
+        let mut request = first_request("hi");
+        let endpoint = endpoint::take_selected(&mut request).unwrap();
+
+        let mut stream = Box::pin(run(request, endpoint, harness.env()));
+        let emitted = drain_until_pending(&mut stream);
+
+        assert_eq!(harness.transport.requests().len(), 1, "{label}");
+        assert_eq!(harness.transport.opened_bodies(), opened_bodies, "{label}");
+        assert_eq!(harness.clock.sleeps(), expected_sleeps, "{label}");
+        let tokens = conversation_tokens(&emitted);
+        assert_eq!(tokens.len(), 1, "{label}: {tokens:?}");
+        assert!(!is_harness_conversation(tokens[0]), "{label}: {tokens:?}");
+
+        drop(stream);
+        assert_eq!(harness.transport.dropped_bodies(), opened_bodies, "{label}");
+    }
+}
+
+#[test]
+fn a_second_turn_reuses_the_pinned_token_with_one_stream_init() {
+    let harness = Harness::new(vec![answer(&["one"]), answer(&["two"])]);
+    let mut store = Store::default();
+
+    let first = harness.run(first_request("first"));
+    let first_inits = inits(&first);
+    assert_eq!(first_inits.len(), 2);
+    assert_eq!(first_inits[0].request_id, first_inits[1].request_id);
+    assert!(!is_harness_conversation(&first_inits[0].conversation_id));
+    assert!(is_harness_conversation(&first_inits[1].conversation_id));
+    let pinned = first_inits[1].conversation_id.clone();
+    store.apply(&first);
+    assert_eq!(store.token.as_deref(), Some(pinned.as_str()));
+
+    let second = harness.run(store.request(query_input("second", None)));
+    assert_eq!(conversation_tokens(&second), [pinned.as_str()]);
+    store.apply(&second);
 }
 
 #[test]
@@ -1717,6 +2026,7 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "init",
                 "create_task",
                 "add_messages",
+                "init",
                 "add_messages",
                 "append",
                 "update_message",
@@ -1752,7 +2062,7 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
     let events = harness.run(first_request("hi"));
 
     assert_eq!(
-        shape(&events)[3..],
+        shape(&events)[4..],
         ["add_messages", "update_message", "finished"]
     );
 }
