@@ -2586,7 +2586,7 @@ fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
 }
 
 #[test]
-fn results_go_back_in_order_before_the_query_and_calls_without_one_are_cancelled() {
+fn cancels_go_back_first_then_the_results_then_the_query() {
     let harness = Harness::new(vec![
         calling(
             &[
@@ -2619,9 +2619,8 @@ fn results_go_back_in_order_before_the_query_and_calls_without_one_are_cancelled
         Some(sent_context.clone()),
     ))));
 
-    let written: Vec<_> = added_messages(&events)
+    let written: Vec<_> = written_inputs(&events)
         .into_iter()
-        .take(4)
         .map(|message| match &message.message {
             Some(Kind::ToolCallResult(result)) => (
                 result.tool_call_id.clone(),
@@ -2639,9 +2638,9 @@ fn results_go_back_in_order_before_the_query_and_calls_without_one_are_cancelled
     assert_eq!(
         written,
         [
+            (ids[2].clone(), "cancel", None),
             (ids[0].clone(), "read_files", Some(sent_context.clone())),
             (ids[1].clone(), "read_files", Some(sent_context.clone())),
-            (ids[2].clone(), "cancel", None),
             ("and the third?".to_owned(), "query", Some(sent_context)),
         ]
     );
@@ -2675,6 +2674,57 @@ fn results_go_back_in_order_before_the_query_and_calls_without_one_are_cancelled
             .as_str()
             .unwrap()
             .ends_with("and the third?")
+    );
+}
+
+/// The messages the opening `AddMessagesToTask` writes back, in order.
+fn written_inputs(events: &[api::ResponseEvent]) -> Vec<&api::Message> {
+    let Some(Action::AddMessagesToTask(add)) = actions(events).first().copied() else {
+        panic!("the inputs are written back first");
+    };
+    add.messages.iter().collect()
+}
+
+#[test]
+fn results_alone_go_back_after_the_cancels_so_the_last_input_is_a_result() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", r#"{"files": ["/a"]}"#),
+                ("call_b", "read_files", r#"{"files": ["/b"]}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Done."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("read both")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&ids[0], &[("/a", "alpha\n")])],
+        None,
+    ))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+                ..
+            })) => format!("cancel {tool_call_id}"),
+            Some(Kind::ToolCallResult(result)) => format!("result {}", result.tool_call_id),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [format!("cancel {}", ids[1]), format!("result {}", ids[0])]
     );
 }
 

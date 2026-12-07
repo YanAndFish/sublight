@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::skills::SkillPathOrigin;
@@ -47,9 +47,9 @@ use crate::ai::agent::conversation::{AIConversation, AIConversationId, Conversat
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, CancellationReason, FinishedAIAgentOutput, PassiveSuggestionTrigger,
-    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
-    RunningCommand, ShellCommandDelay, UserQueryMode,
+    AIAgentOutputStatus, AnyFileContent, CancellationReason, FileContext, FinishedAIAgentOutput,
+    PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult,
+    RequestCommandOutputResult, RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -62,6 +62,8 @@ use crate::ai::blocklist::{
     RequestInput, ResponseStream, ResponseStreamId, ShellCommandExecutor,
 };
 use crate::ai::custom_endpoints;
+use crate::ai::execution_profiles::ActionPermission;
+use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::LLMId;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
@@ -2170,13 +2172,13 @@ fn chat_answer(parts: &[&str]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Sends `query` on the conversation through the agent request path while offline, and applies the
+/// Sends `input` on the conversation through the agent request path while offline, and applies the
 /// events the harness answers with the way the controller applies a server response.
-async fn harness_turn(
+async fn harness_request(
     app: &mut App,
     harness: &ControllerHarness,
     conversation_id: AIConversationId,
-    query: &str,
+    input: Vec<AIAgentInput>,
 ) {
     let mut params = harness.update_controller(app, |controller, ctx| {
         controller
@@ -2189,8 +2191,8 @@ async fn harness_turn(
             .expect("the request params build")
             .1
     });
-    params.input = vec![user_query_input(query)];
-    // A query declares the tools the pane supports, as the controller's own requests do.
+    params.input = input.clone();
+    // The request declares the tools the pane supports, as the controller's own requests do.
     params.supported_tools_override = None;
     let (_cancel, cancellation_rx) = oneshot::channel();
     let events = generate_multi_agent_output(
@@ -2206,14 +2208,19 @@ async fn harness_turn(
     .await;
 
     let root = optimistic_root_id(app, conversation_id);
-    let (_, stream) = start_request(
-        app,
-        harness,
-        conversation_id,
-        vec![(root, vec![user_query_input(query)])],
-    );
+    let (_, stream) = start_request(app, harness, conversation_id, vec![(root, input)]);
     emit(app, &stream, events);
     end_stream(app, &stream);
+}
+
+/// Sends `query` through [`harness_request`] and waits for the turn to succeed.
+async fn harness_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    query: &str,
+) {
+    harness_request(app, harness, conversation_id, vec![user_query_input(query)]).await;
     settle(app, |app| {
         conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
     })
@@ -2406,7 +2413,7 @@ fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
         let conversation_id = new_conversation(&mut app, &harness);
 
         harness_turn(&mut app, &harness, conversation_id, "what is in the file?").await;
-        settle(&mut app, |app| {
+        settle_slowly(&mut app, |app| {
             with_conversation(app, conversation_id, |conversation| {
                 conversation.root_task_exchanges().count() == 2
             }) && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
@@ -2514,6 +2521,193 @@ fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
             "the restored conversation extends the model input:\n{second:#?}\n{third:#?}"
         );
         assert_eq!(third.len(), second.len() + 2, "{third:#?}");
+    });
+}
+
+/// How long a wait that spans requests the controller sends on its own may take. Those go out from
+/// a background thread to a server on loopback, which a loaded machine can hold up for seconds.
+const SLOW_SETTLE: Duration = Duration::from_secs(60);
+
+/// Polls `done` until it returns true, for up to [`SLOW_SETTLE`].
+async fn settle_slowly(app: &mut App, mut done: impl FnMut(&mut App) -> bool) {
+    let deadline = Instant::now() + SLOW_SETTLE;
+    while !done(app) {
+        assert!(
+            Instant::now() < deadline,
+            "condition was not met within {SLOW_SETTLE:?}"
+        );
+        Timer::after(Duration::from_millis(5)).await;
+    }
+}
+
+/// A Chat Completions stream that calls `read_files` once for each of `paths`, each call in one
+/// piece.
+fn chat_read_files_calls(paths: &[&str]) -> Vec<u8> {
+    let calls: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            serde_json::json!({
+                "index": index, "id": format!("call_{index}"), "type": "function",
+                "function": {
+                    "name": "read_files",
+                    "arguments": serde_json::json!({ "files": [{ "path": path }] }).to_string()
+                }
+            })
+        })
+        .collect();
+    [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": calls } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect::<String>()
+    .into_bytes()
+}
+
+/// The result of a `read_files` call that read `path` whole.
+fn file_read_input(action_id: &AIAgentActionId, task_id: &TaskId, path: &str, content: &str) -> AIAgentInput {
+    AIAgentInput::ActionResult {
+        result: AIAgentActionResult {
+            id: action_id.clone(),
+            task_id: task_id.clone(),
+            result: AIAgentActionResultType::ReadFiles(ReadFilesResult::Success {
+                files: vec![FileContext::new(
+                    path.to_owned(),
+                    AnyFileContent::StringContent(content.to_owned()),
+                    None,
+                    None,
+                )],
+                failed_files: Vec::new(),
+            }),
+        },
+        context: Arc::new([]),
+    }
+}
+
+/// A follow-up that answers one call of a round and leaves the other without a result, as when the
+/// user rejects one of two reads, is restored as an answered turn rather than a cancelled one.
+#[test]
+fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                let mut calls = counted.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => chat_read_files_calls(&["/repo/a.txt", "/repo/b.txt"]),
+                    _ => chat_answer(&["Only a.txt was read."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        // Reads then wait for approval, so the test decides which call gets a result.
+        let terminal_view_id = harness.terminal_id();
+        app.update(|ctx| {
+            AIExecutionProfilesModel::handle(ctx).update(ctx, |profiles, ctx| {
+                profiles.set_read_files(
+                    profiles.active_profile(Some(terminal_view_id), ctx).id(),
+                    &ActionPermission::AlwaysAsk,
+                    ctx,
+                );
+            });
+        });
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("read a.txt and b.txt")],
+        )
+        .await;
+        let (read, unanswered) = with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation
+                .root_task_exchanges()
+                .next()
+                .expect("the first exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let ids: Vec<_> = output.actions().map(|action| action.id.clone()).collect();
+            let [read, unanswered] = ids.as_slice() else {
+                panic!("expected two calls, got {ids:?}");
+            };
+            (read.clone(), unanswered.clone())
+        });
+        let root = optimistic_root_id(&app, conversation_id);
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![file_read_input(&read, &root, "/repo/a.txt", "alpha\n")],
+        )
+        .await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().nth(1).is_some_and(|exchange| {
+                    matches!(exchange.output_status, AIAgentOutputStatus::Finished { .. })
+                })
+            })
+        })
+        .await;
+
+        let history: Vec<_> = lines(&next_request_task(
+            &app,
+            conversation_id,
+            &root.to_string(),
+        ))
+        .into_iter()
+        .map(|line| {
+            line.replace(&read.to_string(), "<read>")
+                .replace(&unanswered.to_string(), "<unanswered>")
+        })
+        .collect();
+        assert_eq!(
+            history[history.len() - 3..],
+            [
+                "tool_result:<unanswered>",
+                "tool_result:<read>",
+                "output:Only a.txt was read."
+            ]
+        );
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        let exchanges: Vec<_> = restored.root_task_exchanges().collect();
+        let last = exchanges.last().expect("the restored conversation has exchanges");
+        assert!(
+            matches!(
+                &last.output_status,
+                AIAgentOutputStatus::Finished {
+                    finished_output: FinishedAIAgentOutput::Success { .. }
+                }
+            ),
+            "{:?}",
+            last.output_status
+        );
     });
 }
 

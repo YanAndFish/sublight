@@ -20,6 +20,7 @@ mod transcript;
 mod transport;
 mod turn;
 
+use std::collections::HashSet;
 use std::iter;
 use std::pin::pin;
 use std::time::Duration;
@@ -392,9 +393,10 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
     (opening, opened)
 }
 
-/// The actions that set up the root task for the model call. The new results go in first, then a
-/// cancel result for every call still without one, so each call has exactly one; the queries go
-/// in last.
+/// The actions that set up the root task for the model call. A cancel result goes in first for
+/// every call that neither the history nor the new results answer, so each call has exactly one;
+/// the new results follow, and the queries go in last. The client restores an exchange whose last
+/// input is a cancel result as cancelled.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -422,12 +424,20 @@ fn prepare(
             let (results, queries): (Vec<_>, Vec<_>) = items
                 .into_iter()
                 .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
+            let answered: HashSet<&str> = results
+                .iter()
+                .filter_map(|item| match item {
+                    NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                    NewInput::UserQuery(_) => None,
+                })
+                .collect();
+            let unanswered = tool_results::unanswered(&history)
+                .into_iter()
+                .filter(|id| !answered.contains(id.as_str()))
+                .collect();
             let start = history.len();
+            history.extend(events::cancelled(unanswered, &stamp));
             history.extend(events::written_back(results, context.as_deref(), &stamp));
-            history.extend(events::cancelled(
-                tool_results::unanswered(&history),
-                &stamp,
-            ));
             history.extend(events::written_back(queries, context.as_deref(), &stamp));
             let written = history[start..].to_vec();
             log_ignored_context(&written);
