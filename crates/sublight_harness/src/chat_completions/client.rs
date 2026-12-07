@@ -1,7 +1,7 @@
 //! One streamed model call.
 
-use std::collections::HashSet;
 use std::future::Future;
+use std::mem;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +15,8 @@ use futures::{Stream, StreamExt as _};
 use super::error::{self, Failure};
 use super::sse::{DataLines, LineTooLong};
 use super::wire::{
-    ChatMessage, ChatRequest, FinishReason, Payload, ReasoningField, StreamOptions, ToolCallKey,
-    Usage, parse_payload,
+    ChatMessage, ChatRequest, FinishReason, Payload, ReasoningField, StreamOptions, ToolCallDelta,
+    ToolDefinition, Usage, parse_payload,
 };
 use crate::transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use crate::{Clock, ResolvedEndpoint, Secret};
@@ -34,9 +34,7 @@ pub(crate) enum Step {
     /// The endpoint answered with a status, success or not.
     Responded,
     Delta(Delta),
-    Finished {
-        usage: Option<Usage>,
-    },
+    Finished(Finished),
     Failed(Failure),
 }
 
@@ -45,9 +43,27 @@ pub(crate) enum Delta {
     Reasoning(ReasoningField, String),
 }
 
+/// How a model call that streamed to its end ended.
+pub(crate) struct Finished {
+    pub(crate) usage: Option<Usage>,
+    /// The tool calls in the order they started.
+    pub(crate) calls: Vec<StreamedCall>,
+    pub(crate) finish_reason: Option<FinishReason>,
+}
+
+/// A tool call put together from its streamed pieces. Any part may be empty.
+#[derive(Debug, Default)]
+pub(crate) struct StreamedCall {
+    index: Option<u64>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
 pub(crate) fn chat_request(
     endpoint: &ResolvedEndpoint,
     messages: &[ChatMessage],
+    tools: &[ToolDefinition],
     user_agent: &str,
 ) -> HttpRequest {
     let body = serde_json::to_vec(&ChatRequest {
@@ -57,8 +73,9 @@ pub(crate) fn chat_request(
         stream_options: StreamOptions {
             include_usage: true,
         },
+        tools,
     })
-    .expect("the request body holds only strings and booleans");
+    .expect("the request body holds only strings, booleans and JSON values");
     let mut headers = vec![
         (
             "Content-Type",
@@ -191,7 +208,7 @@ struct Reading {
     saw_chunk: bool,
     finish_reason: Option<FinishReason>,
     usage: Option<Usage>,
-    ignored_tool_calls: HashSet<ToolCallKey>,
+    calls: Vec<StreamedCall>,
 }
 
 impl Reading {
@@ -204,7 +221,9 @@ impl Reading {
         self.saw_chunk = true;
         self.usage = chunk.usage.or(self.usage);
         self.finish_reason = chunk.finish_reason.or(self.finish_reason);
-        self.ignored_tool_calls.extend(chunk.tool_calls);
+        for delta in chunk.tool_calls {
+            self.accept_call(delta);
+        }
         let mut deltas = Vec::new();
         if let Some((field, text)) = chunk.reasoning {
             deltas.push(Delta::Reasoning(field, text));
@@ -218,13 +237,37 @@ impl Reading {
         (deltas, end)
     }
 
-    fn finish(&self, end: End) -> Step {
-        if !self.ignored_tool_calls.is_empty() {
-            log::debug!(
-                "Ignored {} tool call(s) the model streamed without being offered tools",
-                self.ignored_tool_calls.len()
-            );
+    /// Adds `delta` to the call it continues. Pieces of different calls may interleave. A piece
+    /// belongs to the latest call with its index, unless it names another id; a server that omits
+    /// the index is matched by id, and a piece with neither continues the latest call.
+    fn accept_call(&mut self, delta: ToolCallDelta) {
+        let continued = match (delta.index, delta.id.as_deref()) {
+            (Some(index), id) => self.calls.iter().rposition(|call| {
+                call.index == Some(index) && id.is_none_or(|id| call.id.is_empty() || call.id == id)
+            }),
+            (None, Some(id)) => self.calls.iter().rposition(|call| call.id == id),
+            (None, None) => self.calls.len().checked_sub(1),
+        };
+        let position = continued.unwrap_or_else(|| {
+            self.calls.push(StreamedCall {
+                index: delta.index,
+                ..Default::default()
+            });
+            self.calls.len() - 1
+        });
+        let call = &mut self.calls[position];
+        if call.id.is_empty() {
+            call.id = delta.id.unwrap_or_default();
         }
+        if call.name.is_empty() {
+            call.name = delta.name.unwrap_or_default();
+        }
+        if let Some(arguments) = delta.arguments {
+            call.arguments.push_str(&arguments);
+        }
+    }
+
+    fn finish(&mut self, end: End) -> Step {
         let failure = match (end, self.finish_reason) {
             (End::Error(failure), _) => Some(failure),
             (_, Some(FinishReason::ContentFilter)) => Some(Failure::ContentFiltered),
@@ -247,7 +290,11 @@ impl Reading {
         }
         match failure {
             Some(failure) => Step::Failed(failure),
-            None => Step::Finished { usage: self.usage },
+            None => Step::Finished(Finished {
+                usage: self.usage,
+                calls: mem::take(&mut self.calls),
+                finish_reason: self.finish_reason,
+            }),
         }
     }
 }

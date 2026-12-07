@@ -290,6 +290,19 @@ pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&Stri
     .retry()
 }
 
+pub(crate) fn unusable_tool_calls(context: &CardContext) -> Card {
+    Card::new(
+        "unusable_tool_calls",
+        "The model's tool calls could not be used",
+        format!(
+            "{} kept sending tool calls that could not be used, so nothing was run. Retry, or \
+             pick another model.",
+            context.model
+        ),
+    )
+    .retry()
+}
+
 pub(crate) fn unsupported_input(kind: &str) -> Card {
     Card::new(
         format!("unsupported_input.{kind}"),

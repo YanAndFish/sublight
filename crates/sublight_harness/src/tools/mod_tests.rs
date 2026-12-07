@@ -1,0 +1,96 @@
+use serde_json::json;
+
+use super::*;
+
+fn grep_parameters() -> Value {
+    json!({ "type": "object" })
+}
+
+fn grep_parse(_: &Map<String, Value>) -> Result<Action, String> {
+    Ok(Action::Grep(Default::default()))
+}
+
+fn grep_render(_: &Outcome) -> Option<String> {
+    None
+}
+
+/// A tool outside the registry, standing in for a second tool the client declares.
+const GREP: Tool = Tool {
+    name: "grep",
+    declared_as: api::ToolType::Grep,
+    description: "Searches files.",
+    parameters: grep_parameters,
+    parse: grep_parse,
+    render: grep_render,
+};
+
+fn call(name: &str, arguments: &str) -> ModelCall {
+    ModelCall {
+        id: format!("call_{name}"),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+    }
+}
+
+#[test]
+fn a_request_offers_the_tools_its_client_declared() {
+    let names = |supported: &[api::ToolType]| -> Vec<&str> {
+        let supported: Vec<i32> = supported.iter().map(|tool| *tool as i32).collect();
+        offered(&supported).iter().map(|tool| tool.name).collect()
+    };
+
+    assert_eq!(
+        names(&[api::ToolType::Grep, api::ToolType::ReadFiles]),
+        ["read_files"]
+    );
+    assert!(names(&[]).is_empty());
+    assert!(names(&[api::ToolType::RunShellCommand]).is_empty());
+}
+
+#[test]
+fn a_tool_the_client_did_not_declare_is_refused_like_an_unknown_one() {
+    let calls = [
+        call("read_files", r#"{"files": [{"path": "/a"}]}"#),
+        call("grep", "{}"),
+    ];
+
+    let errors = check(&[&GREP], &calls, Some(FinishReason::ToolCalls)).unwrap_err();
+
+    assert_eq!(
+        errors,
+        [
+            "Error: there is no tool named `read_files`. The call was not run. The tools you can \
+             call are: grep."
+                .to_owned(),
+            NOT_RUN_WITH_THE_BATCH.to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn calls_that_all_parse_become_their_actions_in_order() {
+    let calls = [call("grep", ""), call("grep", "{}")];
+
+    let actions = check(&[&GREP], &calls, None).unwrap();
+
+    assert_eq!(actions.len(), 2);
+}
+
+#[test]
+fn the_model_reads_cancelled_for_a_missing_or_cancel_result_and_a_hooks_reason() {
+    assert_eq!(result_text("read_files", None), CANCELLED);
+    assert_eq!(
+        result_text("read_files", Some(&Outcome::Cancel(()))),
+        CANCELLED
+    );
+    assert_eq!(
+        result_text(
+            "read_files",
+            Some(&Outcome::DeniedByHook(api::DeniedByHook {
+                reason: "Reading secrets is not allowed.".to_owned(),
+            }))
+        ),
+        "A hook denied the call before it ran. The reason it gave: Reading secrets is not \
+         allowed."
+    );
+}

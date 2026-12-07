@@ -2,16 +2,115 @@
 //! leniently, so a field of an unexpected type costs that field rather than the whole chunk.
 
 use std::fmt;
+use std::ops::Add;
 
-use serde::Serialize;
+use serde::ser::SerializeMap as _;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "role", rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ChatMessage {
-    System { content: String },
-    User { content: String },
-    Assistant { content: String },
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    Assistant {
+        content: String,
+        /// Reasoning sent back with the message.
+        reasoning: Option<Reasoning>,
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        tool_call_id: String,
+        content: String,
+    },
+}
+
+impl ChatMessage {
+    pub(crate) fn assistant(content: String) -> Self {
+        Self::Assistant {
+            content,
+            reasoning: None,
+            tool_calls: Vec::new(),
+        }
+    }
+}
+
+/// Reasoning goes back in the field it arrived in.
+impl Serialize for ChatMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            Self::System { content } => {
+                map.serialize_entry("role", "system")?;
+                map.serialize_entry("content", content)?;
+            }
+            Self::User { content } => {
+                map.serialize_entry("role", "user")?;
+                map.serialize_entry("content", content)?;
+            }
+            Self::Assistant {
+                content,
+                reasoning,
+                tool_calls,
+            } => {
+                map.serialize_entry("role", "assistant")?;
+                map.serialize_entry("content", content)?;
+                if let Some(Reasoning { field, text }) = reasoning {
+                    map.serialize_entry(field.as_str(), text)?;
+                }
+                if !tool_calls.is_empty() {
+                    map.serialize_entry("tool_calls", tool_calls)?;
+                }
+            }
+            Self::Tool {
+                tool_call_id,
+                content,
+            } => {
+                map.serialize_entry("role", "tool")?;
+                map.serialize_entry("tool_call_id", tool_call_id)?;
+                map.serialize_entry("content", content)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reasoning {
+    pub(crate) field: ReasoningField,
+    pub(crate) text: String,
+}
+
+/// A tool call in an assistant message.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Function<'a> {
+            name: &'a str,
+            arguments: &'a str,
+        }
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("type", "function")?;
+        map.serialize_entry(
+            "function",
+            &Function {
+                name: &self.name,
+                arguments: &self.arguments,
+            },
+        )?;
+        map.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -20,11 +119,43 @@ pub(crate) struct ChatRequest<'a> {
     pub(crate) messages: &'a [ChatMessage],
     pub(crate) stream: bool,
     pub(crate) stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(crate) tools: &'a [ToolDefinition],
 }
 
 #[derive(Serialize)]
 pub(crate) struct StreamOptions {
     pub(crate) include_usage: bool,
+}
+
+/// A function tool offered to the model.
+pub(crate) struct ToolDefinition {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
+    /// The JSON schema of the arguments.
+    pub(crate) parameters: Value,
+}
+
+impl Serialize for ToolDefinition {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Function<'a> {
+            name: &'a str,
+            description: &'a str,
+            parameters: &'a Value,
+        }
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("type", "function")?;
+        map.serialize_entry(
+            "function",
+            &Function {
+                name: self.name,
+                description: self.description,
+                parameters: &self.parameters,
+            },
+        )?;
+        map.end()
+    }
 }
 
 /// One `data:` payload.
@@ -40,8 +171,8 @@ pub(crate) enum Payload {
 pub(crate) struct Chunk {
     pub(crate) text: Option<String>,
     pub(crate) reasoning: Option<(ReasoningField, String)>,
-    /// The tool calls this chunk extends. Servers may stream them even when no tools were sent.
-    pub(crate) tool_calls: Vec<ToolCallKey>,
+    /// Servers may stream tool calls even when no tools were sent.
+    pub(crate) tool_calls: Vec<ToolCallDelta>,
     pub(crate) finish_reason: Option<FinishReason>,
     pub(crate) usage: Option<Usage>,
     pub(crate) error: Option<WireError>,
@@ -65,14 +196,20 @@ impl ReasoningField {
             Self::ReasoningText => "reasoning_text",
         }
     }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.as_str() == name)
+    }
 }
 
-/// Identifies the tool call a delta belongs to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ToolCallKey {
-    Index(u64),
-    /// For a server that omits the index.
-    Id(String),
+/// A piece of one streamed tool call. The first piece of a call usually carries its id and name,
+/// later ones more of the argument string.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolCallDelta {
+    pub(crate) index: Option<u64>,
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) arguments: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +226,18 @@ pub(crate) struct Usage {
     pub(crate) input: u64,
     pub(crate) output: u64,
     pub(crate) cached_input: u64,
+}
+
+impl Add for Usage {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            input: self.input.saturating_add(other.input),
+            output: self.output.saturating_add(other.output),
+            cached_input: self.cached_input.saturating_add(other.cached_input),
+        }
+    }
 }
 
 /// An error object, from an error response body or embedded in the stream. Its text reaches a card
@@ -150,7 +299,7 @@ fn chunk(value: &Value) -> Chunk {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .filter_map(tool_call_key)
+            .map(tool_call_delta)
             .collect(),
         finish_reason: non_empty_str(&choice["finish_reason"])
             .as_deref()
@@ -167,10 +316,19 @@ fn non_empty_str(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_call_key(delta: &Value) -> Option<ToolCallKey> {
-    match delta["index"].as_u64() {
-        Some(index) => Some(ToolCallKey::Index(index)),
-        None => non_empty_str(&delta["id"]).map(ToolCallKey::Id),
+fn tool_call_delta(delta: &Value) -> ToolCallDelta {
+    let function = &delta["function"];
+    // Some servers send the arguments as an object rather than as its JSON text.
+    let arguments = match &function["arguments"] {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        object @ Value::Object(_) => Some(object.to_string()),
+        _ => None,
+    };
+    ToolCallDelta {
+        index: delta["index"].as_u64(),
+        id: non_empty_str(&delta["id"]),
+        name: non_empty_str(&function["name"]),
+        arguments,
     }
 }
 
