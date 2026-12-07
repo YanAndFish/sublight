@@ -3,8 +3,10 @@
 //! controller the way a server response arrives, then reading back what the next request would
 //! carry, what is persisted and what a restore rebuilds.
 //!
-//! Streams are test doubles, and every tool call the canned responses queue waits for approval
-//! instead of running and reporting back. The one test without doubles,
+//! Streams are test doubles, and every command the canned responses queue waits for approval
+//! instead of running and reporting back. Reads of a command's output need no approval, so they
+//! run against the pane's terminal model, where a test can start and finish a command by hand.
+//! The one test without doubles,
 //! `harness_answers_persist_restore_and_extend_the_same_model_input`, sends its requests through
 //! the harness to a scripted endpoint on loopback.
 
@@ -12,45 +14,52 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
+use parking_lot::FairMutex;
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
 use warp_core::offline::override_offline;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskServerData,
+    Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
+    CreateTask, RollbackTransaction, UpdateTaskMessage, UpdateTaskServerData,
 };
 use warp_multi_agent_api::message::Message as Kind;
 use warp_multi_agent_api::message::tool_call::Tool;
+use warp_multi_agent_api::message::tool_call::read_shell_command_output::Delay;
+use warp_multi_agent_api::message::tool_call::run_shell_command::WaitUntilCompleteValue;
 use warp_multi_agent_api::response_event::{self, StreamFinished, StreamInit, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent};
+use warpui::r#async::Timer;
 use warpui::{App, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 use crate::GlobalResourceHandlesProvider;
-use crate::ai::agent::api::generate_multi_agent_output;
+use crate::ai::agent::api::{ConvertToAPITypeError, generate_multi_agent_output};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, FinishedAIAgentOutput, PassiveSuggestionTrigger,
-    RequestCommandOutputResult, RunningCommand, UserQueryMode,
+    AIAgentOutputStatus, CancellationReason, FinishedAIAgentOutput, PassiveSuggestionTrigger,
+    ReadShellCommandOutputResult, RequestCommandOutputResult, RunningCommand, ShellCommandDelay,
+    UserQueryMode,
 };
+use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
     ControllerHarness, controller_harness, conversation_status, has_unfinished_actions,
     let_background_work_settle, settle,
 };
 use crate::ai::blocklist::{
-    BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RequestInput, ResponseStream,
-    ResponseStreamId,
+    AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RecordingController,
+    RequestInput, ResponseStream, ResponseStreamId, ShellCommandExecutor,
 };
 use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
@@ -60,7 +69,10 @@ use crate::persistence::model::{
 };
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
-use crate::terminal::model::block::BlockId;
+use crate::terminal::event::BlockMetadataReceivedEvent;
+use crate::terminal::model::block::{BlockId, BlockMetadata};
+use crate::terminal::model::terminal_model::{BlockIndex, TerminalModel};
+use crate::terminal::model_events::ModelEvent as TerminalModelEvent;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
@@ -443,6 +455,7 @@ fn lines(task: &api::Task) -> Vec<String> {
         .map(|message| match &message.message {
             Some(Kind::UserQuery(query)) => format!("user_query:{}", query.query),
             Some(Kind::AgentOutput(output)) => format!("output:{}", output.text),
+            Some(Kind::AgentReasoning(reasoning)) => format!("reasoning:{}", reasoning.reasoning),
             Some(Kind::ToolCall(call)) => format!("tool_call:{}", call.tool_call_id),
             Some(Kind::ToolCallResult(result)) => format!("tool_result:{}", result.tool_call_id),
             other => format!("{other:?}"),
@@ -557,7 +570,7 @@ fn restore(persisted: AgentConversation) -> AIConversation {
         .expect("the persisted conversation restores")
 }
 
-/// Records the task lifecycle events the UI reacts to.
+/// Records the task lifecycle and exchange update events the UI reacts to.
 struct TaskEventRecorder {
     events: Arc<Mutex<Vec<String>>>,
 }
@@ -579,6 +592,11 @@ fn record_task_events(app: &mut App) -> (ModelHandle<TaskEventRecorder>, Arc<Mut
             } = event
             {
                 format!("upgraded:{optimistic_id}->{server_id}")
+            } else if matches!(
+                event,
+                BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. }
+            ) {
+                "updated_exchange".to_owned()
             } else {
                 return;
             };
@@ -2300,5 +2318,1377 @@ fn harness_answers_persist_restore_and_extend_the_same_model_input() {
             "the second model input extends the first:\n{first:#?}\n{second:#?}"
         );
         assert_eq!(second.len(), first.len() + 2, "{second:#?}");
+    });
+}
+
+fn begin() -> Action {
+    Action::BeginTransaction(BeginTransaction {})
+}
+
+fn commit() -> Action {
+    Action::CommitTransaction(CommitTransaction {})
+}
+
+fn rollback() -> Action {
+    Action::RollbackTransaction(RollbackTransaction {})
+}
+
+fn reasoning(text: &str) -> Kind {
+    Kind::AgentReasoning(api::message::AgentReasoning {
+        reasoning: text.to_owned(),
+        finished_duration: None,
+    })
+}
+
+fn append_text(task_id: &str, message_id: &str, text: &str) -> Action {
+    append(
+        task_id,
+        message_id,
+        api::Message {
+            message: Some(output(text)),
+            ..Default::default()
+        },
+        "agent_output.text",
+    )
+}
+
+fn append_reasoning(task_id: &str, message_id: &str, text: &str) -> Action {
+    append(
+        task_id,
+        message_id,
+        api::Message {
+            message: Some(reasoning(text)),
+            ..Default::default()
+        },
+        "agent_reasoning.reasoning",
+    )
+}
+
+/// Replaces the whole text of the output message `message_id`.
+fn replace_text(task_id: &str, message_id: &str, text: &str) -> Action {
+    Action::UpdateTaskMessage(UpdateTaskMessage {
+        task_id: task_id.to_owned(),
+        message: Some(api::Message {
+            id: message_id.to_owned(),
+            task_id: task_id.to_owned(),
+            message: Some(output(text)),
+            ..Default::default()
+        }),
+        mask: Some(FieldMask {
+            paths: vec!["agent_output.text".to_owned()],
+        }),
+    })
+}
+
+/// The output the AI block of the conversation's `index`th root exchange renders.
+fn rendered_output(app: &App, conversation_id: AIConversationId, index: usize) -> String {
+    let exchange_id = with_conversation(app, conversation_id, |conversation| {
+        conversation
+            .root_task_exchanges()
+            .nth(index)
+            .expect("the exchange exists")
+            .id
+    });
+    app.read(|ctx| {
+        AIBlockModelImpl::<AIBlock>::new(exchange_id, conversation_id, false, false, ctx)
+            .expect("the block's model")
+            .status(ctx)
+            .output_to_render()
+            .map(|output| format!("{:?}", output.get().messages))
+            .unwrap_or_default()
+    })
+}
+
+fn restored_output(conversation: &AIConversation, index: usize) -> String {
+    let exchange = conversation
+        .root_task_exchanges()
+        .nth(index)
+        .expect("the exchange exists");
+    format!(
+        "{:?}",
+        exchange
+            .output_status
+            .output()
+            .expect("output")
+            .get()
+            .messages
+    )
+}
+
+fn pending_action_ids(
+    app: &App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+) -> Vec<AIAgentActionId> {
+    harness.terminal.read(app, |view, ctx| {
+        view.ai_action_model()
+            .as_ref(ctx)
+            .get_pending_actions_for_conversation(&conversation_id)
+            .map(|action| action.id.clone())
+            .collect()
+    })
+}
+
+/// The harness wraps each model round in a transaction so that it can withdraw a round whose
+/// command it decides not to send, then call the model again in the same request.
+#[test]
+fn a_rollback_withdraws_the_round_from_the_task_the_block_the_snapshot_and_the_next_request() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let (_recorder, events) = record_task_events(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("clean up")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("clean up"))],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message(
+                        "m-think-1",
+                        ROOT,
+                        "req-1",
+                        reasoning("WITHDRAWN thought"),
+                    )],
+                )]),
+                actions(vec![append_reasoning(ROOT, "m-think-1", " goes on")]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-1", ROOT, "req-1", output("WITHDRAWN text"))],
+                )]),
+                actions(vec![append_text(ROOT, "m-out-1", " goes on")]),
+            ],
+        );
+        let before = rendered_output(&app, conversation_id, 0);
+        assert!(before.contains("WITHDRAWN thought goes on"), "{before}");
+        assert!(before.contains("WITHDRAWN text goes on"), "{before}");
+
+        events.lock().unwrap().clear();
+        emit(&mut app, &stream, vec![actions(vec![rollback()])]);
+        let after = rendered_output(&app, conversation_id, 0);
+        assert!(!after.contains("WITHDRAWN"), "{after}");
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            recorded.is_empty(),
+            "the rollback tells no view to redraw: {recorded:?}"
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:clean up"]
+        );
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-1", output("KEPT text"))],
+                )]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("KEPT text"), "{rendered}");
+        assert!(!rendered.contains("WITHDRAWN"), "{rendered}");
+        with_conversation(&app, conversation_id, |conversation| {
+            let exchanges = conversation.root_task_exchanges().collect::<Vec<_>>();
+            assert_eq!(exchanges.len(), 1);
+            let output = exchanges[0].output_status.output().expect("output").get();
+            assert_eq!(output.text_from_agent_reasoning().count(), 0);
+            assert_eq!(output.text_from_agent_output().count(), 1);
+        });
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:clean up", "output:KEPT text"]
+        );
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id)
+        );
+        let restored_rendered = restored_output(&restored, 0);
+        assert!(
+            restored_rendered.contains("KEPT text"),
+            "{restored_rendered}"
+        );
+        assert!(
+            !restored_rendered.contains("WITHDRAWN"),
+            "{restored_rendered}"
+        );
+
+        // The conversation goes on, and a later request withdraws only its own round.
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(
+                TaskId::new(ROOT.to_owned()),
+                vec![user_query_input("again")],
+            )],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-2"),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-uq-2", ROOT, "req-2", user_query("again"))],
+                )]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-3", ROOT, "req-2", output("WITHDRAWN again"))],
+                )]),
+                actions(vec![rollback()]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-4", ROOT, "req-2", output("KEPT again"))],
+                )]),
+                actions(vec![commit()]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec![
+                "user_query:clean up",
+                "output:KEPT text",
+                "user_query:again",
+                "output:KEPT again"
+            ]
+        );
+        let rendered = rendered_output(&app, conversation_id, 1);
+        assert!(rendered.contains("KEPT again"), "{rendered}");
+        assert!(!rendered.contains("WITHDRAWN"), "{rendered}");
+    });
+}
+
+/// Calls are picked up for execution when the stream ends, not when they arrive, so a call a
+/// rollback withdraws before then never runs.
+#[test]
+fn calls_are_picked_up_when_the_stream_ends_so_a_rolled_back_call_never_runs() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("tidy up")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("tidy up"))],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![
+                        message("m-out-1", ROOT, "req-1", output("WITHDRAWN")),
+                        message(
+                            "m-call-1",
+                            ROOT,
+                            "req-1",
+                            harness_shell_call("call-withdrawn", "exit"),
+                        ),
+                    ],
+                )]),
+            ],
+        );
+        let_background_work_settle(&mut app).await;
+        assert!(!has_unfinished_actions(&app, &harness, conversation_id));
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![rollback()]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![
+                        message("m-out-2", ROOT, "req-1", output("KEPT")),
+                        message(
+                            "m-call-2",
+                            ROOT,
+                            "req-1",
+                            harness_shell_call("call-kept", "ls"),
+                        ),
+                    ],
+                )]),
+                actions(vec![commit()]),
+                done(),
+            ],
+        );
+        let_background_work_settle(&mut app).await;
+        assert!(
+            !has_unfinished_actions(&app, &harness, conversation_id),
+            "not even StreamFinished picks the call up"
+        );
+
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            has_unfinished_actions(app, &harness, conversation_id)
+        })
+        .await;
+        assert_eq!(
+            pending_action_ids(&app, &harness, conversation_id),
+            vec![AIAgentActionId::from("call-kept".to_owned())]
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:tidy up", "output:KEPT", "tool_call:call-kept"]
+        );
+    });
+}
+
+/// Why the harness writes the root task and the echoed query before its first transaction.
+#[test]
+fn a_rollback_also_withdraws_a_root_task_or_a_query_echo_written_inside_the_transaction() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![begin()]),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("say hello"))],
+                    ),
+                ]),
+                actions(vec![rollback()]),
+            ],
+        );
+        with_conversation(&app, conversation_id, |conversation| {
+            assert!(
+                conversation.get_root_task().is_none(),
+                "the new root is deleted, and the optimistic root it replaced is gone"
+            );
+            assert!(conversation.compute_active_tasks().is_empty());
+        });
+
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![create_root(ROOT)]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![
+                        message("m-uq-1", ROOT, "req-1", user_query("say hello")),
+                        message("m-out-1", ROOT, "req-1", output("WITHDRAWN")),
+                    ],
+                )]),
+                actions(vec![rollback()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-1", output("KEPT"))],
+                )]),
+            ],
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["output:KEPT"],
+            "the query is gone from the history"
+        );
+    });
+}
+
+/// A rollback puts each task back as it was when the transaction first saved it. Creating a task
+/// and adding messages save it; appending to or replacing a message does not.
+#[test]
+fn a_rollback_restores_each_task_as_the_first_add_inside_the_transaction_found_it() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![
+                            message("m-uq-1", ROOT, "req-1", user_query("say hello")),
+                            message("m-out-1", ROOT, "req-1", output("Hello")),
+                        ],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![append_text(ROOT, "m-out-1", ", appended")]),
+                actions(vec![rollback()]),
+            ],
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:Hello, appended"],
+            "an append alone leaves nothing to restore"
+        );
+        assert!(rendered_output(&app, conversation_id, 0).contains("Hello, appended"));
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-1", output("ADDED"))],
+                )]),
+                actions(vec![append_text(ROOT, "m-out-1", " TWICE")]),
+                actions(vec![rollback()]),
+            ],
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:Hello, appended"],
+            "after an add, a later append to an earlier message is undone too"
+        );
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(!rendered.contains("TWICE"), "{rendered}");
+        assert!(!rendered.contains("ADDED"), "{rendered}");
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![begin()]),
+                actions(vec![replace_text(ROOT, "m-out-1", "Replaced")]),
+                actions(vec![rollback()]),
+            ],
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:Replaced"],
+            "a replacement alone leaves nothing to restore"
+        );
+    });
+}
+
+/// The fallback for withdrawing text without a transaction: rewriting the sent message in place.
+#[test]
+fn replacing_a_streamed_message_redraws_the_block_and_changes_the_next_request_and_the_snapshot() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let (_recorder, events) = record_task_events(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![
+                            message("m-uq-1", ROOT, "req-1", user_query("say hello")),
+                            message("m-out-1", ROOT, "req-1", output("ORIGINAL text")),
+                        ],
+                    ),
+                ]),
+            ],
+        );
+        assert!(rendered_output(&app, conversation_id, 0).contains("ORIGINAL text"));
+
+        events.lock().unwrap().clear();
+        emit(
+            &mut app,
+            &stream,
+            vec![actions(vec![replace_text(
+                ROOT,
+                "m-out-1",
+                "REWRITTEN text",
+            )])],
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            recorded.contains(&"updated_exchange".to_owned()),
+            "the block is told to redraw: {recorded:?}"
+        );
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("REWRITTEN text"), "{rendered}");
+        assert!(!rendered.contains("ORIGINAL"), "{rendered}");
+
+        emit(&mut app, &stream, vec![done()]);
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:REWRITTEN text"]
+        );
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id)
+        );
+        let restored_rendered = restored_output(&restored, 0);
+        assert!(
+            restored_rendered.contains("REWRITTEN text"),
+            "{restored_rendered}"
+        );
+        assert!(
+            !restored_rendered.contains("ORIGINAL"),
+            "{restored_rendered}"
+        );
+    });
+}
+
+/// The client keeps a transaction open across requests, so the harness has to close every
+/// transaction it opens before `StreamFinished`.
+#[test]
+fn a_transaction_left_open_at_stream_end_rolls_back_into_the_previous_request() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("say hello"))],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-1", ROOT, "req-1", output("Hello"))],
+                )]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(
+                TaskId::new(ROOT.to_owned()),
+                vec![user_query_input("again")],
+            )],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-2"),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-uq-2", ROOT, "req-2", user_query("again"))],
+                )]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-2", output("Again"))],
+                )]),
+                actions(vec![rollback()]),
+            ],
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello"],
+            "the rollback goes back to where the first request opened the transaction"
+        );
+        with_conversation(&app, conversation_id, |conversation| {
+            let exchanges = conversation.root_task_exchanges().collect::<Vec<_>>();
+            assert_eq!(exchanges.len(), 1, "the second request's exchange is gone");
+            assert!(
+                !exchanges[0].output_status.is_finished(),
+                "the first exchange is streaming again"
+            );
+        });
+    });
+}
+
+/// What the user keeps when they stop a request in the middle of a round.
+#[test]
+fn stopping_mid_transaction_keeps_the_streamed_round_and_closes_the_transaction() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("say hello"))],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-1", ROOT, "req-1", output("PARTIAL"))],
+                )]),
+            ],
+        );
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        });
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:PARTIAL"]
+        );
+        assert!(rendered_output(&app, conversation_id, 0).contains("PARTIAL"));
+
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(
+                TaskId::new(ROOT.to_owned()),
+                vec![user_query_input("again")],
+            )],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-2"),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-uq-2", ROOT, "req-2", user_query("again"))],
+                )]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-2", output("WITHDRAWN"))],
+                )]),
+                actions(vec![rollback()]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:PARTIAL", "user_query:again"],
+            "the next request's rollback stops at its own transaction"
+        );
+    });
+}
+
+/// A command call with the flags the harness always sends.
+fn harness_shell_call(tool_call_id: &str, command: &str) -> Kind {
+    Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: tool_call_id.to_owned(),
+        tool: Some(Tool::RunShellCommand(
+            api::message::tool_call::RunShellCommand {
+                command: command.to_owned(),
+                is_read_only: false,
+                is_risky: true,
+                wait_until_complete_value: Some(WaitUntilCompleteValue::WaitUntilComplete(true)),
+                ..Default::default()
+            },
+        )),
+    })
+}
+
+/// A read that waits for the command `command_id` to finish.
+fn read_call(tool_call_id: &str, command_id: &str) -> Kind {
+    Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: tool_call_id.to_owned(),
+        tool: Some(Tool::ReadShellCommandOutput(
+            api::message::tool_call::ReadShellCommandOutput {
+                command_id: command_id.to_owned(),
+                delay: Some(Delay::OnCompletion(())),
+            },
+        )),
+    })
+}
+
+fn read_result(tool_call_id: &str, result: api::read_shell_command_output_result::Result) -> Kind {
+    Kind::ToolCallResult(api::message::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        context: None,
+        result: Some(
+            api::message::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "npm run dev".to_owned(),
+                    result: Some(result),
+                },
+            ),
+        ),
+    })
+}
+
+fn read_result_input(tool_call_id: &str, result: ReadShellCommandOutputResult) -> AIAgentInput {
+    AIAgentInput::ActionResult {
+        result: AIAgentActionResult {
+            id: AIAgentActionId::from(tool_call_id.to_owned()),
+            task_id: TaskId::new(ROOT.to_owned()),
+            result: AIAgentActionResultType::ReadShellCommandOutput(result),
+        },
+        context: Arc::new([]),
+    }
+}
+
+/// A later turn on the root task: the request carries `input` and the harness answers with
+/// `messages`.
+async fn root_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    request_id: &str,
+    input: AIAgentInput,
+    messages: Vec<api::Message>,
+) {
+    let (_, stream) = start_request(
+        app,
+        harness,
+        conversation_id,
+        vec![(TaskId::new(ROOT.to_owned()), vec![input])],
+    );
+    emit(
+        app,
+        &stream,
+        vec![init(request_id), actions(vec![add(ROOT, messages)]), done()],
+    );
+    end_stream(app, &stream);
+    settle(app, |app| {
+        with_conversation(app, conversation_id, |conversation| {
+            conversation
+                .root_task_exchanges()
+                .all(|exchange| exchange.output_status.is_finished())
+        })
+    })
+    .await;
+}
+
+/// Step 2 waits on a long-running command without a CLI subtask: after the command's snapshot,
+/// the harness itself sends reads in the root task until the command finishes.
+#[test]
+fn reads_in_the_root_task_round_trip_their_snapshots_and_final_result() {
+    const COMMAND_ID: &str = "blk-1";
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("start the server")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![
+                            message("m-uq-1", ROOT, "req-1", user_query("start the server")),
+                            message(
+                                "m-call-1",
+                                ROOT,
+                                "req-1",
+                                harness_shell_call("call-1", "npm run dev"),
+                            ),
+                        ],
+                    ),
+                ]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().next().expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let action = output.actions().next().expect("the command is an action");
+            assert!(matches!(
+                &action.action,
+                AIAgentActionType::RequestCommandOutput {
+                    is_risky: Some(true),
+                    is_read_only: Some(false),
+                    wait_until_completion: true,
+                    ..
+                }
+            ));
+        });
+
+        root_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-2",
+            command_result_input(
+                "call-1",
+                ROOT,
+                RequestCommandOutputResult::LongRunningCommandSnapshot {
+                    block_id: BlockId::from(COMMAND_ID.to_owned()),
+                    command: "npm run dev".to_owned(),
+                    grid_contents: "listening on 3000".to_owned(),
+                    cursor: String::new(),
+                    is_alt_screen_active: false,
+                    activity: None,
+                },
+            ),
+            vec![
+                message(
+                    "m-result-1",
+                    ROOT,
+                    "req-2",
+                    shell_snapshot("call-1", "npm run dev", COMMAND_ID),
+                ),
+                message("m-read-1", ROOT, "req-2", read_call("read-1", COMMAND_ID)),
+            ],
+        )
+        .await;
+        with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().nth(1).expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let action = output.actions().next().expect("the read is an action");
+            assert_eq!(action.task_id, TaskId::new(ROOT.to_owned()));
+            assert!(matches!(
+                &action.action,
+                AIAgentActionType::ReadShellCommandOutput {
+                    block_id,
+                    delay: Some(ShellCommandDelay::OnCompletion),
+                } if *block_id == BlockId::from(COMMAND_ID.to_owned())
+            ));
+        });
+
+        root_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-3",
+            read_result_input(
+                "read-1",
+                ReadShellCommandOutputResult::LongRunningCommandSnapshot {
+                    command: "npm run dev".to_owned(),
+                    block_id: BlockId::from(COMMAND_ID.to_owned()),
+                    grid_contents: "still listening".to_owned(),
+                    cursor: String::new(),
+                    is_alt_screen_active: false,
+                    is_preempted: true,
+                    activity: None,
+                },
+            ),
+            vec![
+                message(
+                    "m-result-2",
+                    ROOT,
+                    "req-3",
+                    read_result(
+                        "read-1",
+                        api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "still listening".to_owned(),
+                                command_id: COMMAND_ID.to_owned(),
+                                is_preempted: true,
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                ),
+                message("m-read-2", ROOT, "req-3", read_call("read-2", COMMAND_ID)),
+            ],
+        )
+        .await;
+
+        root_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-4",
+            read_result_input(
+                "read-2",
+                ReadShellCommandOutputResult::CommandFinished {
+                    command: "npm run dev".to_owned(),
+                    block_id: BlockId::from(COMMAND_ID.to_owned()),
+                    output: "bye\n".to_owned(),
+                    exit_code: ExitCode::from(0),
+                    start_ts: None,
+                    completed_ts: None,
+                },
+            ),
+            vec![
+                message(
+                    "m-result-3",
+                    ROOT,
+                    "req-4",
+                    read_result(
+                        "read-2",
+                        api::read_shell_command_output_result::Result::CommandFinished(
+                            api::ShellCommandFinished {
+                                output: "bye\n".to_owned(),
+                                exit_code: 0,
+                                command_id: COMMAND_ID.to_owned(),
+                                start_ts: None,
+                                finish_ts: None,
+                            },
+                        ),
+                    ),
+                ),
+                message("m-out-4", ROOT, "req-4", output("The server stopped.")),
+            ],
+        )
+        .await;
+
+        assert_eq!(next_request_task_ids(&app, conversation_id), vec![ROOT]);
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec![
+                "user_query:start the server",
+                "tool_call:call-1",
+                "tool_result:call-1",
+                "tool_call:read-1",
+                "tool_result:read-1",
+                "tool_call:read-2",
+                "tool_result:read-2",
+                "output:The server stopped."
+            ]
+        );
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+        let exchanges = restored.root_task_exchanges().collect::<Vec<_>>();
+        assert_eq!(exchanges.len(), 4);
+        assert!(
+            exchanges[1]
+                .output_status
+                .output()
+                .expect("output")
+                .get()
+                .actions()
+                .any(|action| matches!(
+                    action.action,
+                    AIAgentActionType::ReadShellCommandOutput {
+                        delay: Some(ShellCommandDelay::OnCompletion),
+                        ..
+                    }
+                ))
+        );
+        assert!(matches!(
+            &exchanges[2].input[0]
+                .action_result()
+                .expect("a result")
+                .result,
+            AIAgentActionResultType::ReadShellCommandOutput(
+                ReadShellCommandOutputResult::LongRunningCommandSnapshot {
+                    is_preempted: true,
+                    ..
+                }
+            )
+        ));
+        assert!(matches!(
+            &exchanges[3].input[0].action_result().expect("a result").result,
+            AIAgentActionResultType::ReadShellCommandOutput(
+                ReadShellCommandOutputResult::CommandFinished { output, .. }
+            ) if output == "bye\n"
+        ));
+    });
+}
+
+/// What the harness receives for a read: a snapshot or the final result arrives as the call's
+/// result, while a cancelled read sends nothing, so its call reaches the harness unanswered.
+#[test]
+fn read_results_reach_the_harness_as_call_results_except_a_cancelled_read() {
+    use api::read_shell_command_output_result::Result as ReadOutcome;
+    use api::request::input::tool_call_result::Result as SentResult;
+
+    let sent_snapshot =
+        SentResult::try_from(ReadShellCommandOutputResult::LongRunningCommandSnapshot {
+            command: "npm run dev".to_owned(),
+            block_id: BlockId::from("blk-1".to_owned()),
+            grid_contents: "still listening".to_owned(),
+            cursor: String::new(),
+            is_alt_screen_active: false,
+            is_preempted: true,
+            activity: None,
+        });
+    assert!(matches!(
+        sent_snapshot,
+        Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+            result: Some(ReadOutcome::LongRunningCommandSnapshot(snapshot)),
+            ..
+        })) if snapshot.is_preempted && snapshot.command_id == "blk-1"
+    ));
+
+    let sent_finished = SentResult::try_from(ReadShellCommandOutputResult::CommandFinished {
+        command: "npm run dev".to_owned(),
+        block_id: BlockId::from("blk-1".to_owned()),
+        output: "bye\n".to_owned(),
+        exit_code: ExitCode::from(3),
+        start_ts: None,
+        completed_ts: None,
+    });
+    assert!(matches!(
+        sent_finished,
+        Ok(SentResult::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+            result: Some(ReadOutcome::CommandFinished(finished)),
+            ..
+        })) if finished.exit_code == 3 && finished.output == "bye\n"
+    ));
+
+    assert!(matches!(
+        SentResult::try_from(ReadShellCommandOutputResult::Cancelled),
+        Err(ConvertToAPITypeError::Ignore)
+    ));
+}
+
+/// Starts a command in the pane's terminal that is still running, as an agent's command is once
+/// its snapshot has gone back.
+fn start_long_running_command(
+    app: &mut App,
+    harness: &ControllerHarness,
+) -> (Arc<FairMutex<TerminalModel>>, BlockId) {
+    if !app.read(|ctx| ctx.has_singleton_model::<RecordingController>()) {
+        app.add_singleton_model(|_| RecordingController::new());
+    }
+    let terminal_model = harness.terminal.read(app, |view, _| view.model.clone());
+    let block_id = {
+        let mut model = terminal_model.lock();
+        model.simulate_long_running_block("npm run dev", "listening on 3000");
+        model.active_block_id().clone()
+    };
+    (terminal_model, block_id)
+}
+
+/// A first turn whose only call is a read of the running command `block_id`.
+fn read_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    block_id: &BlockId,
+) {
+    let optimistic_root = optimistic_root_id(app, conversation_id);
+    let (_, stream) = start_request(
+        app,
+        harness,
+        conversation_id,
+        vec![(
+            optimistic_root,
+            vec![user_query_input("wait for the server")],
+        )],
+    );
+    emit(
+        app,
+        &stream,
+        vec![
+            init("req-1"),
+            actions(vec![
+                create_root(ROOT),
+                add(
+                    ROOT,
+                    vec![
+                        message("m-uq-1", ROOT, "req-1", user_query("wait for the server")),
+                        message(
+                            "m-read-1",
+                            ROOT,
+                            "req-1",
+                            read_call("read-1", &block_id.to_string()),
+                        ),
+                    ],
+                ),
+            ]),
+            done(),
+        ],
+    );
+    end_stream(app, &stream);
+}
+
+fn action_status(
+    app: &App,
+    harness: &ControllerHarness,
+    id: &AIAgentActionId,
+) -> Option<AIActionStatus> {
+    harness.terminal.read(app, |view, ctx| {
+        view.ai_action_model().as_ref(ctx).get_action_status(id)
+    })
+}
+
+fn action_result(
+    app: &App,
+    harness: &ControllerHarness,
+    id: &AIAgentActionId,
+) -> Option<Arc<AIAgentActionResult>> {
+    harness.terminal.read(app, |view, ctx| {
+        view.ai_action_model()
+            .as_ref(ctx)
+            .get_action_result(id)
+            .cloned()
+    })
+}
+
+/// The shell's precmd once the command is over, which is what a waiting read listens for.
+fn report_precmd(app: &mut App, harness: &ControllerHarness) {
+    let dispatcher = harness
+        .terminal
+        .read(app, |view, _| view.model_event_dispatcher().clone());
+    dispatcher.update(app, |_, ctx| {
+        ctx.emit(TerminalModelEvent::BlockMetadataReceived(
+            BlockMetadataReceivedEvent {
+                block_metadata: BlockMetadata::new(None, Some("/tmp".to_owned())),
+                block_index: BlockIndex::zero(),
+                is_after_in_band_command: false,
+                is_done_bootstrapping: true,
+            },
+        ));
+    });
+}
+
+/// The read runs without approval and with no CLI subtask, waits past the deadline at which a
+/// command call returns its snapshot while the user's typing still reaches the command, and its
+/// result goes back in the root task.
+#[test]
+fn a_read_in_the_root_task_waits_for_the_running_command_and_reports_it_finished() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
+        let conversation_id = new_conversation(&mut app, &harness);
+        read_turn(&mut app, &harness, conversation_id, &block_id);
+        let read = AIAgentActionId::from("read-1".to_owned());
+        settle(&mut app, |app| {
+            matches!(
+                action_status(app, &harness, &read),
+                Some(AIActionStatus::RunningAsync)
+            )
+        })
+        .await;
+
+        Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION + Duration::from_millis(500)).await;
+        let_background_work_settle(&mut app).await;
+        assert!(matches!(
+            action_status(&app, &harness, &read),
+            Some(AIActionStatus::RunningAsync)
+        ));
+        assert!(
+            !terminal_model
+                .lock()
+                .block_list()
+                .active_block()
+                .is_agent_in_control()
+        );
+        assert!(
+            harness.terminal.update(&mut app, |view, ctx| {
+                view.write_user_bytes_to_pty(b"y".to_vec(), ctx)
+            }),
+            "what the user types goes to the command while the read waits"
+        );
+
+        terminal_model.lock().finish_block();
+        report_precmd(&mut app, &harness);
+        settle(&mut app, |app| {
+            action_result(app, &harness, &read).is_some()
+        })
+        .await;
+        let result = action_result(&app, &harness, &read).expect("the read finished");
+        assert_eq!(result.task_id, TaskId::new(ROOT.to_owned()));
+        assert!(
+            matches!(
+                &result.result,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::CommandFinished {
+                        block_id: finished,
+                        output,
+                        ..
+                    }
+                ) if *finished == block_id && output.contains("listening on 3000")
+            ),
+            "{:?}",
+            result.result
+        );
+
+        settle(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().count() == 2
+            })
+        })
+        .await;
+        with_conversation(&app, conversation_id, |conversation| {
+            let follow_up = conversation.root_task_exchanges().nth(1).expect("exchange");
+            let sent = follow_up.input[0]
+                .action_result()
+                .expect("the follow-up carries the read's result");
+            assert_eq!(sent.id, read);
+            assert_eq!(sent.task_id, TaskId::new(ROOT.to_owned()));
+        });
+    });
+}
+
+/// Cancelling the conversation during a read ends the wait but leaves the command running in the
+/// terminal. A follow-up query cancels this way. The Stop button does not while a command runs: it
+/// interrupts the command instead.
+#[test]
+fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
+        let conversation_id = new_conversation(&mut app, &harness);
+        read_turn(&mut app, &harness, conversation_id, &block_id);
+        let read = AIAgentActionId::from("read-1".to_owned());
+        settle(&mut app, |app| {
+            matches!(
+                action_status(app, &harness, &read),
+                Some(AIActionStatus::RunningAsync)
+            )
+        })
+        .await;
+
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        });
+        settle(&mut app, |app| {
+            action_result(app, &harness, &read).is_some()
+        })
+        .await;
+        assert!(matches!(
+            action_result(&app, &harness, &read)
+                .expect("the read ended")
+                .result,
+            AIAgentActionResultType::ReadShellCommandOutput(
+                ReadShellCommandOutputResult::Cancelled
+            )
+        ));
+        {
+            let model = terminal_model.lock();
+            assert_eq!(model.active_block_id(), &block_id);
+            assert!(model.block_list().active_block().is_executing());
+        }
+        let_background_work_settle(&mut app).await;
+        assert_eq!(
+            conversation_status(&app, conversation_id),
+            Some(ConversationStatus::Cancelled)
+        );
+        assert_eq!(
+            with_conversation(&app, conversation_id, |c| c.root_task_exchanges().count()),
+            1,
+            "a cancelled read sends no follow-up"
+        );
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:wait for the server", "tool_call:read-1"],
+            "the next request carries the read without a result"
+        );
     });
 }
