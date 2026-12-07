@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use api::any_file_content::Content;
-use api::message::tool_call::Tool as Action;
 use api::message::tool_call::read_files::File;
+use api::message::tool_call::{ReadFiles, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
 use api::read_files_result::{FailedRead, Result as Read};
 use serde_json::{Map, Value, json};
@@ -39,12 +39,17 @@ get an error back.
 - You can read several files in one call. Reading the files that are likely to be useful in one \
 batch is better than one call per file.";
 
-/// The longest text one result gives the model. A longer one is cut at a line boundary and says
-/// where it stopped.
+/// The most bytes of lines one result shows. A longer result is cut at a line boundary and ends
+/// with a note on where it stopped.
 pub(super) const MAX_RESULT_BYTES: usize = 50_000;
 
 /// The protocol's end of a range that runs to the end of the file.
 const TO_THE_END: u32 = u32::MAX;
+
+/// The highest line number a range may name: a protocol range excludes its end, which is a `u32`.
+const MAX_LINE: u32 = u32::MAX - 1;
+
+const ITEM_MEMBERS: [&str; 2] = ["path", "ranges"];
 
 fn parameters() -> Value {
     json!({
@@ -77,6 +82,11 @@ fn parameters() -> Value {
 }
 
 fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
+    if let Some(unknown) = arguments.keys().find(|key| *key != "files") {
+        return Err(format!(
+            "`{unknown}` is not an argument of this tool, which takes only `files`"
+        ));
+    }
     let files = match arguments.get("files") {
         Some(Value::Array(files)) if !files.is_empty() => files,
         Some(_) => return Err("`files` must be an array with at least one item".to_owned()),
@@ -87,16 +97,21 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         .enumerate()
         .map(|(index, file)| file_to_read(index, file))
         .collect::<Result<_, _>>()?;
-    Ok(Action::ReadFiles(api::message::tool_call::ReadFiles {
-        files,
-    }))
+    Ok(Action::ReadFiles(ReadFiles { files }))
 }
 
 fn file_to_read(index: usize, file: &Value) -> Result<File, String> {
-    // A bare path string is accepted for an item that names no ranges.
     let (path, ranges) = match file {
         Value::String(path) => (Some(path.as_str()), None),
-        Value::Object(file) => (file.get("path").and_then(Value::as_str), file.get("ranges")),
+        Value::Object(file) => {
+            if let Some(unknown) = file.keys().find(|key| !ITEM_MEMBERS.contains(&key.as_str())) {
+                return Err(format!(
+                    "`files[{index}].{unknown}` is not a member of an item, which has only \
+                     `path` and `ranges`"
+                ));
+            }
+            (file.get("path").and_then(Value::as_str), file.get("ranges"))
+        }
         _ => return Err(format!("`files[{index}]` must be an object with a `path`")),
     };
     let path = path
@@ -120,10 +135,11 @@ fn file_to_read(index: usize, file: &Value) -> Result<File, String> {
     })
 }
 
-/// Lines `first` to `last`, both included; no `last` runs to the end of the file.
+/// A range of lines the model asked for.
 #[derive(Clone, Copy)]
 struct Lines {
     first: u32,
+    /// The last line, included; `None` runs to the end of the file.
     last: Option<u32>,
 }
 
@@ -132,16 +148,25 @@ fn lines(index: usize, range: &Value) -> Result<Lines, String> {
     let invalid = || {
         format!("`files[{index}].ranges` holds {range}, which is not a line range like \"10-20\"")
     };
+    let line = |text: &str| {
+        let number: u64 = text.parse().map_err(|_| invalid())?;
+        u32::try_from(number)
+            .ok()
+            .filter(|number| *number <= MAX_LINE)
+            .ok_or_else(|| {
+                format!("`files[{index}].ranges` holds {range}, but line numbers go up to {MAX_LINE}")
+            })
+    };
     let text = range.as_str().ok_or_else(invalid)?.trim();
     let (first, last) = match text.split_once('-') {
         Some((first, last)) => (first.trim(), Some(last.trim())),
         None => (text, None),
     };
-    let first: u32 = first.parse().map_err(|_| invalid())?;
+    let first = line(first)?;
     let last = match last {
         None => Some(first),
         Some("") => None,
-        Some(last) => Some(last.parse().map_err(|_| invalid())?),
+        Some(last) => Some(line(last)?),
     };
     if first == 0 {
         return Err(format!(
@@ -205,20 +230,69 @@ enum Segment<'a> {
     Binary(&'a api::BinaryFileContent),
 }
 
-/// One line of the result and where it comes from.
+/// One line of the result.
 struct Line<'a> {
     text: String,
+    /// The file the line is about.
     path: &'a str,
-    /// The file's line number, for a line of its contents.
-    number: Option<u32>,
+    /// The read the line belongs to, counted across the result. A file read in several ranges has
+    /// one read per range.
+    part: usize,
+    kind: LineKind,
 }
 
-impl<'a> Line<'a> {
-    fn other(path: &'a str, text: String) -> Self {
-        Self {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    /// The line that names the file of a read, or the blank line before it.
+    Header,
+    /// A line of the file, with its line number.
+    Numbered(u32),
+    /// What the result says about the file besides its lines.
+    Note,
+}
+
+/// The lines of a result, read by read.
+#[derive(Default)]
+struct Output<'a> {
+    lines: Vec<Line<'a>>,
+    parts: usize,
+}
+
+impl<'a> Output<'a> {
+    /// Starts the lines of the next read, about `path`.
+    fn start(&mut self, path: &'a str) {
+        let part = self.parts;
+        self.parts += 1;
+        if part > 0 {
+            self.lines.push(Line {
+                text: String::new(),
+                path,
+                part,
+                kind: LineKind::Header,
+            });
+        }
+        self.lines.push(Line {
+            text: header(path),
+            path,
+            part,
+            kind: LineKind::Header,
+        });
+    }
+
+    fn push(&mut self, kind: LineKind, text: String) {
+        let last = self.lines.last().expect("a read starts with its header");
+        let (path, part) = (last.path, last.part);
+        self.lines.push(Line {
             text,
             path,
-            number: None,
+            part,
+            kind,
+        });
+    }
+
+    fn push_numbered<'l>(&mut self, first: u32, lines: impl Iterator<Item = &'l str>) {
+        for (number, line) in (first..=u32::MAX).zip(lines) {
+            self.push(LineKind::Numbered(number), format!("{number}|{line}"));
         }
     }
 }
@@ -227,64 +301,74 @@ fn render_files<'a>(
     segments: impl Iterator<Item = Segment<'a>>,
     failed: &'a [FailedRead],
 ) -> String {
-    let mut lines = Vec::new();
+    let mut output = Output::default();
     for segment in segments {
         match segment {
             Segment::Text(file) => {
-                let path = file.file_path.as_str();
-                push_header(&mut lines, path);
-                let first = file
-                    .line_range
-                    .as_ref()
-                    .map_or(1, |range| range.start.max(1));
-                let start = lines.len();
-                lines.extend(
-                    (first..)
-                        .zip(file.content.lines())
-                        .map(|(number, line)| Line {
-                            text: format!("{number}|{line}"),
-                            path,
-                            number: Some(number),
-                        }),
-                );
-                if lines.len() == start {
-                    let empty = match file.line_range {
-                        Some(_) => "There are no lines in the requested range.",
-                        None => "The file is empty.",
-                    };
-                    lines.push(Line::other(path, empty.to_owned()));
+                output.start(&file.file_path);
+                match &file.line_range {
+                    None => whole_file(&mut output, &file.content),
+                    Some(range) => file_range(&mut output, range, &file.content),
                 }
             }
             Segment::Binary(file) => {
                 let path = file.file_path.as_str();
-                push_header(&mut lines, path);
-                lines.push(Line::other(
-                    path,
+                output.start(path);
+                output.push(
+                    LineKind::Note,
                     format!(
                         "{}, {} bytes. The contents are not shown.",
                         binary_kind(path, &file.data),
                         file.data.len()
                     ),
-                ));
+                );
             }
         }
     }
     for failed in failed {
-        push_header(&mut lines, &failed.path);
-        lines.push(Line::other(
-            &failed.path,
-            format!("Error: {}", failed.message),
-        ));
+        output.start(&failed.path);
+        output.push(LineKind::Note, format!("Error: {}", failed.message));
     }
-    capped(&lines)
+    capped(&output.lines)
 }
 
-/// A blank line between files, then the line that names the file.
-fn push_header<'a>(lines: &mut Vec<Line<'a>>, path: &'a str) {
-    if !lines.is_empty() {
-        lines.push(Line::other(path, String::new()));
+fn whole_file(output: &mut Output, content: &str) {
+    if content.is_empty() {
+        output.push(LineKind::Note, "The file is empty.".to_owned());
     }
-    lines.push(Line::other(path, format!("File: {path}")));
+    output.push_numbered(1, content.lines());
+}
+
+/// The client ends the content of a range, and of a read it cut short, without the newline of its
+/// last line, so a blank last line is a line of its own.
+fn file_range(output: &mut Output, range: &api::FileContentLineRange, content: &str) {
+    let lines: Vec<&str> = match content {
+        "" => Vec::new(),
+        content => content.split('\n').collect(),
+    };
+    let first = range.start.max(1);
+    output.push_numbered(first, lines.iter().copied());
+    // A read the client cut short at its size limit ends its range before the lines it holds; a
+    // whole one ends the range after them.
+    let shown = u64::try_from(lines.len()).unwrap_or(u64::MAX);
+    let next = u64::from(first).saturating_add(shown);
+    if u64::from(range.end) < next.max(u64::from(first) + 1) {
+        output.push(
+            LineKind::Note,
+            format!(
+                "Line {next} is too long to show, so the read stopped before it. To read past it, \
+                 use a line range that starts at line {}.",
+                next.saturating_add(1)
+            ),
+        );
+    } else if lines.is_empty() {
+        output.push(
+            LineKind::Note,
+            "No text in the requested range: it is past the end of the file, or it holds a single \
+             blank line."
+                .to_owned(),
+        );
+    }
 }
 
 /// The lines joined, up to [`MAX_RESULT_BYTES`], then a note on where they stopped.
@@ -294,7 +378,7 @@ fn capped(lines: &[Line]) -> String {
         let separator = usize::from(!text.is_empty());
         if text.len() + separator + line.text.len() > MAX_RESULT_BYTES {
             text.push_str("\n\n");
-            text.push_str(&cut_note(&lines[..index], &lines[index..]));
+            text.push_str(&cut_note(&lines[index..]));
             return text;
         }
         if separator == 1 {
@@ -305,31 +389,71 @@ fn capped(lines: &[Line]) -> String {
     text
 }
 
-fn cut_note(shown: &[Line], rest: &[Line]) -> String {
-    let path = rest[0].path;
-    let stopped_after = shown
-        .last()
-        .filter(|line| line.path == path)
-        .and_then(|line| line.number);
-    let mut note = match stopped_after {
-        Some(number) => format!(
-            "[Cut short at {MAX_RESULT_BYTES} bytes: {path} stopped after line {number}. Read the \
-             rest with a line range that starts at line {}.",
-            number.saturating_add(1)
-        ),
-        None => format!("[Cut short at {MAX_RESULT_BYTES} bytes, before {path}."),
+/// Says where the result stops, given the lines it leaves out.
+fn cut_note(rest: &[Line]) -> String {
+    let next = &rest[0];
+    let mut note = format!("[Cut short at {MAX_RESULT_BYTES} bytes");
+    let cut_part = match next.kind {
+        LineKind::Numbered(number) => {
+            let path = next.path;
+            if fits_alone(next) {
+                note.push_str(&format!(
+                    ": {path} stops before line {number}. Read on with a line range that starts \
+                     at line {number}."
+                ));
+            } else {
+                note.push_str(&format!(
+                    ": line {number} of {path} is longer than that on its own, so it is not shown."
+                ));
+                let following = number.checked_add(1);
+                if let (Some(following), Some(line)) = (following, rest.get(1))
+                    && line.part == next.part
+                    && line.kind == LineKind::Numbered(following)
+                {
+                    note.push_str(&format!(
+                        " Read on with a line range that starts at line {following}."
+                    ));
+                }
+            }
+            Some(next.part)
+        }
+        LineKind::Header | LineKind::Note => {
+            note.push('.');
+            None
+        }
     };
-    let mut not_shown: Vec<&str> = Vec::new();
-    for line in rest.iter().skip_while(|line| line.path == path) {
-        if !not_shown.contains(&line.path) {
-            not_shown.push(line.path);
+    let mut not_shown: Vec<(usize, &str, Option<u32>)> = Vec::new();
+    for line in rest.iter().filter(|line| Some(line.part) != cut_part) {
+        let number = match line.kind {
+            LineKind::Numbered(number) => Some(number),
+            LineKind::Header | LineKind::Note => None,
+        };
+        match not_shown.last_mut() {
+            Some((part, _, first)) if *part == line.part => *first = first.or(number),
+            _ => not_shown.push((line.part, line.path, number)),
         }
     }
     if !not_shown.is_empty() {
+        let not_shown: Vec<String> = not_shown
+            .into_iter()
+            .map(|(_, path, first)| match first {
+                Some(first) if first > 1 => format!("{path} from line {first}"),
+                Some(_) | None => path.to_owned(),
+            })
+            .collect();
         note.push_str(&format!(" Not shown: {}.", not_shown.join(", ")));
     }
     note.push(']');
     note
+}
+
+fn header(path: &str) -> String {
+    format!("File: {path}")
+}
+
+/// Whether `line` fits in a result that holds nothing else but its file's header.
+fn fits_alone(line: &Line) -> bool {
+    header(line.path).len() + 1 + line.text.len() <= MAX_RESULT_BYTES
 }
 
 /// The kind of binary data, told by its first bytes, else by the file's extension.

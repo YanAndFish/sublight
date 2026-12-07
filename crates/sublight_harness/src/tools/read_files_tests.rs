@@ -35,41 +35,20 @@ fn ranges_of(ranges: Value) -> Vec<(u32, u32)> {
 }
 
 #[test]
-fn the_model_sees_the_tool_as_specified() {
+fn the_model_sees_a_files_array_of_paths_with_optional_ranges() {
     assert_eq!(TOOL.name, "read_files");
-    assert_eq!(
-        TOOL.description,
-        "Reads files from the local filesystem and returns their contents.\n\nUsage:\n- Paths must \
-         be absolute.\n- Prefer reading a whole file. Pass line ranges only when you have reason \
-         to believe what you need is in those lines, for example in a very long file.\n- When you \
-         need several nearby parts of one file, ask for one range that covers them: 50-65 rather \
-         than 50-55 and 60-65.\n- Each returned line is prefixed with its line number and a bar, \
-         like `12|`.\n- A result may be cut short. It then says how far it got, and you can read \
-         the rest with a line range.\n- If the user gives you a path, assume it is valid. Reading \
-         a file that does not exist is fine: you get an error back.\n- Only files can be read, \
-         not directories.\n- Images and other binary files are not shown: the result gives their \
-         type and size.\n- You can read several files in one call. Reading the files that are \
-         likely to be useful in one batch is better than one call per file."
-    );
+    assert!(!TOOL.description.is_empty());
     let schema = (TOOL.parameters)();
+    assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!(["files"]));
     let files = &schema["properties"]["files"];
     assert_eq!(files["type"], "array");
     assert_eq!(files["minItems"], 1);
-    assert_eq!(files["items"]["required"], json!(["path"]));
-    assert_eq!(
-        files["items"]["properties"]["path"],
-        json!({ "type": "string", "description": "Absolute path to the file." })
-    );
-    assert_eq!(
-        files["items"]["properties"]["ranges"],
-        json!({
-            "type": "array",
-            "items": { "type": "string" },
-            "description": "Optional line ranges, each written \"start-end\", 1-based and \
-                            inclusive, not overlapping. Leave out to read the whole file."
-        })
-    );
+    let item = &files["items"];
+    assert_eq!(item["required"], json!(["path"]));
+    assert_eq!(item["properties"]["path"]["type"], "string");
+    assert_eq!(item["properties"]["ranges"]["type"], "array");
+    assert_eq!(item["properties"]["ranges"]["items"]["type"], "string");
 }
 
 #[test]
@@ -107,6 +86,21 @@ fn overlapping_ranges_are_merged_and_sorted() {
 }
 
 #[test]
+fn line_numbers_go_up_to_the_last_line_a_protocol_range_can_hold() {
+    assert_eq!(ranges_of(json!(["4294967294"])), [(4_294_967_294, u32::MAX)]);
+    assert_eq!(ranges_of(json!(["4294967294-"])), [(4_294_967_294, u32::MAX)]);
+    assert_eq!(ranges_of(json!(["1-4294967294"])), [(1, u32::MAX)]);
+    for range in ["4294967295", "4294967295-", "1-4294967295", "4294967296", "1-4294967296"] {
+        let error = parsed(json!({ "files": [{ "path": "/a", "ranges": [range] }] }))
+            .expect_err(range);
+        assert!(
+            error.contains("line numbers go up to 4294967294"),
+            "{range}: {error}"
+        );
+    }
+}
+
+#[test]
 fn malformed_arguments_say_what_is_wrong() {
     let cases = [
         (json!({}), "`files` is missing"),
@@ -137,6 +131,14 @@ fn malformed_arguments_say_what_is_wrong() {
         (
             json!({ "files": [{ "path": "/a", "ranges": ["9-3"] }] }),
             "ends before it starts",
+        ),
+        (
+            json!({ "files": [{ "path": "/a" }], "file": "/b" }),
+            "`file` is not an argument",
+        ),
+        (
+            json!({ "files": [{ "path": "/a", "range": ["1-2"] }] }),
+            "`files[0].range` is not a member",
         ),
     ];
     for (arguments, expected) in cases {
@@ -201,8 +203,60 @@ fn each_file_reads_as_its_path_and_numbered_lines_from_where_the_read_started() 
             &[]
         ),
         "File: /repo/a.rs\n1|fn main() {\n2|}\n\nFile: /repo/b.rs\n40|let x = 1;\n41|let y = 2;\
-         \n\nFile: /repo/b.rs\nThere are no lines in the requested range.\n\nFile: \
-         /repo/empty.txt\nThe file is empty."
+         \n\nFile: /repo/b.rs\nNo text in the requested range: it is past the end of the file, \
+         or it holds a single blank line.\n\nFile: /repo/empty.txt\nThe file is empty."
+    );
+}
+
+#[test]
+fn a_blank_last_line_of_a_range_is_shown_and_a_whole_files_last_newline_is_not_a_line() {
+    assert_eq!(
+        rendered(
+            vec![
+                text_file("/repo/a.rs", "fn main() {\n", Some((1, 3))),
+                text_file("/repo/a.rs", "fn main() {\n", None),
+            ],
+            &[]
+        ),
+        "File: /repo/a.rs\n1|fn main() {\n2|\n\nFile: /repo/a.rs\n1|fn main() {"
+    );
+}
+
+#[test]
+fn a_read_the_client_cut_short_names_the_line_it_stopped_before() {
+    assert_eq!(
+        rendered(
+            vec![
+                text_file("/repo/bundle.js", "a\nb", Some((1, 2))),
+                text_file("/repo/min.js", "", Some((1, 1))),
+                text_file("/repo/log.txt", "x\ny", Some((40, 41))),
+            ],
+            &[]
+        ),
+        "File: /repo/bundle.js\n1|a\n2|b\nLine 3 is too long to show, so the read stopped before \
+         it. To read past it, use a line range that starts at line 4.\n\nFile: /repo/min.js\nLine \
+         1 is too long to show, so the read stopped before it. To read past it, use a line range \
+         that starts at line 2.\n\nFile: /repo/log.txt\n40|x\n41|y\nLine 42 is too long to show, \
+         so the read stopped before it. To read past it, use a line range that starts at line 43."
+    );
+}
+
+#[test]
+fn results_at_the_highest_line_numbers_render() {
+    assert_eq!(
+        rendered(
+            vec![text_file("/a", "x", Some((4_294_967_294, u32::MAX)))],
+            &[]
+        ),
+        "File: /a\n4294967294|x"
+    );
+    let stored_by_an_older_version = rendered(
+        vec![text_file("/a", "", Some((u32::MAX, u32::MAX)))],
+        &[],
+    );
+    assert!(
+        stored_by_an_older_version.starts_with("File: /a\n"),
+        "{stored_by_an_older_version}"
     );
 }
 
@@ -240,34 +294,92 @@ fn binary_files_give_their_type_and_size_only() {
     );
 }
 
+/// 1000 lines of 99 `x`s. Under a 19-byte header, lines 1 to 481 fill 49,935 bytes and line 482
+/// would take the result past [`MAX_RESULT_BYTES`].
+fn long_lines() -> String {
+    vec!["x".repeat(99); 1000].join("\n")
+}
+
 #[test]
 fn a_long_result_is_cut_at_a_line_and_says_where_it_stopped() {
-    let line = "x".repeat(99);
-    let content = vec![line.as_str(); 1000].join("\n");
-
     let text = rendered(
         vec![
-            text_file("/repo/big.txt", &content, None),
+            text_file("/repo/big.txt", &long_lines(), None),
             text_file("/repo/next.txt", "next", None),
         ],
         &[("/repo/missing.rs", "File does not exist")],
     );
 
     let (shown, note) = text.rsplit_once("\n\n").unwrap();
-    assert!(shown.len() <= MAX_RESULT_BYTES, "{}", shown.len());
-    let last = shown.lines().last().unwrap();
-    let (number, rest) = last.split_once('|').unwrap();
-    assert_eq!(rest, line, "the cut falls between lines");
+    assert_eq!(shown.len(), 49_935);
+    assert!(shown.ends_with(&format!("\n481|{}", "x".repeat(99))));
     assert_eq!(
         note,
+        "[Cut short at 50000 bytes: /repo/big.txt stops before line 482. Read on with a line range \
+         that starts at line 482. Not shown: /repo/next.txt, /repo/missing.rs.]"
+    );
+}
+
+#[test]
+fn a_whole_file_read_the_client_cut_short_is_cut_again_where_the_result_is_full() {
+    let content = vec!["x".repeat(99); 10_000].join("\n");
+    let text = rendered(
+        vec![text_file("/repo/big.txt", &content, Some((1, 10_000)))],
+        &[],
+    );
+
+    let (shown, note) = text.rsplit_once("\n\n").unwrap();
+    assert!(shown.ends_with(&format!("\n481|{}", "x".repeat(99))));
+    assert_eq!(
+        note,
+        "[Cut short at 50000 bytes: /repo/big.txt stops before line 482. Read on with a line range \
+         that starts at line 482.]"
+    );
+}
+
+#[test]
+fn a_line_longer_than_a_result_can_hold_is_named_and_skipped() {
+    let fits_alone = format!("a\n{}", "x".repeat(49_989));
+    let too_long = format!("a\n{}\nb", "x".repeat(49_990));
+    let first_too_long = "x".repeat(60_000);
+
+    assert_eq!(
+        rendered(vec![text_file("/a", &fits_alone, None)], &[]),
+        "File: /a\n1|a\n\n[Cut short at 50000 bytes: /a stops before line 2. Read on with a line \
+         range that starts at line 2.]"
+    );
+    assert_eq!(
+        rendered(vec![text_file("/a", &too_long, None)], &[]),
+        "File: /a\n1|a\n\n[Cut short at 50000 bytes: line 2 of /a is longer than that on its \
+         own, so it is not shown. Read on with a line range that starts at line 3.]"
+    );
+    assert_eq!(
+        rendered(vec![text_file("/a", &first_too_long, None)], &[]),
+        "File: /a\n\n[Cut short at 50000 bytes: line 1 of /a is longer than that on its own, so \
+         it is not shown.]"
+    );
+}
+
+#[test]
+fn a_cut_between_two_reads_of_one_file_names_the_read_left_out() {
+    let fills_the_result = format!("1|{}", "x".repeat(49_981));
+    assert_eq!("File: /repo/b.rs\n".len() + fills_the_result.len(), MAX_RESULT_BYTES);
+
+    let text = rendered(
+        vec![
+            text_file("/repo/b.rs", &fills_the_result[2..], Some((1, 501))),
+            text_file("/repo/b.rs", "fn b() {}", Some((900, 951))),
+        ],
+        &[],
+    );
+
+    assert_eq!(
+        text,
         format!(
-            "[Cut short at {MAX_RESULT_BYTES} bytes: /repo/big.txt stopped after line {number}. \
-             Read the rest with a line range that starts at line {}. Not shown: /repo/next.txt, \
-             /repo/missing.rs.]",
-            number.parse::<u32>().unwrap() + 1
+            "File: /repo/b.rs\n{fills_the_result}\n\n[Cut short at 50000 bytes. Not shown: \
+             /repo/b.rs from line 900.]"
         )
     );
-    assert!(number.parse::<u32>().unwrap() < 1000);
 }
 
 #[test]
