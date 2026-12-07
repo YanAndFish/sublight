@@ -58,6 +58,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 
 /// Answers `request` with the model at `endpoint`.
 ///
+/// The conversation is pinned to the harness once the endpoint responds, with any status: a
+/// conversation without a harness token then gets a second `StreamInit` carrying one, before any
+/// output.
+///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
 pub fn run(
@@ -66,7 +70,12 @@ pub fn run(
     env: HarnessEnv,
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
-        let (opening, opened) = open(Turn::from_request(request), true /* pin */, &env);
+        let turn = Turn::from_request(request);
+        let pinned = turn
+            .conversation_token
+            .as_deref()
+            .is_some_and(is_harness_conversation);
+        let (opening, opened) = open(turn, &env);
         for event in opening {
             yield event;
         }
@@ -89,6 +98,7 @@ pub fn run(
         });
         let messages = transcript::chat_messages(system_prompt, &history);
         let http_request = client::chat_request(&endpoint, &messages, &env.user_agent);
+        let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
         let mut writer = OutputWriter::new(stamp);
         let started = env.clock.instant();
         let mut retries = 0;
@@ -102,6 +112,13 @@ pub fn run(
             let mut outcome = Err(Failure::Incomplete);
             while let Some(step) = steps.next().await {
                 match step {
+                    Step::Responded => {
+                        if let Some(request_id) = pending_pin.take() {
+                            let token =
+                                format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+                            yield events::stream_init(token, request_id);
+                        }
+                    }
                     Step::Delta(delta) => {
                         for action in writer.write(delta) {
                             yield events::action(action);
@@ -162,7 +179,7 @@ pub fn refuse(
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
         log::debug!("Refusing a request: {error}");
-        let (opening, opened) = open(Turn::from_request(request), false /* pin */, &env);
+        let (opening, opened) = open(Turn::from_request(request), &env);
         for event in opening {
             yield event;
         }
@@ -200,13 +217,9 @@ struct Opened {
 
 /// The events that open every stream: `StreamInit`, the root task on a first request, and the new
 /// inputs written back to the root task. Returns them with what the model call needs, or with the
-/// reason the request cannot be answered. With `pin`, a request the harness can answer carries a
-/// harness token; any other keeps its token, or gets one without the mark.
-fn open(
-    turn: Turn,
-    pin: bool,
-    env: &HarnessEnv,
-) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+/// reason the request cannot be answered. The `StreamInit` keeps the conversation's token, or gives
+/// it one without the harness mark.
+fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
     let Turn {
         conversation_token,
         root,
@@ -214,12 +227,7 @@ fn open(
     } = turn;
     let request_id = env.ids.new_id();
     let (actions, opened) = prepare(root, input, &request_id, env);
-    let conversation_id = match (conversation_token, pin && opened.is_ok()) {
-        (Some(token), true) if is_harness_conversation(&token) => token,
-        (Some(_) | None, true) => format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id()),
-        (Some(token), false) => token,
-        (None, false) => env.ids.new_id(),
-    };
+    let conversation_id = conversation_token.unwrap_or_else(|| env.ids.new_id());
     let opening = iter::once(events::stream_init(conversation_id, request_id))
         .chain(actions.into_iter().map(events::action))
         .collect();

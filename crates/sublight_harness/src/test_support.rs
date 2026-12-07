@@ -498,6 +498,17 @@ pub(crate) fn init(events: &[api::ResponseEvent]) -> &StreamInit {
     }
 }
 
+/// Every `StreamInit`, in order.
+pub(crate) fn inits(events: &[api::ResponseEvent]) -> Vec<&StreamInit> {
+    events
+        .iter()
+        .filter_map(|event| match &event.r#type {
+            Some(Type::Init(init)) => Some(init),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
     let finished: Vec<_> = events
         .iter()
@@ -594,8 +605,10 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn apply(&mut self, events: &[api::ResponseEvent]) {
-        let init = init(events);
-        self.token = Some(init.conversation_id.clone());
+        init(events);
+        self.token = inits(events)
+            .last()
+            .map(|init| init.conversation_id.clone());
         finished(events);
         for action in actions(events) {
             match action {

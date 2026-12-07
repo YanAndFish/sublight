@@ -51,6 +51,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 |---|---|
 | 新对话的根任务是客户端乐观创建的，没有协议侧的来源，所以首个请求的 `tasks` 是空的。请求的输入里也不带任务 id，harness 拿不到乐观任务的 id | 【读码】`conversation.rs:487`、`task.rs:147`、`controller.rs:3420`；【测试】 |
 | 流必须以 `StreamInit` 开头；它的 `conversation_id` 成为对话的服务端令牌，之后每个请求带回来，重启恢复后仍在。不发 `StreamInit`，后面的 `AddMessagesToTask` 报 `OutputNeverInitialized`，**根任务同时被删掉** | 【读码】`conversation.rs:2399-2428`、`task.rs:1025-1031`；【测试】 |
+| 同一个流里可以再发一个 `request_id` 相同的 `StreamInit`，在 `ClientActions` 之后也行：客户端换上新的令牌并落盘，根任务、已回写的提问和之后的输出不受影响，不多开回合。旧令牌留在按令牌找对话的索引里，仍指向这个对话 | 【读码】`conversation.rs:2399-2428,5040-5066`、`history_model.rs:1524-1570`；【测试】 |
 | 首个请求必须恰好发一次不带父任务的 `CreateTask`，任务 id 由 harness 定。在它之前往 harness 自定的 id 发 `AddMessagesToTask` 报 `TaskNotFound`，补发 `CreateTask` 后能恢复正常。之后的请求再发一次根 `CreateTask` 报 `UnexpectedUpgrade`，**根任务被删掉，对话就此坏掉** | 【读码】`conversation.rs:3097-3125`、`task.rs:37,77,210`；【测试】 |
 | 在 `StreamInit` 之前发带父任务的 `CreateTask`，客户端 **panic** | 【读码】`task.rs:283-292` 的 `expect`；【测试】 |
 | 用户的提问和每个工具结果，harness **必须作为消息回写**到任务里（`AddMessagesToTask`）。Native 驱动下客户端不自己写。不回写的话当场界面正常，但下一个请求的历史里没有提问和结果，落盘摘要的首条提问是空的（历史列表会因此跳过这个对话），恢复出来的回合输入是空的；没有结果的工具调用恢复时变成"已取消" | 【读码】`conversation_driver.rs:44-49`、`task.rs:640-646`、`convert_conversation.rs:387-470,1535,2039`；【测试】。历史列表实际怎么显示【未验证】 |
@@ -238,7 +239,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 - 先用一个全局设置切换（"Agent 引擎：直连模型 / 外部代理"）。
 - 按对话选引擎后移单列。届时引擎记录落在应用状态目录下的旁路文件（仿 M3 的连接记录），不动数据库结构；对话建立后不能换引擎。
 - **默认是"直连模型"**（U4 余项，2026-12-05）。没配端点时提交提示得到一张卡片，写明去添加端点或把引擎切到外部代理，不静默回退。
-- **对话钉在答过它的引擎上**，只有没被答过的对话跟随全局设置。判定依次看四条：内存里的驱动是 `ExternalHarness` 就是外部代理；会话令牌带 harness 的前缀就是直连；有 M3 的连接记录就是外部代理；都不是就看设置。不能只看"有没有会话令牌"：M3 在连接记录写入之前也会生成令牌。"没有端点"那张卡片用的是不带前缀的令牌，所以那个对话仍然没钉住，切引擎后可以原地重试：外部代理接手后，卡片上的 Retry 让它重发对话里还没有回答的那条提问，没有这样的提问时以 "Nothing to retry" 卡片结束。harness 在调模型之前就拒绝的其他请求（不支持的输入、没有可重试的提问）同样不钉住；请求到了端点就钉住，不论成败。实现在 `app/src/ai/native_harness/engine.rs` 和 `controller/native_engine.rs`。
+- **对话钉在答过它的引擎上**，只有没被答过的对话跟随全局设置。判定依次看四条：内存里的驱动是 `ExternalHarness` 就是外部代理；会话令牌带 harness 的前缀就是直连；有 M3 的连接记录就是外部代理；都不是就看设置。不能只看"有没有会话令牌"：M3 在连接记录写入之前也会生成令牌。"没有端点"那张卡片用的是不带前缀的令牌，所以那个对话仍然没钉住，切引擎后可以原地重试：外部代理接手后，卡片上的 Retry 让它重发对话里还没有回答的那条提问，没有这样的提问时以 "Nothing to retry" 卡片结束。harness 在调模型之前就拒绝的其他请求（不支持的输入、没有可重试的提问）同样不钉住。端点对请求作了应答（任何 HTTP 响应，成功或错误状态）才钉住：harness 的流先用对话原有的令牌（没有时用一个不带前缀的）发 `StreamInit`，收到响应头之后、任何输出之前再发一个带前缀令牌的 `StreamInit`，客户端换上这个令牌并落盘（3.1 节）。连接被拒、找不到主机、等不到响应头、响应之前点 Stop，对话都不钉住，切引擎后同样可以原地重试。已经带前缀的对话只发一个 `StreamInit`。实现在 `crates/sublight_harness/src/lib.rs` 的 `run`、`app/src/ai/native_harness/engine.rs` 和 `controller/native_engine.rs`。
 
 ### 5.4 端点的地址与密钥（U7）
 

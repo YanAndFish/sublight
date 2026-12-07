@@ -31,8 +31,12 @@ const ERROR_BODY_LIMIT: usize = 64 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) enum Step {
+    /// The endpoint answered with a status, success or not.
+    Responded,
     Delta(Delta),
-    Finished { usage: Option<Usage> },
+    Finished {
+        usage: Option<Usage>,
+    },
     Failed(Failure),
 }
 
@@ -76,9 +80,9 @@ pub(crate) fn chat_request(
     }
 }
 
-/// Sends `request` and streams what the model produces, ending with exactly one [`Step::Finished`]
-/// or [`Step::Failed`]. `key` is the key `request` carries, which a failure's reason must not
-/// repeat.
+/// Sends `request` and streams what the model produces, after [`Step::Responded`] when the
+/// endpoint answers, ending with exactly one [`Step::Finished`] or [`Step::Failed`]. `key` is the
+/// key `request` carries, which a failure's reason must not repeat.
 pub(crate) fn attempt(
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
@@ -97,6 +101,7 @@ pub(crate) fn attempt(
             }
             Some(Ok(response)) => response,
         };
+        yield Step::Responded;
         let HttpResponse { status, headers, mut body } = response;
         if !(200..300).contains(&status) {
             let retry_after = error::retry_after(&headers, clock.now());

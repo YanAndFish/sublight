@@ -200,10 +200,14 @@ fn client_actions(batch: Vec<Action>) -> Vec<ClientAction> {
 }
 
 fn init(request_id: &str) -> ResponseEvent {
+    init_with_token(request_id, SERVER_CONVERSATION)
+}
+
+fn init_with_token(request_id: &str, conversation_id: &str) -> ResponseEvent {
     ResponseEvent {
         r#type: Some(response_event::Type::Init(StreamInit {
             request_id: request_id.to_owned(),
-            conversation_id: SERVER_CONVERSATION.to_owned(),
+            conversation_id: conversation_id.to_owned(),
             run_id: String::new(),
         })),
     }
@@ -808,6 +812,131 @@ fn text_turn_renders_is_sent_as_history_persists_and_restores() {
             with_conversation(&app, conversation_id, |c| c.root_task_exchanges().count()),
             2
         );
+    });
+}
+
+/// The harness opens a turn with the conversation's own token and, once the endpoint responds,
+/// sends a second `StreamInit` with the token that pins the conversation: after the query is
+/// written back, before any output.
+#[test]
+fn a_second_stream_init_replaces_the_token_and_keeps_the_turn() {
+    const OPENING_TOKEN: &str = "opening-token";
+    const PINNED_TOKEN: &str = "pinned-token";
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (stream_id, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("say hello")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init_with_token("req-1", OPENING_TOKEN),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("say hello"))],
+                    ),
+                ]),
+            ],
+        );
+        assert_eq!(
+            with_conversation(&app, conversation_id, |conversation| {
+                conversation
+                    .server_conversation_token()
+                    .map(|token| token.as_str().to_owned())
+            })
+            .as_deref(),
+            Some(OPENING_TOKEN)
+        );
+
+        emit(
+            &mut app,
+            &stream,
+            vec![init_with_token("req-1", PINNED_TOKEN)],
+        );
+
+        assert_eq!(
+            apply(
+                &mut app,
+                &harness,
+                conversation_id,
+                &stream_id,
+                vec![add(
+                    ROOT,
+                    vec![message("m-out-1", ROOT, "req-1", output("Hello"))]
+                )],
+            ),
+            Ok(()),
+            "output after the second StreamInit applies"
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![append(
+                    ROOT,
+                    "m-out-1",
+                    api::Message {
+                        message: Some(output(", world")),
+                        ..Default::default()
+                    },
+                    "agent_output.text",
+                )]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        with_conversation(&app, conversation_id, |conversation| {
+            assert_eq!(
+                conversation.server_conversation_token().map(|t| t.as_str()),
+                Some(PINNED_TOKEN)
+            );
+            assert_eq!(conversation.get_root_task_id().to_string(), ROOT);
+            let exchanges = conversation.root_task_exchanges().collect::<Vec<_>>();
+            assert_eq!(
+                exchanges.len(),
+                1,
+                "the second StreamInit opens no exchange"
+            );
+            assert_eq!(
+                exchanges[0].input[0].user_query().as_deref(),
+                Some("say hello")
+            );
+            let output = exchanges[0].output_status.output().expect("output").get();
+            assert!(format!("{:?}", output.messages).contains("Hello, world"));
+            assert!(
+                format!("{:?}", exchanges[0].output_status.server_output_id()).contains("req-1")
+            );
+        });
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:say hello", "output:Hello, world"]
+        );
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.server_conversation_token().map(|t| t.as_str()),
+            Some(PINNED_TOKEN)
+        );
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+        assert_eq!(restored.root_task_exchanges().count(), 1);
     });
 }
 
