@@ -6,9 +6,8 @@
 //! Streams are test doubles, and every command the canned responses queue waits for approval
 //! instead of running and reporting back. Reads of a command's output need no approval, so they
 //! run against the pane's terminal model, where a test can start and finish a command by hand.
-//! Two tests have no doubles: `harness_answers_persist_restore_and_extend_the_same_model_input` and
-//! `a_harness_read_files_round_runs_and_its_result_reaches_the_model` send their requests through
-//! the harness to a scripted endpoint on loopback.
+//! The tests that drive the harness itself have no doubles: they send their requests through it to
+//! a scripted endpoint on loopback.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
