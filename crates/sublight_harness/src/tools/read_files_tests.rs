@@ -222,22 +222,41 @@ fn a_blank_last_line_of_a_range_is_shown_and_a_whole_files_last_newline_is_not_a
     );
 }
 
+/// The client's size limit counts every line of a file read so far, so the line after the last one
+/// shown is usually an ordinary line and the model reads on from it.
 #[test]
-fn a_read_the_client_cut_short_names_the_line_it_stopped_before() {
+fn a_read_the_client_cut_short_after_some_lines_reads_on_from_the_next_line() {
     assert_eq!(
         rendered(
             vec![
-                text_file("/repo/bundle.js", "a\nb", Some((1, 2))),
-                text_file("/repo/min.js", "", Some((1, 1))),
-                text_file("/repo/log.txt", "x\ny", Some((40, 41))),
+                text_file("/repo/big.log", "a\nb", Some((1, 2))),
+                text_file("/repo/big.log", "x\ny", Some((40, 41))),
             ],
             &[]
         ),
-        "File: /repo/bundle.js\n1|a\n2|b\nLine 3 is too long to show, so the read stopped before \
-         it. To read past it, use a line range that starts at line 4.\n\nFile: /repo/min.js\nLine \
-         1 is too long to show, so the read stopped before it. To read past it, use a line range \
-         that starts at line 2.\n\nFile: /repo/log.txt\n40|x\n41|y\nLine 42 is too long to show, \
-         so the read stopped before it. To read past it, use a line range that starts at line 43."
+        "File: /repo/big.log\n1|a\n2|b\nThe read stopped after line 2, at the size limit of one \
+         read. Read on with a line range that starts at line 3.\n\nFile: /repo/big.log\n40|x\n41|y\n\
+         The read stopped after line 41, at the size limit of one read. Read on with a line range \
+         that starts at line 42."
+    );
+}
+
+#[test]
+fn a_read_the_client_cut_short_before_any_line_steps_past_the_first_line() {
+    assert_eq!(
+        rendered(
+            vec![
+                text_file("/repo/min.js", "", Some((1, 1))),
+                text_file("/repo/min.js", "", Some((40, 40))),
+            ],
+            &[]
+        ),
+        "File: /repo/min.js\nNothing in the requested range could be shown, most likely because \
+         line 1 alone is over the size limit of one read (or line 1 is blank and the line after \
+         it is). To get past it, use a line range that starts at line 2.\n\nFile: /repo/min.js\n\
+         Nothing in the requested range could be shown, most likely because line 40 alone is over \
+         the size limit of one read (or line 40 is blank and the line after it is). To get past it, \
+         use a line range that starts at line 41."
     );
 }
 

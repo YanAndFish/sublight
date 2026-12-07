@@ -349,16 +349,28 @@ fn file_range(output: &mut Output, range: &api::FileContentLineRange, content: &
     let first = range.start.max(1);
     output.push_numbered(first, lines.iter().copied());
     // A read the client cut short at its size limit ends its range before the lines it holds; a
-    // whole one ends the range after them.
+    // whole one ends the range after them. The limit counts every line of the file read so far,
+    // so the line after the last one shown is usually an ordinary line.
     let shown = u64::try_from(lines.len()).unwrap_or(u64::MAX);
     let next = u64::from(first).saturating_add(shown);
-    if u64::from(range.end) < next.max(u64::from(first) + 1) {
+    let cut_short = u64::from(range.end) < next.max(u64::from(first) + 1);
+    if cut_short && !lines.is_empty() {
         output.push(
             LineKind::Note,
             format!(
-                "Line {next} is too long to show, so the read stopped before it. To read past it, \
-                 use a line range that starts at line {}.",
-                next.saturating_add(1)
+                "The read stopped after line {}, at the size limit of one read. Read on with a \
+                 line range that starts at line {next}.",
+                next - 1
+            ),
+        );
+    } else if cut_short {
+        output.push(
+            LineKind::Note,
+            format!(
+                "Nothing in the requested range could be shown, most likely because line {first} \
+                 alone is over the size limit of one read (or line {first} is blank and the line \
+                 after it is). To get past it, use a line range that starts at line {}.",
+                u64::from(first) + 1
             ),
         );
     } else if lines.is_empty() {
