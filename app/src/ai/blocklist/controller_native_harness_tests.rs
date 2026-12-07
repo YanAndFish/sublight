@@ -6,8 +6,8 @@
 //! Streams are test doubles, and every command the canned responses queue waits for approval
 //! instead of running and reporting back. Reads of a command's output need no approval, so they
 //! run against the pane's terminal model, where a test can start and finish a command by hand.
-//! The one test without doubles,
-//! `harness_answers_persist_restore_and_extend_the_same_model_input`, sends its requests through
+//! Two tests have no doubles: `harness_answers_persist_restore_and_extend_the_same_model_input` and
+//! `a_harness_read_files_round_runs_and_its_result_reaches_the_model` send their requests through
 //! the harness to a scripted endpoint on loopback.
 
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use parking_lot::FairMutex;
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
-use warp_core::offline::override_offline;
+use warp_core::offline::{override_offline, override_offline_on_all_threads};
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
@@ -48,8 +48,8 @@ use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
     AIAgentOutputStatus, CancellationReason, FinishedAIAgentOutput, PassiveSuggestionTrigger,
-    ReadShellCommandOutputResult, RequestCommandOutputResult, RunningCommand, ShellCommandDelay,
-    UserQueryMode,
+    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
+    RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -2190,6 +2190,8 @@ async fn harness_turn(
             .1
     });
     params.input = vec![user_query_input(query)];
+    // A query declares the tools the pane supports, as the controller's own requests do.
+    params.supported_tools_override = None;
     let (_cancel, cancellation_rx) = oneshot::channel();
     let events = generate_multi_agent_output(
         ServerApiProvider::new_for_test().get(),
@@ -2318,6 +2320,200 @@ fn harness_answers_persist_restore_and_extend_the_same_model_input() {
             "the second model input extends the first:\n{first:#?}\n{second:#?}"
         );
         assert_eq!(second.len(), first.len() + 2, "{second:#?}");
+    });
+}
+
+/// A Chat Completions stream that says `text`, then calls `read_files` with `arguments`, sent in
+/// two pieces.
+fn chat_read_files_call(text: &str, arguments: &str) -> Vec<u8> {
+    let (head, tail) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
+    [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": text } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0, "id": "call_read", "type": "function",
+            "function": { "name": "read_files", "arguments": head }
+        }] } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0, "function": { "arguments": tail }
+        }] } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect::<String>()
+    .into_bytes()
+}
+
+/// The harness's real events for a `read_files` round go through the controller: the call becomes
+/// a ReadFiles action that runs against the file, its result goes out as the next request's input
+/// and reaches the model as a tool message, and a restored conversation sends the same history and
+/// rebuilds the same model input.
+#[test]
+fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
+    App::test((), |mut app| async move {
+        // The controller sends the follow-up with the result from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let file = tempfile::Builder::new()
+            .suffix(".txt")
+            .tempfile()
+            .expect("a temporary file");
+        std::fs::write(file.path(), "hello\nworld\n").expect("the file is written");
+        let path = file.path().to_str().expect("a UTF-8 path").to_owned();
+        let arguments = serde_json::json!({ "files": [{ "path": path }] }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = bodies.clone();
+        let call_arguments = arguments.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let after_results = body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .is_some_and(|last| last["role"] == "tool");
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(body);
+                match (bodies.len(), after_results) {
+                    (1, _) => chat_read_files_call("Let me look.", &call_arguments),
+                    (_, true) => chat_answer(&["It says hello."]),
+                    (_, false) => chat_answer(&["You are welcome."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "what is in the file?").await;
+        settle(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().count() == 2
+            }) && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        let (call_id, read_result) = with_conversation(&app, conversation_id, |conversation| {
+            let exchanges: Vec<_> = conversation.root_task_exchanges().collect();
+            let output = exchanges[0].output_status.output().expect("output").get();
+            let action = output.actions().next().expect("the call is an action");
+            let AIAgentActionType::ReadFiles(ReadFilesRequest { locations }) = &action.action
+            else {
+                panic!("expected a ReadFiles action, got {:?}", action.action);
+            };
+            assert_eq!(
+                locations
+                    .iter()
+                    .map(|location| (location.name.as_str(), location.lines.is_empty()))
+                    .collect::<Vec<_>>(),
+                [(path.as_str(), true)]
+            );
+            let sent = exchanges[1].input[0]
+                .action_result()
+                .expect("the follow-up carries the call's result");
+            assert_eq!(sent.id, action.id);
+            (action.id.clone(), sent.result.clone())
+        });
+        assert!(
+            matches!(
+                &read_result,
+                AIAgentActionResultType::ReadFiles(ReadFilesResult::Success { files, .. })
+                    if files.len() == 1
+            ),
+            "{read_result:?}"
+        );
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        let call_id = call_id.to_string();
+        let history: Vec<_> = lines(&next_request_task(&app, conversation_id, &root))
+            .into_iter()
+            .map(|line| line.replace(&call_id, "<call>"))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                "user_query:what is in the file?",
+                "output:Let me look.",
+                "tool_call:<call>",
+                "tool_result:<call>",
+                "output:It says hello."
+            ]
+        );
+
+        {
+            let bodies = bodies.lock().unwrap();
+            let [first, second] = bodies.as_slice() else {
+                panic!("expected two model calls, got {}", bodies.len());
+            };
+            assert_eq!(first["tools"][0]["function"]["name"], "read_files");
+            let first = first["messages"].as_array().unwrap();
+            let second = second["messages"].as_array().unwrap();
+            assert!(second.starts_with(first), "{second:#?}");
+            assert_eq!(
+                second[first.len()..],
+                [
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": "Let me look.",
+                        "tool_calls": [{
+                            "id": "call_read",
+                            "type": "function",
+                            "function": { "name": "read_files", "arguments": arguments }
+                        }]
+                    }),
+                    serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": "call_read",
+                        "content": format!("File: {path}\n1|hello\n2|world")
+                    }),
+                ]
+            );
+        }
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+        let terminal_id = harness.terminal_id();
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                history.restore_conversations(terminal_id, vec![restored], ctx);
+            });
+        });
+        harness_turn(&mut app, &harness, conversation_id, "thanks").await;
+
+        let bodies = bodies.lock().unwrap();
+        let [_, second, third] = bodies.as_slice() else {
+            panic!("expected three model calls, got {}", bodies.len());
+        };
+        let second = second["messages"].as_array().unwrap();
+        let third = third["messages"].as_array().unwrap();
+        assert!(
+            third.starts_with(second),
+            "the restored conversation extends the model input:\n{second:#?}\n{third:#?}"
+        );
+        assert_eq!(third.len(), second.len() + 2, "{third:#?}");
     });
 }
 
