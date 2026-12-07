@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -82,9 +83,9 @@ SCENARIOS = {
     "stream-error": "200 whose stream carries an error object after a few content chunks",
     "overflow": "400 context_length_exceeded",
     "markdown": "a canned answer with a path=/start= code block, a table and a file:line path",
-    "read-files": "a short text and a read_files call, its arguments in several pieces, on the first "
-                  "absolute path in the last user message (default /etc/hosts); once the request "
-                  "holds a tool message, a final text about the last one",
+    "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
+                  "absolute path in the user's last query (default /etc/hosts); when the input ends "
+                  "with a tool message, a final text about that result",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
@@ -129,12 +130,17 @@ def offers_tool(request, name):
                for tool in tools)
 
 
+ENVIRONMENT_BLOCKS = re.compile(r"<environment>.*?</environment>|<system-reminder>.*?</system-reminder>",
+                                re.DOTALL)
+
+
 def last_absolute_path(text):
-    """The path the user asked about: the query closes the user text, after the environment facts."""
-    for word in reversed(text.split()):
-        word = word.strip("`'\"()[]<>,;")
+    """The last absolute path in the user's query, leaving out the environment facts and reminders
+    the client puts in the same message, whose tags and working directory are no answer."""
+    for word in reversed(ENVIRONMENT_BLOCKS.sub(" ", text).split()):
+        word = word.strip("`'\"()[],;.:!?")
         if word.startswith("/"):
-            return word.rstrip(".:!?")
+            return word
     return None
 
 
