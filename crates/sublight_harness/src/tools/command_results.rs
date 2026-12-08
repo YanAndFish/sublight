@@ -93,8 +93,7 @@ fn capped(output: &str) -> String {
         Some(_) | None => tail_limit,
     };
     let left_out = &output[head_end..tail_start];
-    let on_line_breaks =
-        output[..head_end].ends_with('\n') && output[..tail_start].ends_with('\n');
+    let on_line_breaks = output[..head_end].ends_with('\n') && output[..tail_start].ends_with('\n');
     let note = if on_line_breaks {
         format!(
             "[{} lines ({} bytes) left out here]",

@@ -70,7 +70,10 @@ fn exit_code_130_says_the_user_most_likely_interrupted_it() {
 fn output_within_the_cap_is_shown_whole() {
     let output = "x".repeat(MAX_OUTPUT_BYTES);
 
-    assert_eq!(ended(0, &output), format!("Exit code: 0\nOutput:\n{output}"));
+    assert_eq!(
+        ended(0, &output),
+        format!("Exit code: 0\nOutput:\n{output}")
+    );
 }
 
 #[test]
@@ -151,7 +154,11 @@ fn a_line_break_that_would_waste_most_of_an_end_is_not_cut_at() {
 
 #[test]
 fn a_running_command_names_its_id_on_a_line_of_its_own_and_shows_its_output() {
-    let text = snapshot("Compiling foo\nCompiling bar\n<|cursor|>\n\n", "<|cursor|>", false);
+    let text = snapshot(
+        "Compiling foo\nCompiling bar\n<|cursor|>\n\n",
+        "<|cursor|>",
+        false,
+    );
 
     assert_eq!(
         text,

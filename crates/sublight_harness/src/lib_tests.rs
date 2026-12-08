@@ -3108,23 +3108,25 @@ fn with_commands(request: api::Request) -> api::Request {
 fn command_snapshot(tool_call_id: &str, command: &str, command_id: &str) -> UserInputKind {
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
-        result: Some(api::request::input::tool_call_result::Result::RunShellCommand(
-            api::RunShellCommandResult {
-                command: command.to_owned(),
-                result: Some(
-                    api::run_shell_command_result::Result::LongRunningCommandSnapshot(
-                        api::LongRunningShellCommandSnapshot {
-                            output: "listening on 3000\n<|cursor|>".to_owned(),
-                            cursor: "<|cursor|>".to_owned(),
-                            command_id: command_id.to_owned(),
-                            ..Default::default()
-                        },
+        result: Some(
+            api::request::input::tool_call_result::Result::RunShellCommand(
+                api::RunShellCommandResult {
+                    command: command.to_owned(),
+                    result: Some(
+                        api::run_shell_command_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "listening on 3000\n<|cursor|>".to_owned(),
+                                cursor: "<|cursor|>".to_owned(),
+                                command_id: command_id.to_owned(),
+                                ..Default::default()
+                            },
+                        ),
                     ),
-                ),
-                output: String::new(),
-                exit_code: 0,
-            },
-        )),
+                    output: String::new(),
+                    exit_code: 0,
+                },
+            ),
+        ),
     })
 }
 
@@ -3160,7 +3162,10 @@ fn command_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
     let canned = || {
         vec![
             calling(&[("call_c", "run_shell_command", RUN_ARGS)], "tool_calls"),
-            calling(&[("call_r", "read_command_output", READ_ARGS)], "tool_calls"),
+            calling(
+                &[("call_r", "read_command_output", READ_ARGS)],
+                "tool_calls",
+            ),
             answer(&["The server stopped."]),
             answer(&["You are welcome."]),
         ]
@@ -3191,7 +3196,9 @@ fn command_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
                 assert_eq!(read.command_id, "blk-1");
                 assert_eq!(
                     read.delay,
-                    Some(api::message::tool_call::read_shell_command_output::Delay::OnCompletion(()))
+                    Some(
+                        api::message::tool_call::read_shell_command_output::Delay::OnCompletion(())
+                    )
                 );
                 call.tool_call_id.clone()
             }
@@ -3252,13 +3259,18 @@ fn command_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
 fn a_read_left_without_a_result_reaches_the_model_as_possibly_still_running() {
     const READ_ARGS: &str = r#"{"command_id": "blk-1", "wait_seconds": 30}"#;
     let harness = Harness::new(vec![
-        calling(&[("call_r", "read_command_output", READ_ARGS)], "tool_calls"),
+        calling(
+            &[("call_r", "read_command_output", READ_ARGS)],
+            "tool_calls",
+        ),
         answer(&["Let me check."]),
     ]);
     let mut store = Store::default();
     store.apply(&harness.run(with_commands(first_request("is it done?"))));
 
-    harness.run(with_commands(store.request(query_input("never mind", None))));
+    harness.run(with_commands(
+        store.request(query_input("never mind", None)),
+    ));
 
     let sent = chat_messages_sent(&harness, 1);
     assert_eq!(

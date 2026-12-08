@@ -106,9 +106,18 @@ fn a_wait_in_seconds_goes_out_capped_at_120() {
 fn malformed_arguments_say_what_is_wrong() {
     let cases = [
         (json!({}), "`command_id` is missing"),
-        (json!({ "command_id": "" }), "`command_id` must be a non-empty string"),
-        (json!({ "command_id": " " }), "`command_id` must be a non-empty string"),
-        (json!({ "command_id": 7 }), "`command_id` must be a non-empty string"),
+        (
+            json!({ "command_id": "" }),
+            "`command_id` must be a non-empty string",
+        ),
+        (
+            json!({ "command_id": " " }),
+            "`command_id` must be a non-empty string",
+        ),
+        (
+            json!({ "command_id": 7 }),
+            "`command_id` must be a non-empty string",
+        ),
         (
             json!({ "command_id": "blk-1", "wait_seconds": -1 }),
             "`wait_seconds` must be a whole number of seconds, 0 or more",

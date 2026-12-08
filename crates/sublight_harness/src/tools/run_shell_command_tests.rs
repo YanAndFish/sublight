@@ -117,7 +117,12 @@ fn every_command_goes_out_risky_not_read_only_and_waiting_until_complete() {
 
 #[test]
 fn the_model_cannot_set_the_risk_flags() {
-    for flag in ["is_risky", "is_read_only", "risk_category", "wait_until_complete"] {
+    for flag in [
+        "is_risky",
+        "is_read_only",
+        "risk_category",
+        "wait_until_complete",
+    ] {
         for value in [json!(false), json!(true), json!(1)] {
             let mut arguments = json!({ "command": "rm -rf build" });
             arguments[flag] = value.clone();
@@ -150,9 +155,18 @@ fn the_command_and_the_pager_flag_go_out_as_given() {
 fn malformed_arguments_say_what_is_wrong() {
     let cases = [
         (json!({}), "`command` is missing"),
-        (json!({ "command": "" }), "`command` must be a non-empty string"),
-        (json!({ "command": " \n" }), "`command` must be a non-empty string"),
-        (json!({ "command": ["ls"] }), "`command` must be a non-empty string"),
+        (
+            json!({ "command": "" }),
+            "`command` must be a non-empty string",
+        ),
+        (
+            json!({ "command": " \n" }),
+            "`command` must be a non-empty string",
+        ),
+        (
+            json!({ "command": ["ls"] }),
+            "`command` must be a non-empty string",
+        ),
         (
             json!({ "command": "ls", "uses_pager": "yes" }),
             "`uses_pager` must be true or false",
@@ -225,10 +239,7 @@ fn a_command_the_user_edited_says_what_ran() {
 
     assert_eq!(
         rendered(
-            &result(
-                "rm -rf build/tmp",
-                Ran::CommandFinished(finished("", 0))
-            ),
+            &result("rm -rf build/tmp", Ran::CommandFinished(finished("", 0))),
             arguments.clone()
         ),
         format!("{edited}Exit code: 0\nThe command printed nothing.")
