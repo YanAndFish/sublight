@@ -173,5 +173,5 @@ TUI 专用命令（`/manage-billing`、`/upgrade`、`/logout`、`/team` 等）�
 
 ## 8. 建议（确认后写入 progress.md 的"已决定"）
 
-- WarpAgent、AgentProfiles、Knowledge、CodeIndexing 设置页继续隐藏；AI 总开关只通过命令面板提供。
+- WarpAgent、Knowledge、CodeIndexing 设置页继续隐藏；AI 总开关只通过命令面板提供。AgentProfiles（权限配置页）M4 第 2 步起离线可达：只列配置卡片，没有用量与升级入口，没有"Add profile"；配置编辑器也能打开，harness 不读的几行（全终端模型、上下文窗口、与运行中的命令交互、编排代理、MCP、联网工具、计划同步）离线时不显示。同一步放出的还有：失败命令的"附为上下文"提示和续接（Resume）按面板放给直连引擎，`SelectionAsContext` 不再强制关闭。
 - Agent 配置（profile）中的模型和权限对本地 Agent 不生效，相关入口离线隐藏，不做映射。
