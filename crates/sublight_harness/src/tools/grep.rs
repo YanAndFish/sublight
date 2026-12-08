@@ -79,9 +79,23 @@ fn parameters() -> Value {
 fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     only_arguments(arguments, ARGUMENTS)?;
     Ok(Action::Grep(Grep {
-        queries: non_empty_strings(arguments, "queries")?,
+        queries: vec![one_pattern(non_empty_strings(arguments, "queries")?)],
         path: path_or_working_directory(arguments, "path")?,
     }))
+}
+
+/// One pattern that matches what any of `queries` matches. Outside a git repository the client's
+/// local search takes its first argument as the pattern and every other one as a path to search,
+/// so only one pattern may go out, and it must not start with a dash.
+fn one_pattern(mut queries: Vec<String>) -> String {
+    match queries.as_slice() {
+        [query] if !query.starts_with('-') => queries.remove(0),
+        _ => queries
+            .iter()
+            .map(|query| format!("({query})"))
+            .collect::<Vec<_>>()
+            .join("|"),
+    }
 }
 
 fn render(outcome: &Outcome, _: &Map<String, Value>) -> Option<String> {

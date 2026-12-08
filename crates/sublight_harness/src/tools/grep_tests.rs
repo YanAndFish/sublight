@@ -76,14 +76,31 @@ fn the_description_names_what_the_result_leaves_out_and_the_portable_syntax() {
     }
 }
 
+/// The client's local search outside a git repository reads only its first argument as a pattern.
+#[test]
+fn several_queries_go_out_as_one_pattern_that_matches_any_of_them() {
+    assert_eq!(
+        parsed(json!({ "queries": ["fn main", "^impl .* for", "x|y"] })),
+        Ok((
+            vec!["(fn main)|(^impl .* for)|(x|y)".to_owned()],
+            ".".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn a_query_that_starts_with_a_dash_goes_out_in_a_group() {
+    assert_eq!(
+        parsed(json!({ "queries": ["-> Result"] })),
+        Ok((vec!["(-> Result)".to_owned()], ".".to_owned()))
+    );
+}
+
 #[test]
 fn the_arguments_become_a_grep_action_searching_the_working_directory_by_default() {
     assert_eq!(
-        parsed(json!({ "queries": ["fn main", "impl .* for"], "path": "/repo/src/lib.rs" })),
-        Ok((
-            vec!["fn main".to_owned(), "impl .* for".to_owned()],
-            "/repo/src/lib.rs".to_owned()
-        ))
+        parsed(json!({ "queries": ["fn main"], "path": "/repo/src/lib.rs" })),
+        Ok((vec!["fn main".to_owned()], "/repo/src/lib.rs".to_owned()))
     );
     for left_out in [
         json!({ "queries": [" "] }),
