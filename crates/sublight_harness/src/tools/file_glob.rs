@@ -14,6 +14,7 @@ use super::{
 pub(super) const TOOL: Tool = Tool {
     name: "file_glob",
     declared_as: api::ToolType::FileGlobV2,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,

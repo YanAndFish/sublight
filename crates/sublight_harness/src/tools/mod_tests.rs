@@ -25,6 +25,7 @@ fn grep_render(_: &Outcome, _: &Map<String, Value>) -> Option<String> {
 const GREP: Tool = Tool {
     name: "grep",
     declared_as: api::ToolType::Grep,
+    one_per_batch: false,
     description: "Searches files.",
     parameters: grep_parameters,
     parse: grep_parse,
@@ -97,6 +98,63 @@ fn a_request_offers_the_tools_its_client_declared() {
         ],
         "the file changing tools come last"
     );
+    assert_eq!(
+        names(&[
+            api::ToolType::AskUserQuestion,
+            api::ToolType::ApplyFileDiffs
+        ]),
+        ["edit_files", "create_file", "ask_user_question"],
+        "asking the user comes after everything else"
+    );
+}
+
+#[test]
+fn a_batch_asks_the_user_once() {
+    let offered = offered(&[api::ToolType::AskUserQuestion as i32]);
+    let ask = |id: &str, question: &str| ModelCall {
+        id: id.to_owned(),
+        name: "ask_user_question".to_owned(),
+        arguments: json!({ "questions": [{ "question": question, "options": ["a", "b"] }] })
+            .to_string(),
+    };
+
+    assert!(check(&offered, &[ask("call_1", "Which?")], None).is_ok());
+    let errors = check(
+        &offered,
+        &[ask("call_1", "Which?"), ask("call_2", "And which?")],
+        Some(FinishReason::ToolCalls),
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        errors,
+        [
+            NOT_RUN_WITH_THE_BATCH.to_owned(),
+            "Error: a response can hold only one `ask_user_question` call, and this is another \
+             one. The call was not run. Send a single `ask_user_question` call that covers all of \
+             it."
+            .to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_question_without_a_result_got_no_answer_and_may_be_asked_again() {
+    for arguments in [
+        r#"{"questions": [{"question": "Which?", "options": ["a", "b"]}]}"#,
+        r#"{"questions": "#,
+    ] {
+        let ask = call("ask_user_question", arguments);
+        for missing in [None, Some(&Outcome::Cancel(()))] {
+            let text = result_text(&ask, missing);
+            assert_ne!(text, CANCELLED);
+            assert!(
+                text.starts_with("No answer to these questions reached you"),
+                "{text}"
+            );
+            assert!(text.contains("you may ask again"), "{text}");
+        }
+    }
 }
 
 #[test]

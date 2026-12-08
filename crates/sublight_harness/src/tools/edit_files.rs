@@ -11,6 +11,7 @@ use super::{Tool, edit_results, non_blank, only_arguments, optional_string};
 pub(super) const TOOL: Tool = Tool {
     name: "edit_files",
     declared_as: api::ToolType::ApplyFileDiffs,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,

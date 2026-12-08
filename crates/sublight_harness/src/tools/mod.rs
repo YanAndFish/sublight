@@ -1,6 +1,7 @@
 //! The tools the model can call. Each tool lives in a file of its own and is listed in [`TOOLS`];
 //! a request offers the ones the client declared in it.
 
+mod ask_user_question;
 mod command_results;
 mod create_file;
 mod edit_files;
@@ -44,6 +45,8 @@ pub(crate) struct Tool {
     pub(crate) name: &'static str,
     /// The tool the client declares for this one to be offered.
     pub(crate) declared_as: api::ToolType,
+    /// Whether a batch may hold no more than one call of this tool.
+    pub(crate) one_per_batch: bool,
     pub(crate) description: &'static str,
     /// The JSON schema of the arguments.
     pub(crate) parameters: fn() -> Value,
@@ -64,6 +67,7 @@ const TOOLS: &[Tool] = &[
     read_command_output::TOOL,
     edit_files::TOOL,
     create_file::TOOL,
+    ask_user_question::TOOL,
 ];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
@@ -120,9 +124,10 @@ pub(crate) fn check(
     calls: &[ModelCall],
     finish_reason: Option<FinishReason>,
 ) -> Result<Vec<Action>, Vec<String>> {
+    let mut called_once = HashSet::new();
     let checked: Vec<_> = calls
         .iter()
-        .map(|call| check_one(offered, call, finish_reason))
+        .map(|call| check_one(offered, call, finish_reason, &mut called_once))
         .collect();
     if checked.iter().all(Result::is_ok) {
         return Ok(checked.into_iter().flatten().collect());
@@ -133,10 +138,13 @@ pub(crate) fn check(
         .collect())
 }
 
+/// The action for `call`, or what the model reads instead of a result. `called_once` holds the
+/// [`Tool::one_per_batch`] tools the batch called before.
 fn check_one(
     offered: &[&Tool],
     call: &ModelCall,
     finish_reason: Option<FinishReason>,
+    called_once: &mut HashSet<&'static str>,
 ) -> Result<Action, String> {
     if finish_reason == Some(FinishReason::Length) {
         return Err(CUT_OFF.to_owned());
@@ -150,6 +158,13 @@ fn check_one(
             names.join(", ")
         ));
     };
+    if tool.one_per_batch && !called_once.insert(tool.name) {
+        let name = tool.name;
+        return Err(format!(
+            "Error: a response can hold only one `{name}` call, and this is another one. The call \
+             was not run. Send a single `{name}` call that covers all of it."
+        ));
+    }
     let arguments = arguments_object(&call.arguments)?;
     (tool.parse)(&arguments).map_err(|problem| {
         format!("Error: {problem}. The call was not run. Fix the arguments and send it again.")
@@ -174,7 +189,7 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
 /// session's working directory.
 const WORKING_DIRECTORY: &str = ".";
 
-/// Refuses any argument outside `members`, the two or more a tool takes.
+/// Refuses any argument outside `members`, the ones a tool takes.
 fn only_arguments(arguments: &Map<String, Value>, members: &[&str]) -> Result<(), String> {
     let Some(unknown) = arguments
         .keys()
@@ -184,9 +199,13 @@ fn only_arguments(arguments: &Map<String, Value>, members: &[&str]) -> Result<()
     };
     let quoted: Vec<String> = members.iter().map(|member| format!("`{member}`")).collect();
     let (last, rest) = quoted.split_last().expect("a tool takes arguments");
+    let members = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
     Err(format!(
-        "`{unknown}` is not an argument of this tool, which takes only {} and {last}",
-        rest.join(", ")
+        "`{unknown}` is not an argument of this tool, which takes only {members}"
     ))
 }
 
