@@ -50,7 +50,7 @@ const MIN_OPTIONS: usize = 2;
 const MAX_OPTIONS: usize = 8;
 
 /// The recommended option of a question without one. The protocol's integer defaults to 0, which
-/// the client reads as the first option, and it reads an index past the options as none.
+/// the client reads as the first option, and it reads an index outside the options as none.
 const NO_RECOMMENDATION: i32 = -1;
 
 /// The message of the error the client sends for questions cancelled before they were answered.
