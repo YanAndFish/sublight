@@ -3243,24 +3243,20 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
 
 /// An `AskUserQuestion` result as the client sends it: the answers in the order it showed the
 /// questions, multi-select ones first. Each answer is the question's id, the options chosen and
-/// what the user typed, or the id alone for a skipped question.
-fn questions_answered(
-    tool_call_id: &str,
-    answers: &[(&str, Option<(&[&str], &str)>)],
-) -> UserInputKind {
+/// what the user typed.
+fn questions_answered(tool_call_id: &str, answers: &[(&str, &[&str], &str)]) -> UserInputKind {
     use api::ask_user_question_result::answer_item::{Answer, MultipleChoiceAnswer};
     let answers = answers
         .iter()
-        .map(|(id, answer)| api::ask_user_question_result::AnswerItem {
-            question_id: (*id).to_owned(),
-            answer: Some(match answer {
-                Some((chosen, own)) => Answer::MultipleChoice(MultipleChoiceAnswer {
+        .map(
+            |(id, chosen, own)| api::ask_user_question_result::AnswerItem {
+                question_id: (*id).to_owned(),
+                answer: Some(Answer::MultipleChoice(MultipleChoiceAnswer {
                     selected_options: chosen.iter().map(|option| (*option).to_owned()).collect(),
                     other_text: (*own).to_owned(),
-                }),
-                None => Answer::Skipped(()),
-            }),
-        })
+                })),
+            },
+        )
         .collect();
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
@@ -3309,10 +3305,7 @@ fn a_question_round_asks_the_user_and_the_answers_reach_the_model_in_the_order_a
     store.apply(&harness.run(asking(store.request(inputs(
         vec![questions_answered(
             &ask_id,
-            &[
-                ("q2", Some((&["Search"], "audit log"))),
-                ("q1", Some((&["SQLite"], ""))),
-            ],
+            &[("q2", &["Search"], "audit log"), ("q1", &["SQLite"], "")],
         )],
         None,
     )))));
