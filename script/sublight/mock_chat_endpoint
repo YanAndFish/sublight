@@ -94,10 +94,10 @@ SCENARIOS = {
     "run-command": "from the user's last query: a run_shell_command call with the text of the first "
                    "pair of backticks in it (default `echo mock`), with expected_duration_seconds when "
                    "the query has a number followed by s, like 30s, outside the backticks; when the "
-                   "input ends with a result that says a command is still running, a "
-                   "read_command_output call with the id on its 'Command id: ' line and no "
-                   "wait_seconds; when it ends with any other result, a final text quoting the "
-                   "result's first lines",
+                   "input ends with a result that says its own command was still running (not one "
+                   "that says another command keeps the terminal busy), a read_command_output call "
+                   "with the id on its 'Command id: ' line and no wait_seconds; when it ends with "
+                   "any other result, a final text quoting the result's first lines",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
@@ -109,6 +109,9 @@ DURATION = re.compile(r"\b(\d+)s\b")
 # The line on which the harness names a running command; see COMMAND_ID_LINE in
 # crates/sublight_harness/src/tools/command_results.rs.
 COMMAND_ID = re.compile(r"^Command id: (\S+)$", re.MULTILINE)
+# How the harness says that the command of a result was still running, as opposed to another command
+# keeping the terminal busy; see still_running in the same file.
+STILL_RUNNING = "The command was still running when this result was taken."
 
 
 class Disconnected(Exception):
@@ -450,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             last = messages[-1] if messages else None
             tool_text = (text_of(last.get("content"))
                          if isinstance(last, dict) and last.get("role") == "tool" else None)
-            running = COMMAND_ID.search(tool_text) if tool_text and "still running" in tool_text else None
+            running = COMMAND_ID.search(tool_text) if tool_text and STILL_RUNNING in tool_text else None
             if tool_text is None:
                 command, duration = command_inputs(user)
                 tool, reply = "run_shell_command", "Let me run that."
