@@ -80,7 +80,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 事实 | 依据 |
 |---|---|
 | 客户端向服务端声明的工具清单在 `get_supported_tools`。SSH 面板在远端辅助程序不可用时（`WarpifiedRemote { host_id: None }`，M2 关掉辅助程序后就是这种）不声明 `ReadFiles`、`ApplyFileDiffs`；辅助程序连着（有 `host_id`）的远程面板照样声明 | 【读码】`impl.rs:230-308` |
-| `Grep` 在基础清单里，不分本机远程；执行器的注释写明是在会话里跑 `grep` / `git grep`，对远端有专门的兼容分支 | 【读码】`execute/grep.rs:359,385,549`。远程面板里实际能不能用【未验证】 |
+| `Grep`、`FileGlob`、`FileGlobV2` 在基础清单里，不分本机远程：本机面板、辅助程序连着和没连着的 SSH 面板都声明（CLI 子任务的清单里也有这三个）；执行器的注释写明是在会话里跑 `grep` / `git grep`，对远端有专门的兼容分支 | 【读码】`impl.rs:230-248,310-317`、`execute/grep.rs:359,385,549`。远程面板里实际能不能用【未验证】 |
 | 工具调用的协议形状是定死的：`RunShellCommand{command, is_read_only, uses_pager, is_risky, wait_until_complete, risk_category}`、`ApplyFileDiffs{diffs(search/replace), new_files, deleted_files, v4a_updates}`、`ReadFiles{files(name, line_ranges)}` 等 | 【读码】`task.proto:657-800` |
 | 命令的结果有四种：还在跑的快照、已结束、权限被拒、终端忙。其中"权限被拒"只在无人值守的运行方式（SDK、远端守护进程）下产生；图形界面里拒绝清单上的命令出确认卡片，用户拒绝就没有结果 | 【读码】`task.proto:1481-1511`、`action_model/execute.rs:703-724`、`warp_core/src/execution_mode.rs:153-158` |
 | 模型看到的工具名、参数 schema、说明文字，以及工具结果怎么转成给模型的文本，客户端里**都没有**，全在服务端，要全部自己写。模型看到的工具和协议里的动作不是一一对应的（第 4 节），要有一张对照表 | 【读码】协议只定义结构；在 `app/src/ai/agent`、`crates/ai` 里搜不到面向模型的工具定义。【抓包】 |
@@ -115,6 +115,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 |---|---|
 | 执行配置（命令允许清单、拒绝清单、文件读写、MCP）是本机设置文件里的 `agents.execution_profiles`，不是云对象；没有登录时有可用的默认配置。离线、未登录时能新建、编辑并原样读回。**但"这个面板选用哪个配置"不落盘**：面板快照按云对象 id 记活动配置，本机配置没有这个 id，重启后回到默认配置 | 【读码】`settings/ai.rs:1517-1527`、`execution_profiles/profiles.rs:69-108,350-353,1086-1095`、`pane_group/pane/terminal_pane.rs:534-536`；【测试】。实机重启【未验证】 |
 | 默认配置（离线、未登录）：命令总是询问，改文件、读文件、MCP 由代理决定，写入终端、向用户提问、启动子代理总是询问，计算机操作从不，联网搜索开，没有指定模型和上下文窗口，**命令允许清单是空的**。首次新建或编辑之前，设置里没有 `agents.execution_profiles`，默认配置是在内存里生成的 | 【测试】 |
+| 按内容搜、按文件名找和读文件过同一道检查：执行器拿搜索位置的绝对路径去问读文件的权限（`can_read_files_with_conversation`）。默认配置的读文件档位"由代理决定"对任何路径都放行，所以两个搜索动作也不出确认卡片，可以搜工作目录之外的任何目录 | 【读码】`execute/grep.rs:194-230`、`execute/file_glob.rs:54-97`、`blocklist/permissions.rs:698-768`；【测试】应用级：没登录的面板、默认配置下，两个动作都没出卡片就在临时目录里执行了 |
 | 拒绝清单内置了 shell 解释器（`bash`、`sh`、`zsh` 等）、`eval`、`exec`、`source`、联网命令（`curl`、`wget`、`ssh`、`scp`、`rsync` 等）和 `rm`。上游另有一份预置的允许清单（`cat`、`echo`、`find`、`grep`、`ls`、`which`），生成默认配置时特意把它排除了 | 【读码】`crates/cloud_object_models/src/ai_execution_profile.rs:313-342,394-420`、`execution_profiles/mod.rs:114-137`。单元测试构建里预置清单是空的，发布构建里的实际条目【未验证】 |
 | 命令的判定：先拆解命令，查拒绝清单（任何配置下都最先查）。之后按配置分：**"总是询问"**只看允许清单，命中就自动执行，不看风险标记，也**不看重定向**；**"总是允许"**直接执行；**"由代理决定"**依次看 `is_risky == false`（自动执行）、重定向（询问）、允许清单（自动执行）、`is_read_only`（为真则自动执行，否则询问）。`risk_category` 客户端不看 | 【读码】`blocklist/permissions.rs:912-1030`；【测试】决策表见 7.1 节。`risk_category` 只有读码依据 |
 | **陷阱**：协议里的布尔缺省是 false，转换后成了 `is_risky: Some(false)`。在"由代理决定"下，这等于"模型说不危险"，拒绝清单之外的命令全部自动执行（包括带重定向的）。起作用的前提是功能开关 `AgentDecidesCommandExecution` 打开，它在 Sublight 的构建里是开的 | 【读码】`crates/ai/src/agent/action/convert.rs:21-29`、`app/Cargo.toml:560`、`app/src/features.rs:210`；【测试】 |
@@ -368,9 +369,15 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | `read_files` | `files[{path, ranges["起-止"]}]`（`files` 必填且不为空；`ranges` 可省，省略或为空读整个文件） | `ReadFiles{files[{name, line_ranges}]}` | 模型给的区间两端都含；客户端把协议的区间读成从 1 起、**右端不含**（`text_file_reader.rs:115`；协议文件里的注释写的是闭区间，以代码为准），转换时止 +1 |
 | `edit_files` | `title`（可省）、`diffs[{file_path, search, replace, search_start_line_number}]`（`diffs` 必填且不为空；`search_start_line_number` 可省） | `ApplyFileDiffs{summary, diffs[{file_path, search, replace}]}` | 只用查找替换，不用 V4A。协议里没有起始行号字段：客户端认查找文本行首的 `行号\|` 前缀。前缀怎么加、哪些调用不下发，见表后的"`edit_files` 的行号前缀" |
 | `create_file` | `file_path`、`contents`（必填）、`summary`（可省）、`allow_overwrite`（可省，默认假） | `ApplyFileDiffs{summary, new_files[{file_path, content, allow_overwrite}]}` | 内容为空的新建会被客户端跳过，结果是"没有可应用的改动"。harness 不下发空内容的新建，按"调用本身不成立"给模型一条说明（空文件用命令建）。文件已存在而 `allow_overwrite` 为假时失败；为真时整个文件被替换。同一次调用里对同一个文件又改又建，失败 |
-| `grep` | `queries`（必填且不为空）、`path`（可省，默认当前目录；可以是一个文件） | `Grep{queries, path}` | 几个查询是"或"的关系。**正则方言随地点变**：git 仓库里是 `git grep -E`（POSIX 扩展正则，含未跟踪的文件，不含被忽略的）；本机非仓库目录是内置的 ripgrep（Rust `regex` 语法；跳过隐藏文件是从库的缺省行为推的，【推断】）；远程非仓库目录是 `grep -E`。说明里让模型只用两边都认的写法（不用 `\d`、`\b`、前后查找）。结果**只有文件路径和行号，没有行的内容**，说明里要讲清楚，让模型接着用 `read_files` 读。10 秒超时 |
-| `file_glob` | `patterns`（必填且不为空）、`search_dir`（可省，默认当前目录） | `FileGlobV2{patterns, search_dir}` | git 仓库里是 `git ls-files`：匹配整条路径，`*` 能跨目录，也会列出已跟踪但在工作区里删掉的文件。仓库之外是 `find -type f -name 甲 -o -name 乙`：只比文件名；条件没有加括号，**第二个模式起目录也会匹配上**。harness 不知道面板在不在仓库里，绕不开，所以在结果文本里写明"列表里可能有目录"。10 秒超时。条数上限由 harness 在转成文本时截 |
+| `grep` | `queries`（必填且不为空）、`path`（可省，默认当前目录；可以是一个文件。省略或为空时 harness 发 `.`，客户端按会话的工作目录解析） | `Grep{queries, path}` | 几个查询是"或"的关系，**但本机非仓库目录下只有第一个查询生效**（见表后"按内容搜的多个查询"，待定）。**正则方言随地点变**：git 仓库里是 `git grep -E`（POSIX 扩展正则，含未跟踪的文件，不含被忽略的：`path` 直接指向仓库里被忽略的目录也搜不到）；本机非仓库目录是内置的 ripgrep（Rust `regex` 语法；跳过隐藏文件，【读码】`ignore` 0.4.24 的 `dir.rs:630` 缺省 `hidden: true`）；远程非仓库目录是 `grep -E`。说明里让模型只用各处都认的写法（不用 `\d`、`\w`、`\s`、`\b`、前后查找）。结果**只有文件路径和行号，没有行的内容**，说明里讲清楚，让模型接着用 `read_files` 读。10 秒超时 |
+| `file_glob` | `patterns`（必填且不为空；含 `/` 的不下发）、`search_dir`（可省，默认当前目录；省略或为空时 harness 发 `.`） | `FileGlobV2{patterns, search_dir}` | git 仓库里是 `git ls-files -c -o --exclude-standard`：匹配整条路径，`*` 能跨目录（`test*` 也列出 `tests/` 下的文件），不列被忽略的文件，也会列出已跟踪但在工作区里删掉的文件。仓库之外是 `find 目录 -type f -name 甲 -o -name 乙`：只比文件名，所以含 `/` 的模式什么也匹配不上，harness 不下发，让模型把目录放进 `search_dir`；条件没有加括号，**第二个模式起目录也会匹配上**（【测试】应用级，真实的 `find`）。harness 不知道面板在不在仓库里，绕不开，所以有两个以上模式时在结果文本里写明"列表里可能有目录"。深度和条数上限客户端在转换时就丢掉了（【读码】`crates/ai/src/agent/action/convert.rs:201-212`）。10 秒超时。条数上限由 harness 在转成文本时截 |
 | `ask_user_question` | `questions[{question, options[], multi_select, recommended_option_index}]`（`questions`、`question`、`options` 必填且不为空；`multi_select` 可省，默认假；`recommended_option_index` 可省） | `AskUserQuestion{questions[{question_id, question, multiple_choice{options, recommended_option_index, is_multiselect, supports_other: true}}]}` | 只有选择题：没有选项的问题客户端会悄悄丢掉，所以 harness 不下发。`question_id` 由 harness 生成，答案按它对回题目，不按位置（界面把多选题排到前面）。`supports_other` 恒为真，不给模型：用户总能自己填。没有推荐项时下标发 −1：协议的整数缺省是 0，会被当成"推荐第一项"；越界的下标客户端当作没有推荐 |
+
+**按内容搜的多个查询**（2026-12-07 做第 4 项时读码发现，与上表"几个查询是'或'的关系"矛盾，待用户定）
+
+- 本机会话、不在 git 仓库里时，客户端不在本进程里跑 ripgrep，而是起自己的一个子进程：`<应用> ripgrep-search --parent-pid=… 查询1 查询2 … 路径`。这个子命令只定义了一个位置参数 `pattern`，其余位置参数都是 `paths`，所以只有第一个查询被当作模式，第二个起的查询被当成**要搜的路径**（相对于应用进程的工作目录）。【读码】`crates/warp_ripgrep/src/search.rs:181-214`、`crates/warp_cli/src/lib.rs:553-566`、`app/src/lib.rs:943-957`；没有实测。仓库里（`git grep` 每个查询一个 `-e`）和远程（`grep -E` 同样）不受影响。
+- 同一条路上，没人看子进程的退出状态：模式 Rust `regex` 不认、路径不存在、查询以 `-` 开头被当成选项，结果都是"没有匹配"而不是失败。【读码】`search.rs:217-261`；以 `-` 开头那一种是推断。harness 的"没有匹配"文本因此提醒模型核对路径和模式。
+- 第 4 项照原定做法实现，没有绕开：`queries` 是数组，说明里写"匹配任一个"。可选的改法：harness 把多个查询拼成一个 `(甲)|(乙)` 只发一个（两种正则都认，代价是查询里不能有反向引用）；或者只给模型一个查询；或者改上游的子命令让它收多个模式（补丁变厚）。
 
 **`edit_files` 的行号前缀**（2026-12-07 评审后补；依据是客户端的解析代码 `crates/ai/src/diff_validation/mod.rs`，第 6 项动工时逐条用测试钉住）
 
@@ -399,9 +406,9 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 读文件：整个调用失败 | 三种情况：请求的文件全都读不了；任何一个文件遇到"不存在"以外的读取错误（没有权限、路径是目录），这时别的文件读成了也不给；远程面板没有辅助程序。说明照客户端给的写，并写明"这次调用里的其他文件也没有读，分开重读" |
 | 改文件、新建文件成功 | 改动后的片段：客户端给的是改动处前后各 10 行，区间的终点不按文件末尾收，可能比文件长，行号照实际收到的行数算。新建、整个覆盖、没检出改动行的，给的是整个文件；超过 harness 的上限时照读文件的办法截。二进制文件不在结果里。`was_edited_by_user` 为真时写明：用户在审阅时改过，以文件现在的内容为准，不要改回去 |
 | 改文件失败 | 客户端给的说明原样转达（哪个查找块没匹配上、文件不存在、文件已存在而没有允许覆盖、同一个文件又改又建等）。一次调用里任何一处出错，整个调用都不应用 |
-| 按内容搜 | 文件路径加行号。没有匹配是成功、列表为空。文件的次序在本机非仓库目录下不固定，转文本时按路径排序，同样的结果才有同样的文本 |
-| 按内容搜失败 | 超时（10 秒）或搜索命令出错，说明里带着命令的输出。照客户端给的写，过长时截 |
-| 按文件名找 | 路径列表，超过上限写明省了多少，并写明列表里可能有目录（见工具表）。结果里的 `warnings` 在 Sublight 的构建里恒为空（功能开关没开） |
+| 按内容搜 | 文件路径加行号。没有匹配是成功、列表为空。客户端把结果收进哈希表，哪种搜法下文件的次序都不固定（【读码】`execute/grep.rs:434-449,881-927`；原先以为只有本机非仓库目录如此），转文本时按路径排序，同样的结果才有同样的文本 |
+| 按内容搜失败 | 超时（"Grep operation timed out"），或搜索命令以 1 以外的非零状态退出（"Grep command exited with non-zero exit code, output:" 后面是命令的标准错误）。本机非仓库目录下只有起子进程失败才报错（见工具表后"按内容搜的多个查询"）。照客户端给的写，过长时截 |
+| 按文件名找 | 路径列表，超过上限写明省了多少，有两个以上模式时写明列表里可能有目录（见工具表）。结果里的 `warnings` 在 Sublight 的构建里恒为空：功能开关 `FileGlobV2Warnings` 只在 dogfood 清单里，`sublight` 只加调试开关（【读码】`crates/warp_features/src/lib.rs:1058-1078`、`app/src/bin/oss.rs`）。不为空时 harness 照样附上 |
 | 按文件名找失败 | 超时，或 `find` 以非零状态退出：只要有一个子目录没权限读，整个调用就是失败，已经找到的也不给。说明照客户端给的写，并建议换一个更小的目录 |
 | 向用户提问 | 每题选了哪些项（客户端给的是选项的文字，不是下标）、填了什么、还是跳过了。全部跳过也是成功，不要重问。对话开着自动批准而配置是"自动批准时不问"时，客户端不问用户，直接回一份每题都是"跳过"的成功 |
 | 向用户提问被取消 | 用户关掉了问题，没有回答。不要马上重问 |
@@ -431,6 +438,13 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
   - 参数是空串或只有空白的调用，存成 `{}`：存的就是以后每个请求回放的，有的服务对空参数的调用就是这样发的。
   - 同一个请求里几次模型调用的正文各存各的，不在存的文字里加空行；重拼时同一请求的几段正文之间加一个空行。副作用：一次模型调用里被思考隔开的两段正文之间也多一个空行。
   - 读文件的结果里，文件内容的行最多 50,000 字节，在行边界截断，后面另加一条说明（说明不算在上限里）：停在哪一行之前、从哪一行接着读、哪些文件或哪一段没显示；单独一行就超过上限的，写明这一行显示不了。客户端自己在 1 MB 处截断的读取，写明停在哪一行之后、从下一行接着读；一行都没给时写明多半是起始行本身超限。范围里没有文字时写明两种可能：超出文件末尾，或者只有一个空行（分不出来）。重叠的行范围合并后再下发（客户端对重叠范围给出的行号不对）。参数另外接受单个行号（"12"）和到文件末尾的范围（"40-"）。行号最大 4294967294（协议的区间右端不含，是 32 位无符号数）。不认识的参数名不下发，让模型改。
+- **实现时定下的几条（第 4 项，2026-12-07）**：
+  - 结果转文本时，工具看得到这次调用的参数：登记表里每个工具的 `render` 除了结果，还拿到模型发来的参数对象（从存下的那份模型调用里解析；存的参数不是 JSON 对象时是空对象，不会出错）。按文件名找要靠它数模式，第 5 项的命令工具也要用。
+  - 两个工具都只收各自的两个参数，不认识的参数名不下发；`queries`、`patterns` 必须是至少一项的数组，每项是非空字符串；搜索位置省略、为 `null` 或空白时发 `.`。
+  - 按内容搜的结果一个文件一行，`路径: 行号, 行号`，按路径排序，行号升序去重；一个文件最多列 100 个行号，其余写"and N more lines"；全文最多 20,000 字节，截在文件之间，说明还有几个文件没显示、让模型缩小路径或查询。没有匹配时是一句"没有匹配"，并提醒路径不存在或模式不被认也会这样（见工具表后的说明）。
+  - 按文件名找的结果按路径排序、去重，最多 500 条、50,000 字节；"列表里可能有目录"只在有两个以上模式时写，存下的参数解析不出来时也写（不知道有几个模式）。失败时转达客户端的说明，再说明整个调用失败的两种原因（超时；仓库之外遇到读不了的目录）并建议换小一点的目录。含 `/` 的模式按"调用本身不成立"退回，说明里告诉模型把目录放进 `search_dir`、模式本来就匹配任意深度。
+  - 客户端给的失败说明最多引用 2,000 字节，后面写明省了多少字节。
+  - 工具在请求里的次序：`read_files`、`grep`、`file_glob`。
 
 **这一步的文件**
 
@@ -440,7 +454,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | `crates/sublight_harness/src/chat_completions/` | 请求体带 `tools`；读流时按 `index` 累积调用 |
 | `crates/sublight_harness/src/lib.rs`、`env.rs` | 一次请求里的循环（调模型、检查、下发或重调）；命令检查的接口 |
 | `crates/sublight_harness/src/turn.rs`、`transcript.rs`、`events.rs` | 输入里的工具结果；回写与补齐；重拼；发出调用消息 |
-| `crates/sublight_harness/src/prompt/system.md`、`prompt/mod.rs` | 能力一段不写死工具集（第 3 项评审后改的：原文还写着"你没有工具"；模板现在 9613 字符，原来 9529）；"详略"一节里让用户自己跑搜索命令再贴回输出的那个例子，现在模型还没有搜索工具所以没动，第 4 项加了搜索工具时改；工具使用一章（第 8 项） |
+| `crates/sublight_harness/src/prompt/system.md`、`prompt/mod.rs` | 能力一段不写死工具集（第 3 项评审后改的：原文还写着"你没有工具"，模板从 9529 字符变成 9613）；"详略"一节里让用户自己跑搜索命令再贴回输出的那个例子，第 4 项改成模型用工具搜，模板现在 9602 字符；工具使用一章（第 8 项） |
 | `app/src/ai/native_harness/` | 命令检查的实现（5.7 节，经 `HarnessEnv` 传入） |
 | `app/src/offline_ui.rs`、设置页 | 权限页与逐项放出的门槛 |
 
