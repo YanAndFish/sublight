@@ -54,7 +54,8 @@ pub(crate) fn next_hop(
     }
     let (command_id, stage) = written
         .iter()
-        .find_map(|message| still_running(before, message))?;
+        .enumerate()
+        .find_map(|(index, message)| still_running(before, &written[..index], message))?;
     let now_ms = server_data::to_millis(now);
     let (for_call, deadline_ms) = match stage {
         Stage::Start { for_call, expected } => {
@@ -69,9 +70,9 @@ pub(crate) fn next_hop(
             let asked_ms = wait.hop_seconds.saturating_mul(1_000);
             if waited_ms.is_none_or(|waited_ms| waited_ms < asked_ms / 2) {
                 log::debug!(
-                    "Stopped waiting for a command: a read asked to wait {} s came back after {:?} ms",
-                    wait.hop_seconds,
-                    waited_ms
+                    "Stopped waiting for a command: a read asked to wait {} s came back after \
+                     {waited_ms:?} ms",
+                    wait.hop_seconds
                 );
                 return None;
             }
@@ -92,7 +93,6 @@ pub(crate) fn next_hop(
             left_seconds,
         )
     };
-    log::debug!("Waiting up to {hop_seconds} s for command {command_id} without a model call");
     Some(Hop {
         command_id,
         delay,
@@ -105,10 +105,14 @@ pub(crate) fn next_hop(
     })
 }
 
-/// The command id and the wait's stage when `message` is the first result of a call it can wait
-/// for, and says the command is still running. A later result of a call is never shown to the
-/// model, so it moves no wait.
-fn still_running(before: &[api::Message], message: &api::Message) -> Option<(String, Stage)> {
+/// The command id and the wait's stage when `message`, written back after `written_before`, is the
+/// first result of a call it can wait for, and says the command is still running. A later result
+/// of a call is never shown to the model, so it moves no wait.
+fn still_running(
+    before: &[api::Message],
+    written_before: &[api::Message],
+    message: &api::Message,
+) -> Option<(String, Stage)> {
     let Some(Kind::ToolCallResult(result)) = &message.message else {
         return None;
     };
@@ -116,6 +120,7 @@ fn still_running(before: &[api::Message], message: &api::Message) -> Option<(Str
     if command_id.is_empty()
         || before
             .iter()
+            .chain(written_before)
             .any(|earlier| answers(earlier, &result.tool_call_id))
     {
         return None;

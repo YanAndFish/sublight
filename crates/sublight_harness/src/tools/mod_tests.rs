@@ -177,6 +177,32 @@ fn empty_arguments_are_kept_as_an_empty_object() {
 }
 
 #[test]
+fn an_unknown_argument_is_refused_naming_every_argument_the_tool_takes() {
+    let arguments = json!({ "depth": 2, "path": "." });
+    let arguments = arguments.as_object().unwrap();
+    let refusal = |members: &[&str]| only_arguments(arguments, members).unwrap_err();
+
+    assert_eq!(
+        refusal(&["path"]),
+        "`depth` is not an argument of this tool, which takes only `path`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries"]),
+        "`depth` is not an argument of this tool, which takes only `path` and `queries`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries", "patterns"]),
+        "`depth` is not an argument of this tool, which takes only `path`, `queries` and \
+         `patterns`"
+    );
+    assert_eq!(
+        refusal(&[]),
+        "`depth` is not an argument of this tool, which takes no arguments"
+    );
+    assert_eq!(only_arguments(arguments, &["path", "depth"]), Ok(()));
+}
+
+#[test]
 fn calls_that_all_parse_become_their_actions_in_order() {
     let calls = [
         call("grep", r#"{"q": "first"}"#),

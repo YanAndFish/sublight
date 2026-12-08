@@ -4629,12 +4629,6 @@ fn approve(
     });
 }
 
-/// The acceptance point of design section 5.5: the harness's real `run_shell_command` round reaches
-/// the controller marked risky and not read-only, so in the default profile of a logged-out pane it
-/// waits for the user instead of running, and nothing reaches the terminal. Once approved, the
-/// command goes to the terminal wrapped for the pager the model said it opens. The test pane has no
-/// shell behind its terminal, so the command never runs there and no result comes back; the wrapped
-/// command runs in real shells instead, to show which exit code the terminal would report.
 #[test]
 fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_terminal() {
     const COMMAND: &str = "ls /sublight-no-such-directory";
@@ -4726,6 +4720,9 @@ fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_
 
         let wrapped = executed.lock().unwrap().clone();
         assert_eq!(wrapped, [format!("({COMMAND}) | command cat")]);
+        // The test pane has no shell behind its terminal, so the command never runs there and no
+        // result comes back; the wrapped command runs in real shells instead, to show which exit
+        // code the terminal would report.
         for shell in [["/bin/bash", "-c"], ["/bin/zsh", "-fc"]] {
             let exit_code = |command: &str| {
                 command::blocking::Command::new(shell[0])
@@ -4745,8 +4742,6 @@ fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_
     });
 }
 
-/// A read that waits a number of seconds returns as soon as its command ends, well before the
-/// time is up.
 #[test]
 fn a_timed_read_returns_as_soon_as_the_command_ends() {
     App::test((), |mut app| async move {
@@ -4815,8 +4810,6 @@ fn a_timed_read_returns_as_soon_as_the_command_ends() {
     });
 }
 
-/// A command approved while another one runs does not start. Its result names the running
-/// command, which the harness's text tells the model to read.
 #[test]
 fn a_command_approved_while_another_runs_comes_back_busy_naming_the_running_one() {
     App::test((), |mut app| async move {
@@ -4897,12 +4890,9 @@ fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
     );
 }
 
-/// The harness's real answer to a command that comes back still running goes through the
-/// controller: it calls no model and adds one read of the command, which the controller runs at
-/// once. When the command ends, the read's result goes back and the model sees one call with its
-/// final result. The test pane has no shell, so the command's block is simulated in the terminal
-/// model and tied to the call, as the terminal ties an agent's command to its block; the snapshot
-/// and the final result are the executor's own.
+/// The test pane has no shell, so the command's block is simulated in the terminal model and tied
+/// to the call, as the terminal ties an agent's command to its block; the snapshot and the final
+/// result are the executor's own.
 #[test]
 fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
     App::test((), |mut app| async move {

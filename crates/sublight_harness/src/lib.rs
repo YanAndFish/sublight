@@ -110,6 +110,11 @@ pub fn run(
             }
         };
         if let Some(hop) = hop.filter(|_| can_read_output) {
+            log::debug!(
+                "Waiting up to {} s for command {} without a model call",
+                hop.wait.hop_seconds,
+                hop.command_id
+            );
             yield events::action(events::wait_read(hop, &stamp));
             yield events::finished(Finish::Done, Vec::new());
             return;
