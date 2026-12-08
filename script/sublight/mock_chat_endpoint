@@ -86,9 +86,17 @@ SCENARIOS = {
     "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
                   "absolute path in the user's last query (default /etc/hosts); when the input ends "
                   "with a tool message, a final text about that result",
+    "search": "three rounds from the user's last query: a grep call with one query per pair of "
+              "backticks in it (default TODO); when the input ends with the grep result, a file_glob "
+              "call for its words that contain * (default *.md); when it ends with any other result, "
+              "a final text quoting the first line of each result. Both calls search the last "
+              "absolute path in the query, or the working directory when it has none",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
+SEARCH_DEFAULT_QUERY = "TODO"
+SEARCH_DEFAULT_PATTERN = "*.md"
+BACKTICKED = re.compile(r"`([^`]+)`")
 
 
 class Disconnected(Exception):
@@ -142,6 +150,34 @@ def last_absolute_path(text):
         if word.startswith("/"):
             return word
     return None
+
+
+def search_inputs(text):
+    """The grep queries, the directory and the file name patterns the user's query asks for."""
+    text = ENVIRONMENT_BLOCKS.sub(" ", text)
+    queries = BACKTICKED.findall(text) or [SEARCH_DEFAULT_QUERY]
+    words = (word.strip("'\"()[],;:!?") for word in BACKTICKED.sub(" ", text).split())
+    patterns = [word for word in words if "*" in word] or [SEARCH_DEFAULT_PATTERN]
+    return queries, last_absolute_path(text), patterns
+
+
+def results_since_last_user(messages):
+    """The tool messages after the last user message, in order, each as (tool name, text): the
+    name comes from the call the message answers."""
+    users = [index for index, message in enumerate(messages)
+             if isinstance(message, dict) and message.get("role") == "user"]
+    names = {}
+    results = []
+    for message in messages[users[-1] + 1 if users else 0:]:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    names[call.get("id")] = (call.get("function") or {}).get("name")
+        elif message.get("role") == "tool":
+            results.append((names.get(message.get("tool_call_id")), text_of(message.get("content"))))
+    return results
 
 
 def pieces(text, count):
@@ -300,6 +336,14 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({field: "".join(pieces[start:start + per_chunk])})
                 time.sleep(delay)
 
+        def call_tool(call_id, name, arguments):
+            """Streams one call, its arguments in several pieces."""
+            chunk({"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                   "function": {"name": name, "arguments": ""}}]})
+            for piece in pieces(json.dumps(arguments), 4):
+                chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
+                time.sleep(CHUNK_DELAY)
+
         user = last_user_text(messages)
         reply = MARKDOWN_ANSWER if model == "markdown" else f"You said: {user}" if user else "You said nothing."
         include_usage = (request.get("stream_options") or {}).get("include_usage")
@@ -346,12 +390,35 @@ class Handler(BaseHTTPRequestHandler):
                 reply = "Let me read that file."
                 stream_tokens(tokens(reply))
                 path = last_absolute_path(user) or READ_FILES_DEFAULT_PATH
-                arguments = json.dumps({"files": [{"path": path}]})
-                chunk({"tool_calls": [{"index": 0, "id": "call_mock_read", "type": "function",
-                                       "function": {"name": "read_files", "arguments": ""}}]})
-                for piece in pieces(arguments, 4):
-                    chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
-                    time.sleep(CHUNK_DELAY)
+                call_tool("call_mock_read", "read_files", {"files": [{"path": path}]})
+                finish_reason = "tool_calls"
+        elif model == "search":
+            # Only a result that closes the input moves the scenario on, so a later query starts over.
+            last = messages[-1] if messages else None
+            results = (results_since_last_user(messages)
+                       if isinstance(last, dict) and last.get("role") == "tool" else [])
+            answered = results[-1][0] if results else None
+            queries, path, patterns = search_inputs(user)
+            where = {"path": path} if path else {}
+            if not results:
+                tool, reply, arguments = "grep", "Let me search for that.", {"queries": queries, **where}
+            elif answered == "grep":
+                tool, reply = "file_glob", "Now the files by name."
+                arguments = {"patterns": patterns, **({"search_dir": path} if path else {})}
+            else:
+                tool = None
+                quotes = []
+                for name, text in results:
+                    first_line = next((line for line in text.splitlines() if line.strip()), "")
+                    quotes.append(f"The {name or 'unknown'} result had {len(text.splitlines())} "
+                                  f"lines and began with: {first_line}")
+                reply = "\n".join(quotes)
+            if tool and not offers_tool(request, tool):
+                reply = f"This request offers no {tool} tool, so there is nothing to call."
+                tool = None
+            stream_tokens(tokens(reply))
+            if tool:
+                call_tool(f"call_mock_{tool}", tool, arguments)
                 finish_reason = "tool_calls"
         else:
             if model == "reasoning":

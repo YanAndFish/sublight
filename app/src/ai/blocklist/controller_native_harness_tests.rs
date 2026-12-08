@@ -50,9 +50,10 @@ use crate::ai::agent::conversation::{AIConversation, AIConversationId, Conversat
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, AnyFileContent, CancellationReason, FileContext, FinishedAIAgentOutput,
-    PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult,
-    RequestCommandOutputResult, RunningCommand, ShellCommandDelay, UserQueryMode,
+    AIAgentOutputStatus, AnyFileContent, CancellationReason, FileContext, FileGlobV2Result,
+    FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch, GrepResult, PassiveSuggestionTrigger,
+    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
+    RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -76,8 +77,11 @@ use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::event::BlockMetadataReceivedEvent;
 use crate::terminal::model::block::{BlockId, BlockMetadata};
+use crate::terminal::model::session::command_executor::LocalCommandExecutor;
+use crate::terminal::model::session::{SessionInfo, Sessions};
 use crate::terminal::model::terminal_model::{BlockIndex, TerminalModel};
 use crate::terminal::model_events::ModelEvent as TerminalModelEvent;
+use crate::terminal::shell::ShellType;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
@@ -2524,6 +2528,218 @@ fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
             "the restored conversation extends the model input:\n{second:#?}\n{third:#?}"
         );
         assert_eq!(third.len(), second.len() + 2, "{third:#?}");
+    });
+}
+
+/// A Chat Completions stream that says `text`, then makes the call `id` to `name` with
+/// `arguments`, in one piece.
+fn chat_call(text: &str, id: &str, name: &str, arguments: &str) -> Vec<u8> {
+    [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": text } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0, "id": id, "type": "function",
+            "function": { "name": name, "arguments": arguments }
+        }] } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect::<String>()
+    .into_bytes()
+}
+
+/// Gives the pane a local bash session whose commands really run. The test pane has no shell, and
+/// the search actions run their commands through the session.
+fn give_pane_a_local_bash_session(app: &mut App, harness: &ControllerHarness) {
+    let session_info = SessionInfo::new_for_test();
+    let session_id = session_info.session_id;
+    harness.terminal.update(app, |terminal, ctx| {
+        terminal.sessions_model().update(ctx, |sessions, ctx| {
+            *sessions = Sessions::new_for_test().with_command_executor(Arc::new(
+                LocalCommandExecutor::new(Some("/bin/bash".into()), ShellType::Bash),
+            ));
+            sessions.initialize_bootstrapped_session(
+                session_info,
+                "bash".to_owned(),
+                Vec::new(),
+                None,
+                ctx,
+            );
+        });
+        terminal
+            .model_event_dispatcher()
+            .update(ctx, |dispatcher, _| {
+                dispatcher.set_active_session_id(session_id)
+            });
+    });
+}
+
+/// A new directory under the system's temporary directory, by its real path: the search commands
+/// report real paths, and `/var` is a link on macOS.
+fn real_temp_dir() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = std::fs::canonicalize(dir.path())
+        .expect("the directory has a real path")
+        .to_str()
+        .expect("a UTF-8 path")
+        .to_owned();
+    (dir, path)
+}
+
+/// The harness's `grep` and `file_glob` calls become the client's real `Grep` and `FileGlobV2`
+/// actions, run without approval in the default profile, and their results reach the model as
+/// tool messages. The search runs in a git repository, where the client uses `git grep`: outside
+/// one a local search spawns the app's own binary, which in a test is the test binary. The file
+/// glob runs outside a repository, where the client uses `find`, and a second pattern matches a
+/// directory.
+#[test]
+fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model() {
+    App::test((), |mut app| async move {
+        // The controller sends the follow-ups with the results from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let (_repo_dir, repo) = real_temp_dir();
+        std::fs::write(format!("{repo}/notes.txt"), "hay\nneedle here\nhay\n").unwrap();
+        std::fs::write(format!("{repo}/other.txt"), "hay\n").unwrap();
+        let init = command::blocking::Command::new("git")
+            .args(["init", "--quiet", &repo])
+            .status()
+            .expect("git runs");
+        assert!(init.success());
+        let (_plain_dir, plain) = real_temp_dir();
+        std::fs::create_dir(format!("{plain}/data_dir")).unwrap();
+        std::fs::write(format!("{plain}/data_dir/inner.txt"), "").unwrap();
+        std::fs::write(format!("{plain}/a.txt"), "").unwrap();
+        std::fs::write(format!("{plain}/data.bin"), "").unwrap();
+        let grep_arguments = serde_json::json!({ "queries": ["needle"], "path": repo }).to_string();
+        let glob_arguments =
+            serde_json::json!({ "patterns": ["*.txt", "data*"], "search_dir": plain }).to_string();
+
+        let mut endpoint = mockito::Server::new();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = bodies.clone();
+        let (grep_call, glob_call) = (grep_arguments.clone(), glob_arguments.clone());
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call("Let me search.", "call_grep", "grep", &grep_call),
+                    2 => chat_call("Now the files.", "call_glob", "file_glob", &glob_call),
+                    _ => chat_answer(&["Found it."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "where is the needle?").await;
+        settle_slowly(&mut app, |app| {
+            with_conversation(app, conversation_id, |conversation| {
+                conversation.root_task_exchanges().count() == 3
+            }) && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        let (grep_result, glob_result) = with_conversation(&app, conversation_id, |conversation| {
+            let exchanges: Vec<_> = conversation.root_task_exchanges().collect();
+            let result = |index: usize| {
+                exchanges[index].input[0]
+                    .action_result()
+                    .expect("the follow-up carries the call's result")
+                    .result
+                    .clone()
+            };
+            (result(1), result(2))
+        });
+        assert_eq!(
+            grep_result,
+            AIAgentActionResultType::Grep(GrepResult::Success {
+                matched_files: vec![GrepFileMatch {
+                    file_path: format!("{repo}/notes.txt"),
+                    matched_lines: vec![GrepLineMatch { line_number: 2 }],
+                }],
+            })
+        );
+        let AIAgentActionResultType::FileGlobV2(FileGlobV2Result::Success {
+            matched_files,
+            warnings: None,
+        }) = &glob_result
+        else {
+            panic!("expected a FileGlobV2 success, got {glob_result:?}");
+        };
+        let mut found: Vec<_> = matched_files
+            .iter()
+            .map(|matched| matched.file_path.as_str())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                format!("{plain}/a.txt"),
+                format!("{plain}/data.bin"),
+                format!("{plain}/data_dir"),
+                format!("{plain}/data_dir/inner.txt"),
+            ],
+            "the directory matches the second pattern"
+        );
+
+        let bodies = bodies.lock().unwrap();
+        let [first, _, third] = bodies.as_slice() else {
+            panic!("expected three model calls, got {}", bodies.len());
+        };
+        let offered: Vec<_> = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["read_files", "grep", "file_glob"]);
+        let tool_messages: Vec<_> = third["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(
+            tool_messages,
+            [
+                &serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": "call_grep",
+                    "content": format!("{repo}/notes.txt: 2")
+                }),
+                &serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": "call_glob",
+                    "content": format!(
+                        "{plain}/a.txt\n{plain}/data.bin\n{plain}/data_dir\n\
+                         {plain}/data_dir/inner.txt\n\nOutside a git repository this list may \
+                         also hold directories whose names match the second or a later pattern."
+                    )
+                }),
+            ]
+        );
     });
 }
 

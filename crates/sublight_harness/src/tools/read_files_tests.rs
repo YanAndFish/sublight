@@ -1,7 +1,7 @@
 use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
 use api::read_files_result::{AnyFilesSuccess, FailedRead, Result as Read};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::{MAX_RESULT_BYTES, TOOL};
@@ -196,9 +196,12 @@ fn rendered(files: Vec<api::AnyFileContent>, failed: &[(&str, &str)]) -> String 
 }
 
 fn rendered_result(result: Read) -> String {
-    (TOOL.render)(&Outcome::ReadFiles(api::ReadFilesResult {
-        result: Some(result),
-    }))
+    (TOOL.render)(
+        &Outcome::ReadFiles(api::ReadFilesResult {
+            result: Some(result),
+        }),
+        &Map::new(),
+    )
     .expect("a ReadFiles result renders")
 }
 
@@ -416,9 +419,12 @@ fn a_cut_between_two_reads_of_one_file_names_the_read_left_out() {
 
 #[test]
 fn results_of_other_tools_are_not_this_tools_to_render() {
-    assert_eq!((TOOL.render)(&Outcome::Cancel(())), None);
+    assert_eq!((TOOL.render)(&Outcome::Cancel(()), &Map::new()), None);
     assert_eq!(
-        (TOOL.render)(&Outcome::ReadFiles(api::ReadFilesResult { result: None })),
+        (TOOL.render)(
+            &Outcome::ReadFiles(api::ReadFilesResult { result: None }),
+            &Map::new()
+        ),
         Some("Error: the read returned no result.".to_owned())
     );
 }

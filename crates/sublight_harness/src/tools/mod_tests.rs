@@ -17,7 +17,7 @@ fn grep_parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     }))
 }
 
-fn grep_render(_: &Outcome) -> Option<String> {
+fn grep_render(_: &Outcome, _: &Map<String, Value>) -> Option<String> {
     None
 }
 
@@ -47,8 +47,13 @@ fn a_request_offers_the_tools_its_client_declared() {
     };
 
     assert_eq!(
-        names(&[api::ToolType::Grep, api::ToolType::ReadFiles]),
-        ["read_files"]
+        names(&[api::ToolType::FileGlobV2, api::ToolType::ReadFiles]),
+        ["read_files", "file_glob"]
+    );
+    assert_eq!(
+        names(&[api::ToolType::FileGlob]),
+        Vec::<&str>::new(),
+        "the old file glob is not the one offered"
     );
     assert!(names(&[]).is_empty());
     assert!(names(&[api::ToolType::RunShellCommand]).is_empty());
@@ -113,15 +118,43 @@ fn calls_that_all_parse_become_their_actions_in_order() {
 }
 
 #[test]
+fn a_result_reads_according_to_the_stored_arguments_of_its_call_even_broken_ones() {
+    let outcome = Outcome::FileGlobV2(api::FileGlobV2Result {
+        result: Some(api::file_glob_v2_result::Result::Success(
+            api::file_glob_v2_result::Success {
+                matched_files: vec![api::file_glob_v2_result::success::FileGlobMatch {
+                    file_path: "/repo/a.rs".to_owned(),
+                }],
+                warnings: String::new(),
+            },
+        )),
+    });
+    let text = |arguments: &str| result_text(&call("file_glob", arguments), Some(&outcome));
+
+    assert_eq!(text(r#"{"patterns": ["*.rs"]}"#), "/repo/a.rs");
+    for several_or_unknown in [
+        r#"{"patterns": ["*.rs", "*.md"]}"#,
+        r#"{"patterns": "#,
+        "[]",
+    ] {
+        assert!(
+            text(several_or_unknown).ends_with(
+                "may also hold directories whose names match the \
+                                                 second or a later pattern."
+            ),
+            "{several_or_unknown}"
+        );
+    }
+}
+
+#[test]
 fn the_model_reads_cancelled_for_a_missing_or_cancel_result_and_a_hooks_reason() {
-    assert_eq!(result_text("read_files", None), CANCELLED);
-    assert_eq!(
-        result_text("read_files", Some(&Outcome::Cancel(()))),
-        CANCELLED
-    );
+    let read = call("read_files", r#"{"files": ["/a"]}"#);
+    assert_eq!(result_text(&read, None), CANCELLED);
+    assert_eq!(result_text(&read, Some(&Outcome::Cancel(()))), CANCELLED);
     assert_eq!(
         result_text(
-            "read_files",
+            &read,
             Some(&Outcome::DeniedByHook(api::DeniedByHook {
                 reason: "Reading secrets is not allowed.".to_owned(),
             }))

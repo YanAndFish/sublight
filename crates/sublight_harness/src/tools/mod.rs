@@ -1,6 +1,8 @@
 //! The tools the model can call. Each tool lives in a file of its own and is listed in [`TOOLS`];
 //! a request offers the ones the client declared in it.
 
+mod file_glob;
+mod grep;
 mod read_files;
 
 use std::collections::HashSet;
@@ -35,11 +37,12 @@ pub(crate) struct Tool {
     pub(crate) parameters: fn() -> Value,
     /// The protocol action for the arguments, or what is wrong with them.
     pub(crate) parse: fn(&Map<String, Value>) -> Result<Action, String>,
-    /// The text the model reads for the result, or `None` for a result of another tool.
-    pub(crate) render: fn(&Outcome) -> Option<String>,
+    /// The text the model reads for the result of a call with these arguments, or `None` for a
+    /// result of another tool. The arguments are empty when the stored ones are no JSON object.
+    pub(crate) render: fn(&Outcome, &Map<String, Value>) -> Option<String>,
 }
 
-const TOOLS: &[Tool] = &[read_files::TOOL];
+const TOOLS: &[Tool] = &[read_files::TOOL, grep::TOOL, file_glob::TOOL];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
 pub(crate) fn offered(supported_tools: &[i32]) -> Vec<&'static Tool> {
@@ -145,22 +148,127 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// The text the model reads for the result of a call to the tool named `tool_name`.
-pub(crate) fn result_text(tool_name: &str, outcome: Option<&Outcome>) -> String {
+/// Refuses any argument outside `members`, the two a tool takes.
+fn only_arguments(arguments: &Map<String, Value>, members: [&str; 2]) -> Result<(), String> {
+    match arguments
+        .keys()
+        .find(|key| !members.contains(&key.as_str()))
+    {
+        Some(unknown) => Err(format!(
+            "`{unknown}` is not an argument of this tool, which takes only `{}` and `{}`",
+            members[0], members[1]
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The argument `name`: an array of one or more non-empty strings.
+fn non_empty_strings(arguments: &Map<String, Value>, name: &str) -> Result<Vec<String>, String> {
+    let items = match arguments.get(name) {
+        Some(Value::Array(items)) if !items.is_empty() => items,
+        Some(_) => {
+            return Err(format!(
+                "`{name}` must be an array of strings with at least one item"
+            ));
+        }
+        None => return Err(format!("`{name}` is missing")),
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::String(text) if !text.is_empty() => Ok(text.clone()),
+            _ => Err(format!("`{name}[{index}]` must be a non-empty string")),
+        })
+        .collect()
+}
+
+/// The path in the argument `name`, or `working_directory`, what the client reads there as the
+/// session's working directory, when it is left out or blank.
+fn path_or_working_directory(
+    arguments: &Map<String, Value>,
+    name: &str,
+    working_directory: &str,
+) -> Result<String, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(working_directory.to_owned()),
+        Some(Value::String(path)) if path.trim().is_empty() => Ok(working_directory.to_owned()),
+        // Until the session reports a working directory, the client puts a relative path on the
+        // search command line as it is, where a leading `-` reads as an option. With `./` in front
+        // the path means the same with or without one.
+        Some(Value::String(path)) if path.starts_with('-') => Ok(format!("./{path}")),
+        Some(Value::String(path)) => Ok(path.clone()),
+        Some(_) => Err(format!("`{name}` must be a string")),
+    }
+}
+
+/// The most bytes of a message from the client that a result quotes.
+const MAX_MESSAGE_BYTES: usize = 2_000;
+
+/// `message` cut at [`MAX_MESSAGE_BYTES`], with a note saying how much was left out.
+fn quoted(message: &str) -> String {
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return message.to_owned();
+    }
+    let cut = message.floor_char_boundary(MAX_MESSAGE_BYTES);
+    format!(
+        "{}\n[{} not shown]",
+        &message[..cut],
+        more(message.len() - cut, "byte")
+    )
+}
+
+/// Such as "1 more file" or "3 more files".
+fn more(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} more {noun}{plural}")
+}
+
+/// As many of `lines` as fit in `max_lines` lines and `max_bytes` bytes, joined by newlines, then,
+/// when some are left out, the paragraph that `cut_note` writes for their count.
+fn capped_lines(
+    lines: &[String],
+    max_lines: usize,
+    max_bytes: usize,
+    cut_note: impl FnOnce(usize) -> String,
+) -> String {
+    let mut text = String::new();
+    for (shown, line) in lines.iter().enumerate() {
+        let separator = usize::from(!text.is_empty());
+        if shown == max_lines || text.len() + separator + line.len() > max_bytes {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&cut_note(lines.len() - shown));
+            return text;
+        }
+        if separator == 1 {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    text
+}
+
+/// The text the model reads for the result of `call`.
+pub(crate) fn result_text(call: &ModelCall, outcome: Option<&Outcome>) -> String {
     match outcome {
         None | Some(Outcome::Cancel(())) => CANCELLED.to_owned(),
         Some(Outcome::DeniedByHook(denied)) => format!(
             "A hook denied the call before it ran. The reason it gave: {}",
             denied.reason
         ),
-        Some(outcome) => TOOLS
-            .iter()
-            .find(|tool| tool.name == tool_name)
-            .and_then(|tool| (tool.render)(outcome))
-            .unwrap_or_else(|| {
-                log::debug!("A `{tool_name}` call has a result of another tool");
-                "The call returned a result that cannot be shown.".to_owned()
-            }),
+        Some(outcome) => {
+            let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+            TOOLS
+                .iter()
+                .find(|tool| tool.name == call.name)
+                .and_then(|tool| (tool.render)(outcome, &arguments))
+                .unwrap_or_else(|| {
+                    log::debug!("A `{}` call has a result of another tool", call.name);
+                    "The call returned a result that cannot be shown.".to_owned()
+                })
+        }
     }
 }
 

@@ -3,6 +3,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use api::client_action::Action;
+use api::grep_result::success::GrepFileMatch;
+use api::grep_result::success::grep_file_match::GrepLineMatch;
 use api::message::Message as Kind;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
@@ -2958,4 +2960,135 @@ fn reasoning_goes_back_on_the_tool_call_message_and_not_on_plain_answers() {
         &json!({ "role": "assistant", "content": "It holds alpha." }),
         "a plain answer sends no reasoning back"
     );
+}
+
+/// A `Grep` result as the client sends it, with each `(path, line numbers)` in its order.
+fn grep_result(tool_call_id: &str, files: &[(&str, &[u32])]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::Grep(
+            api::GrepResult {
+                result: Some(api::grep_result::Result::Success(
+                    api::grep_result::Success {
+                        matched_files: files
+                            .iter()
+                            .map(|(path, lines)| GrepFileMatch {
+                                file_path: (*path).to_owned(),
+                                matched_lines: lines
+                                    .iter()
+                                    .map(|line_number| GrepLineMatch {
+                                        line_number: *line_number,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+/// A `FileGlobV2` result as the client sends it.
+fn file_glob_result(tool_call_id: &str, paths: &[&str]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::FileGlobV2(
+            api::FileGlobV2Result {
+                result: Some(api::file_glob_v2_result::Result::Success(
+                    api::file_glob_v2_result::Success {
+                        matched_files: paths
+                            .iter()
+                            .map(|path| api::file_glob_v2_result::success::FileGlobMatch {
+                                file_path: (*path).to_owned(),
+                            })
+                            .collect(),
+                        warnings: String::new(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+#[test]
+fn search_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
+    const GREP_ARGS: &str = r#"{"queries": ["fn main"]}"#;
+    const GLOB_ARGS: &str = r#"{"patterns": ["*.rs", "*.toml"], "search_dir": "/repo"}"#;
+    let with_search =
+        |request| declaring(request, &[api::ToolType::Grep, api::ToolType::FileGlobV2]);
+    let harness = Harness::new(vec![
+        calling(&[("call_g", "grep", GREP_ARGS)], "tool_calls"),
+        calling(&[("call_f", "file_glob", GLOB_ARGS)], "tool_calls"),
+        answer(&["It is in src/main.rs."]),
+    ]);
+    let mut store = Store::default();
+
+    let first = harness.run(with_search(first_request("where is main?")));
+    let grep_id = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::Grep(grep)) => {
+                assert_eq!(grep.queries, ["fn main"]);
+                assert_eq!(grep.path, ".", "the working directory");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a Grep action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&first);
+    let second = harness.run(with_search(store.request(inputs(
+        vec![grep_result(
+            &grep_id,
+            &[("/repo/src/main.rs", &[9, 1]), ("/repo/build.rs", &[4])],
+        )],
+        None,
+    ))));
+    let glob_id = match added_calls(&second).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::FileGlobV2(glob)) => {
+                assert_eq!(glob.patterns, ["*.rs", "*.toml"]);
+                assert_eq!(glob.search_dir, "/repo");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a FileGlobV2 action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&second);
+    harness.run(with_search(store.request(inputs(
+        vec![file_glob_result(
+            &glob_id,
+            &["/repo/src/main.rs", "/repo/Cargo.toml"],
+        )],
+        None,
+    ))));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    let offered: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["grep", "file_glob"]);
+    let sent = chat_messages_sent(&harness, 2);
+    assert_eq!(
+        tool_messages(&sent),
+        [
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_g",
+                "content": "/repo/build.rs: 4\n/repo/src/main.rs: 1, 9"
+            }),
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_f",
+                "content": "/repo/Cargo.toml\n/repo/src/main.rs\n\nOutside a git repository this \
+                            list may also hold directories whose names match the second or a \
+                            later pattern."
+            }),
+        ]
+    );
+    assert_extends(&chat_messages_sent(&harness, 1), &sent);
 }
