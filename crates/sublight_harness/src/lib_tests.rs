@@ -3094,6 +3094,153 @@ fn search_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
     assert_extends(&chat_messages_sent(&harness, 1), &sent);
 }
 
+fn with_file_changes(request: api::Request) -> api::Request {
+    declaring(request, &[api::ToolType::ApplyFileDiffs])
+}
+
+/// An `ApplyFileDiffs` result as the client sends it for a change it saved, with `content` the
+/// part of `path` it reports.
+fn file_saved(
+    tool_call_id: &str,
+    path: &str,
+    content: &str,
+    range: Option<(u32, u32)>,
+) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ApplyFileDiffs(
+                api::ApplyFileDiffsResult {
+                    result: Some(api::apply_file_diffs_result::Result::Success(
+                        api::apply_file_diffs_result::Success {
+                            updated_files_v2: vec![
+                                api::apply_file_diffs_result::success::UpdatedFileContent {
+                                    file: Some(api::FileContent {
+                                        file_path: path.to_owned(),
+                                        content: content.to_owned(),
+                                        line_range: range.map(|(start, end)| {
+                                            api::FileContentLineRange { start, end }
+                                        }),
+                                    }),
+                                    was_edited_by_user: false,
+                                },
+                            ],
+                            ..Default::default()
+                        },
+                    )),
+                },
+            ),
+        ),
+    })
+}
+
+/// The one `ApplyFileDiffs` call `events` add, and its protocol id.
+fn file_change(events: &[api::ResponseEvent]) -> (String, api::message::tool_call::ApplyFileDiffs) {
+    match added_calls(events).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::ApplyFileDiffs(apply)) => {
+                (call.tool_call_id.clone(), apply.clone())
+            }
+            other => panic!("expected an ApplyFileDiffs action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model() {
+    const EDIT_ARGS: &str = r#"{"title": "Greet", "diffs": [{"file_path": "/repo/a.rs", "search": "    hi();\n", "replace": "    hello();\n", "search_start_line_number": 2}]}"#;
+    const CREATE_ARGS: &str = r##"{"file_path": "/repo/b.md", "contents": "# B\n"}"##;
+    let canned = || {
+        vec![
+            calling(&[("call_e", "edit_files", EDIT_ARGS)], "tool_calls"),
+            calling(&[("call_c", "create_file", CREATE_ARGS)], "tool_calls"),
+            answer(&["Done."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+
+    let first = harness.run(with_file_changes(first_request("greet, then add b.md")));
+    let (edit_id, edit) = file_change(&first);
+    assert_eq!(edit.summary, "Greet");
+    assert_eq!(
+        edit.diffs,
+        [api::message::tool_call::apply_file_diffs::FileDiff {
+            file_path: "/repo/a.rs".to_owned(),
+            search: "2|    hi();".to_owned(),
+            replace: "    hello();\n".to_owned(),
+        }]
+    );
+    store.apply(&first);
+    let second = harness.run(with_file_changes(store.request(inputs(
+        vec![file_saved(
+            &edit_id,
+            "/repo/a.rs",
+            "fn a() {\n    hello();\n}",
+            Some((1, 13)),
+        )],
+        None,
+    ))));
+    let (create_id, create) = file_change(&second);
+    assert_eq!(
+        create.new_files,
+        [api::message::tool_call::apply_file_diffs::NewFile {
+            file_path: "/repo/b.md".to_owned(),
+            content: "# B\n".to_owned(),
+            allow_overwrite: false,
+        }]
+    );
+    store.apply(&second);
+    store.apply(&harness.run(with_file_changes(store.request(inputs(
+        vec![file_saved(&create_id, "/repo/b.md", "# B\n", None)],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(with_file_changes(
+        store.request(query_input("thanks", None)),
+    )));
+    let after_restore = Harness::new(canned()[3..].to_vec());
+    after_restore.run(with_file_changes(
+        restored.request(query_input("thanks", None)),
+    ));
+
+    let offered: Vec<_> = harness.transport.bodies()[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(offered, ["edit_files", "create_file"]);
+    let sent: Vec<_> = (0..4)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    assert_eq!(
+        tool_messages(&sent[2]),
+        [
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_e",
+                "content": "The edit was applied.\n\nFile: /repo/a.rs\n1|fn a() {\n2|    hello();\n3|}"
+            }),
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_c",
+                "content": "The file was written.\n\nFile: /repo/b.md\n1|# B"
+            }),
+        ]
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[3],
+        "a restored conversation rebuilds the same input"
+    );
+}
+
 fn with_commands(request: api::Request) -> api::Request {
     declaring(
         request,
