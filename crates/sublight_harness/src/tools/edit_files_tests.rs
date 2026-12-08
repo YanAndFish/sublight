@@ -1,12 +1,16 @@
-use api::message::tool_call::Tool as Action;
+use api::apply_file_diffs_result::Result as Applied;
+use api::apply_file_diffs_result::Success;
+use api::apply_file_diffs_result::success::UpdatedFileContent;
 use api::message::tool_call::apply_file_diffs::FileDiff;
+use api::message::tool_call::{ApplyFileDiffs, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
+use api::{ApplyFileDiffsResult, FileContent, FileContentLineRange};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::TOOL;
 
-fn parsed(arguments: Value) -> Result<api::message::tool_call::ApplyFileDiffs, String> {
+fn parsed(arguments: Value) -> Result<ApplyFileDiffs, String> {
     let Value::Object(arguments) = arguments else {
         panic!("the test passes an object");
     };
@@ -75,16 +79,19 @@ fn a_call_becomes_search_and_replace_diffs_under_its_title() {
     assert!(apply.new_files.is_empty());
     assert!(apply.deleted_files.is_empty());
     assert!(apply.v4a_updates.is_empty());
+}
+
+#[test]
+fn a_call_without_a_title_has_an_empty_summary() {
     let untitled = parsed(json!({
         "title": null,
         "diffs": [{ "file_path": "/a", "search": "a", "replace": "b" }]
     }))
     .unwrap();
+
     assert_eq!(untitled.summary, "");
 }
 
-/// The client reads a range only from the first and the last line of a search text, so every
-/// line carries a number.
 #[test]
 fn a_start_line_numbers_every_line_of_the_search_counting_up() {
     assert_eq!(
@@ -97,11 +104,16 @@ fn a_start_line_numbers_every_line_of_the_search_counting_up() {
         "4294967295|one line"
     );
     assert_eq!(sent_search("a\n\nb", Some(1)), "1|a\n2|\n3|b");
-    assert_eq!(
-        sent_search("fn a() {\n}\n", None),
-        "fn a() {\n}\n",
-        "without a start line the text goes as it is"
-    );
+}
+
+#[test]
+fn a_numbered_search_repeats_a_blank_last_line_under_its_number() {
+    assert_eq!(sent_search("}\n\n", Some(5)), "5|}\n6|\n6|");
+    assert_eq!(sent_search("}\n\n\n", Some(5)), "5|}\n6|\n7|\n7|");
+    assert_eq!(sent_search("\n", Some(6)), "6|\n6|");
+    assert_eq!(sent_search("\n\n", Some(6)), "6|\n7|\n7|");
+    assert_eq!(sent_search("5|}\n6|", None), "5|}\n6|\n6|");
+    assert_eq!(sent_search("5|}\n6|\n", None), "5|}\n6|\n6|");
 }
 
 #[test]
@@ -129,26 +141,76 @@ fn line_numbers_copied_onto_every_line_are_replaced() {
     );
     assert_eq!(
         sent_search("7|a|b\n8|", None),
-        "7|a|b\n8|",
+        "7|a|b\n8|\n8|",
         "only the first bar ends a number"
     );
 }
 
 #[test]
-fn a_search_numbered_on_some_lines_only_is_not_taken_for_copied_numbers() {
-    let partly = "1|first\nsecond\n3|third";
-    assert_eq!(sent_search(partly, None), partly);
+fn a_copied_line_number_counts_from_1() {
     assert_eq!(
-        sent_search(partly, Some(5)),
-        "5|1|first\n6|second\n7|3|third",
-        "with a start line every line is numbered, and the client strips one number each"
+        sent_search("0|alpha\n1|beta", Some(1)),
+        "1|0|alpha\n2|1|beta"
+    );
+    assert_eq!(sent_search("0|alpha", Some(3)), "3|0|alpha");
+}
+
+#[test]
+fn with_a_start_line_text_that_starts_with_digits_and_a_bar_keeps_them() {
+    assert_eq!(
+        sent_search("1|first\nsecond\n3|third", Some(5)),
+        "5|1|first\n6|second\n7|3|third"
     );
     assert_eq!(
-        sent_search("4294967296|a\n4294967297|b", None),
-        "4294967296|a\n4294967297|b",
-        "numbers past the last line number are text"
+        sent_search("4294967296|a\n4294967297|b", Some(5)),
+        "5|4294967296|a\n6|4294967297|b"
     );
-    assert_eq!(sent_search("+1|a\n2|b", None), "+1|a\n2|b");
+    assert_eq!(
+        sent_search("18446744073709551615|a", Some(2)),
+        "2|18446744073709551615|a"
+    );
+}
+
+#[test]
+fn without_a_line_number_text_the_client_would_strip_gets_0_on_every_line() {
+    for (search, sent) in [
+        ("1|first\nsecond\n3|third", "0|1|first\n0|second\n0|3|third"),
+        ("0|alpha", "0|0|alpha"),
+        ("0|alpha\n1|beta\n", "0|0|alpha\n0|1|beta"),
+        (
+            "4294967296|a\n4294967297|b",
+            "0|4294967296|a\n0|4294967297|b",
+        ),
+        (
+            "4294967295|a\n4294967296|b",
+            "0|4294967295|a\n0|4294967296|b",
+        ),
+        ("18446744073709551615|a", "0|18446744073709551615|a"),
+        (
+            "1|a\n18446744073709551615|b",
+            "0|1|a\n0|18446744073709551615|b",
+        ),
+        ("18446744073709551616|a", "0|18446744073709551616|a"),
+    ] {
+        assert_eq!(sent_search(search, None), sent, "{search:?}");
+    }
+}
+
+#[test]
+fn without_a_line_number_text_the_client_reads_as_it_is_goes_as_it_is() {
+    for search in [
+        "fn a() {\n}\n",
+        "fn a() {}\n\n",
+        "\n",
+        "1|first\nsecond",
+        "first\n2|second",
+        "1|a\n2|b\n\n",
+        "\u{661}|a\n\u{662}|b",
+        "+1|a\n2|b",
+        "| a | b |",
+    ] {
+        assert_eq!(sent_search(search, None), search, "{search:?}");
+    }
 }
 
 #[test]
@@ -228,51 +290,64 @@ fn malformed_arguments_say_what_is_wrong() {
     }
 }
 
-/// The client strips `digits|` from every line of a replace text, so such a line would not be
-/// written as sent.
-#[test]
-fn a_replace_line_that_starts_with_digits_and_a_bar_is_refused() {
-    let refused = |replace: &str| {
-        parsed(json!({ "diffs": [
-            { "file_path": "/a", "search": "s", "replace": "fine" },
-            { "file_path": "/a", "search": "s", "replace": replace },
-        ] }))
-        .expect_err(replace)
-    };
+fn replace_error(replace: &str) -> Option<String> {
+    parsed(json!({ "diffs": [
+        { "file_path": "/a", "search": "s", "replace": "fine" },
+        { "file_path": "/a", "search": "s", "replace": replace },
+    ] }))
+    .err()
+}
 
-    let error = refused("first\n12|second");
+#[test]
+fn a_replace_line_that_starts_with_digits_and_a_bar_is_refused_with_what_to_do() {
+    let error = replace_error("first\n12|second").expect("the call is refused");
+
     assert!(
         error.starts_with("line 2 of `diffs[1].replace` starts with `12|`"),
         "{error}"
     );
     assert!(error.contains("delete them"), "{error}");
     assert!(error.contains("write that line another way"), "{error}");
-    assert!(refused("0|x").contains("starts with `0|`"));
-    assert!(
-        refused("١٢|x").contains("starts with `١٢|`"),
-        "the client's pattern takes any Unicode digit"
-    );
-    for kept in ["| a | b |", " 12|x", "x 12|y", "12 | x", "12"] {
+}
+
+#[test]
+fn a_replace_is_refused_for_exactly_the_prefixes_the_client_strips() {
+    for (replace, prefix) in [
+        ("0|x", "0|"),
+        ("99999999999999999999999|x", "99999999999999999999999|"),
+        ("\u{661}\u{662}|x", "\u{661}\u{662}|"),
+    ] {
+        let error = replace_error(replace).unwrap_or_else(|| panic!("{replace:?} is refused"));
         assert!(
-            parsed(json!({ "diffs": [{ "file_path": "/a", "search": "s", "replace": kept }] }))
-                .is_ok(),
-            "{kept:?}"
+            error.contains(&format!("starts with `{prefix}`")),
+            "{error}"
         );
+    }
+    for kept in [
+        "| a | b |",
+        " 12|x",
+        "x 12|y",
+        "12 | x",
+        "12",
+        "\u{b2}|x",
+        "\u{216b}|x",
+    ] {
+        assert_eq!(replace_error(kept), None, "{kept:?}");
     }
 }
 
-fn result(result: Option<api::apply_file_diffs_result::Result>) -> Outcome {
-    Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult { result })
+fn result(result: Option<Applied>) -> Outcome {
+    Outcome::ApplyFileDiffs(ApplyFileDiffsResult { result })
 }
 
 #[test]
 fn a_saved_edit_reads_as_applied_with_its_changed_parts() {
-    let success = api::apply_file_diffs_result::Success {
-        updated_files_v2: vec![api::apply_file_diffs_result::success::UpdatedFileContent {
-            file: Some(api::FileContent {
+    let success = Success {
+        updated_files_v2: vec![UpdatedFileContent {
+            file: Some(FileContent {
                 file_path: "/repo/a.rs".to_owned(),
                 content: "fn a() {\n    b();\n}".to_owned(),
-                line_range: Some(api::FileContentLineRange { start: 1, end: 14 }),
+                line_range: Some(FileContentLineRange { start: 1, end: 14 }),
             }),
             was_edited_by_user: false,
         }],
@@ -280,11 +355,7 @@ fn a_saved_edit_reads_as_applied_with_its_changed_parts() {
     };
 
     assert_eq!(
-        (TOOL.render)(
-            &result(Some(api::apply_file_diffs_result::Result::Success(success))),
-            &Map::new()
-        )
-        .unwrap(),
+        (TOOL.render)(&result(Some(Applied::Success(success))), &Map::new()).unwrap(),
         "The edit was applied.\n\nFile: /repo/a.rs\n1|fn a() {\n2|    b();\n3|}"
     );
 }

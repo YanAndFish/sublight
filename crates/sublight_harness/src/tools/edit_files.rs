@@ -1,8 +1,11 @@
 //! `edit_files`: replaces text in existing files through the client's `ApplyFileDiffs` action.
 
+use std::sync::LazyLock;
+
 use api::message::tool_call::apply_file_diffs::FileDiff;
 use api::message::tool_call::{ApplyFileDiffs, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
@@ -173,26 +176,37 @@ fn invalid_start(index: usize) -> String {
 }
 
 /// The digits and bar that start `line`, which the client strips from every line of a replace
-/// text. Its pattern is `^\d+\|`, whose `\d` takes any Unicode digit.
+/// text, with the same pattern.
 fn replace_prefix(line: &str) -> Option<&str> {
-    let digits = line.len() - line.trim_start_matches(char::is_numeric).len();
-    (digits > 0 && line[digits..].starts_with('|')).then(|| &line[..=digits])
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d+\|").expect("the pattern is valid"));
+    PREFIX.find(line).map(|prefix| prefix.as_str())
 }
 
-/// The line number and the rest of a line that starts with one, as `read_files` writes them.
+/// The digits and the rest of a line that starts with ASCII digits and a bar. The client reads
+/// such digits as a line number when they fit in a `usize`; it does not parse other digits.
+fn number_prefix(line: &str) -> Option<(&str, &str)> {
+    let (digits, rest) = line.split_once('|')?;
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((digits, rest))
+}
+
+/// The line number and the rest of a line that starts with one, as `read_files` writes them: from
+/// 1 up.
 fn copied_line_number(line: &str) -> Option<(u32, &str)> {
-    let (number, rest) = line.split_once('|')?;
-    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((number.parse().ok()?, rest))
+    let (digits, rest) = number_prefix(line)?;
+    let number = digits.parse().ok().filter(|number| *number >= 1)?;
+    Some((number, rest))
 }
 
-/// The search text as the client reads it. The client takes a line range from the line numbers
-/// that start the first and the last line, and strips them from every line that has one; without
-/// both, it matches the text as it is. Line numbers the model copied from a `read_files` result
-/// onto every line are replaced, so the numbers count up from the first one, or from `start` when
-/// given. An empty search stays empty: it inserts at the start of the file.
+/// The search text, written so that the client matches exactly its lines. The client reads a line
+/// range from numbers on the first and the last line; when both have one, it strips a number from
+/// every line that has one, then joins the lines and splits them again, which loses a blank last
+/// line. So a numbered text has a number on every line and repeats a blank last line under the same
+/// number. Line numbers the model copied onto every line are replaced, counted from the first one,
+/// or from `start` when given. Without either, a text whose first and last lines start with digits
+/// and a bar gets `0|` on every line, which the client strips while it drops a range that starts at
+/// 0. An empty search stays empty: it inserts at the start of the file.
 fn numbered_search(search: &str, start: Option<u32>) -> String {
     if search.is_empty() {
         return String::new();
@@ -200,21 +214,35 @@ fn numbered_search(search: &str, start: Option<u32>) -> String {
     let lines: Vec<&str> = search.lines().collect();
     let copied: Option<Vec<(u32, &str)>> =
         lines.iter().map(|line| copied_line_number(line)).collect();
-    let (lines, first_copied) = match copied {
+    let (lines, first_copied): (Vec<&str>, _) = match copied {
         Some(copied) => (
             copied.iter().map(|(_, line)| *line).collect(),
             copied.first().map(|(number, _)| *number),
         ),
         None => (lines, None),
     };
-    match start.or(first_copied) {
-        Some(first) => (u64::from(first)..)
-            .zip(lines)
-            .map(|(number, line)| format!("{number}|{line}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        None => search.to_owned(),
-    }
+    let numbered: Vec<String> = match start.or(first_copied) {
+        Some(first) => {
+            let mut numbered: Vec<String> = (u64::from(first)..)
+                .zip(&lines)
+                .map(|(number, line)| format!("{number}|{line}"))
+                .collect();
+            if lines.last() == Some(&"")
+                && let Some(blank) = numbered.last().cloned()
+            {
+                numbered.push(blank);
+            }
+            numbered
+        }
+        None if [lines.first(), lines.last()]
+            .into_iter()
+            .all(|line| line.is_some_and(|line| number_prefix(line).is_some())) =>
+        {
+            lines.iter().map(|line| format!("0|{line}")).collect()
+        }
+        None => return search.to_owned(),
+    };
+    numbered.join("\n")
 }
 
 fn render(outcome: &Outcome, _: &Map<String, Value>) -> Option<String> {
