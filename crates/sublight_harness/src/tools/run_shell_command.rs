@@ -51,8 +51,10 @@ and will not run another command: wait for it with `read_command_output` rather 
 again.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
 `cat`, `grep` or `find`.
-- Never end or replace the user's shell: no `exit`, `logout` or `exec`, and no `set -e` or other \
-option that makes the shell exit when a later command fails.";
+- The session is interactive and the user goes on using it, so a command must not end it or \
+change its options: no `exit`, `logout`, `exec` or killing the shell, and no `set -e`, `set -u` or \
+other option that makes the shell exit when a later command fails. Put such a command in a \
+subshell instead, such as `( set -e; … )`. A command that breaks this rule is not run.";
 
 const ARGUMENTS: [&str; 3] = ["command", "uses_pager", "expected_duration_seconds"];
 

@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::test_support::FakeSplitter;
 
 fn grep_parameters() -> Value {
     json!({ "type": "object" })
@@ -118,13 +119,15 @@ fn a_batch_asks_the_user_once() {
             .to_string(),
     };
 
-    assert!(check(&offered, &[ask("call_1", "Which?")], None).is_ok());
+    assert!(check(&offered, &[ask("call_1", "Which?")], None, &FakeSplitter).is_ok());
     let errors = check(
         &offered,
         &[ask("call_1", "Which?"), ask("call_2", "And which?")],
         Some(FinishReason::ToolCalls),
+        &FakeSplitter,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .texts;
 
     assert_eq!(
         errors,
@@ -202,7 +205,14 @@ fn a_tool_the_client_did_not_declare_is_refused_like_an_unknown_one() {
         call("grep", "{}"),
     ];
 
-    let errors = check(&[&GREP], &calls, Some(FinishReason::ToolCalls)).unwrap_err();
+    let errors = check(
+        &[&GREP],
+        &calls,
+        Some(FinishReason::ToolCalls),
+        &FakeSplitter,
+    )
+    .unwrap_err()
+    .texts;
 
     assert_eq!(
         errors,
@@ -267,7 +277,7 @@ fn calls_that_all_parse_become_their_actions_in_order() {
         call("grep", r#"{"q": "second"}"#),
     ];
 
-    let actions = check(&[&GREP], &calls, None).unwrap();
+    let actions = check(&[&GREP], &calls, None, &FakeSplitter).unwrap();
 
     let queries: Vec<_> = actions
         .iter()

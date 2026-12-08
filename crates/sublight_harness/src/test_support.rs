@@ -24,7 +24,10 @@ use warp_multi_agent_api as api;
 
 use crate::endpoint::{ResolvedEndpoint, take_selected};
 use crate::server_data::{ModelCall, ServerData};
-use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
+use crate::{
+    Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
+    TransportError,
+};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -295,6 +298,16 @@ impl IdSource for CountingIds {
     }
 }
 
+/// Finds a command in a line that holds a letter or a digit. The client's splitter finds none in
+/// lines made only of separators, redirections and empty substitutions, such as `>{}` or `$(())`.
+pub(crate) struct FakeSplitter;
+
+impl CommandSplitter for FakeSplitter {
+    fn finds_command(&self, command: &str) -> bool {
+        command.chars().any(char::is_alphanumeric)
+    }
+}
+
 pub(crate) struct Harness {
     pub(crate) transport: Arc<FakeTransport>,
     pub(crate) clock: Arc<FakeClock>,
@@ -321,6 +334,7 @@ impl Harness {
             product_name: PRODUCT.to_owned(),
             user_agent: "test-agent/1.0".to_owned(),
             settings_url: self.settings_url.clone(),
+            splitter: Arc::new(FakeSplitter),
         }
     }
 

@@ -14,10 +14,6 @@ mod prompt;
 mod reason;
 mod secret;
 mod server_data;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the agent loop does not consult it yet")
-)]
 mod shell_guard;
 mod tool_results;
 mod tools;
@@ -39,12 +35,13 @@ use chat_completions::client::{self, Delta, Finished, Step};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
 use endpoint::{ResolveError, ResolvedEndpoint};
-pub use env::{Clock, HarnessEnv, IdSource};
+pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 use server_data::ModelCall;
+use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
 use wait::Hop;
@@ -52,7 +49,8 @@ use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
 
-/// How many more times one request calls the model after a round whose tool calls could not run.
+/// How many more times one request calls the model after a round whose tool calls could not run,
+/// whatever the reason.
 const MAX_REJECTED_ROUNDS: u32 = 2;
 
 /// How often a transient failure is retried before any output of the model call has streamed.
@@ -76,7 +74,8 @@ pub fn is_harness_conversation(token: &str) -> bool {
 ///
 /// When the model calls tools, the calls go out as the stream's last messages, before
 /// `StreamFinished`, and only when every call of the round can run. A round whose calls cannot
-/// run is withdrawn from the task, and the model is told what was wrong and called again, a
+/// run, malformed calls and commands that would end or break the user's shell session among
+/// them, is withdrawn from the task, and the model is told what was wrong and called again, a
 /// bounded number of times; the last such round stays, and a card says why nothing ran.
 ///
 /// A request whose results say a command the model ran is still running is answered with a read
@@ -195,16 +194,17 @@ pub fn run(
                 break Ending::Done(Vec::new());
             }
             let calls = tools::model_calls(finished.calls, &*env.ids);
-            match tools::check(&offered, &calls, finished.finish_reason) {
+            match tools::check(&offered, &calls, finished.finish_reason, &*env.splitter) {
                 Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
-                Err(errors) => {
+                Err(rejected) => {
                     if rejected_rounds == MAX_REJECTED_ROUNDS {
-                        break Ending::Unusable;
+                        break Ending::Rejected(rejected.cause);
                     }
                     rejected_rounds += 1;
                     log::debug!(
-                        "Calling the model again: a round of {} tool call(s) could not run",
-                        calls.len()
+                        "Calling the model again: a round of {} tool call(s) was rejected ({})",
+                        calls.len(),
+                        rejected.cause.kind()
                     );
                     for action in writer.withdraw() {
                         yield events::action(action);
@@ -213,7 +213,7 @@ pub fn run(
                         round.text,
                         round.reasoning,
                         &calls,
-                        errors,
+                        rejected.texts,
                     ));
                 }
             }
@@ -237,9 +237,9 @@ pub fn run(
                 let card = cards::for_failure(failure, &card_context);
                 yield events::finished(Finish::Card(card), usage);
             }
-            Ending::Unusable => {
-                log::warn!("The model kept sending tool calls that could not run");
-                let card = cards::unusable_tool_calls(&card_context);
+            Ending::Rejected(cause) => {
+                log::warn!("The model kept sending rounds that were rejected ({})", cause.kind());
+                let card = cards::rejected_rounds(&cause, &card_context);
                 yield events::finished(Finish::Card(card), usage);
             }
             Ending::ToolNotOffered => {
@@ -255,8 +255,8 @@ enum Ending {
     /// With the calls to run, which may be none.
     Done(Vec<(ModelCall, api::message::tool_call::Tool)>),
     Failed(Failure),
-    /// The model sent calls that could not run once too often.
-    Unusable,
+    /// The model sent calls that could not run once too often, the last time for this reason.
+    Rejected(Cause),
     /// The model answered only with calls while no tool was offered.
     ToolNotOffered,
 }

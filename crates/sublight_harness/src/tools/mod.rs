@@ -2,6 +2,7 @@
 //! a request offers the ones the client declared in it.
 
 mod ask_user_question;
+mod command_guard;
 mod command_results;
 mod create_file;
 mod edit_files;
@@ -16,14 +17,15 @@ use std::collections::HashSet;
 
 use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
+pub(crate) use command_guard::Refusal;
 pub(crate) use run_shell_command::{expected_duration, waited_text};
 use serde_json::{Map, Value};
 use warp_multi_agent_api as api;
 
-use crate::IdSource;
 use crate::chat_completions::client::StreamedCall;
 use crate::chat_completions::wire::{FinishReason, ToolDefinition};
 use crate::server_data::ModelCall;
+use crate::{CommandSplitter, IdSource};
 
 /// What the model reads for a call that has no result: the client sends none for a call the user
 /// cancelled or rejected.
@@ -35,7 +37,7 @@ fn not_run(_: &Map<String, Value>) -> String {
 }
 
 const NOT_RUN_WITH_THE_BATCH: &str =
-    "Not run: another call in this batch was invalid. Send this call again.";
+    "Not run: another call in this batch was refused, so no call in it ran. Send this call again.";
 
 const CUT_OFF: &str = "Error: your response reached its output token limit, so this call may be \
                        cut off. It was not run. Send it again.";
@@ -117,58 +119,116 @@ pub(crate) fn model_calls(streamed: Vec<StreamedCall>, ids: &dyn IdSource) -> Ve
         .collect()
 }
 
-/// The actions for `calls`, in order, when every call can run; otherwise, for each call, the text
-/// the model reads instead of a result.
+/// A round whose calls cannot run.
+#[derive(Debug)]
+pub(crate) struct Rejected {
+    /// For each call, in order, the text the model reads instead of a result.
+    pub(crate) texts: Vec<String>,
+    pub(crate) cause: Cause,
+}
+
+/// Why a round's calls cannot run, as the card that ends a request after too many such rounds
+/// tells the user.
+#[derive(Debug)]
+pub(crate) enum Cause {
+    /// A call was malformed, named a tool that was not offered, or was cut off.
+    UnusableCalls,
+    /// A command was refused: the first refused one, when the round held several.
+    Refused(Refusal),
+}
+
+impl Cause {
+    /// A stable name for logs and card codes.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::UnusableCalls => "unusable_tool_calls",
+            Self::Refused(refusal) => refusal.kind(),
+        }
+    }
+}
+
+/// Why one call cannot run.
+enum Problem {
+    /// What the model reads about its malformed call.
+    Unusable(String),
+    Refused(Refusal),
+}
+
+/// The actions for `calls`, in order, when every call can run; otherwise what the model reads
+/// for each call and why the round cannot run. A command is refused when it would end or break
+/// the user's shell session, or when `splitter` finds no command in it.
 pub(crate) fn check(
     offered: &[&Tool],
     calls: &[ModelCall],
     finish_reason: Option<FinishReason>,
-) -> Result<Vec<Action>, Vec<String>> {
+    splitter: &dyn CommandSplitter,
+) -> Result<Vec<Action>, Rejected> {
     let mut called_once = HashSet::new();
     let checked: Vec<_> = calls
         .iter()
-        .map(|call| check_one(offered, call, finish_reason, &mut called_once))
+        .map(|call| check_one(offered, call, finish_reason, splitter, &mut called_once))
         .collect();
     if checked.iter().all(Result::is_ok) {
         return Ok(checked.into_iter().flatten().collect());
     }
-    Err(checked
+    let cause = checked
+        .iter()
+        .find_map(|checked| match checked {
+            Err(Problem::Refused(refusal)) => Some(Cause::Refused(refusal.clone())),
+            Err(Problem::Unusable(_)) | Ok(_) => None,
+        })
+        .unwrap_or(Cause::UnusableCalls);
+    let texts = checked
         .into_iter()
-        .map(|checked| checked.map_or_else(|error| error, |_| NOT_RUN_WITH_THE_BATCH.to_owned()))
-        .collect())
+        .map(|checked| match checked {
+            Ok(_) => NOT_RUN_WITH_THE_BATCH.to_owned(),
+            Err(Problem::Unusable(text)) => text,
+            Err(Problem::Refused(refusal)) => command_guard::text(&refusal),
+        })
+        .collect();
+    Err(Rejected { texts, cause })
 }
 
-/// The action for `call`, or what the model reads instead of a result. `called_once` holds the
-/// [`Tool::one_per_batch`] tools the batch called before.
+/// The action for `call`, or why it cannot run. `called_once` holds the [`Tool::one_per_batch`]
+/// tools the batch called before.
 fn check_one(
     offered: &[&Tool],
     call: &ModelCall,
     finish_reason: Option<FinishReason>,
+    splitter: &dyn CommandSplitter,
     called_once: &mut HashSet<&'static str>,
-) -> Result<Action, String> {
+) -> Result<Action, Problem> {
     if finish_reason == Some(FinishReason::Length) {
-        return Err(CUT_OFF.to_owned());
+        return Err(Problem::Unusable(CUT_OFF.to_owned()));
     }
     let Some(tool) = offered.iter().find(|tool| tool.name == call.name) else {
         let names: Vec<_> = offered.iter().map(|tool| tool.name).collect();
-        return Err(format!(
+        return Err(Problem::Unusable(format!(
             "Error: there is no tool named `{}`. The call was not run. The tools you can call \
              are: {}.",
             call.name,
             names.join(", ")
-        ));
+        )));
     };
     if tool.one_per_batch && !called_once.insert(tool.name) {
         let name = tool.name;
-        return Err(format!(
+        return Err(Problem::Unusable(format!(
             "Error: a response can hold only one `{name}` call, and this is another one. The call \
              was not run. Send a single `{name}` call that covers all of it."
-        ));
+        )));
     }
-    let arguments = arguments_object(&call.arguments)?;
-    (tool.parse)(&arguments).map_err(|problem| {
-        format!("Error: {problem}. The call was not run. Fix the arguments and send it again.")
-    })
+    let arguments = arguments_object(&call.arguments).map_err(Problem::Unusable)?;
+    let action = (tool.parse)(&arguments).map_err(|problem| {
+        Problem::Unusable(format!(
+            "Error: {problem}. The call was not run. Fix the arguments and send it again."
+        ))
+    })?;
+    if let Action::RunShellCommand(run) = &action
+        && let Some(refusal) = command_guard::refusal(&run.command, splitter)
+    {
+        return Err(Problem::Refused(refusal));
+    }
+    Ok(action)
 }
 
 fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {

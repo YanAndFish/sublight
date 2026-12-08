@@ -1,6 +1,7 @@
 //! Glue between the Agent request path and the in-process harness (`sublight_harness`).
 
 pub mod engine;
+mod splitter;
 mod transport;
 
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use instant::Instant;
+use splitter::ClientSplitter;
 use sublight_harness::{Clock, HarnessEnv, IdSource, endpoint};
 use transport::HttpTransport;
 use uuid::Uuid;
@@ -53,6 +55,7 @@ fn harness_env() -> HarnessEnv {
             None => PRODUCT_NAME.to_owned(),
         },
         settings_url: Some(settings_url()),
+        splitter: Arc::new(ClientSplitter),
     }
 }
 
