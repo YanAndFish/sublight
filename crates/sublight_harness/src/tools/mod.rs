@@ -1,6 +1,7 @@
 //! The tools the model can call. Each tool lives in a file of its own and is listed in [`TOOLS`];
 //! a request offers the ones the client declared in it.
 
+mod file_glob;
 mod read_files;
 
 use std::collections::HashSet;
@@ -40,7 +41,7 @@ pub(crate) struct Tool {
     pub(crate) render: fn(&Outcome, &Map<String, Value>) -> Option<String>,
 }
 
-const TOOLS: &[Tool] = &[read_files::TOOL];
+const TOOLS: &[Tool] = &[read_files::TOOL, file_glob::TOOL];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
 pub(crate) fn offered(supported_tools: &[i32]) -> Vec<&'static Tool> {
@@ -144,6 +145,85 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
              again with valid JSON arguments."
         )),
     }
+}
+
+/// What a search location that the model left out stands for: the client resolves it against the
+/// session's working directory.
+const WORKING_DIRECTORY: &str = ".";
+
+/// Refuses any argument outside `members`, the two a tool takes.
+fn only_arguments(arguments: &Map<String, Value>, members: [&str; 2]) -> Result<(), String> {
+    match arguments.keys().find(|key| !members.contains(&key.as_str())) {
+        Some(unknown) => Err(format!(
+            "`{unknown}` is not an argument of this tool, which takes only `{}` and `{}`",
+            members[0], members[1]
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The argument `name`: an array of one or more non-empty strings.
+fn non_empty_strings(arguments: &Map<String, Value>, name: &str) -> Result<Vec<String>, String> {
+    let items = match arguments.get(name) {
+        Some(Value::Array(items)) if !items.is_empty() => items,
+        Some(_) => {
+            return Err(format!(
+                "`{name}` must be an array of strings with at least one item"
+            ));
+        }
+        None => return Err(format!("`{name}` is missing")),
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::String(text) if !text.is_empty() => Ok(text.clone()),
+            _ => Err(format!("`{name}[{index}]` must be a non-empty string")),
+        })
+        .collect()
+}
+
+/// The path in the argument `name`, or [`WORKING_DIRECTORY`] when it is left out or blank.
+fn path_or_working_directory(arguments: &Map<String, Value>, name: &str) -> Result<String, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(WORKING_DIRECTORY.to_owned()),
+        Some(Value::String(path)) if path.trim().is_empty() => Ok(WORKING_DIRECTORY.to_owned()),
+        Some(Value::String(path)) => Ok(path.clone()),
+        Some(_) => Err(format!("`{name}` must be a string")),
+    }
+}
+
+/// The most bytes of a message from the client that a result quotes.
+const MAX_MESSAGE_BYTES: usize = 2_000;
+
+/// `message` cut at [`MAX_MESSAGE_BYTES`], with a note saying how much was left out.
+fn quoted(message: &str) -> String {
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return message.to_owned();
+    }
+    let cut = message.floor_char_boundary(MAX_MESSAGE_BYTES);
+    format!(
+        "{}\n[{} more bytes not shown]",
+        &message[..cut],
+        message.len() - cut
+    )
+}
+
+/// As many of `lines` as fit in `max_lines` lines and `max_bytes` bytes, joined by newlines, and
+/// how many lines were left out.
+fn capped_lines(lines: &[String], max_lines: usize, max_bytes: usize) -> (String, usize) {
+    let mut text = String::new();
+    for (shown, line) in lines.iter().enumerate() {
+        let separator = usize::from(!text.is_empty());
+        if shown == max_lines || text.len() + separator + line.len() > max_bytes {
+            return (text, lines.len() - shown);
+        }
+        if separator == 1 {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    (text, 0)
 }
 
 /// The text the model reads for the result of `call`.
