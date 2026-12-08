@@ -31,8 +31,8 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// call, less a closing cut-off reminder, and may add text to the end of the last message it
 /// repeats: a query after a failed turn joins the failed turn's user message, and a resumed answer
 /// joins the answer it continues. The input of a later model call of a request, which adds a
-/// rejected round, is not repeated: the round's calls are not stored, and the texts of all the
-/// request's rounds join into one assistant message.
+/// rejected round, is not repeated: the rejected round is withdrawn from the task, or, when the
+/// request gives up after it, keeps only its text there.
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.

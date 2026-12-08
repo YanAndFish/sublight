@@ -75,8 +75,9 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// Answers `request` with the model at `endpoint`, offering the tools the request declares.
 ///
 /// When the model calls tools, the calls go out as the stream's last messages, before
-/// `StreamFinished`, and only when every call of the round can run; otherwise the model is told
-/// what was wrong and called again, a bounded number of times.
+/// `StreamFinished`, and only when every call of the round can run. A round whose calls cannot
+/// run is withdrawn from the task, and the model is told what was wrong and called again, a
+/// bounded number of times; the last such round stays, and a card says why nothing ran.
 ///
 /// A request whose results say a command the model ran is still running is answered with a read
 /// of that command and no model call, while the time the model expected it to take lasts.
@@ -205,19 +206,19 @@ pub fn run(
                         "Calling the model again: a round of {} tool call(s) could not run",
                         calls.len()
                     );
+                    for action in writer.withdraw() {
+                        yield events::action(action);
+                    }
                     messages.extend(transcript::rejected_round(
                         round.text,
                         round.reasoning,
                         &calls,
                         errors,
                     ));
-                    for action in writer.close() {
-                        yield events::action(action);
-                    }
                 }
             }
         };
-        for action in writer.close() {
+        for action in writer.commit() {
             yield events::action(action);
         }
         let usage = usage

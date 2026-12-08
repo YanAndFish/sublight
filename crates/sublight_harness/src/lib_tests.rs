@@ -148,8 +148,10 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "create_task",
             "add_messages",
             "init",
+            "begin",
             "add_messages",
             "append",
+            "commit",
             "finished"
         ]
     );
@@ -2035,10 +2037,12 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "create_task",
                 "add_messages",
                 "init",
+                "begin",
                 "add_messages",
                 "append",
                 "update_message",
                 "add_messages",
+                "commit",
                 "finished"
             ],
             "{field}"
@@ -2071,7 +2075,13 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
 
     assert_eq!(
         shape(&events)[4..],
-        ["add_messages", "update_message", "finished"]
+        [
+            "begin",
+            "add_messages",
+            "update_message",
+            "commit",
+            "finished"
+        ]
     );
 }
 
@@ -2134,7 +2144,12 @@ fn with_read_files(request: api::Request) -> api::Request {
 /// A round that streams "Let me look." and then `calls`, each `(id, name, arguments)` in one
 /// piece, ending with `finish_reason`.
 fn calling(calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
-    let mut payloads = vec![text("Let me look.")];
+    calling_after("Let me look.", calls, finish_reason)
+}
+
+/// A round that streams `before` and then `calls` as [`calling`] does.
+fn calling_after(before: &str, calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
+    let mut payloads = vec![text(before)];
     for (index, (id, name, arguments)) in (0u64..).zip(calls) {
         payloads.push(call_pieces(&[(
             Some(index),
@@ -2507,7 +2522,11 @@ fn calls_that_cannot_run_are_not_dispatched_and_the_model_hears_why() {
             added_calls(&events).is_empty(),
             "{case}: nothing is dispatched"
         );
-        assert_eq!(stored_texts(&events), ["Let me look.", "Sorry."], "{case}");
+        assert_eq!(
+            stored_texts(&events),
+            ["Sorry."],
+            "{case}: the rejected round is withdrawn"
+        );
         let first = chat_messages_sent(&harness, 0);
         let second = chat_messages_sent(&harness, 1);
         assert_eq!(second[..first.len()], first[..], "{case}");
@@ -2592,14 +2611,14 @@ fn a_round_after_a_rejected_one_dispatches_its_calls() {
         calls[0].1,
         Some(model_call("call_b", "read_files", READ_ARGS))
     );
-    assert_eq!(stored_texts(&events), ["Let me look.", "Again."]);
+    assert_eq!(stored_texts(&events), ["Again."]);
 }
 
-/// A rejected round lives only in the memory of its request: its calls and their errors are not
-/// stored, and its text joins the text of the round that follows. So the next request's input
-/// extends the first model input of the request before it, but not the input of its repair call.
+/// A rejected round lives only in the memory of its request: it is withdrawn from the task, text
+/// included. So the next request's input extends the first model input of the request before it,
+/// but not the input of its repair call.
 #[test]
-fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_rejected_calls() {
+fn the_request_after_a_rejected_round_extends_the_first_input_without_the_rejected_round() {
     let harness = Harness::new(vec![
         calling(&[("call_a", "read_files", "{}")], "tool_calls"),
         read_files_round("call_b", "Again.", READ_ARGS),
@@ -2623,12 +2642,19 @@ fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_reje
         !sent[2].starts_with(&sent[1]),
         "the repair call's input is not repeated"
     );
+    assert!(
+        !sent[2]
+            .iter()
+            .any(|message| message.to_string().contains("Let me look.")),
+        "the rejected round's text is gone: {:#?}",
+        sent[2]
+    );
     assert_eq!(
         sent[2][sent[0].len()..],
         [
             json!({
                 "role": "assistant",
-                "content": "Let me look.\n\nAgain.",
+                "content": "Again.",
                 "tool_calls": [{
                     "id": "call_b",
                     "type": "function",
@@ -2642,16 +2668,32 @@ fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_reje
 
 #[test]
 fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
-    let bad = || calling(&[("call_x", "read_files", "{}")], "tool_calls");
-    let harness = Harness::new(vec![bad(), bad(), bad()]);
+    let bad = |before| calling_after(before, &[("call_x", "read_files", "{}")], "tool_calls");
+    let harness = Harness::new(vec![bad("First."), bad("Second."), bad("Third.")]);
 
     let events = harness.run(with_read_files(first_request("read")));
 
     let card = card(&events);
     assert_eq!(card.code, "unusable_tool_calls");
-    assert!(card.message.contains(MODEL), "{}", card.message);
+    assert_eq!(card.title, "The model's tool calls could not be used");
+    assert_eq!(
+        card.message,
+        format!(
+            "{MODEL} kept sending tool calls that could not be used, so nothing was run. Retry, \
+             or pick another model."
+        )
+    );
     assert_eq!(action_names(card), ["retry"]);
     assert!(added_calls(&events).is_empty());
+    assert_eq!(
+        stored_texts(&events),
+        ["Third."],
+        "the round the request gives up after is kept"
+    );
+    assert_eq!(
+        transaction_actions(&events),
+        ["begin", "rollback", "begin", "rollback", "begin", "commit"]
+    );
     assert_eq!(harness.transport.requests().len(), 3);
     let sent: Vec<_> = (0..3)
         .map(|index| chat_messages_sent(&harness, index))
