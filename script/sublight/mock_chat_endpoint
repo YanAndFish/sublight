@@ -390,12 +390,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = "Let me read that file."
                 stream_tokens(tokens(reply))
                 path = last_absolute_path(user) or READ_FILES_DEFAULT_PATH
-                arguments = json.dumps({"files": [{"path": path}]})
-                chunk({"tool_calls": [{"index": 0, "id": "call_mock_read", "type": "function",
-                                       "function": {"name": "read_files", "arguments": ""}}]})
-                for piece in pieces(arguments, 4):
-                    chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
-                    time.sleep(CHUNK_DELAY)
+                call_tool("call_mock_read", "read_files", {"files": [{"path": path}]})
                 finish_reason = "tool_calls"
         elif model == "search":
             # Only a result that closes the input moves the scenario on, so a later query starts over.
