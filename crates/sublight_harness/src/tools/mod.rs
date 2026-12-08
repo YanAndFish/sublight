@@ -2,6 +2,7 @@
 //! a request offers the ones the client declared in it.
 
 mod file_glob;
+mod grep;
 mod read_files;
 
 use std::collections::HashSet;
@@ -41,7 +42,7 @@ pub(crate) struct Tool {
     pub(crate) render: fn(&Outcome, &Map<String, Value>) -> Option<String>,
 }
 
-const TOOLS: &[Tool] = &[read_files::TOOL, file_glob::TOOL];
+const TOOLS: &[Tool] = &[read_files::TOOL, grep::TOOL, file_glob::TOOL];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
 pub(crate) fn offered(supported_tools: &[i32]) -> Vec<&'static Tool> {
