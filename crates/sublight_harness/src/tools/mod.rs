@@ -148,10 +148,6 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// What a search location that the model left out stands for: the client resolves it against the
-/// session's working directory.
-const WORKING_DIRECTORY: &str = ".";
-
 /// Refuses any argument outside `members`, the two a tool takes.
 fn only_arguments(arguments: &Map<String, Value>, members: [&str; 2]) -> Result<(), String> {
     match arguments
@@ -187,11 +183,20 @@ fn non_empty_strings(arguments: &Map<String, Value>, name: &str) -> Result<Vec<S
         .collect()
 }
 
-/// The path in the argument `name`, or [`WORKING_DIRECTORY`] when it is left out or blank.
-fn path_or_working_directory(arguments: &Map<String, Value>, name: &str) -> Result<String, String> {
+/// The path in the argument `name`, or `working_directory`, what the client reads there as the
+/// session's working directory, when it is left out or blank.
+fn path_or_working_directory(
+    arguments: &Map<String, Value>,
+    name: &str,
+    working_directory: &str,
+) -> Result<String, String> {
     match arguments.get(name) {
-        None | Some(Value::Null) => Ok(WORKING_DIRECTORY.to_owned()),
-        Some(Value::String(path)) if path.trim().is_empty() => Ok(WORKING_DIRECTORY.to_owned()),
+        None | Some(Value::Null) => Ok(working_directory.to_owned()),
+        Some(Value::String(path)) if path.trim().is_empty() => Ok(working_directory.to_owned()),
+        // Until the session reports a working directory, the client puts a relative path on the
+        // search command line as it is, where a leading `-` reads as an option. With `./` in front
+        // the path means the same with or without one.
+        Some(Value::String(path)) if path.starts_with('-') => Ok(format!("./{path}")),
         Some(Value::String(path)) => Ok(path.clone()),
         Some(_) => Err(format!("`{name}` must be a string")),
     }
@@ -207,27 +212,42 @@ fn quoted(message: &str) -> String {
     }
     let cut = message.floor_char_boundary(MAX_MESSAGE_BYTES);
     format!(
-        "{}\n[{} more bytes not shown]",
+        "{}\n[{} not shown]",
         &message[..cut],
-        message.len() - cut
+        more(message.len() - cut, "byte")
     )
 }
 
-/// As many of `lines` as fit in `max_lines` lines and `max_bytes` bytes, joined by newlines, and
-/// how many lines were left out.
-fn capped_lines(lines: &[String], max_lines: usize, max_bytes: usize) -> (String, usize) {
+/// Such as "1 more file" or "3 more files".
+fn more(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} more {noun}{plural}")
+}
+
+/// As many of `lines` as fit in `max_lines` lines and `max_bytes` bytes, joined by newlines, then,
+/// when some are left out, the paragraph that `cut_note` writes for their count.
+fn capped_lines(
+    lines: &[String],
+    max_lines: usize,
+    max_bytes: usize,
+    cut_note: impl FnOnce(usize) -> String,
+) -> String {
     let mut text = String::new();
     for (shown, line) in lines.iter().enumerate() {
         let separator = usize::from(!text.is_empty());
         if shown == max_lines || text.len() + separator + line.len() > max_bytes {
-            return (text, lines.len() - shown);
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&cut_note(lines.len() - shown));
+            return text;
         }
         if separator == 1 {
             text.push('\n');
         }
         text.push_str(line);
     }
-    (text, 0)
+    text
 }
 
 /// The text the model reads for the result of `call`.
