@@ -168,7 +168,7 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
 /// session's working directory.
 const WORKING_DIRECTORY: &str = ".";
 
-/// Refuses any argument outside `members`, the two or more a tool takes.
+/// Refuses any argument outside `members`, the arguments a tool takes.
 fn only_arguments(arguments: &Map<String, Value>, members: &[&str]) -> Result<(), String> {
     let Some(unknown) = arguments
         .keys()
@@ -177,10 +177,13 @@ fn only_arguments(arguments: &Map<String, Value>, members: &[&str]) -> Result<()
         return Ok(());
     };
     let quoted: Vec<String> = members.iter().map(|member| format!("`{member}`")).collect();
-    let (last, rest) = quoted.split_last().expect("a tool takes arguments");
+    let takes = match quoted.split_last() {
+        Some((only, [])) => format!("only {only}"),
+        Some((last, rest)) => format!("only {} and {last}", rest.join(", ")),
+        None => "no arguments".to_owned(),
+    };
     Err(format!(
-        "`{unknown}` is not an argument of this tool, which takes only {} and {last}",
-        rest.join(", ")
+        "`{unknown}` is not an argument of this tool, which takes {takes}"
     ))
 }
 
