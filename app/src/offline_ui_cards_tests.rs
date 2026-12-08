@@ -7,12 +7,17 @@ use warp_core::offline::override_offline;
 use warp_multi_agent_api::Message;
 use warp_multi_agent_api::message::tool_call::{ReadFiles, Tool, read_files};
 use warp_multi_agent_api::message::{Message as MessageKind, ToolCall};
-use warpui::{App, SingletonEntity as _};
+use warpui::{App, SingletonEntity as _, TypedActionView as _};
 
+use super::accept_menu_items;
+use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::hooks::test_utils::{
     ControllerHarness, controller_harness, create_task_with_messages, done_event,
-    let_background_work_settle, root_task_id, settle, stream_init_event,
+    let_background_work_settle, root_task_id, settle, shell_tool_call_message, stream_init_event,
 };
+use crate::ai::blocklist::inline_action::requested_command::RequestedCommandViewAction;
+use crate::ai::blocklist::{BlocklistAIHistoryModel, RecordingController};
+use crate::menu::{MenuItem, MenuItemFields};
 use crate::settings::AISettings;
 
 /// A call that reads `path`.
@@ -36,7 +41,11 @@ fn read_call(task_id: &str, path: &str) -> Message {
 }
 
 /// Streams a turn whose only message is `call` into a new conversation in the pane.
-fn stream_turn(app: &mut App, harness: &ControllerHarness, call: impl FnOnce(&str) -> Message) {
+fn stream_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    call: impl FnOnce(&str) -> Message,
+) -> AIConversationId {
     let (conversation_id, stream) = harness.mock_stream(app);
     let task_id = root_task_id(app, conversation_id);
     let call = call(&task_id);
@@ -46,6 +55,7 @@ fn stream_turn(app: &mut App, harness: &ControllerHarness, call: impl FnOnce(&st
         stream.emit_response_event_for_test(done_event(), ctx);
         stream.emit_after_stream_finished_for_test(ctx);
     });
+    conversation_id
 }
 
 /// Whether the one-time "Always allow file access for coding tasks" checkbox is still to be shown.
@@ -88,5 +98,144 @@ fn online_the_read_card_offers_the_always_allow_checkbox_once() {
         });
 
         settle(&mut app, |app| !file_access_checkbox_unused(app)).await;
+    });
+}
+
+fn item(label: &str, action: RequestedCommandViewAction) -> MenuItem<RequestedCommandViewAction> {
+    MenuItemFields::new(label)
+        .with_on_select_action(action)
+        .into_item()
+}
+
+fn accept_menu_labels() -> Vec<String> {
+    accept_menu_items(
+        item("Accept", RequestedCommandViewAction::Accept),
+        item(
+            "Auto-approve",
+            RequestedCommandViewAction::AcceptAndAutoExecute,
+        ),
+    )
+    .iter()
+    .map(|item| match item {
+        MenuItem::Item(fields) => fields.label().to_owned(),
+        MenuItem::Separator
+        | MenuItem::ItemsRow { .. }
+        | MenuItem::Submenu { .. }
+        | MenuItem::Header { .. } => "other".to_owned(),
+    })
+    .collect()
+}
+
+#[test]
+fn the_accept_menus_leave_out_auto_approve_offline() {
+    {
+        let _online = override_offline(false);
+        assert_eq!(accept_menu_labels(), ["Accept", "Auto-approve"]);
+    }
+    let _offline = override_offline(true);
+    assert_eq!(accept_menu_labels(), ["Accept"]);
+}
+
+fn auto_approve_is_on(app: &App, conversation_id: AIConversationId) -> bool {
+    app.read(|ctx| {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .expect("the conversation exists")
+            .autoexecute_any_action()
+    })
+}
+
+fn toggle_auto_approve(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+) {
+    let terminal_id = harness.terminal_id();
+    BlocklistAIHistoryModel::handle(&*app).update(app, |history, ctx| {
+        history.toggle_autoexecute_override(&conversation_id, terminal_id, ctx);
+    });
+}
+
+#[test]
+fn offline_auto_approve_can_be_turned_off_but_not_on() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let terminal_id = harness.terminal_id();
+        let conversation_id = BlocklistAIHistoryModel::handle(&app)
+            .update(&mut app, |history, ctx| {
+                history.start_new_conversation(terminal_id, false, false, false, ctx)
+            });
+        {
+            let _online = override_offline(false);
+            toggle_auto_approve(&mut app, &harness, conversation_id);
+            assert!(auto_approve_is_on(&app, conversation_id));
+        }
+
+        let _offline = override_offline(true);
+        toggle_auto_approve(&mut app, &harness, conversation_id);
+        assert!(!auto_approve_is_on(&app, conversation_id), "it turns off");
+        toggle_auto_approve(&mut app, &harness, conversation_id);
+        assert!(
+            !auto_approve_is_on(&app, conversation_id),
+            "it does not turn on"
+        );
+    });
+}
+
+/// Streams a turn that asks to run `ls`, waits for its card, and chooses the Accept menu's
+/// auto-approve item on it, as a menu that still held it would. Returns the conversation and
+/// whether the command was accepted.
+async fn accept_and_auto_approve_a_command(app: &mut App) -> (AIConversationId, bool) {
+    let harness = controller_harness(app);
+    // An accepted command reports to this singleton, which only the app registers.
+    app.add_singleton_model(|_| RecordingController::new());
+    let conversation_id = stream_turn(app, &harness, |task_id| {
+        shell_tool_call_message(task_id, "ls")
+    });
+    let card = |app: &mut App| {
+        harness.terminal.read(app, |view, ctx| {
+            let block = view.last_ai_block()?;
+            let (action_id, command) = block.as_ref(ctx).requested_commands_iter().next()?;
+            let blocked = view
+                .ai_action_model()
+                .as_ref(ctx)
+                .get_action_status(action_id)
+                .is_some_and(|status| status.is_blocked());
+            blocked.then(|| (action_id.clone(), command.view.clone()))
+        })
+    };
+    settle(app, |app| card(app).is_some()).await;
+    let (action_id, view) = card(app).expect("the card waits for approval");
+
+    view.update(app, |view, ctx| {
+        view.handle_action(&RequestedCommandViewAction::AcceptAndAutoExecute, ctx)
+    });
+
+    let accepted = harness.terminal.read(app, |view, ctx| {
+        view.ai_action_model()
+            .as_ref(ctx)
+            .get_action_status(&action_id)
+            .is_some_and(|status| !status.is_blocked())
+    });
+    (conversation_id, accepted)
+}
+
+#[test]
+fn offline_accept_and_auto_approve_accepts_once_and_leaves_auto_approve_off() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let (conversation_id, accepted) = accept_and_auto_approve_a_command(&mut app).await;
+        assert!(accepted);
+        assert!(!auto_approve_is_on(&app, conversation_id));
+    });
+}
+
+#[test]
+fn online_accept_and_auto_approve_turns_auto_approve_on() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let (conversation_id, accepted) = accept_and_auto_approve_a_command(&mut app).await;
+        assert!(accepted);
+        assert!(auto_approve_is_on(&app, conversation_id));
     });
 }

@@ -60,6 +60,7 @@ use crate::cmd_or_ctrl_shift;
 use crate::code::editor::view::{CodeEditorEvent, CodeEditorRenderOptions, CodeEditorView};
 use crate::editor::InteractionState;
 use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields, MenuVariant};
+use crate::offline_ui::accept_menu_items;
 use crate::settings::InputModeSettings;
 use crate::terminal::TerminalModel;
 use crate::terminal::block_list_viewport::InputMode;
@@ -757,7 +758,7 @@ impl RequestedCommandView {
                 .into_item();
 
             self.accept_split_button_menu.update(ctx, |menu, ctx| {
-                menu.set_items(vec![accept_item, auto_item], ctx);
+                menu.set_items(accept_menu_items(accept_item, auto_item), ctx);
             });
             self.accept_split_button_menu
                 .update(ctx, |menu, ctx| menu.set_selected_by_index(0, ctx));

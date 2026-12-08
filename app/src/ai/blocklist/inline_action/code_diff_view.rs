@@ -85,6 +85,7 @@ use crate::code::editor::{add_color, remove_color};
 use crate::code::inline_diff::{InlineDiffView, InlineDiffViewEvent};
 use crate::code_review::telemetry_event::CodeReviewPaneEntrypoint;
 use crate::menu::{Event as MenuEvent, Menu, MenuItemFields, MenuVariant};
+use crate::offline_ui::accept_menu_items;
 use crate::pane_group::focus_state::PaneFocusHandle;
 use crate::pane_group::pane::{PaneId, view};
 use crate::pane_group::{BackingView, PaneEvent};
@@ -466,7 +467,7 @@ impl CodeDiffView {
             .into_item();
 
             self.accept_split_button_menu.update(ctx, |menu, ctx| {
-                menu.set_items(vec![accept_item, auto_item], ctx);
+                menu.set_items(accept_menu_items(accept_item, auto_item), ctx);
             });
         }
         self.accept_split_button_menu
