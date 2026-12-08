@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::command_results::{self, COMMAND_ID_LINE};
-use super::{Tool, not_run, only_arguments};
+use super::{Tool, only_arguments};
 
 pub(super) const TOOL: Tool = Tool {
     name: "run_shell_command",
@@ -19,7 +19,7 @@ pub(super) const TOOL: Tool = Tool {
     parameters,
     parse,
     render,
-    no_result: not_run,
+    no_result,
 };
 
 const DESCRIPTION: &str = "Runs a shell command in the user's terminal and returns its exit code \
@@ -153,6 +153,17 @@ fn edited(ran: &str, arguments: &Map<String, Value>) -> String {
         }
         Some(_) | None => String::new(),
     }
+}
+
+/// A command without a result usually never ran: the user rejected or cancelled it. The client
+/// also drops the result of a command whose wait ended in its first seconds, after it had started
+/// (the user sent a new message, or the app quit), and the history shows no difference.
+fn no_result(_: &Map<String, Value>) -> String {
+    "The call has no result. Most likely the user rejected or cancelled the command and it did \
+     not run. It may also have started and been left running, if the user sent a new message \
+     right after approving it. Do not assume either: before sending it again, check what it would \
+     have changed, or ask the user."
+        .to_owned()
 }
 
 fn terminal_busy(busy: &TerminalBusy) -> String {

@@ -185,11 +185,17 @@ fn a_read_of_a_command_without_a_result_says_the_command_may_still_be_running() 
 }
 
 #[test]
-fn a_command_without_a_result_reads_as_not_run() {
+fn a_command_without_a_result_does_not_read_as_surely_not_run() {
     let run = call("run_shell_command", r#"{"command": "ls"}"#);
 
-    assert_eq!(result_text(&run, None), CANCELLED);
-    assert_eq!(result_text(&run, Some(&Outcome::Cancel(()))), CANCELLED);
+    for text in [
+        result_text(&run, None),
+        result_text(&run, Some(&Outcome::Cancel(()))),
+    ] {
+        assert_ne!(text, CANCELLED);
+        assert!(text.contains("did not run"), "{text}");
+        assert!(text.contains("may also have started"), "{text}");
+    }
 }
 
 #[test]
