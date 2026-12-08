@@ -98,6 +98,12 @@ SCENARIOS = {
                    "read_command_output call with the id on its 'Command id: ' line and no "
                    "wait_seconds; when it ends with any other result, a final text quoting the "
                    "result's first lines",
+    "edit-files": "from the user's last query, on the last absolute path outside backticks: with two "
+                  "or more pairs of backticks, an edit_files call that replaces the text of the first "
+                  "with the text of the second, with search_start_line_number when the query says "
+                  "line N; with one pair, a create_file call with its text as the contents, with "
+                  "allow_overwrite when the query says overwrite; when the input ends with a tool "
+                  "message, a final text quoting the result's first lines",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
@@ -106,6 +112,8 @@ SEARCH_DEFAULT_PATTERN = "*.md"
 BACKTICKED = re.compile(r"`([^`]+)`")
 RUN_COMMAND_DEFAULT = "echo mock"
 DURATION = re.compile(r"\b(\d+)s\b")
+START_LINE = re.compile(r"\bline (\d+)\b")
+OVERWRITE = re.compile(r"\boverwrite\b")
 # The line on which the harness names a running command; see COMMAND_ID_LINE in
 # crates/sublight_harness/src/tools/command_results.rs.
 COMMAND_ID = re.compile(r"^Command id: (\S+)$", re.MULTILINE)
@@ -179,6 +187,16 @@ def command_inputs(text):
     spans = BACKTICKED.findall(text)
     duration = DURATION.search(BACKTICKED.sub(" ", text))
     return (spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None)
+
+
+def edit_inputs(text):
+    """The path, the backtick spans, the start line (or None) and whether to overwrite, from the
+    user's query. The path and the words are looked for outside the spans."""
+    text = ENVIRONMENT_BLOCKS.sub(" ", text)
+    outside = BACKTICKED.sub(" ", text)
+    start = START_LINE.search(outside)
+    return (last_absolute_path(outside), BACKTICKED.findall(text),
+            int(start.group(1)) if start else None, bool(OVERWRITE.search(outside)))
 
 
 def results_since_last_user(messages):
@@ -463,6 +481,35 @@ class Handler(BaseHTTPRequestHandler):
                 tool = None
                 first_lines = [line for line in tool_text.splitlines() if line.strip()][:3]
                 reply = "The result began with:\n" + "\n".join(f"> {line}" for line in first_lines)
+            if tool and not offers_tool(request, tool):
+                reply = f"This request offers no {tool} tool, so there is nothing to call."
+                tool = None
+            stream_tokens(tokens(reply))
+            if tool:
+                call_tool(f"call_mock_{tool}", tool, arguments)
+                finish_reason = "tool_calls"
+        elif model == "edit-files":
+            # Only a result that closes the input is answered, so a later query calls a tool again.
+            last = messages[-1] if messages else None
+            tool_text = (text_of(last.get("content"))
+                         if isinstance(last, dict) and last.get("role") == "tool" else None)
+            path, spans, start, overwrite = edit_inputs(user)
+            tool = None
+            if tool_text is not None:
+                first_lines = [line for line in tool_text.splitlines() if line.strip()][:4]
+                reply = "The result began with:\n" + "\n".join(f"> {line}" for line in first_lines)
+            elif not path or not spans:
+                reply = ("Name an absolute path and put text in backticks: two pairs to replace the "
+                         "first with the second, one pair to create the file with it.")
+            elif len(spans) >= 2:
+                tool, reply = "edit_files", "Let me edit that file."
+                diff = {"file_path": path, "search": spans[0], "replace": spans[1],
+                        **({"search_start_line_number": start} if start is not None else {})}
+                arguments = {"title": "Mock edit", "diffs": [diff]}
+            else:
+                tool, reply = "create_file", "Let me create that file."
+                arguments = {"file_path": path, "contents": spans[0], "summary": "Mock file",
+                             **({"allow_overwrite": True} if overwrite else {})}
             if tool and not offers_tool(request, tool):
                 reply = f"This request offers no {tool} tool, so there is nothing to call."
                 tool = None
