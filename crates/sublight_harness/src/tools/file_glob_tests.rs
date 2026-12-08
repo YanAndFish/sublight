@@ -5,7 +5,7 @@ use api::message::tool_call_result::Result as Outcome;
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::{MAX_PATHS, TOOL};
+use super::TOOL;
 
 fn object(arguments: Value) -> Map<String, Value> {
     let Value::Object(arguments) = arguments else {
@@ -84,10 +84,18 @@ fn the_arguments_become_a_file_glob_v2_action_searching_the_working_directory_by
     ] {
         assert_eq!(
             parsed(left_out.clone()),
-            Ok((vec!["*.rs".to_owned()], ".".to_owned())),
+            Ok((vec!["*.rs".to_owned()], String::new())),
             "{left_out}"
         );
     }
+}
+
+#[test]
+fn a_directory_that_starts_with_a_dash_goes_out_as_a_relative_path() {
+    assert_eq!(
+        parsed(json!({ "patterns": ["-*.rs"], "search_dir": "-build" })),
+        Ok((vec!["-*.rs".to_owned()], "./-build".to_owned()))
+    );
 }
 
 #[test]
@@ -119,8 +127,6 @@ fn malformed_arguments_say_what_is_wrong() {
     }
 }
 
-/// Outside a git repository the client matches with `find -name`, which compares the file name
-/// alone, so such a pattern would match nothing without saying so.
 #[test]
 fn a_pattern_with_a_directory_in_it_is_refused_with_the_way_to_write_it() {
     for pattern in ["src/*.rs", "**/*.rs", "/repo/Cargo.toml"] {
@@ -138,6 +144,18 @@ fn a_pattern_with_a_directory_in_it_is_refused_with_the_way_to_write_it() {
 }
 
 #[test]
+fn a_pattern_with_a_line_break_is_refused_with_the_way_to_give_several() {
+    assert_eq!(
+        parsed(json!({ "patterns": ["*.md", "*.rs\n*.toml"] })),
+        Err(
+            "`patterns[1]` contains a line break, which no file name the search reports can \
+             hold. Give several patterns as separate elements of `patterns`"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
 fn the_paths_are_listed_sorted_once_each() {
     let text = rendered(
         &success(&["/repo/src/b.rs", "/repo/a.rs", "/repo/src/b.rs"], ""),
@@ -146,7 +164,6 @@ fn the_paths_are_listed_sorted_once_each() {
     assert_eq!(text, "/repo/a.rs\n/repo/src/b.rs");
 }
 
-/// The client's `find DIR -type f -name A -o -name B` keeps `-type f` with the first pattern only.
 #[test]
 fn a_call_with_several_patterns_warns_that_directories_may_be_listed() {
     let outcome = success(&["/repo/a.rs", "/repo/tests"], "");
@@ -173,20 +190,35 @@ fn a_call_with_several_patterns_warns_that_directories_may_be_listed() {
 }
 
 #[test]
-fn a_long_list_is_cut_with_a_count_of_what_was_left_out() {
-    let paths: Vec<String> = (0..MAX_PATHS + 7)
-        .map(|index| format!("/repo/{index:04}.rs"))
-        .collect();
-    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+fn a_list_is_whole_up_to_five_hundred_paths() {
+    let listed = |count: usize| {
+        let paths: Vec<String> = (0..count)
+            .map(|index| format!("/repo/{index:04}.rs"))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        rendered(&success(&paths, ""), one_pattern())
+    };
 
-    let text = rendered(&success(&paths, ""), one_pattern());
+    let five_hundred = listed(500);
+    assert_eq!(five_hundred.lines().count(), 500);
+    assert!(five_hundred.ends_with("/repo/0499.rs"), "{five_hundred}");
+    assert!(listed(501).ends_with(
+        "/repo/0499.rs\n\n[Cut short: 1 more not shown. Use narrower patterns or a smaller \
+         directory.]"
+    ));
+    assert!(listed(507).ends_with(
+        "/repo/0499.rs\n\n[Cut short: 7 more not shown. Use narrower patterns or a smaller \
+         directory.]"
+    ));
+}
 
-    let (listed, note) = text.split_once("\n\n").unwrap();
-    assert_eq!(listed.lines().count(), MAX_PATHS);
-    assert!(listed.ends_with("/repo/0499.rs"), "{listed}");
+#[test]
+fn a_first_path_too_long_to_show_leaves_only_the_count() {
+    let long = format!("/{}", "a".repeat(50_000));
+
     assert_eq!(
-        note,
-        "[Cut short: 7 more not shown. Use narrower patterns or a smaller directory.]"
+        rendered(&success(&[long.as_str(), "/b.rs"], ""), one_pattern()),
+        "[Cut short: 2 more not shown. Use narrower patterns or a smaller directory.]"
     );
 }
 
