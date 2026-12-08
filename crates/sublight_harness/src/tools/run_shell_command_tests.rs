@@ -91,11 +91,14 @@ fn the_description_covers_the_session_input_pagers_busy_terminal_and_the_shell()
         "`expected_duration_seconds`",
         "the terminal is busy",
         "`read_command_output` rather than sending it again",
+        "The call returns when the command ends",
+        "the expected duration is also how long the call may take",
         "prefer the dedicated tools",
         "no `exit`, `logout` or `exec`, and no `set -e`",
     ] {
         assert!(TOOL.description.contains(needed), "{needed}");
     }
+    assert!(!TOOL.description.contains("2 seconds"));
 }
 
 #[test]

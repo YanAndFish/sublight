@@ -43,9 +43,11 @@ to `cat`. Set `uses_pager` only for a command that would open a pager all the sa
 then piped through `cat`, and the exit code you get back is that of the pipe, not of the command.
 - Give `expected_duration_seconds` for a command you expect to take longer than a few seconds, such \
 as a build or a test run.
-- A command still running after about 2 seconds comes back with its output so far and a command \
-id. While it runs the terminal is busy and will not run another command: wait for it with \
-`read_command_output` rather than sending it again.
+- The call returns when the command ends. A command that runs longer than \
+`expected_duration_seconds` comes back with its output so far and a command id instead, so the \
+expected duration is also how long the call may take. While the command runs the terminal is busy \
+and will not run another command: wait for it with `read_command_output` rather than sending it \
+again.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
 `cat`, `grep` or `find`.
 - Never end or replace the user's shell: no `exit`, `logout` or `exec`, and no `set -e` or other \
