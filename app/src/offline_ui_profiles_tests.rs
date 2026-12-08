@@ -57,9 +57,10 @@ fn offline_an_edit_in_the_profile_editor_reaches_the_command_permission_check() 
         let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
             ExecutionProfileEditorView::new(profile_id, ctx)
         });
-        let conversation_id = BlocklistAIHistoryModel::handle(&app).update(&mut app, |history, ctx| {
-            history.start_new_conversation(EntityId::new(), false, false, false, ctx)
-        });
+        let conversation_id =
+            BlocklistAIHistoryModel::handle(&app).update(&mut app, |history, ctx| {
+                history.start_new_conversation(EntityId::new(), false, false, false, ctx)
+            });
         let runs_without_asking = |app: &App| {
             app.read(|ctx| {
                 BlocklistAIPermissions::as_ref(ctx)

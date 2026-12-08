@@ -55,7 +55,11 @@ fn offline_the_page_is_not_found_by_the_mcp_rows_it_leaves_out() {
             initialize_app(&mut app);
             let page = add_page(&mut app);
 
-            assert_eq!(matches(&mut app, &page, "mcp server"), found, "offline: {offline}");
+            assert_eq!(
+                matches(&mut app, &page, "mcp server"),
+                found,
+                "offline: {offline}"
+            );
         })
     }
 }

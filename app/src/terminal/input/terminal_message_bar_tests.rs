@@ -12,9 +12,11 @@ use crate::terminal::model::ansi::{
     CommandFinishedValue, CompletionMetadata, Handler as _, PrecmdValue, PromptMetadata,
 };
 use crate::terminal::model::block::BlockId;
-use crate::terminal::view::init::{SELECT_PREVIOUS_BLOCK_ACTION_NAME, init as init_terminal_bindings};
-use crate::util::bindings::keybinding_name_to_keystroke;
+use crate::terminal::view::init::{
+    SELECT_PREVIOUS_BLOCK_ACTION_NAME, init as init_terminal_bindings,
+};
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+use crate::util::bindings::keybinding_name_to_keystroke;
 
 const HINT: &str = "attach `false` output as agent context";
 
@@ -55,7 +57,10 @@ fn pane_after_a_failed_command(app: &mut App) -> ViewHandle<TerminalView> {
         let model = view.model.lock();
         let block = model.block_list().last_non_hidden_block();
         assert_eq!(
-            block.map(|block| (block.command_to_string(), block.exit_code().was_successful())),
+            block.map(|block| (
+                block.command_to_string(),
+                block.exit_code().was_successful()
+            )),
             Some(("false".to_owned(), false)),
             "the last block shown is the failed command"
         );
