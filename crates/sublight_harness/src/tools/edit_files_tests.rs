@@ -1,6 +1,5 @@
-use api::apply_file_diffs_result::Result as Applied;
-use api::apply_file_diffs_result::Success;
 use api::apply_file_diffs_result::success::UpdatedFileContent;
+use api::apply_file_diffs_result::{Result as Applied, Success};
 use api::message::tool_call::apply_file_diffs::FileDiff;
 use api::message::tool_call::{ApplyFileDiffs, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
