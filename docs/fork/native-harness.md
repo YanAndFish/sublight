@@ -122,6 +122,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 对话的"自动批准"打开时，除拒绝清单外一律自动执行；而且默认连用户的拒绝清单也越过（设置 `auto_approve_bypasses_command_denylist` 默认为真）。Sublight 把这个按钮的功能开关在离线时强制关闭了；命令确认卡片和差异审阅的"接受"下拉里原先还有一个入口，2026-12-08 起离线时也去掉了，见本表最后两行 | 【读码】`permissions.rs:938-970`、`settings/ai.rs:2105`；【测试】 |
 | 团队或管理员策略离线时全部为空，由配置说了算 | 【读码】`team_workspace_settings.rs:777-787,911` |
 | 权限设置页（`AgentProfiles`）离线时会渲染用量与升级入口，配置编辑器窗格有一个升级页脚，都依赖服务端 | 【读码】 |
+| **权限配置页离线可达（第 2 步第 8 项，2026-12-08）**：设置侧栏 Agents 分组里的"Profiles"。离线时不渲染用量与升级那一块（那一块正是因为 `UsageBasedPricing` 离线被强制关掉才会出现）；没有"Add profile"（`MultiProfile` 离线关掉：面板的配置选择器离线时是藏着的，新建的配置没有面板能选，见 U15）；设置文件里已有的多个配置照原样列出、可编辑，但只有默认配置生效。卡片上的 Edit 和命令确认卡片的"Manage command execution setting"都能打开配置编辑器（原先 `open_execution_profile_editor_pane` 离线时直接返回）。编辑器和卡片离线时只留 harness 会读的行：基础模型、改文件、读文件（连同目录允许清单）、执行命令（连同允许与拒绝清单）、向用户提问；不显示全终端模型、上下文窗口、与运行中的命令交互（第 3 步再放）、编排代理、MCP 及其清单、联网工具、计划同步。"读文件 / 由代理决定"的说明离线时换成实际的行为（工作区之内不问，之外先问）。"Manage AI Autonomy permissions"链接离线时落到这一页。编辑器模型下拉里的升级页脚没有另外拦：离线时模型来源里没有需要升级的模型，它不出现（【推断】）。页面说明里"配置可以按项目设定"、基础模型说明里"会自己切换模型"、"改文件 / 由代理决定"的通用说明，这三句上游文案离线时不准确，没有改 | 【读码】`app/src/offline_ui.rs` 的 `hides_ai_usage_summary`、`hides_profile_row`、`read_files_description`、`autonomy_settings_section`，`crates/warp_core/src/offline.rs`；【测试】19 个：页面离线时没有用量块、搜索"usage limit"找不到它而"Autonomy"找得到、"mcp server"离线时找不到；编辑器和卡片各行离线不在、不离线在；编辑器离线能打开；在编辑器里把执行命令改成"总是允许"之后 `can_autoexecute_command` 跟着变。被隐藏的行在上游文件里各是一个 `if` 包一段，按忽略空白算每行一两行改动，但被包的代码整体缩进了一级（两个文件各约 70 行），上游改到这些行时会冲突 |
 | 改文件、新建文件的判定（`can_write_files`）：路径是 MCP 配置文件时一律询问；对话开着"自动批准"时一律放行；其余按配置的改文件档位，**"由代理决定"和"总是询问"都是询问**，"总是允许"直接写盘。除 MCP 配置文件之外不看路径，工作目录之外也一样。默认配置是"由代理决定"，所以默认下每次改动都出差异审阅，接受之前不写盘。改动在审阅之前就失败了（查找文本匹配不上、文件不存在或已存在）时不出审阅，直接带着失败结果继续 | 【读码】`blocklist/permissions.rs` 的 `can_write_files`、`determine_write_permissions_from_active_profile`、`check_protected_write_paths`，`execute/request_file_edits.rs` 的 `should_autoexecute`；【测试】应用级：没登录的面板、默认配置下，临时目录里的改文件和新建文件都停在待审阅，磁盘不变 |
 | **命令确认卡片和差异审阅的"接受"都是带下拉的按钮，下拉里有"Auto-approve"**：选它接受这一次，并打开这个对话的"自动批准"（`enable_autoexecute_override`），之后这个对话里的命令（默认连拒绝清单也越过）、改文件、新建文件都不再询问。Sublight 离线时关掉的是输入框旁的快进按钮和它的快捷键（功能开关 `FastForwardAutoexecuteButton`），这两个下拉项不挂这个开关；而关掉"自动批准"的入口（输入框旁的按钮、状态栏按钮、快捷键）全挂在这个开关上，所以离线时一旦打开，界面上关不掉。命令卡片上的这一项第 5 项就有了，差异审阅是第 6 项新露出来的 | 【读码】`inline_action/requested_command.rs`、`inline_action/code_diff_view.rs` 的 `AcceptAndAutoExecute`，`block.rs` 的 `enable_autoexecute_override`，`crates/warp_core/src/offline.rs:114`，`agent_input_footer/mod.rs:2458`、`block/status_bar.rs:859`；没有实机。重启恢复后是否还开着取决于 `RememberFastForwardState`，它只在 dogfood 清单里，【推断】恢复后是关的 |
 | **离线时"自动批准"开不了**（2026-12-08）：三处"接受"下拉（命令卡片、差异审阅、CLI 子代理卡片）离线时只剩 Accept 一项；所有图形界面的打开路径都经过的 `BlocklistAIHistoryModel::toggle_autoexecute_override` 离线时拒绝从关到开（从开到关照常），所以不挂功能开关的固定快捷键、MCP 卡片和上游以后新加的入口也打不开。下拉还在（一项的菜单），因为共用的分体按钮组件要改成普通按钮得加字段。没有处理的：子对话带着 `is_autoexecute_override=true` 新建、编排恢复子对话这两条直接调 `AIConversation` 的路，离线时到不了（【推断】） | 【读码】`app/src/offline_ui.rs` 的 `allows_enabling_auto_approve`、`accept_menu_items`，`history_model.rs`；【测试】`offline_ui_cards_tests.rs`：离线时菜单只有 Accept，直接派发 `AcceptAndAutoExecute` 只接受这一次、自动批准仍是关的，能关不能开；不离线时照旧。没有实机 |
@@ -348,7 +349,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 - **本机类端点不走代理。** 主机属于本机类（5.4 节允许 http 和空密钥的那一类：回环、`localhost`、`*.localhost`、私网、链路本地）的请求直连，不管系统或环境变量里配了什么代理；其余主机沿用 HTTP 库的默认代理行为，因为云端端点可能只有经用户的代理才连得上。依据是实机：macOS 上配了系统 HTTP 代理、又没有 `NO_PROXY` 时，HTTP 库（reqwest 0.13）只读系统代理的地址，不读它的例外列表，发往 `127.0.0.1` 的请求被送进代理，没有到达端点。
 - **发给模型的消息角色交替。** 拼好的消息在发出前归一：相邻的用户消息并成一条（环境信息、附带的命令块、选中的文字和提问因此是同一条），相邻的 assistant 消息并成一条；历史以 assistant 消息结尾时（只会出现在出字之后失败、用户点 Retry 的时候）补一条用户消息，告诉模型上一条回答被打断、从断处接着写。补的这一条不落盘。第 3 步要回头看这一条：长命令的自动续接可能在一条完整的回答之后再调模型，那时"被打断"的说法不对。依据：实机抓到的请求里每个回合都有两条相邻的用户消息，失败的回合会留下一串；有的推理模型和本机服务的严格模板会拒绝角色不交替的消息或以 assistant 结尾的消息（这一条是既有认识，没有在本项目里测过）。
 - **默认模型。** 执行配置里没有存模型时，默认落到第一个自定义模型，次序是端点在设置文件里的内部 id 的字典序，所以新加一个端点可能改变默认。在模型选择里用"选中并存进配置"（⌘↵）可以把默认定下来。没有改这个次序。
-- **设置**（U12）：新的设置页"Models"（Agents 分组下第一项）放引擎选择和端点列表。上游的 `WarpAgent` 页仍然隐藏，指向它的链接都落到新页。添加端点的弹窗离线时只列 Chat Completions；已有的其他协议的端点打开时仍列出它自己的协议，保存不会改掉它。设置文件里被忽略的端点条目在页面上有一行提示。权限页留到第 2 步，只露执行配置的编辑器。
+- **设置**（U12）：新的设置页"Models"（Agents 分组下第一项）放引擎选择和端点列表。上游的 `WarpAgent` 页仍然隐藏，指向它的链接都落到新页。添加端点的弹窗离线时只列 Chat Completions；已有的其他协议的端点打开时仍列出它自己的协议，保存不会改掉它。设置文件里被忽略的端点条目在页面上有一行提示。权限页留到第 2 步，只露执行配置的编辑器。（第 2 步第 8 项做了：权限配置页和编辑器离线可达，见 3.4 节"权限配置页离线可达"一行；指向 `WarpAgent` 页的链接里，"Manage AI Autonomy permissions"改落到权限配置页，其余仍落到 Models 页。）
 - **命令运行中的提问按普通提问发**（第 1 步）。否则客户端会先乐观创建 CLI 子任务再发 `CLIAgentUserQuery`（3.3 节），而第 1 步不处理它。第 3 步放开。
 - **循环的细节参照 OpenCode v2.4.5（`891bb1ba`）的做法自己实现**：读流的容错、错误分类、重试、缺结果补齐、参数修复、输出截断。它没做的两件事也不做：从正文里解析工具调用，解析内联的 `<think>` 标签。
 
@@ -535,7 +536,8 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | `crates/sublight_harness/src/turn.rs`、`transcript.rs`、`events.rs` | 输入里的工具结果；回写与补齐；重拼；发出调用消息 |
 | `crates/sublight_harness/src/prompt/system.md`、`prompt/mod.rs` | 能力一段不写死工具集（第 3 项评审后改的：原文还写着"你没有工具"，模板从 9529 字符变成 9613）；"详略"一节里让用户自己跑搜索命令再贴回输出的那个例子，第 4 项改成模型用工具搜，模板 9602 字符；第 5 项的 5a 把"主动性"一节里"用户要求做事时给出完整命令"改成先用工具做，模板现在 9644 字符；工具使用一章（第 8 项） |
 | `app/src/ai/native_harness/splitter.rs` | 客户端拆解函数的谓词（5.7 节，经 `HarnessEnv` 传入）。检查本身在 harness 里 |
-| `app/src/offline_ui.rs`、设置页 | 权限页与逐项放出的门槛 |
+| `app/src/offline_ui.rs`、`crates/warp_core/src/offline.rs`、设置页 | 权限配置页、配置编辑器里不显示的行、逐项放出的门槛（失败命令的"附为上下文"提示和 Resume 按面板放给直连引擎；`SelectionAsContext` 不再强制关闭；运行中命令上的"Use Agent"页脚没有放，它问的是正在运行的命令，要等第 3 步） |
+| `app/src/ai/blocklist/read_scope.rs` | 读取范围（3.4 节） |
 
 ## 6. 还没定的
 
@@ -556,7 +558,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 
 **U13 M3 遗留问题与 M4 的关系。** M3 的五条遗留问题里，三条的修复已合入（#17、#18、#19），两条是 OpenCode 自身的缺陷、仍然存在（#16 拒绝后会话不收尾，#20 后台服务续跑）。第 1 步的验收项"引擎设为外部代理时 M3 的验收场景照旧通过"因此不会受前三条拖累；要定的只剩后两条在这一项验收里怎么对待（倾向：它们是引擎切换之前就有的行为，不算回归，验收时只要求不比现在更差）。
 
-**U15 面板选用的权限配置重启后不保留**（3.4 节）。甲：接受，第一版只有默认配置真正好用，文档里写明。乙：让快照改记本机配置 id（要动 `terminal_pane.rs` 和快照结构，上游文件）。倾向：甲，第一版不鼓励多配置。
+**U15 面板选用的权限配置重启后不保留**（3.4 节）。甲：接受，第一版只有默认配置真正好用，文档里写明。乙：让快照改记本机配置 id（要动 `terminal_pane.rs` 和快照结构，上游文件）。倾向：甲，第一版不鼓励多配置。 **第 2 步第 8 项按甲做了**（2026-12-08）：离线时不能新建配置，面板也没有配置选择器，只有默认配置生效；设置文件里已有的其他配置照样列出、可编辑，但没有面板能选。乙仍然没做。
 
 **第二轮抓包做不做。** 清单在 7.2 节。
 
