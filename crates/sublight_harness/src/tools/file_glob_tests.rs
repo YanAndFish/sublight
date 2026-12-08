@@ -129,7 +129,10 @@ fn a_pattern_with_a_directory_in_it_is_refused_with_the_way_to_write_it() {
             error.starts_with(&format!("`patterns[1]` is {pattern:?}, which contains `/`")),
             "{error}"
         );
-        assert!(error.contains("put the directory in `search_dir`"), "{error}");
+        assert!(
+            error.contains("put the directory in `search_dir`"),
+            "{error}"
+        );
         assert!(error.contains("`**/` is never needed"), "{error}");
     }
 }

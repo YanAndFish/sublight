@@ -3015,12 +3015,8 @@ fn file_glob_result(tool_call_id: &str, paths: &[&str]) -> UserInputKind {
 fn search_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
     const GREP_ARGS: &str = r#"{"queries": ["fn main"]}"#;
     const GLOB_ARGS: &str = r#"{"patterns": ["*.rs", "*.toml"], "search_dir": "/repo"}"#;
-    let with_search = |request| {
-        declaring(
-            request,
-            &[api::ToolType::Grep, api::ToolType::FileGlobV2],
-        )
-    };
+    let with_search =
+        |request| declaring(request, &[api::ToolType::Grep, api::ToolType::FileGlobV2]);
     let harness = Harness::new(vec![
         calling(&[("call_g", "grep", GREP_ARGS)], "tool_calls"),
         calling(&[("call_f", "file_glob", GLOB_ARGS)], "tool_calls"),

@@ -154,7 +154,10 @@ const WORKING_DIRECTORY: &str = ".";
 
 /// Refuses any argument outside `members`, the two a tool takes.
 fn only_arguments(arguments: &Map<String, Value>, members: [&str; 2]) -> Result<(), String> {
-    match arguments.keys().find(|key| !members.contains(&key.as_str())) {
+    match arguments
+        .keys()
+        .find(|key| !members.contains(&key.as_str()))
+    {
         Some(unknown) => Err(format!(
             "`{unknown}` is not an argument of this tool, which takes only `{}` and `{}`",
             members[0], members[1]

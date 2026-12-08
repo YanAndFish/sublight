@@ -132,10 +132,16 @@ fn a_result_reads_according_to_the_stored_arguments_of_its_call_even_broken_ones
     let text = |arguments: &str| result_text(&call("file_glob", arguments), Some(&outcome));
 
     assert_eq!(text(r#"{"patterns": ["*.rs"]}"#), "/repo/a.rs");
-    for several_or_unknown in [r#"{"patterns": ["*.rs", "*.md"]}"#, r#"{"patterns": "#, "[]"] {
+    for several_or_unknown in [
+        r#"{"patterns": ["*.rs", "*.md"]}"#,
+        r#"{"patterns": "#,
+        "[]",
+    ] {
         assert!(
-            text(several_or_unknown).ends_with("may also hold directories whose names match the \
-                                                 second or a later pattern."),
+            text(several_or_unknown).ends_with(
+                "may also hold directories whose names match the \
+                                                 second or a later pattern."
+            ),
             "{several_or_unknown}"
         );
     }

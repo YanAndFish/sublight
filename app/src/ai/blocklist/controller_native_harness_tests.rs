@@ -2568,7 +2568,9 @@ fn give_pane_a_local_bash_session(app: &mut App, harness: &ControllerHarness) {
         });
         terminal
             .model_event_dispatcher()
-            .update(ctx, |dispatcher, _| dispatcher.set_active_session_id(session_id));
+            .update(ctx, |dispatcher, _| {
+                dispatcher.set_active_session_id(session_id)
+            });
     });
 }
 
@@ -2598,7 +2600,7 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
         let (_repo_dir, repo) = real_temp_dir();
         std::fs::write(format!("{repo}/notes.txt"), "hay\nneedle here\nhay\n").unwrap();
         std::fs::write(format!("{repo}/other.txt"), "hay\n").unwrap();
-        let init = std::process::Command::new("git")
+        let init = command::blocking::Command::new("git")
             .args(["init", "--quiet", &repo])
             .status()
             .expect("git runs");
@@ -2608,8 +2610,7 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
         std::fs::write(format!("{plain}/data_dir/inner.txt"), "").unwrap();
         std::fs::write(format!("{plain}/a.txt"), "").unwrap();
         std::fs::write(format!("{plain}/data.bin"), "").unwrap();
-        let grep_arguments =
-            serde_json::json!({ "queries": ["needle"], "path": repo }).to_string();
+        let grep_arguments = serde_json::json!({ "queries": ["needle"], "path": repo }).to_string();
         let glob_arguments =
             serde_json::json!({ "patterns": ["*.txt", "data*"], "search_dir": plain }).to_string();
 
