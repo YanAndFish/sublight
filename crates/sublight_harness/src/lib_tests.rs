@@ -3241,6 +3241,115 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
     );
 }
 
+/// An `AskUserQuestion` result as the client sends it: the answers in the order it showed the
+/// questions, multi-select ones first. Each answer is the question's id, the options chosen and
+/// what the user typed, or the id alone for a skipped question.
+fn questions_answered(
+    tool_call_id: &str,
+    answers: &[(&str, Option<(&[&str], &str)>)],
+) -> UserInputKind {
+    use api::ask_user_question_result::answer_item::{Answer, MultipleChoiceAnswer};
+    let answers = answers
+        .iter()
+        .map(|(id, answer)| api::ask_user_question_result::AnswerItem {
+            question_id: (*id).to_owned(),
+            answer: Some(match answer {
+                Some((chosen, own)) => Answer::MultipleChoice(MultipleChoiceAnswer {
+                    selected_options: chosen.iter().map(|option| (*option).to_owned()).collect(),
+                    other_text: (*own).to_owned(),
+                }),
+                None => Answer::Skipped(()),
+            }),
+        })
+        .collect();
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::AskUserQuestion(
+                api::AskUserQuestionResult {
+                    result: Some(api::ask_user_question_result::Result::Success(
+                        api::ask_user_question_result::Success { answers },
+                    )),
+                },
+            ),
+        ),
+    })
+}
+
+#[test]
+fn a_question_round_asks_the_user_and_the_answers_reach_the_model_in_the_order_asked() {
+    const ASK_ARGS: &str = r#"{"questions": [{"question": "Which database?", "options": ["PostgreSQL", "SQLite"], "recommended_option_index": 1}, {"question": "Which features?", "options": ["Search", "Export"], "multi_select": true}]}"#;
+    let canned = || {
+        vec![
+            calling(&[("call_q", "ask_user_question", ASK_ARGS)], "tool_calls"),
+            answer(&["SQLite with search, then."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let asking = |request| declaring(request, &[api::ToolType::AskUserQuestion]);
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+
+    let first = harness.run(asking(first_request("set up the service")));
+    let (ask_id, questions) = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::AskUserQuestion(ask)) => {
+                (call.tool_call_id.clone(), ask.questions.clone())
+            }
+            other => panic!("expected an AskUserQuestion action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    let ids: Vec<_> = questions
+        .iter()
+        .map(|question| question.question_id.as_str())
+        .collect();
+    assert_eq!(ids, ["q1", "q2"]);
+    store.apply(&first);
+    store.apply(&harness.run(asking(store.request(inputs(
+        vec![questions_answered(
+            &ask_id,
+            &[
+                ("q2", Some((&["Search"], "audit log"))),
+                ("q1", Some((&["SQLite"], ""))),
+            ],
+        )],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(asking(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[2..].to_vec());
+    after_restore.run(asking(restored.request(query_input("thanks", None))));
+
+    let offered: Vec<_> = harness.transport.bodies()[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(offered, ["ask_user_question"]);
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    assert_eq!(
+        tool_messages(&sent[1]),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_q",
+            "content": "The user's answers:\n\n1. Which database?\nChose: \"SQLite\"\n\n2. Which \
+                        features?\nChose: \"Search\"\nTheir own answer: \"audit log\""
+        })]
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[2],
+        "a restored conversation rebuilds the same input"
+    );
+}
+
 fn with_commands(request: api::Request) -> api::Request {
     declaring(
         request,
