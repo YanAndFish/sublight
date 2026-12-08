@@ -209,8 +209,10 @@ def edit_inputs(text):
 
 def ask_inputs(text):
     """The subject of the first question and its options, from the user's query: the words outside
-    the backticks, and the text of each pair of backticks when there are two or more."""
-    text = ENVIRONMENT_BLOCKS.sub(" ", text)
+    the backticks, and the text of each pair of backticks when there are two or more. The query is
+    what follows the environment facts and reminders the client puts first in the same message,
+    whose introducing sentence is no subject."""
+    text = ENVIRONMENT_BLOCKS.split(text)[-1]
     spans = BACKTICKED.findall(text)
     subject = " ".join(BACKTICKED.sub(" ", text).split())[:80] or "this"
     return subject, (spans if len(spans) >= 2 else ASK_DEFAULT_OPTIONS)
