@@ -100,7 +100,7 @@ fn a_request_offers_the_tools_its_client_declared() {
 }
 
 #[test]
-fn a_change_reads_the_same_whatever_its_stored_arguments_and_may_have_been_saved_without_one() {
+fn a_change_reads_the_same_whatever_its_stored_arguments() {
     let outcome = Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult {
         result: Some(api::apply_file_diffs_result::Result::Error(
             api::apply_file_diffs_result::Error {
@@ -120,6 +120,12 @@ fn a_change_reads_the_same_whatever_its_stored_arguments_and_may_have_been_saved
             good.starts_with("Error: /repo/a.rs does not exist."),
             "{good}"
         );
+    }
+}
+
+#[test]
+fn a_change_without_a_result_may_have_been_saved() {
+    for name in ["edit_files", "create_file"] {
         for missing in [None, Some(&Outcome::Cancel(()))] {
             let text = result_text(&call(name, r#"{"diffs": "#), missing);
             assert_ne!(text, CANCELLED, "{name}");

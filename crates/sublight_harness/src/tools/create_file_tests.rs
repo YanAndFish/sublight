@@ -1,12 +1,15 @@
-use api::message::tool_call::Tool as Action;
+use api::apply_file_diffs_result::success::UpdatedFileContent;
+use api::apply_file_diffs_result::{Error, Result as Applied, Success};
 use api::message::tool_call::apply_file_diffs::NewFile;
+use api::message::tool_call::{ApplyFileDiffs, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
+use api::{ApplyFileDiffsResult, FileContent};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::TOOL;
 
-fn parsed(arguments: Value) -> Result<api::message::tool_call::ApplyFileDiffs, String> {
+fn parsed(arguments: Value) -> Result<ApplyFileDiffs, String> {
     let Value::Object(arguments) = arguments else {
         panic!("the test passes an object");
     };
@@ -14,6 +17,13 @@ fn parsed(arguments: Value) -> Result<api::message::tool_call::ApplyFileDiffs, S
         Action::ApplyFileDiffs(apply) => Ok(apply),
         other => panic!("expected ApplyFileDiffs, got {other:?}"),
     }
+}
+
+fn rendered(result: Applied) -> String {
+    let outcome = Outcome::ApplyFileDiffs(ApplyFileDiffsResult {
+        result: Some(result),
+    });
+    (TOOL.render)(&outcome, &Map::new()).expect("the result is this tool's")
 }
 
 #[test]
@@ -27,8 +37,9 @@ fn the_model_sees_a_path_and_contents_with_an_optional_summary_and_overwrite() {
 }
 
 #[test]
-fn a_call_becomes_one_new_file_that_does_not_overwrite_unless_asked() {
+fn a_call_becomes_one_new_file_that_does_not_overwrite_by_default() {
     let apply = parsed(json!({ "file_path": "/repo/notes.md", "contents": "# Notes\n" })).unwrap();
+
     assert_eq!(apply.summary, "");
     assert_eq!(
         apply.new_files,
@@ -41,7 +52,10 @@ fn a_call_becomes_one_new_file_that_does_not_overwrite_unless_asked() {
     assert!(apply.diffs.is_empty());
     assert!(apply.deleted_files.is_empty());
     assert!(apply.v4a_updates.is_empty());
+}
 
+#[test]
+fn a_call_may_overwrite_and_its_contents_go_as_they_are() {
     let overwrite = parsed(json!({
         "file_path": "/repo/notes.md",
         "contents": "12|kept as it is",
@@ -49,12 +63,16 @@ fn a_call_becomes_one_new_file_that_does_not_overwrite_unless_asked() {
         "allow_overwrite": true
     }))
     .unwrap();
+
     assert_eq!(overwrite.summary, "Start the notes");
     assert_eq!(
-        overwrite.new_files[0].content, "12|kept as it is",
-        "the client writes a new file's contents as they are"
+        overwrite.new_files,
+        [NewFile {
+            file_path: "/repo/notes.md".to_owned(),
+            content: "12|kept as it is".to_owned(),
+            allow_overwrite: true,
+        }]
     );
-    assert!(overwrite.new_files[0].allow_overwrite);
 }
 
 #[test]
@@ -90,7 +108,6 @@ fn malformed_arguments_say_what_is_wrong() {
     }
 }
 
-/// The client skips a new file without contents, so the call would change nothing.
 #[test]
 fn empty_contents_are_refused_with_the_way_to_make_an_empty_file() {
     let error = parsed(json!({ "file_path": "/a", "contents": "" })).unwrap_err();
@@ -101,36 +118,37 @@ fn empty_contents_are_refused_with_the_way_to_make_an_empty_file() {
 
 #[test]
 fn a_written_file_reads_as_written_with_its_contents() {
-    let outcome = Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult {
-        result: Some(api::apply_file_diffs_result::Result::Success(
-            api::apply_file_diffs_result::Success {
-                updated_files_v2: vec![api::apply_file_diffs_result::success::UpdatedFileContent {
-                    file: Some(api::FileContent {
-                        file_path: "/repo/notes.md".to_owned(),
-                        content: "# Notes\n".to_owned(),
-                        line_range: None,
-                    }),
-                    was_edited_by_user: false,
-                }],
-                ..Default::default()
-            },
-        )),
-    });
+    let success = Success {
+        updated_files_v2: vec![UpdatedFileContent {
+            file: Some(FileContent {
+                file_path: "/repo/notes.md".to_owned(),
+                content: "# Notes\n".to_owned(),
+                line_range: None,
+            }),
+            was_edited_by_user: false,
+        }],
+        ..Default::default()
+    };
+
     assert_eq!(
-        (TOOL.render)(&outcome, &Map::new()).unwrap(),
+        rendered(Applied::Success(success)),
         "The file was written.\n\nFile: /repo/notes.md\n1|# Notes"
     );
-    let exists = Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult {
-        result: Some(api::apply_file_diffs_result::Result::Error(
-            api::apply_file_diffs_result::Error {
-                message: "Could not create /repo/notes.md because it already exists.".to_owned(),
-            },
-        )),
+}
+
+#[test]
+fn a_file_that_exists_reads_as_the_clients_error() {
+    let exists = Applied::Error(Error {
+        message: "Could not create /repo/notes.md because it already exists.".to_owned(),
     });
+
     assert!(
-        (TOOL.render)(&exists, &Map::new())
-            .unwrap()
+        rendered(exists)
             .starts_with("Error: Could not create /repo/notes.md because it already exists.\n\n")
     );
+}
+
+#[test]
+fn results_of_other_tools_are_not_this_tools_to_render() {
     assert_eq!((TOOL.render)(&Outcome::Cancel(()), &Map::new()), None);
 }

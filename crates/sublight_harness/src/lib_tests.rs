@@ -2,10 +2,14 @@ use std::slice;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use api::apply_file_diffs_result;
+use api::apply_file_diffs_result::success::UpdatedFileContent;
 use api::client_action::Action;
 use api::grep_result::success::GrepFileMatch;
 use api::grep_result::success::grep_file_match::GrepLineMatch;
 use api::message::Message as Kind;
+use api::message::tool_call::ApplyFileDiffs;
+use api::message::tool_call::apply_file_diffs::{FileDiff, NewFile};
 use api::message::tool_call::read_shell_command_output::Delay;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
@@ -3106,28 +3110,23 @@ fn file_saved(
     content: &str,
     range: Option<(u32, u32)>,
 ) -> UserInputKind {
+    let success = apply_file_diffs_result::Success {
+        updated_files_v2: vec![UpdatedFileContent {
+            file: Some(api::FileContent {
+                file_path: path.to_owned(),
+                content: content.to_owned(),
+                line_range: range.map(|(start, end)| api::FileContentLineRange { start, end }),
+            }),
+            was_edited_by_user: false,
+        }],
+        ..Default::default()
+    };
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
         result: Some(
             api::request::input::tool_call_result::Result::ApplyFileDiffs(
                 api::ApplyFileDiffsResult {
-                    result: Some(api::apply_file_diffs_result::Result::Success(
-                        api::apply_file_diffs_result::Success {
-                            updated_files_v2: vec![
-                                api::apply_file_diffs_result::success::UpdatedFileContent {
-                                    file: Some(api::FileContent {
-                                        file_path: path.to_owned(),
-                                        content: content.to_owned(),
-                                        line_range: range.map(|(start, end)| {
-                                            api::FileContentLineRange { start, end }
-                                        }),
-                                    }),
-                                    was_edited_by_user: false,
-                                },
-                            ],
-                            ..Default::default()
-                        },
-                    )),
+                    result: Some(apply_file_diffs_result::Result::Success(success)),
                 },
             ),
         ),
@@ -3135,7 +3134,7 @@ fn file_saved(
 }
 
 /// The one `ApplyFileDiffs` call `events` add, and its protocol id.
-fn file_change(events: &[api::ResponseEvent]) -> (String, api::message::tool_call::ApplyFileDiffs) {
+fn file_change(events: &[api::ResponseEvent]) -> (String, ApplyFileDiffs) {
     match added_calls(events).as_slice() {
         [(call, _)] => match &call.tool {
             Some(api::message::tool_call::Tool::ApplyFileDiffs(apply)) => {
@@ -3167,7 +3166,7 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
     assert_eq!(edit.summary, "Greet");
     assert_eq!(
         edit.diffs,
-        [api::message::tool_call::apply_file_diffs::FileDiff {
+        [FileDiff {
             file_path: "/repo/a.rs".to_owned(),
             search: "2|    hi();".to_owned(),
             replace: "    hello();\n".to_owned(),
@@ -3186,7 +3185,7 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
     let (create_id, create) = file_change(&second);
     assert_eq!(
         create.new_files,
-        [api::message::tool_call::apply_file_diffs::NewFile {
+        [NewFile {
             file_path: "/repo/b.md".to_owned(),
             content: "# B\n".to_owned(),
             allow_overwrite: false,
