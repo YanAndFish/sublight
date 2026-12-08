@@ -86,8 +86,8 @@ SCENARIOS = {
     "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
                   "absolute path in the user's last query (default /etc/hosts); when the input ends "
                   "with a tool message, a final text about that result",
-    "search": "three rounds from the user's last query: a grep call for the text in its first pair "
-              "of backticks (default TODO); when the input ends with the grep result, a file_glob "
+    "search": "three rounds from the user's last query: a grep call with one query per pair of "
+              "backticks in it (default TODO); when the input ends with the grep result, a file_glob "
               "call for its words that contain * (default *.md); when it ends with any other result, "
               "a final text quoting the first line of each result. Both calls search the last "
               "absolute path in the query, or the working directory when it has none",
@@ -153,13 +153,12 @@ def last_absolute_path(text):
 
 
 def search_inputs(text):
-    """The grep query, the directory and the file name patterns the user's query asks for."""
+    """The grep queries, the directory and the file name patterns the user's query asks for."""
     text = ENVIRONMENT_BLOCKS.sub(" ", text)
-    quoted = BACKTICKED.search(text)
-    query = quoted.group(1) if quoted else SEARCH_DEFAULT_QUERY
+    queries = BACKTICKED.findall(text) or [SEARCH_DEFAULT_QUERY]
     words = (word.strip("'\"()[],;:!?") for word in BACKTICKED.sub(" ", text).split())
     patterns = [word for word in words if "*" in word] or [SEARCH_DEFAULT_PATTERN]
-    return query, last_absolute_path(text), patterns
+    return queries, last_absolute_path(text), patterns
 
 
 def results_since_last_user(messages):
@@ -404,10 +403,10 @@ class Handler(BaseHTTPRequestHandler):
             results = (results_since_last_user(messages)
                        if isinstance(last, dict) and last.get("role") == "tool" else [])
             answered = results[-1][0] if results else None
-            query, path, patterns = search_inputs(user)
+            queries, path, patterns = search_inputs(user)
             where = {"path": path} if path else {}
             if not results:
-                tool, reply, arguments = "grep", "Let me search for that.", {"queries": [query], **where}
+                tool, reply, arguments = "grep", "Let me search for that.", {"queries": queries, **where}
             elif answered == "grep":
                 tool, reply = "file_glob", "Now the files by name."
                 arguments = {"patterns": patterns, **({"search_dir": path} if path else {})}
