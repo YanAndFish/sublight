@@ -3,6 +3,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use api::client_action::Action;
+use api::grep_result::success::GrepFileMatch;
+use api::grep_result::success::grep_file_match::GrepLineMatch;
 use api::message::Message as Kind;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
@@ -2962,7 +2964,6 @@ fn reasoning_goes_back_on_the_tool_call_message_and_not_on_plain_answers() {
 
 /// A `Grep` result as the client sends it, with each `(path, line numbers)` in its order.
 fn grep_result(tool_call_id: &str, files: &[(&str, &[u32])]) -> UserInputKind {
-    use api::grep_result::success::{GrepFileMatch, grep_file_match::GrepLineMatch};
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
         result: Some(api::request::input::tool_call_result::Result::Grep(

@@ -110,7 +110,8 @@ fn may_list_directories(arguments: &Map<String, Value>) -> bool {
     glob(arguments).map_or(true, |glob| glob.patterns.len() > 1)
 }
 
-/// The paths sorted, so the same result always reads the same.
+/// The text of a search that ran. The paths are sorted, so the same result always reads the same:
+/// outside a git repository the client lists them in the order `find` meets them.
 fn found(success: &Success, may_list_directories: bool) -> String {
     let mut text = if success.matched_files.is_empty() {
         "No files match.".to_owned()
