@@ -17,7 +17,7 @@ fn grep_parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     }))
 }
 
-fn grep_render(_: &Outcome) -> Option<String> {
+fn grep_render(_: &Outcome, _: &Map<String, Value>) -> Option<String> {
     None
 }
 
@@ -114,14 +114,12 @@ fn calls_that_all_parse_become_their_actions_in_order() {
 
 #[test]
 fn the_model_reads_cancelled_for_a_missing_or_cancel_result_and_a_hooks_reason() {
-    assert_eq!(result_text("read_files", None), CANCELLED);
-    assert_eq!(
-        result_text("read_files", Some(&Outcome::Cancel(()))),
-        CANCELLED
-    );
+    let read = call("read_files", r#"{"files": ["/a"]}"#);
+    assert_eq!(result_text(&read, None), CANCELLED);
+    assert_eq!(result_text(&read, Some(&Outcome::Cancel(()))), CANCELLED);
     assert_eq!(
         result_text(
-            "read_files",
+            &read,
             Some(&Outcome::DeniedByHook(api::DeniedByHook {
                 reason: "Reading secrets is not allowed.".to_owned(),
             }))

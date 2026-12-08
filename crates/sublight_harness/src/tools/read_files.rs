@@ -208,7 +208,7 @@ fn line_ranges(mut ranges: Vec<Lines>) -> Vec<api::FileContentLineRange> {
         .collect()
 }
 
-fn render(outcome: &Outcome) -> Option<String> {
+fn render(outcome: &Outcome, _: &Map<String, Value>) -> Option<String> {
     let Outcome::ReadFiles(result) = outcome else {
         return None;
     };

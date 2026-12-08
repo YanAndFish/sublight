@@ -253,10 +253,7 @@ impl Walk {
     ) {
         let result = ChatMessage::Tool {
             tool_call_id: call.id.clone(),
-            content: tools::result_text(
-                &call.name,
-                result.and_then(|result| result.result.as_ref()),
-            ),
+            content: tools::result_text(&call, result.and_then(|result| result.result.as_ref())),
         };
         let wire = ToolCall {
             id: call.id,

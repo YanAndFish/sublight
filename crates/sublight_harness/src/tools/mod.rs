@@ -35,8 +35,9 @@ pub(crate) struct Tool {
     pub(crate) parameters: fn() -> Value,
     /// The protocol action for the arguments, or what is wrong with them.
     pub(crate) parse: fn(&Map<String, Value>) -> Result<Action, String>,
-    /// The text the model reads for the result, or `None` for a result of another tool.
-    pub(crate) render: fn(&Outcome) -> Option<String>,
+    /// The text the model reads for the result of a call with these arguments, or `None` for a
+    /// result of another tool. The arguments are empty when the stored ones are no JSON object.
+    pub(crate) render: fn(&Outcome, &Map<String, Value>) -> Option<String>,
 }
 
 const TOOLS: &[Tool] = &[read_files::TOOL];
@@ -145,22 +146,25 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// The text the model reads for the result of a call to the tool named `tool_name`.
-pub(crate) fn result_text(tool_name: &str, outcome: Option<&Outcome>) -> String {
+/// The text the model reads for the result of `call`.
+pub(crate) fn result_text(call: &ModelCall, outcome: Option<&Outcome>) -> String {
     match outcome {
         None | Some(Outcome::Cancel(())) => CANCELLED.to_owned(),
         Some(Outcome::DeniedByHook(denied)) => format!(
             "A hook denied the call before it ran. The reason it gave: {}",
             denied.reason
         ),
-        Some(outcome) => TOOLS
-            .iter()
-            .find(|tool| tool.name == tool_name)
-            .and_then(|tool| (tool.render)(outcome))
-            .unwrap_or_else(|| {
-                log::debug!("A `{tool_name}` call has a result of another tool");
-                "The call returned a result that cannot be shown.".to_owned()
-            }),
+        Some(outcome) => {
+            let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+            TOOLS
+                .iter()
+                .find(|tool| tool.name == call.name)
+                .and_then(|tool| (tool.render)(outcome, &arguments))
+                .unwrap_or_else(|| {
+                    log::debug!("A `{}` call has a result of another tool", call.name);
+                    "The call returned a result that cannot be shown.".to_owned()
+                })
+        }
     }
 }
 
