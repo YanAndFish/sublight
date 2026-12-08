@@ -104,6 +104,12 @@ SCENARIOS = {
                   "line N; with one pair, a create_file call with its text as the contents, with "
                   "allow_overwrite when the query says overwrite; when the input ends with a tool "
                   "message, a final text quoting the result's first lines",
+    "ask-user": "an ask_user_question call with two questions from the user's last query: a "
+                "single-select one about the query's words outside backticks, its options the text "
+                "of each pair of backticks when there are two or more (default: Go ahead, Explain "
+                "first, Stop here), the first one recommended; then a multi-select one (Code, Tests, "
+                "Docs) without a recommendation; when the input ends with a tool message, a final "
+                "text quoting the result's first lines",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
@@ -114,6 +120,8 @@ RUN_COMMAND_DEFAULT = "echo mock"
 DURATION = re.compile(r"\b(\d+)s\b")
 START_LINE = re.compile(r"\bline (\d+)\b")
 OVERWRITE = re.compile(r"\boverwrite\b")
+ASK_DEFAULT_OPTIONS = ["Go ahead", "Explain first", "Stop here"]
+ASK_PARTS = ["Code", "Tests", "Docs"]
 # The line on which the harness names a running command; see COMMAND_ID_LINE in
 # crates/sublight_harness/src/tools/command_results.rs.
 COMMAND_ID = re.compile(r"^Command id: (\S+)$", re.MULTILINE)
@@ -197,6 +205,15 @@ def edit_inputs(text):
     start = START_LINE.search(outside)
     return (last_absolute_path(outside), BACKTICKED.findall(text),
             int(start.group(1)) if start else None, bool(OVERWRITE.search(outside)))
+
+
+def ask_inputs(text):
+    """The subject of the first question and its options, from the user's query: the words outside
+    the backticks, and the text of each pair of backticks when there are two or more."""
+    text = ENVIRONMENT_BLOCKS.sub(" ", text)
+    spans = BACKTICKED.findall(text)
+    subject = " ".join(BACKTICKED.sub(" ", text).split())[:80] or "this"
+    return subject, (spans if len(spans) >= 2 else ASK_DEFAULT_OPTIONS)
 
 
 def results_since_last_user(messages):
@@ -513,6 +530,32 @@ class Handler(BaseHTTPRequestHandler):
             if tool and not offers_tool(request, tool):
                 reply = f"This request offers no {tool} tool, so there is nothing to call."
                 tool = None
+            stream_tokens(tokens(reply))
+            if tool:
+                call_tool(f"call_mock_{tool}", tool, arguments)
+                finish_reason = "tool_calls"
+        elif model == "ask-user":
+            # Only a result that closes the input is answered, so a later query asks again.
+            last = messages[-1] if messages else None
+            tool_text = (text_of(last.get("content"))
+                         if isinstance(last, dict) and last.get("role") == "tool" else None)
+            tool = "ask_user_question"
+            if tool_text is not None:
+                tool = None
+                first_lines = [line for line in tool_text.splitlines() if line.strip()][:8]
+                reply = "The result began with:\n" + "\n".join(f"> {line}" for line in first_lines)
+            elif not offers_tool(request, tool):
+                reply = f"This request offers no {tool} tool, so there is nothing to call."
+                tool = None
+            else:
+                subject, options = ask_inputs(user)
+                reply = "Before I start, two questions."
+                arguments = {"questions": [
+                    {"question": f"How should I handle: {subject}?", "options": options,
+                     "recommended_option_index": 0},
+                    {"question": "What should the answer include?", "options": ASK_PARTS,
+                     "multi_select": True},
+                ]}
             stream_tokens(tokens(reply))
             if tool:
                 call_tool(f"call_mock_{tool}", tool, arguments)
