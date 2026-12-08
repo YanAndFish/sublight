@@ -7,7 +7,7 @@ use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
-use api::message::tool_call::Tool;
+use api::message::tool_call::{ReadShellCommandOutput, Tool};
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };
@@ -22,6 +22,7 @@ use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
 use crate::server_data::{ModelCall, ServerData};
 use crate::turn::NewInput;
+use crate::wait::Hop;
 use crate::{Clock, IdSource};
 
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
@@ -217,6 +218,23 @@ pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action
         })
         .collect();
     add_messages(&stamp.task_id, messages)
+}
+
+/// Adds the read that goes on waiting for a command, marked as the harness's own.
+pub(crate) fn wait_read(hop: Hop, stamp: &Stamp) -> Action {
+    let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: stamp.ids.new_id(),
+        tool: Some(Tool::ReadShellCommandOutput(ReadShellCommandOutput {
+            command_id: hop.command_id,
+            delay: Some(hop.delay),
+        })),
+    }));
+    message.server_message_data = ServerData {
+        wait: Some(hop.wait),
+        ..Default::default()
+    }
+    .encode();
+    add_messages(&stamp.task_id, vec![message])
 }
 
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a

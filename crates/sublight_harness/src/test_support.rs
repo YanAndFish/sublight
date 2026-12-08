@@ -244,6 +244,10 @@ impl FakeClock {
         self.wall_clock_stopped.store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn set_back_wall_clock(&self, duration: Duration) {
+        *self.now.lock().unwrap() -= duration;
+    }
+
     /// Leaves later sleeps pending instead of advancing immediately, so callers can inspect or drop
     /// a stream while it is waiting.
     pub(crate) fn hold_sleeps(&self) {
