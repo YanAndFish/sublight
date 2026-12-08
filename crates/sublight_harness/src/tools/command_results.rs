@@ -92,22 +92,29 @@ fn capped(output: &str) -> String {
         }
         Some(_) | None => tail_limit,
     };
+    let head = &output[..head_end];
     let left_out = &output[head_end..tail_start];
-    let on_line_breaks = output[..head_end].ends_with('\n') && output[..tail_start].ends_with('\n');
+    let bytes = counted(left_out.len(), "byte");
+    let on_line_breaks = head.ends_with('\n') && output[..tail_start].ends_with('\n');
     let note = if on_line_breaks {
-        format!(
-            "[{} lines ({} bytes) left out here]",
-            left_out.matches('\n').count(),
-            left_out.len()
-        )
+        let lines = counted(left_out.matches('\n').count(), "line");
+        format!("[{lines} ({bytes}) left out here]")
     } else {
-        format!("[{} bytes left out here]", left_out.len())
+        format!("[{bytes} left out here]")
     };
     format!(
         "{}\n{note}\n{}",
-        output[..head_end].trim_end_matches('\n'),
+        head.strip_suffix('\n').unwrap_or(head),
         &output[tail_start..]
     )
+}
+
+/// `count` with `noun`, made plural unless it is 1.
+fn counted(count: usize, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    }
 }
 
 #[cfg(test)]
