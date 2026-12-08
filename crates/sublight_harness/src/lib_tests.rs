@@ -3418,6 +3418,7 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
     );
     let mut delays = Vec::new();
     while model_calls_made(&harness) == 1 {
+        assert!(delays.len() < 10, "the wait never ends: {delays:?}");
         let (read, _, delay) = wait_read(&events);
         let waits = match &delay {
             Delay::OnCompletion(()) => 120,
@@ -3471,6 +3472,7 @@ fn a_command_that_gives_no_duration_is_waited_for_ten_minutes() {
     );
     let mut reads = 0;
     while model_calls_made(&harness) == 1 {
+        assert!(reads < 10, "the wait never ends");
         let (read, _, delay) = wait_read(&events);
         assert_eq!(delay, Delay::OnCompletion(()));
         reads += 1;
@@ -3509,6 +3511,112 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
         only_tool_text(&harness).starts_with(
             "This call waited 10 seconds for the command to end.\n\
              The command was still running when this result was taken.\nCommand id: blk-1\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_without_a_waited_time() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.set_back_wall_clock(secs(60));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nstill listening\n\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_without_a_command_id_goes_to_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness)
+            .starts_with("The command was still running when this result was taken.\n"),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_after_an_earlier_result_of_the_same_read_in_one_request_ends_the_wait() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It stopped."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            read_finished(&read, "blk-1", "bye\n", 0),
+            read_snapshot(&read, "blk-1", "still listening"),
+        ],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(only_tool_text(&harness), "Exit code: 0\nOutput:\nbye");
+}
+
+#[test]
+fn a_refused_request_with_a_snapshot_sends_no_read_and_the_next_model_call_sees_the_snapshot() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is up."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let refused = collect(refuse(
+        with_commands(store.request(inputs(
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+            None,
+        ))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    store.apply(&refused);
+    harness.run(with_commands(store.request(query_input("is it up?", None))));
+
+    assert_eq!(shape(&refused), ["init", "add_messages", "finished"]);
+    assert!(added_calls(&refused).is_empty());
+    assert_eq!(card(&refused).code, "no_endpoint");
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n"
         ),
         "{}",
         only_tool_text(&harness)
