@@ -4875,3 +4875,221 @@ fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
         "{sent:?}"
     );
 }
+
+/// The harness's real answer to a command that comes back still running goes through the
+/// controller: it calls no model and adds one read of the command, which the controller runs at
+/// once. When the command ends, the read's result goes back and the model sees one call with its
+/// final result. The test pane has no shell, so the command's block is simulated in the terminal
+/// model and tied to the call, as the terminal ties an agent's command to its block; the snapshot
+/// and the final result are the executor's own.
+#[test]
+fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
+    App::test((), |mut app| async move {
+        // The controller sends the follow-ups with the results from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let arguments = serde_json::json!({ "command": "npm run dev" }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call("Let me start it.", "call_run", "run_shell_command", &arguments),
+                    _ => chat_answer(&["It stopped."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        register_recording_controller(&mut app);
+        let (_recorder, executed) = record_executed_commands(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("start the server")],
+        )
+        .await;
+        settle(&mut app, |app| {
+            matches!(
+                conversation_status(app, conversation_id),
+                Some(ConversationStatus::Blocked { .. })
+            )
+        })
+        .await;
+        let run = with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().next().expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            output.actions().next().expect("the call is an action").id.clone()
+        });
+        approve(&mut app, &harness, conversation_id, &run);
+        settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
+        let terminal_model = harness.terminal.read(&app, |view, _| view.model.clone());
+        let block_id = {
+            let mut model = terminal_model.lock();
+            model.simulate_long_running_block("npm run dev", "listening on 3000");
+            model
+                .block_list_mut()
+                .active_block_mut()
+                .set_agent_interaction_mode_for_requested_command(
+                    run.clone(),
+                    None,
+                    conversation_id,
+                );
+            model.active_block_id().clone()
+        };
+        let (_statuses_recorder, statuses) = record_statuses(&mut app, conversation_id);
+
+        let read = |app: &App| {
+            with_conversation(app, conversation_id, |conversation| {
+                let exchange = conversation.root_task_exchanges().nth(1)?;
+                let output = exchange.output_status.output()?;
+                let action = output.get().actions().next()?.clone();
+                Some(action)
+            })
+        };
+        settle_slowly(&mut app, |app| {
+            read(app).is_some_and(|read| {
+                matches!(
+                    action_status(app, &harness, &read.id),
+                    Some(AIActionStatus::RunningAsync)
+                )
+            })
+        })
+        .await;
+
+        let read = read(&app).expect("the harness answered with a read");
+        assert!(
+            matches!(
+                &read.action,
+                AIAgentActionType::ReadShellCommandOutput {
+                    block_id: reads,
+                    delay: Some(ShellCommandDelay::OnCompletion),
+                } if *reads == block_id
+            ),
+            "{:?}",
+            read.action
+        );
+        assert_eq!(read.task_id, optimistic_root_id(&app, conversation_id));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "the wait calls no model");
+        with_conversation(&app, conversation_id, |conversation| {
+            let sent = conversation
+                .root_task_exchanges()
+                .nth(1)
+                .expect("the follow-up's exchange")
+                .input[0]
+                .action_result()
+                .expect("the follow-up carries the command's result");
+            assert_eq!(sent.id, run);
+            assert!(
+                matches!(
+                    &sent.result,
+                    AIAgentActionResultType::RequestCommandOutput(
+                        RequestCommandOutputResult::LongRunningCommandSnapshot { block_id: ran, .. }
+                    ) if *ran == block_id
+                ),
+                "{:?}",
+                sent.result
+            );
+        });
+        let status_while_waiting = conversation_status(&app, conversation_id);
+
+        terminal_model.lock().finish_block();
+        report_precmd(&mut app, &harness);
+        settle_slowly(&mut app, |app| {
+            exchange_count(app, conversation_id) == 3
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        assert_eq!(
+            status_while_waiting,
+            Some(ConversationStatus::InProgress),
+            "statuses: {:?}",
+            statuses.lock().unwrap()
+        );
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        let (run, read) = (run.to_string(), read.id.to_string());
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, &root)),
+            [
+                "user_query:start the server".to_owned(),
+                "output:Let me start it.".to_owned(),
+                format!("tool_call:{run}"),
+                format!("tool_result:{run}"),
+                format!("tool_call:{read}"),
+                format!("tool_result:{read}"),
+                "output:It stopped.".to_owned(),
+            ]
+        );
+        {
+            let bodies = bodies.lock().unwrap();
+            let [first, second] = bodies.as_slice() else {
+                panic!("expected two model calls, got {}", bodies.len());
+            };
+            let first = first["messages"].as_array().unwrap();
+            let second = second["messages"].as_array().unwrap();
+            assert!(second.starts_with(first), "{second:#?}");
+            let added = &second[first.len()..];
+            assert_eq!(added.len(), 2, "one call and one result: {added:#?}");
+            assert_eq!(added[0]["tool_calls"][0]["id"], "call_run");
+            assert_eq!(
+                added[0]["tool_calls"].as_array().map(Vec::len),
+                Some(1),
+                "{added:#?}"
+            );
+            assert_eq!(added[1]["tool_call_id"], "call_run");
+            let result = added[1]["content"].as_str().unwrap();
+            assert!(
+                result.starts_with("Exit code: 0\nOutput:\n") && result.contains("listening on 3000"),
+                "{result}"
+            );
+        }
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+        let exchanges = restored.root_task_exchanges().collect::<Vec<_>>();
+        assert_eq!(exchanges.len(), 3);
+        assert!(
+            exchanges[1]
+                .output_status
+                .output()
+                .expect("output")
+                .get()
+                .actions()
+                .any(|action| matches!(
+                    action.action,
+                    AIAgentActionType::ReadShellCommandOutput { .. }
+                )),
+            "the restored wait still holds its read"
+        );
+    });
+}
