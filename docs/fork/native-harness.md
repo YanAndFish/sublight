@@ -119,9 +119,11 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 拒绝清单内置了 shell 解释器（`bash`、`sh`、`zsh` 等）、`eval`、`exec`、`source`、联网命令（`curl`、`wget`、`ssh`、`scp`、`rsync` 等）和 `rm`。上游另有一份预置的允许清单（`cat`、`echo`、`find`、`grep`、`ls`、`which`），生成默认配置时特意把它排除了 | 【读码】`crates/cloud_object_models/src/ai_execution_profile.rs:313-342,394-420`、`execution_profiles/mod.rs:114-137`。单元测试构建里预置清单是空的，发布构建里的实际条目【未验证】 |
 | 命令的判定：先拆解命令，查拒绝清单（任何配置下都最先查）。之后按配置分：**"总是询问"**只看允许清单，命中就自动执行，不看风险标记，也**不看重定向**；**"总是允许"**直接执行；**"由代理决定"**依次看 `is_risky == false`（自动执行）、重定向（询问）、允许清单（自动执行）、`is_read_only`（为真则自动执行，否则询问）。`risk_category` 客户端不看 | 【读码】`blocklist/permissions.rs:912-1030`；【测试】决策表见 7.1 节。`risk_category` 只有读码依据 |
 | **陷阱**：协议里的布尔缺省是 false，转换后成了 `is_risky: Some(false)`。在"由代理决定"下，这等于"模型说不危险"，拒绝清单之外的命令全部自动执行（包括带重定向的）。起作用的前提是功能开关 `AgentDecidesCommandExecution` 打开，它在 Sublight 的构建里是开的 | 【读码】`crates/ai/src/agent/action/convert.rs:21-29`、`app/Cargo.toml:560`、`app/src/features.rs:210`；【测试】 |
-| 对话的"自动批准"打开时，除拒绝清单外一律自动执行；而且默认连用户的拒绝清单也越过（设置 `auto_approve_bypasses_command_denylist` 默认为真）。Sublight 现在把这个按钮的功能开关在离线时强制关闭了 | 【读码】`permissions.rs:938-970`、`settings/ai.rs:2105`；【测试】 |
+| 对话的"自动批准"打开时，除拒绝清单外一律自动执行；而且默认连用户的拒绝清单也越过（设置 `auto_approve_bypasses_command_denylist` 默认为真）。Sublight 现在把这个按钮的功能开关在离线时强制关闭了，但命令确认卡片和差异审阅的"接受"下拉里还有一个入口，见本表最后一行 | 【读码】`permissions.rs:938-970`、`settings/ai.rs:2105`；【测试】 |
 | 团队或管理员策略离线时全部为空，由配置说了算 | 【读码】`team_workspace_settings.rs:777-787,911` |
 | 权限设置页（`AgentProfiles`）离线时会渲染用量与升级入口，配置编辑器窗格有一个升级页脚，都依赖服务端 | 【读码】 |
+| 改文件、新建文件的判定（`can_write_files`）：路径是 MCP 配置文件时一律询问；对话开着"自动批准"时一律放行；其余按配置的改文件档位，**"由代理决定"和"总是询问"都是询问**，"总是允许"直接写盘。除 MCP 配置文件之外不看路径，工作目录之外也一样。默认配置是"由代理决定"，所以默认下每次改动都出差异审阅，接受之前不写盘。改动在审阅之前就失败了（查找文本匹配不上、文件不存在或已存在）时不出审阅，直接带着失败结果继续 | 【读码】`blocklist/permissions.rs` 的 `can_write_files`、`determine_write_permissions_from_active_profile`、`check_protected_write_paths`，`execute/request_file_edits.rs` 的 `should_autoexecute`；【测试】应用级：没登录的面板、默认配置下，临时目录里的改文件和新建文件都停在待审阅，磁盘不变 |
+| **命令确认卡片和差异审阅的"接受"都是带下拉的按钮，下拉里有"Auto-approve"**：选它接受这一次，并打开这个对话的"自动批准"（`enable_autoexecute_override`），之后这个对话里的命令（默认连拒绝清单也越过）、改文件、新建文件都不再询问。Sublight 离线时关掉的是输入框旁的快进按钮和它的快捷键（功能开关 `FastForwardAutoexecuteButton`），这两个下拉项不挂这个开关；而关掉"自动批准"的入口（输入框旁的按钮、状态栏按钮、快捷键）全挂在这个开关上，所以离线时一旦打开，界面上关不掉。命令卡片上的这一项第 5 项就有了，差异审阅是第 6 项新露出来的 | 【读码】`inline_action/requested_command.rs`、`inline_action/code_diff_view.rs` 的 `AcceptAndAutoExecute`，`block.rs` 的 `enable_autoexecute_override`，`crates/warp_core/src/offline.rs:114`，`agent_input_footer/mod.rs:2458`、`block/status_bar.rs:859`；没有实机。重启恢复后是否还开着取决于 `RememberFastForwardState`，它只在 dogfood 清单里，【推断】恢复后是关的 |
 
 ### 3.5 密钥、端点与模型清单
 
@@ -368,8 +370,8 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | `run_shell_command` | `command`（必填，不能为空白）、`uses_pager`（可省，默认假）、`expected_duration_seconds`（可省，默认 600，1 到 3600 的整数；5b 起是代等的时限） | `RunShellCommand{command, uses_pager, is_risky: true, is_read_only: false, wait_until_complete: true}` | 风险标记不由模型给（5.5 节）：模型发来 `is_risky`、`is_read_only`、`risk_category` 这类参数，按"不认识的参数名"退回（【测试】）。默认配置下这条命令先问，批准之前不交给终端（【测试】应用级：harness 的真实输出进真实控制器，动作停在待确认）。`uses_pager` 为真时客户端把命令包成 `(命令) \| command cat`（bash 会话下【测试】应用级，看的是批准后交给终端的那一串；zsh 同一写法，fish 是 `begin; …; end \| command cat`，认不出的 shell 不包，这三条只有读码）。这时报回来的退出码是管道的：包好的那一串在 `bash -c`、`zsh -f -c` 里都以 `cat` 的 0 退出，命令本身失败也看不出来（【测试】，真实的 shell；终端把这个值报成块的退出码是【推断】；用户的 shell 开了 `pipefail` 时报的是命令的）。说明里告诉模型只在命令会开分页器时才设它。客户端无论如何都在 2 秒内返回，`wait_until_complete` 除了决定包不包分页器，只是原样交给钩子（【读码】`crates/ai/src/hooks/adapters/cursor/encode/tool_input.rs`；客户端动作类型上这个字段的注释说为假时才取快照，执行器里没有这一支）。第 3 步再加"交互"模式 |
 | `read_command_output` | `command_id`（必填，不能为空白）、`wait_seconds`（可省；非负整数） | `ReadShellCommandOutput{command_id, delay}` | 过了时限之后模型用它接着等。`wait_seconds` 省略时发"等到结束"，客户端最多等 120 秒，到时返回标了"被打断"的快照；0 发 0 秒的定时，立刻返回；其余秒数超过 120 的由 harness 截成 120 再发。定时的读取在命令结束时提前返回（【测试】应用级：60 秒的读取在命令结束后 2 秒内返回最终结果），"等到结束"同样在命令结束时返回最终结果（【测试】，7.4 节）。**负数和非整数 harness 不下发**（客户端把负数当成无符号数，等满 120 秒），按"调用本身不成立"处理。协议的时长只取整秒，`nanos` 被忽略；协议的 `delay` 留空时客户端等 2 秒，harness 不发这种。命令已经结束时立刻返回最终结果，不等。根任务里可用，自动执行，不出确认卡片（V12） |
 | `read_files` | `files[{path, ranges["起-止"]}]`（`files` 必填且不为空；`ranges` 可省，省略或为空读整个文件） | `ReadFiles{files[{name, line_ranges}]}` | 模型给的区间两端都含；客户端把协议的区间读成从 1 起、**右端不含**（`text_file_reader.rs:115`；协议文件里的注释写的是闭区间，以代码为准），转换时止 +1 |
-| `edit_files` | `title`（可省）、`diffs[{file_path, search, replace, search_start_line_number}]`（`diffs` 必填且不为空；`search_start_line_number` 可省） | `ApplyFileDiffs{summary, diffs[{file_path, search, replace}]}` | 只用查找替换，不用 V4A。协议里没有起始行号字段：客户端认查找文本行首的 `行号\|` 前缀。前缀怎么加、哪些调用不下发，见表后的"`edit_files` 的行号前缀" |
-| `create_file` | `file_path`、`contents`（必填）、`summary`（可省）、`allow_overwrite`（可省，默认假） | `ApplyFileDiffs{summary, new_files[{file_path, content, allow_overwrite}]}` | 内容为空的新建会被客户端跳过，结果是"没有可应用的改动"。harness 不下发空内容的新建，按"调用本身不成立"给模型一条说明（空文件用命令建）。文件已存在而 `allow_overwrite` 为假时失败；为真时整个文件被替换。同一次调用里对同一个文件又改又建，失败 |
+| `edit_files` | `title`（可省）、`diffs[{file_path, search, replace, search_start_line_number}]`（`diffs` 必填且不为空；`search_start_line_number` 可省） | `ApplyFileDiffs{summary, diffs[{file_path, search, replace}]}` | 只用查找替换，不用 V4A。协议里没有起始行号字段：客户端认查找文本行首的 `行号\|` 前缀。前缀怎么加、哪些调用不下发，见表后的"`edit_files` 的行号前缀"（逐条【测试】）。一次调用里的各块先全部在改动前的文件上匹配，有一块匹配不上或文件不存在，整个调用失败，不出审阅、不写盘（【测试】应用级，客户端审阅之前那一步）。默认配置下出差异审阅，接受之后才写盘（【测试】应用级） |
+| `create_file` | `file_path`、`contents`（必填）、`summary`（可省）、`allow_overwrite`（可省，默认假） | `ApplyFileDiffs{summary, new_files[{file_path, content, allow_overwrite}]}` | 内容为空的新建会被客户端跳过（【测试】应用级），结果是"没有可应用的改动"（【读码】`execute/request_file_edits.rs` 的 `EmptyDiff`）。harness 不下发空内容的新建，按"调用本身不成立"给模型一条说明（空文件用命令建）。文件已存在而 `allow_overwrite` 为假时失败；为真时整个文件被替换（【读码】`diff_application.rs` 的 `apply_create_file`）。缺的上级目录在写盘时建出来（【测试】应用级）。同一次调用里对同一个文件又改又建，失败；harness 的两个工具各发一种，碰不到 |
 | `grep` | `queries`（必填且不为空）、`path`（可省，默认当前目录；可以是一个文件。省略或为空时 harness 发 `.`，客户端按会话的工作目录解析） | `Grep{queries, path}` | 几个查询是"或"的关系。客户端在本机非仓库目录下只认第一个查询，所以 harness 把几个查询拼成一个模式下发，协议动作里 `queries` 恒为一项（见表后"按内容搜的多个查询"）。**正则方言随地点变**：git 仓库里是 `git grep -E`（POSIX 扩展正则，含未跟踪的文件，不含被忽略的：`path` 直接指向仓库里被忽略的目录也搜不到）；本机非仓库目录是内置的 ripgrep（Rust `regex` 语法；跳过隐藏文件，【读码】`ignore` 0.4.24 的 `dir.rs:630` 缺省 `hidden: true`）；远程非仓库目录是 `grep -E`。说明里让模型只用各处都认的写法（不用 `\d`、`\w`、`\s`、`\b`、前后查找）。结果**只有文件路径和行号，没有行的内容**，说明里讲清楚，让模型接着用 `read_files` 读。10 秒超时 |
 | `file_glob` | `patterns`（必填且不为空；含 `/` 的不下发）、`search_dir`（可省，默认当前目录；省略或为空时 harness 发 `.`） | `FileGlobV2{patterns, search_dir}` | git 仓库里是 `git ls-files -c -o --exclude-standard`：匹配整条路径，`*` 能跨目录（`test*` 也列出 `tests/` 下的文件），不列被忽略的文件，也会列出已跟踪但在工作区里删掉的文件。仓库之外是 `find 目录 -type f -name 甲 -o -name 乙`：只比文件名，所以含 `/` 的模式什么也匹配不上，harness 不下发，让模型把目录放进 `search_dir`；条件没有加括号，**第二个模式起目录也会匹配上**（【测试】应用级，真实的 `find`）。harness 不知道面板在不在仓库里，绕不开，所以有两个以上模式时在结果文本里写明"列表里可能有目录"。深度和条数上限客户端在转换时就丢掉了（【读码】`crates/ai/src/agent/action/convert.rs:201-212`）。10 秒超时。条数上限由 harness 在转成文本时截 |
 | `ask_user_question` | `questions[{question, options[], multi_select, recommended_option_index}]`（`questions`、`question`、`options` 必填且不为空；`multi_select` 可省，默认假；`recommended_option_index` 可省） | `AskUserQuestion{questions[{question_id, question, multiple_choice{options, recommended_option_index, is_multiselect, supports_other: true}}]}` | 只有选择题：没有选项的问题客户端会悄悄丢掉，所以 harness 不下发。`question_id` 由 harness 生成，答案按它对回题目，不按位置（界面把多选题排到前面）。`supports_other` 恒为真，不给模型：用户总能自己填。没有推荐项时下标发 −1：协议的整数缺省是 0，会被当成"推荐第一项"；越界的下标客户端当作没有推荐 |
@@ -380,15 +382,15 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 - 同一条路上，没人看子进程的退出状态：模式 Rust `regex` 不认、路径不存在、查询以 `-` 开头被当成选项，结果都是"没有匹配"而不是失败。【读码】`search.rs:217-261`；以 `-` 开头那一种是推断。harness 的"没有匹配"文本因此提醒模型核对路径和模式。
 - **做法（2026-12-07）**：模型看到的仍是 `queries` 数组，说明里仍写"匹配任一个"；harness 下发时只发**一个**模式。多个查询拼成 `(甲)|(乙)`，POSIX 扩展正则和 Rust `regex` 都认；单个查询原样发，以 `-` 开头的也包进一对括号，免得被子命令当成选项。代价：拼起来之后各查询里的分组编号变了，反向引用用不了（说明里本来就不让用各处不通用的写法）；一个查询写坏了，其余的也跟着搜不到；界面那一行显示的是拼好的模式。没选的两条：只给模型一个查询（模型要自己写"或"，多个概念一次搜是常见用法）；改上游的子命令让它收多个模式（补丁变厚）。【实机】2026-12-07：debug 版加假端点，本机非仓库目录下两个查询（其中一个带空格）拼成一个模式后都搜到了；git 仓库里一个普通查询加一个以 `-` 开头的查询也照常。客户端"只认第一个查询"本身没有单独实测（拼好之后已经碰不到）。
 
-**`edit_files` 的行号前缀**（2026-12-07 评审后补；依据是客户端的解析代码 `crates/ai/src/diff_validation/mod.rs`，第 6 项动工时逐条用测试钉住）
+**`edit_files` 的行号前缀**（2026-12-07 评审后补；依据是客户端的解析代码 `crates/ai/src/diff_validation/mod.rs`。2026-12-08 第 6 项逐条钉住：harness 单元测试管 harness 发什么；应用级测试 `the_client_reads_the_harness_edits_by_the_line_number_rules` 把 harness 的真实输出交给客户端自己的转换和审阅之前那一步的匹配（`apply_edits`，文件内容由测试给），看客户端怎么读）
 
-- 客户端只看查找文本**第一行和最后一行**的 `行号|` 前缀，由它们定出一个行范围；中间行的前缀有就剥掉。第一行或最后一行缺前缀时，范围作废，别的行上的前缀留在查找文本里，必然匹配不上。所以 harness 要加就**每一行都加**，从 `search_start_line_number` 起逐行加一。
-- 这个范围只是提示：超出文件就被丢掉；匹配先在提示位置前后 2 行里找，再在全文里找，都是模糊匹配。行号给错不致命。
-- 查找文本按行切开，结尾的换行不算一行。前缀加在切开后的每一行上。
-- **查找文本为空表示在文件开头插入**，不加前缀（加了会变成"第 N 行，查找空串"，插入就坏了），这时忽略 `search_start_line_number`。查找和替换都为空的块客户端悄悄丢掉，harness 不下发。
-- 模型把读文件结果里的前缀一起抄进了查找文本（每一行都以 `数字|` 开头）时，harness 先剥掉再按上面的规则加，没给起始行号就用抄来的第一个。只有部分行带前缀时原样处理，不猜。
-- **替换文本里以 `数字|` 开头的行会被客户端剥掉前缀**（它对替换文本的每一行都剥）。harness 改不了这一条，所以不下发这样的调用，告诉模型：是抄来的行号就删掉；是文件本来的内容，这一行换别的办法写。
-- 替换文本结尾的换行被客户端去掉，按行拼回。
+- 客户端只看查找文本**第一行和最后一行**的 `行号|` 前缀，由它们定出一个行范围；中间行的前缀有就剥掉。第一行或最后一行缺前缀时，范围作废，别的行上的前缀留在查找文本里，精确匹配和忽略缩进的匹配都配不上（原先写"必然匹配不上"，模糊匹配还可能配上）。所以 harness 要加就**每一行都加**，从 `search_start_line_number` 起逐行加一。【测试】
+- 这个范围只是提示：超出文件就被丢掉；匹配先在提示位置前后 2 行里找，再在全文里找，依次是精确、忽略缩进、（有范围时）末行前缀、模糊。行号给错不致命。【测试】：同一段两行在文件里出现两次，给第 4 行就改第二处，不给就改第一处；行号给错的那一块照样改对了地方
+- 查找文本按行切开，结尾的换行不算一行。前缀加在切开后的每一行上。【测试】
+- **查找文本为空表示在文件开头插入**，不加前缀（加了会变成"第 N 行，查找空串"，插入就坏了），这时忽略 `search_start_line_number`。查找和替换都为空的块客户端悄悄丢掉（这个文件照样进审阅，只是没有改动），harness 不下发。【测试】
+- 模型把读文件结果里的前缀一起抄进了查找文本（每一行都以 `数字|` 开头）时，harness 先剥掉再按上面的规则加，没给起始行号就用抄来的第一个。只有部分行带前缀时原样处理，不猜。【测试】：抄来的行号不连续（4、9）时，重新编号后改对了第 4 行起的那一处；原样交给客户端的话，范围超出文件被丢掉，改的是第一处
+- **替换文本里以 `数字|` 开头的行会被客户端剥掉前缀**（它对替换文本的每一行都剥）。harness 改不了这一条，所以不下发这样的调用，告诉模型：是抄来的行号就删掉；是文件本来的内容，这一行换别的办法写。【测试】
+- 替换文本结尾的换行被客户端去掉，按行拼回。【测试】
 
 删文件没有单独的工具，用命令（上游也是这样）。用户手动跑过并附上的命令块，第 1 步已经把输出放进提问里，不需要上游那个按命令 id 读已结束命令的工具。
 
@@ -405,8 +407,8 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 读取输出：shell 恢复了 | 客户端按"已结束"报，带着状态里的退出码。按"命令已结束"写 |
 | 读文件 | 每段带路径和行号前缀（`行号\|`），和 `edit_files` 的行号对得上。行号从这一段的起点数起，按实际收到的行数算，**不信结果里区间的终点**：单个文件超过 1 MB 时客户端截断，这时区间的终点是留下的最后一行（两端都含，和请求的写法不一样），`1..1` 既可能是留了一行也可能是一行没留。整个文件读出来时结果里没有区间，从 1 数。超出 harness 的上限时截断并写明读到第几行。二进制文件和图片这一步不给内容，只写路径和大小（结果里没有类型）。逐个文件的失败原因照客户端给的写 |
 | 读文件：整个调用失败 | 三种情况：请求的文件全都读不了；任何一个文件遇到"不存在"以外的读取错误（没有权限、路径是目录），这时别的文件读成了也不给；远程面板没有辅助程序。说明照客户端给的写，并写明"这次调用里的其他文件也没有读，分开重读" |
-| 改文件、新建文件成功 | 改动后的片段：客户端给的是改动处前后各 10 行，区间的终点不按文件末尾收，可能比文件长，行号照实际收到的行数算。新建、整个覆盖、没检出改动行的，给的是整个文件；超过 harness 的上限时照读文件的办法截。二进制文件不在结果里。`was_edited_by_user` 为真时写明：用户在审阅时改过，以文件现在的内容为准，不要改回去 |
-| 改文件失败 | 客户端给的说明原样转达（哪个查找块没匹配上、文件不存在、文件已存在而没有允许覆盖、同一个文件又改又建等）。一次调用里任何一处出错，整个调用都不应用 |
+| 改文件、新建文件成功 | 改动后的片段：客户端给的是改动处前后各 10 行，区间的终点不按文件末尾收，可能比文件长，行号照实际收到的行数算。新建、整个覆盖、没检出改动行的，给的是整个文件；超过 harness 的上限时照读文件的办法截（和读文件共用一段代码，上限同是 50,000 字节）。二进制文件不在结果里。`was_edited_by_user` 为真时写明：用户在审阅时改过，以文件现在的内容为准，不要改回去。【测试】：harness 单元测试；应用级里接受后的真实结果回到模型，行号和读文件一致 |
+| 改文件失败 | 客户端给的说明原样转达（哪个查找块没匹配上、文件不存在、文件已存在而没有允许覆盖、同一个文件又改又建等）。失败分两个时候：审阅之前（匹配不上、文件不存在、已存在、读不了），整个调用都不应用、什么也没写；接受之后写盘时某个文件保存失败，结果也是失败，但同一次调用里别的文件可能已经写好了，客户端不回滚（【读码】`diff_storage.rs` 的 `save_failure_result`）。文本照这两种情况写，让模型重试之前先读文件 |
 | 按内容搜 | 文件路径加行号。没有匹配是成功、列表为空。客户端把结果收进哈希表，哪种搜法下文件的次序都不固定（【读码】`execute/grep.rs:434-449,881-927`；原先以为只有本机非仓库目录如此），转文本时按路径排序，同样的结果才有同样的文本 |
 | 按内容搜失败 | 超时（"Grep operation timed out"），或搜索命令以 1 以外的非零状态退出（"Grep command exited with non-zero exit code, output:" 后面是命令的标准错误）。本机非仓库目录下只有起子进程失败才报错（见工具表后"按内容搜的多个查询"）。照客户端给的写，过长时截 |
 | 按文件名找 | 路径列表，超过上限写明省了多少，有两个以上模式时写明列表里可能有目录（见工具表）。结果里的 `warnings` 在 Sublight 的构建里恒为空：功能开关 `FileGlobV2Warnings` 只在 dogfood 清单里，`sublight` 只加调试开关（【读码】`crates/warp_features/src/lib.rs:1058-1078`、`app/src/bin/oss.rs`）。不为空时 harness 照样附上 |
@@ -414,7 +416,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 向用户提问 | 每题选了哪些项（客户端给的是选项的文字，不是下标）、填了什么、还是跳过了。全部跳过也是成功，不要重问。对话开着自动批准而配置是"自动批准时不问"时，客户端不问用户，直接回一份每题都是"跳过"的成功 |
 | 向用户提问被取消 | 用户关掉了问题，没有回答。不要马上重问 |
 | 被钩子拒绝 | 原因 |
-| **没有结果**（用户取消、拒绝、因别的命令还在跑而被取消、流断在中间、重启后没做完） | 下一个请求到来时，harness 给历史里每个没有结果的调用补一条 `cancel` 结果消息，给模型的文本写"这个调用被取消了，没有执行"。分不清是拒绝还是取消，不猜。例外是没有结果的读取：文本写明命令 id、命令**可能**还在运行、用读取工具查一下再说。不写"仍在运行"：用户在等待中追问撤掉的读取和重启后丢掉的读取在历史里长得一样，后一种情况下 shell 和命令都已经随进程结束了。这段文本里建议用 `wait_seconds` 0 查一下。**`run_shell_command` 没有结果时不写"没有执行"**，写的是：多半被拒绝或取消、没有执行；也可能已经开始、还在跑；重发之前先查它会改动的东西，或者问用户（第 5 项的 5a 读码发现，同一个 PR 里改了文本）。原因：命令交给终端之后、2 秒的快照返回之前，用户提交追问（或应用退出），等待被撤掉，命令接着跑，结果按"已取消"丢掉（【读码】`execute/shell_command.rs` 的 `cancel_execution` 和 `action_result_for_requested_command` 把 `Cancelled` 转成 `CancelledBeforeExecution`，`action_result/convert.rs` 不回传）。批准之前被拒绝、被取消的才是真没执行，历史里分不出两者。harness 代等的读取没有结果时同样补 `cancel`（5b），模型看到的是折叠到命令调用上的那段文本（"循环"里"实现时定下的几条（第 5 项的 5b）"） |
+| **没有结果**（用户取消、拒绝、因别的命令还在跑而被取消、流断在中间、重启后没做完） | 下一个请求到来时，harness 给历史里每个没有结果的调用补一条 `cancel` 结果消息，给模型的文本写"这个调用被取消了，没有执行"。分不清是拒绝还是取消，不猜。例外是没有结果的读取：文本写明命令 id、命令**可能**还在运行、用读取工具查一下再说。不写"仍在运行"：用户在等待中追问撤掉的读取和重启后丢掉的读取在历史里长得一样，后一种情况下 shell 和命令都已经随进程结束了。这段文本里建议用 `wait_seconds` 0 查一下。**改文件、新建文件没有结果时也不写"没有执行"**，写的是：多半被用户拒绝或取消、什么也没写；也可能已经接受、在对话被取消之前存好了；重发之前先读文件，或者问用户。原因：接受之后保存是异步的，这时取消对话（追问、Stop、应用退出），这次调用以"已取消"结束、结果被丢掉，而写盘已经发出去了（【读码】`execute.rs` 的 `cancel_running_async_action`、`diff_storage.rs` 的 `accept_and_save`；第 6 项读码发现）。用户在审阅里点拒绝（按钮上写的是 "Refine"）也是"已取消"、没有结果，不发请求（【测试】应用级）。**`run_shell_command` 没有结果时不写"没有执行"**，写的是：多半被拒绝或取消、没有执行；也可能已经开始、还在跑；重发之前先查它会改动的东西，或者问用户（第 5 项的 5a 读码发现，同一个 PR 里改了文本）。原因：命令交给终端之后、2 秒的快照返回之前，用户提交追问（或应用退出），等待被撤掉，命令接着跑，结果按"已取消"丢掉（【读码】`execute/shell_command.rs` 的 `cancel_execution` 和 `action_result_for_requested_command` 把 `Cancelled` 转成 `CancelledBeforeExecution`，`action_result/convert.rs` 不回传）。批准之前被拒绝、被取消的才是真没执行，历史里分不出两者。harness 代等的读取没有结果时同样补 `cancel`（5b），模型看到的是折叠到命令调用上的那段文本（"循环"里"实现时定下的几条（第 5 项的 5b）"） |
 
 **循环**
 
@@ -457,7 +459,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
   - 系统提示只改了一句："主动性"一节原来让模型在用户要求做事时给出完整命令，现在是用工具去做，工具做不了才给命令或改动。
   - 假端点加了 `run-command` 场景（`script/sublight/mock_chat_endpoint --list` 有说明），供实机验 5a：从用户提问里的第一对反引号取命令，带"数字加 s"时给预计时长；结果说命令还在跑就按 `Command id:` 那一行读取；别的结果引用前几行作答。
   - 两个结果类型共用 `ShellCommandFinished` 和 `LongRunningShellCommandSnapshot` 两个子消息（【读码】`task.proto`）。上表没写到的字段：`ShellCommandFinished` 的 `command_id`、`start_ts`、`finish_ts`；`RunShellCommandResult` 里已弃用的顶层 `output`、`exit_code`（客户端填缺省值）；`ReadShellCommandOutputResult.command`。`ShellCommandError` 只有"找不到命令"一种类型，`PermissionDenied` 只有"拒绝清单"一种原因。
-  - 默认配置下 harness 的命令不问就执行的路（【读码】`blocklist/permissions.rs` 的 `can_autoexecute_command`、`action_model/execute.rs` 的 `try_to_execute_action`）：命令拆出来的每一段都在允许清单里（默认清单是空的；拆不出任何一段时这一条按空集为真，什么命令会拆不出来没有查，【推断】）；对话开着自动批准（Sublight 离线时强制关掉了这个按钮）；配置改成"总是允许"；"由代理决定"下没有重定向且允许清单命中（风险标记恒为危险，不靠它）；无人值守的运行方式（SDK、远端守护进程，图形界面不是）。钩子只能收紧，放不宽（【读码】`crates/ai/src/hooks/permission.rs`）。
+  - 默认配置下 harness 的命令不问就执行的路（【读码】`blocklist/permissions.rs` 的 `can_autoexecute_command`、`action_model/execute.rs` 的 `try_to_execute_action`）：命令拆出来的每一段都在允许清单里（默认清单是空的；拆不出任何一段时这一条按空集为真，什么命令会拆不出来没有查，【推断】）；对话开着自动批准（Sublight 离线时强制关掉了这个按钮，但确认卡片的"接受"下拉里还有入口，3.4 节）；配置改成"总是允许"；"由代理决定"下没有重定向且允许清单命中（风险标记恒为危险，不靠它）；无人值守的运行方式（SDK、远端守护进程，图形界面不是）。钩子只能收紧，放不宽（【读码】`crates/ai/src/hooks/permission.rs`）。
 - **实现时定下的几条（第 5 项的 5b，2026-12-07）**：harness 代等长命令，做法见 5.6 节和上面"harness 代发的读取与模型自己发的读取"。代码在 `crates/sublight_harness/src/wait.rs`（什么时候代等、下一跳等多久）、`transcript.rs`（折叠）、`tools/run_shell_command.rs`（折叠后的文本）。
   - 什么时候代等：请求的新输入里有工具结果、没有提问（续接从不代等）；其中一条是"仍在运行"的快照，而且是它所答调用的**第一条**结果；那个调用是模型自己的 `run_shell_command`（开始代等）或 harness 代等的读取（接着等）；还有剩余时间。模型自己的读取返回快照照旧交给模型，模型的读取只等一跳。【测试】
   - 只认第一条结果：一个调用已经有结果之后再来的结果（比如补了"已取消"之后又来的读取结果）不推动代等。模型只看第一条结果，推动了的话，已经给模型看过的那条命令调用的文本会变。【测试】
@@ -471,6 +473,17 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
   - 假端点的 `run-command` 场景不用改：代等期间不调它；过了时限的文本里有"still running"和 `Command id:` 一行，场景照旧发读取；被取消的文本里没有 `Command id:` 一行，场景引用前几行（2026-12-07 用场景脚本自己的正则核对过三种文本）。
   - 一个请求里会不会有两份快照（【读码】`action_model.rs` 的 `handle_action_result`，【推断】）：命令返回快照时客户端取消同批其余还没执行的命令调用，终端一次只跑一条命令，所以同一个请求里最多一份 `run_shell_command` 的快照。同批先执行完的命令、读文件等的结果和它同在一个请求里：先写回，等代等停下之后和命令的最终结果一起给模型，没执行的命令补"已取消"（【测试】）。万一有两份可代等的快照，harness 只按第一份等，另一份在调模型时照原样给模型。
   - 应用级：harness 的真实输出进真实控制器，模型的命令批准后，执行器自己的快照（测试面板背后没有 shell，命令的块是在终端模型里模拟的，按终端把代理的命令和块关联起来的方式绑到这次调用上）由控制器自己发回 harness；harness 不调端点，回一条"等到结束"的读取，控制器马上执行它、等在那个块上；块结束后读取的结果发回，端点只多收到一次调用，输入里一个调用一条最终结果；等待期间对话状态是进行中；恢复后发出的历史相同，代等那一轮的读取还在。【测试】
+- **实现时定下的几条（第 6 项前半，改文件与新建文件，2026-12-08）**：向用户提问是第 6 项的后半，不在这里。代码在 `crates/sublight_harness/src/tools/edit_files.rs`、`create_file.rs`，两者共用的结果文本在 `edit_results.rs`；行号前缀和截断沿用 `read_files.rs` 里的那段代码（改成模块内可见），不另写一份。
+  - 参数：两层都只收列出的名字，不认识的不下发。`file_path` 不能为空白；`search`、`replace` 必填，可以是空串；`search_start_line_number` 只收 1 到 4294967295 的整数；`title`、`summary` 可省或为 `null`，省了摘要就是空串（审阅的标题处空着）；`contents` 必填且不能为空；`allow_overwrite` 只收布尔。路径不强制是绝对路径（客户端按会话的工作目录解析相对路径），说明里要求绝对路径，和读文件一样。
+  - 抄来的行号只认 ASCII 数字、并且在 32 位无符号数以内的（客户端按 `usize` 解析，Unicode 数字解析不了就不算行号）；超出的那一行当正文，整段就成了"部分行带前缀"，原样下发。只有部分行带前缀、模型又给了起始行号时，照样每行加前缀：客户端每行只剥一个，正文里本来以 `数字|` 开头的行因此保得住。已知的局限：查找的每一行在文件里本来就以 `数字|` 开头时，会被当成抄来的行号剥掉。
+  - 替换文本的检查按"以数字加竖线开头"判断，数字按 Unicode 的数字类字符算，比客户端的 `\d` 宽一点（会多拦几种罕见的数字符号），宁可多拦。错误说明写出是第几行、开头是什么。
+  - 成功的文本：改文件以"The edit was applied."开头，新建以"The file was written."开头（不写"created"：带 `allow_overwrite` 时分不出是新建还是覆盖）。后面每段是 `File: 路径` 一行加带 `行号|` 的行，和读文件的写法、截断说明一样；用户改过的文件在它第一段前写一句说明，一个文件只写一次；没有内容的片段写明"文件现在是空的，或者这里是一个空行"（客户端按行拼片段，两者分不出）。结果里的 `deleted_files` 列在最后（两个工具都不删文件，这一支只为完整）；已弃用的 `updated_files` 不看，客户端从不填。
+  - 失败的文本：客户端的说明（照读文件的上限引用）后面加一段，说明哪些失败什么也没写、哪些可能已经写了一部分（见结果表"改文件失败"）。客户端说的 "Search block N" 是按同一个文件的块、从 1 数，工具说明里写了。
+  - 没有结果的文本由两个工具共用，写成"不确定"的那种（见结果表"没有结果"）。
+  - 两个工具的 `declared_as` 都是 `ApplyFileDiffs`，登记表对一个声明类型对应两个工具没有问题（【测试】）。请求里的次序：`read_files`、`grep`、`file_glob`、`run_shell_command`、`read_command_output`、`edit_files`、`create_file`。本机面板和辅助程序连着的 SSH 面板声明 `ApplyFileDiffs`，辅助程序没连上的 SSH 面板不声明（【读码】`impl.rs` 的 `get_supported_tools`，同 3.2 节）。
+  - 系统提示没有变成不对的句子（"能力"一节说的是"工具做不了才给命令或改动"），没改，模板仍是 9644 字符。
+  - 假端点加了 `edit-files` 场景（`script/sublight/mock_chat_endpoint --list` 有说明）：用户提问里反引号外的最后一个绝对路径；两对以上反引号时 `edit_files`，把第一对的文字换成第二对的，提问里有"line N"时带起始行号；一对反引号时 `create_file`，内容就是那段文字，提问里有"overwrite"时允许覆盖；输入以工具结果结尾时引用结果的前几行作答。
+  - 应用级测试的边界：接受用的是动作模型的 `execute_action`，差异审阅的接受按钮发出事件后 AI 块调的就是它；审阅视图是真的（AI 块建出来并登记为这次改动的存储；测试面板没注册审阅保存要用的三个单例 `FileModel`、`VimRegisters`、`ToastStack`，测试照应用启动时的做法注册了），按钮本身没有点。拒绝用的是 `cancel_action_with_id`，审阅的拒绝按钮走的也是它。审阅时用户在编辑器里改内容（`was_edited_by_user`）没有应用级测试，只有单元测试里手写的结果。
 
 **这一步的文件**
 
@@ -559,7 +572,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 总是询问 | 询问 | 自动执行（带重定向也是） | 询问 |
 | 由代理决定 | `is_risky` 为 false（**含缺省**）或 `is_read_only` 为 true 时自动执行，否则询问 | 自动执行；`is_risky` 为 true 且带重定向时询问 | 询问 |
 
-对话的"自动批准"打开时，以上全部变成自动执行，包括拒绝清单里的命令（这个按钮现在离线时强制关闭）。
+对话的"自动批准"打开时，以上全部变成自动执行，包括拒绝清单里的命令（这个按钮现在离线时强制关闭，但确认卡片和差异审阅的"接受"下拉里还有入口，3.4 节）。
 
 ### 7.2 第二轮抓包要覆盖的场景（V11，未做）
 
