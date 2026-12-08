@@ -158,7 +158,7 @@ fn a_question_without_a_result_got_no_answer_and_may_be_asked_again() {
 }
 
 #[test]
-fn a_change_reads_the_same_whatever_its_stored_arguments_and_may_have_been_saved_without_one() {
+fn a_change_reads_the_same_whatever_its_stored_arguments() {
     let outcome = Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult {
         result: Some(api::apply_file_diffs_result::Result::Error(
             api::apply_file_diffs_result::Error {
@@ -178,6 +178,12 @@ fn a_change_reads_the_same_whatever_its_stored_arguments_and_may_have_been_saved
             good.starts_with("Error: /repo/a.rs does not exist."),
             "{good}"
         );
+    }
+}
+
+#[test]
+fn a_change_without_a_result_may_have_been_saved() {
+    for name in ["edit_files", "create_file"] {
         for missing in [None, Some(&Outcome::Cancel(()))] {
             let text = result_text(&call(name, r#"{"diffs": "#), missing);
             assert_ne!(text, CANCELLED, "{name}");
@@ -226,6 +232,32 @@ fn empty_arguments_are_kept_as_an_empty_object() {
 
     let arguments: Vec<_> = calls.iter().map(|call| call.arguments.as_str()).collect();
     assert_eq!(arguments, ["{}", "{}", r#"{"q": 1}"#]);
+}
+
+#[test]
+fn an_unknown_argument_is_refused_naming_every_argument_the_tool_takes() {
+    let arguments = json!({ "depth": 2, "path": "." });
+    let arguments = arguments.as_object().unwrap();
+    let refusal = |members: &[&str]| only_arguments(arguments, members).unwrap_err();
+
+    assert_eq!(
+        refusal(&["path"]),
+        "`depth` is not an argument of this tool, which takes only `path`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries"]),
+        "`depth` is not an argument of this tool, which takes only `path` and `queries`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries", "patterns"]),
+        "`depth` is not an argument of this tool, which takes only `path`, `queries` and \
+         `patterns`"
+    );
+    assert_eq!(
+        refusal(&[]),
+        "`depth` is not an argument of this tool, which takes no arguments"
+    );
+    assert_eq!(only_arguments(arguments, &["path", "depth"]), Ok(()));
 }
 
 #[test]

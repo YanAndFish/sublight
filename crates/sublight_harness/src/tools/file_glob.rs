@@ -43,6 +43,10 @@ const MAX_RESULT_BYTES: usize = 50_000;
 
 const ARGUMENTS: [&str; 2] = ["patterns", "search_dir"];
 
+/// What the client reads as a `search_dir` left out: it searches the session's working directory
+/// and shows "the current directory". A `.` would search the same but show as a path.
+const WORKING_DIRECTORY: &str = "";
+
 fn parameters() -> Value {
     json!({
         "type": "object",
@@ -83,9 +87,17 @@ fn glob(arguments: &Map<String, Value>) -> Result<FileGlobV2, String> {
              \"*.rs\". Patterns match at any depth, so `**/` is never needed"
         ));
     }
+    // A file name with a newline never comes back whole: the client splits `find`'s output into
+    // lines, and `git ls-files` lists such a name quoted, with the newline escaped.
+    if let Some(index) = patterns.iter().position(|pattern| pattern.contains('\n')) {
+        return Err(format!(
+            "`patterns[{index}]` contains a line break, which no file name the search reports can \
+             hold. Give several patterns as separate elements of `patterns`"
+        ));
+    }
     Ok(FileGlobV2 {
         patterns,
-        search_dir: path_or_working_directory(arguments, "search_dir")?,
+        search_dir: path_or_working_directory(arguments, "search_dir", WORKING_DIRECTORY)?,
         ..Default::default()
     })
 }
@@ -126,13 +138,12 @@ fn found(success: &Success, may_list_directories: bool) -> String {
             .collect();
         paths.sort_unstable();
         paths.dedup();
-        let (mut text, left_out) = capped_lines(&paths, MAX_PATHS, MAX_RESULT_BYTES);
-        if left_out > 0 {
-            text.push_str(&format!(
-                "\n\n[Cut short: {left_out} more not shown. Use narrower patterns or a smaller \
+        let mut text = capped_lines(&paths, MAX_PATHS, MAX_RESULT_BYTES, |left_out| {
+            format!(
+                "[Cut short: {left_out} more not shown. Use narrower patterns or a smaller \
                  directory.]"
-            ));
-        }
+            )
+        });
         if may_list_directories {
             text.push_str(
                 "\n\nOutside a git repository this list may also hold directories whose names \

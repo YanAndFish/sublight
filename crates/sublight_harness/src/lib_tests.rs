@@ -2,10 +2,14 @@ use std::slice;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use api::apply_file_diffs_result;
+use api::apply_file_diffs_result::success::UpdatedFileContent;
 use api::client_action::Action;
 use api::grep_result::success::GrepFileMatch;
 use api::grep_result::success::grep_file_match::GrepLineMatch;
 use api::message::Message as Kind;
+use api::message::tool_call::ApplyFileDiffs;
+use api::message::tool_call::apply_file_diffs::{FileDiff, NewFile};
 use api::message::tool_call::read_shell_command_output::Delay;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
@@ -3106,28 +3110,23 @@ fn file_saved(
     content: &str,
     range: Option<(u32, u32)>,
 ) -> UserInputKind {
+    let success = apply_file_diffs_result::Success {
+        updated_files_v2: vec![UpdatedFileContent {
+            file: Some(api::FileContent {
+                file_path: path.to_owned(),
+                content: content.to_owned(),
+                line_range: range.map(|(start, end)| api::FileContentLineRange { start, end }),
+            }),
+            was_edited_by_user: false,
+        }],
+        ..Default::default()
+    };
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
         result: Some(
             api::request::input::tool_call_result::Result::ApplyFileDiffs(
                 api::ApplyFileDiffsResult {
-                    result: Some(api::apply_file_diffs_result::Result::Success(
-                        api::apply_file_diffs_result::Success {
-                            updated_files_v2: vec![
-                                api::apply_file_diffs_result::success::UpdatedFileContent {
-                                    file: Some(api::FileContent {
-                                        file_path: path.to_owned(),
-                                        content: content.to_owned(),
-                                        line_range: range.map(|(start, end)| {
-                                            api::FileContentLineRange { start, end }
-                                        }),
-                                    }),
-                                    was_edited_by_user: false,
-                                },
-                            ],
-                            ..Default::default()
-                        },
-                    )),
+                    result: Some(apply_file_diffs_result::Result::Success(success)),
                 },
             ),
         ),
@@ -3135,7 +3134,7 @@ fn file_saved(
 }
 
 /// The one `ApplyFileDiffs` call `events` add, and its protocol id.
-fn file_change(events: &[api::ResponseEvent]) -> (String, api::message::tool_call::ApplyFileDiffs) {
+fn file_change(events: &[api::ResponseEvent]) -> (String, ApplyFileDiffs) {
     match added_calls(events).as_slice() {
         [(call, _)] => match &call.tool {
             Some(api::message::tool_call::Tool::ApplyFileDiffs(apply)) => {
@@ -3167,7 +3166,7 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
     assert_eq!(edit.summary, "Greet");
     assert_eq!(
         edit.diffs,
-        [api::message::tool_call::apply_file_diffs::FileDiff {
+        [FileDiff {
             file_path: "/repo/a.rs".to_owned(),
             search: "2|    hi();".to_owned(),
             replace: "    hello();\n".to_owned(),
@@ -3186,7 +3185,7 @@ fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model
     let (create_id, create) = file_change(&second);
     assert_eq!(
         create.new_files,
-        [api::message::tool_call::apply_file_diffs::NewFile {
+        [NewFile {
             file_path: "/repo/b.md".to_owned(),
             content: "# B\n".to_owned(),
             allow_overwrite: false,
@@ -3436,10 +3435,8 @@ fn read_finished(
     })
 }
 
-/// `run_shell_command` arguments that expect the command to take five minutes.
 const RUN_ARGS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 300}"#;
 
-/// A round that runs `arguments` as the call `call_c`.
 fn running(arguments: &str) -> Canned {
     calling(&[("call_c", "run_shell_command", arguments)], "tool_calls")
 }
@@ -3454,7 +3451,6 @@ fn command_started(harness: &Harness) -> (Store, String) {
     (store, id)
 }
 
-/// Sends `items` on the conversation in `store` and applies the answer.
 fn send(
     harness: &Harness,
     store: &mut Store,
@@ -3503,7 +3499,6 @@ fn only_tool_text(harness: &Harness) -> String {
     result["content"].as_str().unwrap().to_owned()
 }
 
-/// The text the model reads for a command whose wait was cut short by a new message or a restart.
 const WAIT_CANCELLED: &str = "The command started, and this call waited for it to end, but the \
                               wait was cancelled before it returned a result, for example because \
                               the user sent a new message or the app restarted. The command \
@@ -3667,6 +3662,7 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
     );
     let mut delays = Vec::new();
     while model_calls_made(&harness) == 1 {
+        assert!(delays.len() < 10, "the wait never ends: {delays:?}");
         let (read, _, delay) = wait_read(&events);
         let waits = match &delay {
             Delay::OnCompletion(()) => 120,
@@ -3720,6 +3716,7 @@ fn a_command_that_gives_no_duration_is_waited_for_ten_minutes() {
     );
     let mut reads = 0;
     while model_calls_made(&harness) == 1 {
+        assert!(reads < 10, "the wait never ends");
         let (read, _, delay) = wait_read(&events);
         assert_eq!(delay, Delay::OnCompletion(()));
         reads += 1;
@@ -3758,6 +3755,112 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
         only_tool_text(&harness).starts_with(
             "This call waited 10 seconds for the command to end.\n\
              The command was still running when this result was taken.\nCommand id: blk-1\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_without_a_waited_time() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.set_back_wall_clock(secs(60));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nstill listening\n\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_without_a_command_id_goes_to_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness)
+            .starts_with("The command was still running when this result was taken.\n"),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_after_an_earlier_result_of_the_same_read_in_one_request_ends_the_wait() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It stopped."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            read_finished(&read, "blk-1", "bye\n", 0),
+            read_snapshot(&read, "blk-1", "still listening"),
+        ],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(only_tool_text(&harness), "Exit code: 0\nOutput:\nbye");
+}
+
+#[test]
+fn a_refused_request_with_a_snapshot_sends_no_read_and_the_next_model_call_sees_the_snapshot() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is up."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let refused = collect(refuse(
+        with_commands(store.request(inputs(
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+            None,
+        ))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    store.apply(&refused);
+    harness.run(with_commands(store.request(query_input("is it up?", None))));
+
+    assert_eq!(shape(&refused), ["init", "add_messages", "finished"]);
+    assert!(added_calls(&refused).is_empty());
+    assert_eq!(card(&refused).code, "no_endpoint");
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n"
         ),
         "{}",
         only_tool_text(&harness)

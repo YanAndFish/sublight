@@ -4632,12 +4632,6 @@ fn approve(
     });
 }
 
-/// The acceptance point of design section 5.5: the harness's real `run_shell_command` round reaches
-/// the controller marked risky and not read-only, so in the default profile of a logged-out pane it
-/// waits for the user instead of running, and nothing reaches the terminal. Once approved, the
-/// command goes to the terminal wrapped for the pager the model said it opens. The test pane has no
-/// shell behind its terminal, so the command never runs there and no result comes back; the wrapped
-/// command runs in real shells instead, to show which exit code the terminal would report.
 #[test]
 fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_terminal() {
     const COMMAND: &str = "ls /sublight-no-such-directory";
@@ -4729,6 +4723,9 @@ fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_
 
         let wrapped = executed.lock().unwrap().clone();
         assert_eq!(wrapped, [format!("({COMMAND}) | command cat")]);
+        // The test pane has no shell behind its terminal, so the command never runs there and no
+        // result comes back; the wrapped command runs in real shells instead, to show which exit
+        // code the terminal would report.
         for shell in [["/bin/bash", "-c"], ["/bin/zsh", "-fc"]] {
             let exit_code = |command: &str| {
                 command::blocking::Command::new(shell[0])
@@ -4748,8 +4745,6 @@ fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_
     });
 }
 
-/// A read that waits a number of seconds returns as soon as its command ends, well before the
-/// time is up.
 #[test]
 fn a_timed_read_returns_as_soon_as_the_command_ends() {
     App::test((), |mut app| async move {
@@ -4818,8 +4813,6 @@ fn a_timed_read_returns_as_soon_as_the_command_ends() {
     });
 }
 
-/// A command approved while another one runs does not start. Its result names the running
-/// command, which the harness's text tells the model to read.
 #[test]
 fn a_command_approved_while_another_runs_comes_back_busy_naming_the_running_one() {
     App::test((), |mut app| async move {
@@ -4900,12 +4893,9 @@ fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
     );
 }
 
-/// The harness's real answer to a command that comes back still running goes through the
-/// controller: it calls no model and adds one read of the command, which the controller runs at
-/// once. When the command ends, the read's result goes back and the model sees one call with its
-/// final result. The test pane has no shell, so the command's block is simulated in the terminal
-/// model and tied to the call, as the terminal ties an agent's command to its block; the snapshot
-/// and the final result are the executor's own.
+/// The test pane has no shell, so the command's block is simulated in the terminal model and tied
+/// to the call, as the terminal ties an agent's command to its block; the snapshot and the final
+/// result are the executor's own.
 #[test]
 fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
     App::test((), |mut app| async move {
@@ -5187,15 +5177,17 @@ fn file_diffs_call(events: &[ResponseEvent]) -> api::message::tool_call::ApplyFi
     call.clone()
 }
 
-/// Every file the client reads in [`client_applies`] holds this, except those under `/missing/`.
 const SIX_LINES: &str =
     "fn main() {\n    let a = 1;\n    let b = 2;\n    let a = 1;\n    let b = 2;\n}\n";
 
-/// What the client's diff application, the step before the user's review, makes of `edits`.
+/// What the client's diff application, the step before the user's review, makes of `edits` when
+/// every file holds `content`, except those under `/missing/`, which do not exist.
 async fn client_applies(
     app: &App,
+    content: &str,
     edits: Vec<FileEdit>,
 ) -> Result<Vec<AIRequestedCodeDiff>, String> {
+    let content = content.to_owned();
     apply_edits(
         edits,
         &SessionContext::new_for_test(),
@@ -5203,11 +5195,14 @@ async fn client_applies(
         app.background_executor(),
         Arc::new(AuthState::new_for_test()),
         false,
-        |path| async move {
-            if path.starts_with("/missing/") {
-                FileReadResult::NotFound
-            } else {
-                FileReadResult::Found(SIX_LINES.to_owned())
+        move |path| {
+            let content = content.clone();
+            async move {
+                if path.starts_with("/missing/") {
+                    FileReadResult::NotFound
+                } else {
+                    FileReadResult::Found(content)
+                }
             }
         },
     )
@@ -5327,7 +5322,7 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
 
         let mut applied = Vec::new();
         for edit in file_edits(apply).into_iter().take(5) {
-            let diffs = client_applies(&app, vec![edit])
+            let diffs = client_applies(&app, SIX_LINES, vec![edit])
                 .await
                 .expect("the edit applies");
             applied.push(replacements(&diffs));
@@ -5354,7 +5349,7 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
         };
         assert_eq!(
             replacements(
-                &client_applies(&app, vec![FileEdit::Edit(copied_as_is)])
+                &client_applies(&app, SIX_LINES, vec![FileEdit::Edit(copied_as_is)])
                     .await
                     .unwrap()
             ),
@@ -5382,7 +5377,7 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
             ..Default::default()
         });
         assert!(
-            replacements(&client_applies(&app, nothing).await.unwrap()).is_empty(),
+            replacements(&client_applies(&app, SIX_LINES, nothing).await.unwrap()).is_empty(),
             "a block with an empty search and an empty replace is dropped without an error"
         );
         let empty_file = file_edits(api::message::tool_call::ApplyFileDiffs {
@@ -5394,7 +5389,10 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
             ..Default::default()
         });
         assert!(
-            client_applies(&app, empty_file).await.unwrap().is_empty(),
+            client_applies(&app, SIX_LINES, empty_file)
+                .await
+                .unwrap()
+                .is_empty(),
             "a new file without contents is skipped"
         );
         let one_bad_block = file_edits(api::message::tool_call::ApplyFileDiffs {
@@ -5412,16 +5410,152 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
             ],
             ..Default::default()
         });
-        let error = client_applies(&app, one_bad_block)
+        let error = client_applies(&app, SIX_LINES, one_bad_block)
             .await
             .expect_err("one block that does not match fails the whole call");
         assert!(error.contains("/v/bad.rs"), "{error}");
     });
 }
 
-/// The bodies an endpoint on loopback received, and the text of the last `tool` message of each.
+/// The rows of design section 5.10 where the client, given the model's text as it is, would strip
+/// text of the file, lose a blank last line, or overflow. Each diff goes through the harness, then
+/// through the client against a file that holds the lines the model meant. The review keeps an
+/// insertion that ends with a newline as it is.
+#[test]
+fn the_client_matches_exactly_the_lines_of_the_harness_searches() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let blocks = "fn a() {\n}\n\nfn b() {\n}\n\nfn c() {}\n";
+        let rows = [
+            ("}\n\n", Some(5), "}\n", blocks, 5..7, "}"),
+            ("5|}\n6|", None, "}", blocks, 5..7, "}"),
+            ("\n", Some(6), "", blocks, 6..7, ""),
+            ("b", Some(2), "\n", "a\nb\nc\n", 2..3, "\n"),
+            (
+                "1|first\nsecond\n3|third",
+                None,
+                "x",
+                "first\nsecond\nthird\n1|first\nsecond\n3|third\n",
+                4..7,
+                "x",
+            ),
+            (
+                "0|alpha\n1|beta",
+                Some(1),
+                "x",
+                "0|alpha\n1|beta\nalpha\nbeta\n",
+                1..3,
+                "x",
+            ),
+            (
+                "4294967296|a\n4294967297|b",
+                None,
+                "x",
+                "4294967296|a\n4294967297|b\n",
+                1..3,
+                "x",
+            ),
+            (
+                "18446744073709551615|a",
+                None,
+                "x",
+                "18446744073709551615|a\n",
+                1..2,
+                "x",
+            ),
+        ];
+        let diffs: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (search, start, replace, ..))| {
+                serde_json::json!({
+                    "file_path": format!("/v/{index}.rs"),
+                    "search": search,
+                    "replace": replace,
+                    "search_start_line_number": start,
+                })
+            })
+            .collect();
+        let arguments = serde_json::json!({ "diffs": diffs }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                chat_call("Editing.", "call_edit", "edit_files", &arguments)
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        let apply = file_diffs_call(
+            &harness_events(
+                &mut app,
+                &harness,
+                conversation_id,
+                vec![user_query_input("edit")],
+            )
+            .await,
+        );
+
+        assert!(
+            catch_unwind(|| parse_line_numbers("18446744073709551615|a")).is_err(),
+            "sent as it is, the last row's number overflows the client's range"
+        );
+        for ((search, start, _, file, range, insertion), edit) in
+            rows.into_iter().zip(file_edits(apply))
+        {
+            let applied = client_applies(&app, file, vec![edit])
+                .await
+                .unwrap_or_else(|error| panic!("{search:?} at {start:?}: {error}"));
+            assert_eq!(
+                replacements(&applied),
+                [(range, insertion.to_owned())],
+                "{search:?} at {start:?}"
+            );
+        }
+    });
+}
+
+fn new_file_over_six_lines(allow_overwrite: bool) -> Vec<FileEdit> {
+    file_edits(api::message::tool_call::ApplyFileDiffs {
+        new_files: vec![api::message::tool_call::apply_file_diffs::NewFile {
+            file_path: "/v/notes.md".to_owned(),
+            content: "# Notes\n".to_owned(),
+            allow_overwrite,
+        }],
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_client_refuses_a_new_file_that_exists_unless_it_may_overwrite() {
+    App::test((), |app| async move {
+        let error = client_applies(&app, SIX_LINES, new_file_over_six_lines(false))
+            .await
+            .expect_err("the file exists");
+
+        assert!(error.contains("AlreadyExists"), "{error}");
+        assert!(error.contains("/v/notes.md"), "{error}");
+    });
+}
+
+#[test]
+fn the_client_replaces_the_whole_file_when_a_new_file_may_overwrite() {
+    App::test((), |app| async move {
+        let applied = client_applies(&app, SIX_LINES, new_file_over_six_lines(true))
+            .await
+            .expect("the file is replaced");
+
+        assert_eq!(replacements(&applied), [(1..7, "# Notes\n".to_owned())]);
+    });
+}
+
+/// The bodies an endpoint on loopback received.
 type Bodies = Arc<Mutex<Vec<serde_json::Value>>>;
 
+/// The text of the last `tool` message in `body`.
 fn last_tool_text(body: &serde_json::Value) -> Option<String> {
     body["messages"]
         .as_array()?
@@ -5432,12 +5566,8 @@ fn last_tool_text(body: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The file changes the model asks for, one per request until both are answered: the harness's
-/// real `edit_files` and `create_file` rounds go through the real controller against files in a
-/// temporary directory. In the default profile of a logged-out pane each change waits for the
-/// review and leaves the disk alone; once accepted the way the review's Accept does it, the file on
-/// disk holds the change, and the result goes back to the harness as the next request and reaches
-/// the model numbered like `read_files`. The created file's directory did not exist.
+/// The changes run through the real controller on files in a temporary directory, under the
+/// default profile of a logged-out pane. `approve` runs what the review's Accept button runs.
 #[test]
 fn harness_file_changes_wait_for_review_and_once_accepted_reach_disk_and_the_model() {
     App::test((), |mut app| async move {
@@ -5563,9 +5693,7 @@ fn harness_file_changes_wait_for_review_and_once_accepted_reach_disk_and_the_mod
     });
 }
 
-/// Rejecting a change in the review is cancelling its action: no result comes back, no request goes
-/// out, and the file is left alone. The model learns of it with the next query, as a call without a
-/// result.
+/// `cancel_action_with_id` is what the review's Reject button runs.
 #[test]
 fn a_rejected_change_sends_nothing_and_reaches_the_model_without_a_result() {
     App::test((), |mut app| async move {

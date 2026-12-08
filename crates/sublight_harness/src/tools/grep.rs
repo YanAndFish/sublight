@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::{
-    Tool, capped_lines, non_empty_strings, not_run, only_arguments, path_or_working_directory,
-    quoted,
+    Tool, capped_lines, more, non_empty_strings, not_run, only_arguments,
+    path_or_working_directory, quoted,
 };
 
 pub(super) const TOOL: Tool = Tool {
@@ -51,8 +51,9 @@ pub(super) const MAX_RESULT_BYTES: usize = 20_000;
 /// The most line numbers one file lists.
 pub(super) const MAX_LINES_PER_FILE: usize = 100;
 
-/// Outside a git repository a local search reports neither a path that does not exist nor a
-/// pattern its engine rejects: both come back as no matches.
+/// A local search that does not run `git grep` reports neither a path that does not exist nor a
+/// pattern its engine rejects: both come back as no matches. A path that does not exist never runs
+/// `git grep`, since the client finds no git repository there.
 const NO_MATCHES: &str = "No matches. A path that does not exist, or a pattern the search engine \
                           cannot parse, can also end this way: check them if you expected matches.";
 
@@ -79,12 +80,30 @@ fn parameters() -> Value {
     })
 }
 
+/// What the client reads as the session's working directory in `path`, and shows as "the current
+/// directory".
+const WORKING_DIRECTORY: &str = ".";
+
 fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     only_arguments(arguments, &ARGUMENTS)?;
     Ok(Action::Grep(Grep {
-        queries: vec![one_pattern(non_empty_strings(arguments, "queries")?)],
-        path: path_or_working_directory(arguments, "path")?,
+        queries: vec![one_pattern(single_line_queries(arguments)?)],
+        path: path_or_working_directory(arguments, "path", WORKING_DIRECTORY)?,
     }))
+}
+
+/// The queries, refused when one holds a newline: `git grep` and `grep` split a pattern at each
+/// newline into several, and an empty piece matches every line, while the local search outside a
+/// git repository keeps the newline in the pattern.
+fn single_line_queries(arguments: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let queries = non_empty_strings(arguments, "queries")?;
+    match queries.iter().position(|query| query.contains('\n')) {
+        Some(index) => Err(format!(
+            "`queries[{index}]` contains a line break. grep matches one line at a time, so a \
+             pattern cannot span lines: give several patterns as separate elements of `queries`"
+        )),
+        None => Ok(queries),
+    }
 }
 
 /// One pattern that matches what any of `queries` matches. Outside a git repository the client's
@@ -129,14 +148,12 @@ fn matches(files: &[GrepFileMatch]) -> String {
         .into_iter()
         .map(|(path, numbers)| file_line(path, &numbers))
         .collect();
-    let (mut text, left_out) = capped_lines(&lines, usize::MAX, MAX_RESULT_BYTES);
-    if left_out > 0 {
-        text.push_str(&format!(
-            "\n\n[Cut short: {left_out} more files with matches not shown. Narrow the path or the \
-             queries.]"
-        ));
-    }
-    text
+    capped_lines(&lines, usize::MAX, MAX_RESULT_BYTES, |left_out| {
+        format!(
+            "[Cut short: {} with matches not shown. Narrow the path or the queries.]",
+            more(left_out, "file")
+        )
+    })
 }
 
 fn file_line(path: &str, numbers: &BTreeSet<u32>) -> String {
@@ -151,8 +168,8 @@ fn file_line(path: &str, numbers: &BTreeSet<u32>) -> String {
     let mut line = format!("{path}: {}", listed.join(", "));
     if numbers.len() > MAX_LINES_PER_FILE {
         line.push_str(&format!(
-            " and {} more lines",
-            numbers.len() - MAX_LINES_PER_FILE
+            " and {}",
+            more(numbers.len() - MAX_LINES_PER_FILE, "line")
         ));
     }
     line
