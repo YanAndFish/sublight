@@ -64,6 +64,7 @@ use crate::ai::blocklist::hooks::test_utils::{
 use crate::ai::blocklist::{
     AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RecordingController,
     RequestInput, ResponseStream, ResponseStreamId, ShellCommandExecutor,
+    ShellCommandExecutorEvent,
 };
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::ActionPermission;
@@ -2714,7 +2715,16 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(offered, ["read_files", "grep", "file_glob"]);
+        assert_eq!(
+            offered,
+            [
+                "read_files",
+                "grep",
+                "file_glob",
+                "run_shell_command",
+                "read_command_output"
+            ]
+        );
         let tool_messages: Vec<_> = third["messages"]
             .as_array()
             .unwrap()
@@ -4218,10 +4228,7 @@ fn start_long_running_command(
     app: &mut App,
     harness: &ControllerHarness,
 ) -> (Arc<FairMutex<TerminalModel>>, BlockId) {
-    // A read that sees its command finish reports to this singleton, which only the app registers.
-    if !app.read(|ctx| ctx.has_singleton_model::<RecordingController>()) {
-        app.add_singleton_model(|_| RecordingController::new());
-    }
+    register_recording_controller(app);
     let terminal_model = harness.terminal.read(app, |view, _| view.model.clone());
     let block_id = {
         let mut model = terminal_model.lock();
@@ -4231,6 +4238,14 @@ fn start_long_running_command(
     (terminal_model, block_id)
 }
 
+/// Commands, and reads that see their command finish, report to this singleton, which only the app
+/// registers.
+fn register_recording_controller(app: &mut App) {
+    if !app.read(|ctx| ctx.has_singleton_model::<RecordingController>()) {
+        app.add_singleton_model(|_| RecordingController::new());
+    }
+}
+
 /// A first turn whose only call is a read of the running command `block_id`.
 fn read_turn(
     app: &mut App,
@@ -4238,15 +4253,29 @@ fn read_turn(
     conversation_id: AIConversationId,
     block_id: &BlockId,
 ) {
+    call_turn(
+        app,
+        harness,
+        conversation_id,
+        "wait for the server",
+        read_call("read-1", &block_id.to_string()),
+    );
+}
+
+/// A first turn that asks `query` and whose only output is `call`.
+fn call_turn(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    query: &str,
+    call: Kind,
+) {
     let optimistic_root = optimistic_root_id(app, conversation_id);
     let (_, stream) = start_request(
         app,
         harness,
         conversation_id,
-        vec![(
-            optimistic_root,
-            vec![user_query_input("wait for the server")],
-        )],
+        vec![(optimistic_root, vec![user_query_input(query)])],
     );
     emit(
         app,
@@ -4258,13 +4287,8 @@ fn read_turn(
                 add(
                     ROOT,
                     vec![
-                        message("m-uq-1", ROOT, "req-1", user_query("wait for the server")),
-                        message(
-                            "m-read-1",
-                            ROOT,
-                            "req-1",
-                            read_call("read-1", &block_id.to_string()),
-                        ),
+                        message("m-uq-1", ROOT, "req-1", user_query(query)),
+                        message("m-call-1", ROOT, "req-1", call),
                     ],
                 ),
             ]),
@@ -4536,4 +4560,318 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
             );
         });
     });
+}
+
+/// Records the commands the pane's shell command executor hands to the terminal to run.
+struct ExecutedCommands {
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+impl Entity for ExecutedCommands {
+    type Event = ();
+}
+
+fn record_executed_commands(
+    app: &mut App,
+    harness: &ControllerHarness,
+) -> (ModelHandle<ExecutedCommands>, Arc<Mutex<Vec<String>>>) {
+    let executor = harness.terminal.read(app, |view, ctx| {
+        view.ai_action_model()
+            .as_ref(ctx)
+            .shell_command_executor(ctx)
+    });
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let recorder = app.add_model(|ctx: &mut ModelContext<ExecutedCommands>| {
+        ctx.subscribe_to_model(&executor, |me, _, event, _| {
+            if let ShellCommandExecutorEvent::ExecuteCommand { command, .. } = event {
+                me.commands.lock().unwrap().push(command.clone());
+            }
+        });
+        ExecutedCommands {
+            commands: commands.clone(),
+        }
+    });
+    (recorder, commands)
+}
+
+/// Approves the pending action `id` the way the confirmation card's run button does.
+fn approve(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    id: &AIAgentActionId,
+) {
+    harness.terminal.update(app, |view, ctx| {
+        view.ai_action_model().update(ctx, |actions, ctx| {
+            actions.execute_action(id, conversation_id, ctx)
+        });
+    });
+}
+
+/// The acceptance point of design section 5.5: the harness's real `run_shell_command` round reaches
+/// the controller marked risky and not read-only, so in the default profile of a logged-out pane it
+/// waits for the user instead of running, and nothing reaches the terminal. Once approved, the
+/// command goes to the terminal wrapped for the pager the model said it opens. The test pane has no
+/// shell behind its terminal, so the command never runs there and no result comes back; the wrapped
+/// command runs in real shells instead, to show which exit code the terminal would report.
+#[test]
+fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_terminal() {
+    const COMMAND: &str = "ls /sublight-no-such-directory";
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let arguments = serde_json::json!({ "command": COMMAND, "uses_pager": true }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                chat_call("Let me look.", "call_run", "run_shell_command", &arguments)
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        LOCAL_MODEL.to_owned(),
+                        None,
+                        Some(LOCAL_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let (_recorder, executed) = record_executed_commands(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("what is in there?")],
+        )
+        .await;
+        settle(&mut app, |app| {
+            matches!(
+                conversation_status(app, conversation_id),
+                Some(ConversationStatus::Blocked { .. })
+            )
+        })
+        .await;
+
+        let id = with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().next().expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let action = output.actions().next().expect("the call is an action");
+            assert!(
+                matches!(
+                    &action.action,
+                    AIAgentActionType::RequestCommandOutput {
+                        command,
+                        is_risky: Some(true),
+                        is_read_only: Some(false),
+                        uses_pager: Some(true),
+                        wait_until_completion: true,
+                        ..
+                    } if command == COMMAND
+                ),
+                "{:?}",
+                action.action
+            );
+            action.id.clone()
+        });
+        Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION).await;
+        let_background_work_settle(&mut app).await;
+        let status = action_status(&app, &harness, &id);
+        assert!(
+            matches!(status, Some(AIActionStatus::Blocked)),
+            "{status:?}"
+        );
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "nothing reaches the terminal before the user approves"
+        );
+
+        register_recording_controller(&mut app);
+        approve(&mut app, &harness, conversation_id, &id);
+        settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
+
+        let wrapped = executed.lock().unwrap().clone();
+        assert_eq!(wrapped, [format!("({COMMAND}) | command cat")]);
+        for shell in [["/bin/bash", "-c"], ["/bin/zsh", "-fc"]] {
+            let exit_code = |command: &str| {
+                command::blocking::Command::new(shell[0])
+                    .args([shell[1], command])
+                    .output()
+                    .expect("the shell runs")
+                    .status
+                    .code()
+            };
+            assert_ne!(exit_code(COMMAND), Some(0), "{shell:?}");
+            assert_eq!(
+                exit_code(&wrapped[0]),
+                Some(0),
+                "{shell:?}: the pipe's exit code is that of `cat`"
+            );
+        }
+    });
+}
+
+/// A read that waits a number of seconds returns as soon as its command ends, well before the
+/// time is up.
+#[test]
+fn a_timed_read_returns_as_soon_as_the_command_ends() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (terminal_model, block_id) = start_long_running_command(&mut app, &harness);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let timed_read = Kind::ToolCall(api::message::ToolCall {
+            tool_call_id: "read-1".to_owned(),
+            tool: Some(Tool::ReadShellCommandOutput(
+                api::message::tool_call::ReadShellCommandOutput {
+                    command_id: block_id.to_string(),
+                    delay: Some(Delay::Duration(prost_types::Duration {
+                        seconds: 60,
+                        nanos: 0,
+                    })),
+                },
+            )),
+        });
+        call_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "wait a minute for the server",
+            timed_read,
+        );
+        let read = AIAgentActionId::from("read-1".to_owned());
+        settle(&mut app, |app| {
+            matches!(
+                action_status(app, &harness, &read),
+                Some(AIActionStatus::RunningAsync)
+            )
+        })
+        .await;
+        Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION).await;
+        let_background_work_settle(&mut app).await;
+        let status = action_status(&app, &harness, &read);
+        assert!(
+            matches!(status, Some(AIActionStatus::RunningAsync)),
+            "{status:?}"
+        );
+
+        let ended = Instant::now();
+        terminal_model.lock().finish_block();
+        report_precmd(&mut app, &harness);
+        settle(&mut app, |app| {
+            action_result(app, &harness, &read).is_some()
+        })
+        .await;
+
+        assert!(
+            ended.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            ended.elapsed()
+        );
+        let result = action_result(&app, &harness, &read).expect("the read returned");
+        assert!(
+            matches!(
+                &result.result,
+                AIAgentActionResultType::ReadShellCommandOutput(
+                    ReadShellCommandOutputResult::CommandFinished { block_id: finished, .. }
+                ) if *finished == block_id
+            ),
+            "{:?}",
+            result.result
+        );
+    });
+}
+
+/// A command approved while another one runs does not start. Its result names the running
+/// command, which the harness's text tells the model to read.
+#[test]
+fn a_command_approved_while_another_runs_comes_back_busy_naming_the_running_one() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let (_terminal_model, running) = start_long_running_command(&mut app, &harness);
+        let conversation_id = new_conversation(&mut app, &harness);
+        call_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "list the files",
+            harness_shell_call("call-1", "ls"),
+        );
+        let call = AIAgentActionId::from("call-1".to_owned());
+        settle(&mut app, |app| {
+            matches!(
+                action_status(app, &harness, &call),
+                Some(AIActionStatus::Blocked)
+            )
+        })
+        .await;
+
+        approve(&mut app, &harness, conversation_id, &call);
+        settle(&mut app, |app| {
+            action_result(app, &harness, &call).is_some()
+        })
+        .await;
+
+        let result = action_result(&app, &harness, &call).expect("the command returned");
+        assert_eq!(
+            result.result,
+            AIAgentActionResultType::RequestCommandOutput(
+                RequestCommandOutputResult::TerminalBusy {
+                    command: "ls".to_owned(),
+                    block_id: running.clone(),
+                }
+            )
+        );
+        let sent = SentResult::try_from(RequestCommandOutputResult::TerminalBusy {
+            command: "ls".to_owned(),
+            block_id: running.clone(),
+        });
+        assert!(
+            matches!(
+                &sent,
+                Ok(SentResult::RunShellCommand(api::RunShellCommandResult {
+                    command,
+                    result: Some(api::run_shell_command_result::Result::TerminalBusy(busy)),
+                    ..
+                })) if command == "ls" && busy.running_command_id == running.to_string()
+            ),
+            "{sent:?}"
+        );
+    });
+}
+
+/// A denylisted command only comes back as a result where no one is asked; the result says why.
+#[test]
+fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
+    let sent = SentResult::try_from(RequestCommandOutputResult::Denylisted {
+        command: "curl example.com".to_owned(),
+    });
+
+    assert!(
+        matches!(
+            &sent,
+            Ok(SentResult::RunShellCommand(api::RunShellCommandResult {
+                command,
+                result: Some(api::run_shell_command_result::Result::PermissionDenied(
+                    api::PermissionDenied {
+                        reason: Some(api::permission_denied::Reason::DenylistedCommand(())),
+                    }
+                )),
+                ..
+            })) if command == "curl example.com"
+        ),
+        "{sent:?}"
+    );
 }
