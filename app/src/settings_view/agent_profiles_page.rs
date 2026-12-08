@@ -85,7 +85,7 @@ use crate::view_components::{
     WarningBoxConfig, render_warning_box,
 };
 use crate::workspaces::user_workspaces::{ResolvedTeamScope, TeamContext, UserWorkspacesEvent};
-use crate::{TelemetryEvent, UserWorkspaces, send_telemetry_from_ctx};
+use crate::{TelemetryEvent, UserWorkspaces, offline_ui, send_telemetry_from_ctx};
 
 const AI_SETTINGS_DROPDOWN_WIDTH: f32 = 250.;
 const AI_SETTINGS_DROPDOWN_MAX_HEIGHT: f32 = 250.;
@@ -929,7 +929,7 @@ impl AgentProfilesPageView {
         // This page is multi-section: it renders its own subheader-sized
         // section titles inside each widget, so it gets no page-level title,
         // in either arm below.
-        if FeatureFlag::UsageBasedPricing.is_enabled() {
+        if FeatureFlag::UsageBasedPricing.is_enabled() || offline_ui::hides_ai_usage_summary() {
             PageType::new_monolith(AgentsWidget::default(), None, true)
         } else {
             let widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
@@ -3245,3 +3245,7 @@ impl AgentsWidget {
 #[cfg(test)]
 #[path = "agent_profiles_page_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agent_profiles_page_offline_tests.rs"]
+mod offline_tests;

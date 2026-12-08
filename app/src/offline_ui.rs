@@ -26,7 +26,6 @@ const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Teams,
     SettingsSection::WarpDrive,
     SettingsSection::WarpAgent,
-    SettingsSection::AgentProfiles,
     SettingsSection::Knowledge,
     SettingsSection::CodeIndexing,
     SettingsSection::CloudEnvironments,
@@ -232,6 +231,12 @@ pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
     } else {
         section
     }
+}
+
+/// Whether the profiles settings page leaves out the AI credit usage summary, which the server
+/// reports.
+pub fn hides_ai_usage_summary() -> bool {
+    is_offline()
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
@@ -490,3 +495,7 @@ mod tests;
 #[cfg(test)]
 #[path = "offline_ui_cards_tests.rs"]
 mod cards_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_profiles_tests.rs"]
+mod profiles_tests;

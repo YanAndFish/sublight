@@ -774,6 +774,7 @@ fn the_models_page_takes_the_agent_page_place_offline() {
         agents_subpages(&nav_items),
         [
             SettingsSection::AgentModels,
+            SettingsSection::AgentProfiles,
             SettingsSection::AgentMCPServers,
             SettingsSection::ThirdPartyCLIAgents,
         ]
@@ -785,6 +786,10 @@ fn the_models_page_takes_the_agent_page_place_offline() {
     assert_eq!(
         visible_settings_section(SettingsSection::AgentModels),
         SettingsSection::AgentModels
+    );
+    assert_eq!(
+        visible_settings_section(SettingsSection::AgentProfiles),
+        SettingsSection::AgentProfiles
     );
 }
 
