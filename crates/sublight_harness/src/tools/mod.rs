@@ -1,9 +1,12 @@
 //! The tools the model can call. Each tool lives in a file of its own and is listed in [`TOOLS`];
 //! a request offers the ones the client declared in it.
 
+mod command_results;
 mod file_glob;
 mod grep;
+mod read_command_output;
 mod read_files;
+mod run_shell_command;
 
 use std::collections::HashSet;
 
@@ -49,7 +52,13 @@ pub(crate) struct Tool {
     pub(crate) no_result: fn(&Map<String, Value>) -> String,
 }
 
-const TOOLS: &[Tool] = &[read_files::TOOL, grep::TOOL, file_glob::TOOL];
+const TOOLS: &[Tool] = &[
+    read_files::TOOL,
+    grep::TOOL,
+    file_glob::TOOL,
+    run_shell_command::TOOL,
+    read_command_output::TOOL,
+];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
 pub(crate) fn offered(supported_tools: &[i32]) -> Vec<&'static Tool> {

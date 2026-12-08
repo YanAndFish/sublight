@@ -57,7 +57,27 @@ fn a_request_offers_the_tools_its_client_declared() {
         "the old file glob is not the one offered"
     );
     assert!(names(&[]).is_empty());
-    assert!(names(&[api::ToolType::RunShellCommand]).is_empty());
+    assert_eq!(
+        names(&[
+            api::ToolType::ReadShellCommandOutput,
+            api::ToolType::RunShellCommand,
+            api::ToolType::Grep,
+            api::ToolType::ReadFiles,
+            api::ToolType::FileGlobV2,
+        ]),
+        [
+            "read_files",
+            "grep",
+            "file_glob",
+            "run_shell_command",
+            "read_command_output"
+        ],
+        "the command tools come after the others"
+    );
+    assert_eq!(
+        names(&[api::ToolType::WriteToLongRunningShellCommand]),
+        Vec::<&str>::new()
+    );
 }
 
 #[test]
@@ -146,6 +166,30 @@ fn a_result_reads_according_to_the_stored_arguments_of_its_call_even_broken_ones
             "{several_or_unknown}"
         );
     }
+}
+
+#[test]
+fn a_read_of_a_command_without_a_result_says_the_command_may_still_be_running() {
+    let read = call("read_command_output", r#"{"command_id": "blk-4"}"#);
+
+    for missing in [None, Some(&Outcome::Cancel(()))] {
+        let text = result_text(&read, missing);
+        assert!(
+            text.starts_with("The read of command `blk-4` was cancelled before it returned"),
+            "{text}"
+        );
+        assert!(text.contains("may still be running"), "{text}");
+    }
+    let broken = call("read_command_output", r#"{"command_id": "#);
+    assert!(result_text(&broken, None).starts_with("The read was cancelled"));
+}
+
+#[test]
+fn a_command_without_a_result_reads_as_not_run() {
+    let run = call("run_shell_command", r#"{"command": "ls"}"#);
+
+    assert_eq!(result_text(&run, None), CANCELLED);
+    assert_eq!(result_text(&run, Some(&Outcome::Cancel(()))), CANCELLED);
 }
 
 #[test]
