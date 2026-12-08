@@ -219,7 +219,8 @@ impl GrepExecutor {
 
         BlocklistAIPermissions::handle(ctx)
             .as_ref(ctx)
-            .can_read_files_with_conversation(
+            .can_read_files_in_session(
+                &self.active_session,
                 &conversation_id,
                 vec![PathBuf::from(absolute_path)],
                 Some(self.terminal_view_id),

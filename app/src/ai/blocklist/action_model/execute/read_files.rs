@@ -59,7 +59,8 @@ impl ReadFilesExecutor {
         let shell = self.active_session.as_ref(ctx).shell_launch_data(ctx);
 
         BlocklistAIPermissions::as_ref(ctx)
-            .can_read_files_with_conversation(
+            .can_read_files_in_session(
+                &self.active_session,
                 &conversation_id,
                 locations
                     .iter()

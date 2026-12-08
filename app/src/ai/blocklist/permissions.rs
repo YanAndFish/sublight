@@ -1272,6 +1272,9 @@ pub(crate) fn is_agent_mode_autonomy_allowed<S: TeamScope + ?Sized>(
     UserWorkspaces::as_ref(ctx).is_ai_autonomy_allowed(scope)
 }
 
+#[path = "read_scope.rs"]
+mod read_scope;
+
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
 mod tests;
