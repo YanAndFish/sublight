@@ -240,9 +240,7 @@ fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {
 
 /// The time between two stored messages, when both carry a time and the later one is not earlier.
 fn between(from: Option<&api::Message>, to: Option<&api::Message>) -> Option<Duration> {
-    let time = |message: Option<&api::Message>| {
-        SystemTime::try_from(message?.timestamp.clone()?).ok()
-    };
+    let time = |message: Option<&api::Message>| SystemTime::try_from(message?.timestamp?).ok();
     time(to)?.duration_since(time(from)?).ok()
 }
 

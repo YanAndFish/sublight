@@ -188,7 +188,9 @@ pub(crate) fn waited_text(
         Some(Outcome::RunShellCommand(result)) => (
             edited(&result.command, &arguments),
             match &result.result {
-                Some(Ran::LongRunningCommandSnapshot(snapshot)) => Some(snapshot.command_id.as_str()),
+                Some(Ran::LongRunningCommandSnapshot(snapshot)) => {
+                    Some(snapshot.command_id.as_str())
+                }
                 Some(Ran::CommandFinished(_) | Ran::PermissionDenied(_) | Ran::TerminalBusy(_))
                 | None => None,
             },
@@ -236,7 +238,10 @@ pub(crate) fn waited_text(
         Some(Read::CommandFinished(finished)) => edited + &command_results::finished(finished),
         Some(Read::LongRunningCommandSnapshot(snapshot)) => {
             let waited = waited.map_or_else(String::new, |waited| {
-                format!("This call waited {} for the command to end.\n", spoken(waited))
+                format!(
+                    "This call waited {} for the command to end.\n",
+                    spoken(waited)
+                )
             });
             edited + &waited + &command_results::still_running(snapshot)
         }

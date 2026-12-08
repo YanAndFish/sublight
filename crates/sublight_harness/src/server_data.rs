@@ -56,5 +56,7 @@ impl ServerData {
 /// `time` as stored in a [`Wait`]; a time before the epoch stores as the epoch.
 pub(crate) fn to_millis(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }

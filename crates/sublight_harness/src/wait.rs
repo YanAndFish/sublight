@@ -29,7 +29,10 @@ pub(crate) struct Hop {
 /// Where a wait stands when a snapshot arrives.
 enum Stage {
     /// The model's command came back still running: a wait starts.
-    Start { for_call: String, expected: Duration },
+    Start {
+        for_call: String,
+        expected: Duration,
+    },
     /// A read of a wait came back with the command still running.
     Continue(Wait),
 }
@@ -110,7 +113,10 @@ fn still_running(before: &[api::Message], message: &api::Message) -> Option<(Str
         return None;
     };
     let command_id = snapshot_command_id(result.result.as_ref()?)?;
-    if command_id.is_empty() || before.iter().any(|earlier| answers(earlier, &result.tool_call_id))
+    if command_id.is_empty()
+        || before
+            .iter()
+            .any(|earlier| answers(earlier, &result.tool_call_id))
     {
         return None;
     }

@@ -4898,7 +4898,12 @@ fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
                 let mut bodies = recorded.lock().unwrap();
                 bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
                 match bodies.len() {
-                    1 => chat_call("Let me start it.", "call_run", "run_shell_command", &arguments),
+                    1 => chat_call(
+                        "Let me start it.",
+                        "call_run",
+                        "run_shell_command",
+                        &arguments,
+                    ),
                     _ => chat_answer(&["It stopped."]),
                 }
             })
@@ -4944,7 +4949,12 @@ fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
         let run = with_conversation(&app, conversation_id, |conversation| {
             let exchange = conversation.root_task_exchanges().next().expect("exchange");
             let output = exchange.output_status.output().expect("output").get();
-            output.actions().next().expect("the call is an action").id.clone()
+            output
+                .actions()
+                .next()
+                .expect("the call is an action")
+                .id
+                .clone()
         });
         approve(&mut app, &harness, conversation_id, &run);
         settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
@@ -5065,7 +5075,8 @@ fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
             assert_eq!(added[1]["tool_call_id"], "call_run");
             let result = added[1]["content"].as_str().unwrap();
             assert!(
-                result.starts_with("Exit code: 0\nOutput:\n") && result.contains("listening on 3000"),
+                result.starts_with("Exit code: 0\nOutput:\n")
+                    && result.contains("listening on 3000"),
                 "{result}"
             );
         }

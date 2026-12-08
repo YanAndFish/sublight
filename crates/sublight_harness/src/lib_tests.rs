@@ -3104,7 +3104,6 @@ fn with_commands(request: api::Request) -> api::Request {
     )
 }
 
-
 /// A `RunShellCommand` result as the client sends it for a command still running as `command_id`.
 #[allow(deprecated)]
 fn command_snapshot(tool_call_id: &str, command: &str, command_id: &str) -> UserInputKind {
@@ -3207,7 +3206,11 @@ fn command_started(harness: &Harness) -> (Store, String) {
 }
 
 /// Sends `items` on the conversation in `store` and applies the answer.
-fn send(harness: &Harness, store: &mut Store, items: Vec<UserInputKind>) -> Vec<api::ResponseEvent> {
+fn send(
+    harness: &Harness,
+    store: &mut Store,
+    items: Vec<UserInputKind>,
+) -> Vec<api::ResponseEvent> {
     let events = harness.run(with_commands(store.request(inputs(items, None))));
     store.apply(&events);
     events
@@ -3220,14 +3223,20 @@ fn wait_read(events: &[api::ResponseEvent]) -> (String, String, Delay) {
     let [(call, model_call)] = calls.as_slice() else {
         panic!("expected one read, got {calls:?}");
     };
-    assert_eq!(*model_call, None, "the harness sends the read, not the model");
+    assert_eq!(
+        *model_call, None,
+        "the harness sends the read, not the model"
+    );
     let Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)) = &call.tool else {
-        panic!("expected a ReadShellCommandOutput call, got {:?}", call.tool);
+        panic!(
+            "expected a ReadShellCommandOutput call, got {:?}",
+            call.tool
+        );
     };
     (
         call.tool_call_id.clone(),
         read.command_id.clone(),
-        read.delay.clone().expect("the read says how long to wait"),
+        read.delay.expect("the read says how long to wait"),
     )
 }
 
@@ -3264,7 +3273,11 @@ fn a_snapshot_of_a_command_the_model_ran_is_answered_with_a_read_of_it_and_no_mo
         vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
     );
 
-    assert_eq!(model_calls_made(&harness), 1, "only the first request called the model");
+    assert_eq!(
+        model_calls_made(&harness),
+        1,
+        "only the first request called the model"
+    );
     assert_eq!(
         shape(&events),
         ["init", "add_messages", "add_messages", "finished"]
@@ -3315,7 +3328,11 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
     let hop = send(
         &harness,
         &mut store,
-        vec![command_snapshot(&run_id, "npm run dev -- --port 4000", "blk-1")],
+        vec![command_snapshot(
+            &run_id,
+            "npm run dev -- --port 4000",
+            "blk-1",
+        )],
     );
     let (first_read, _, _) = wait_read(&hop);
     harness.clock.advance(secs(120));
@@ -3334,7 +3351,12 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
     send(
         &harness,
         &mut store,
-        vec![read_finished(&second_read, "blk-1", "listening on 4000\nbye\n", 0)],
+        vec![read_finished(
+            &second_read,
+            "blk-1",
+            "listening on 4000\nbye\n",
+            0,
+        )],
     );
     let restored = store.restored();
     store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
@@ -3357,7 +3379,11 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
         .flat_map(|calls| calls.as_array().unwrap())
         .map(|call| call["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(calls, ["run_shell_command"], "the reads are no calls of their own");
+    assert_eq!(
+        calls,
+        ["run_shell_command"],
+        "the reads are no calls of their own"
+    );
     assert_eq!(
         tool_messages(&sent),
         [&json!({
@@ -3597,7 +3623,9 @@ fn a_wait_cut_short_by_a_new_message_is_cancelled_and_reads_as_cancelled_ever_af
     );
     let (read, _, _) = wait_read(&hop);
 
-    let events = harness.run(with_commands(store.request(query_input("never mind", None))));
+    let events = harness.run(with_commands(
+        store.request(query_input("never mind", None)),
+    ));
     store.apply(&events);
     // Should a result of the read still come after its cancel, the model goes on reading the cancel.
     harness.clock.advance(secs(120));
@@ -3627,7 +3655,11 @@ fn a_wait_cut_short_by_a_new_message_is_cancelled_and_reads_as_cancelled_ever_af
         written,
         [format!("cancel {read}"), "query never mind".to_owned()]
     );
-    assert_eq!(model_calls_made(&harness), 4, "a late read result waits no more");
+    assert_eq!(
+        model_calls_made(&harness),
+        4,
+        "a late read result waits no more"
+    );
     let sent: Vec<_> = (1..4)
         .map(|index| chat_messages_sent(&harness, index))
         .collect();
@@ -3685,7 +3717,12 @@ fn a_command_interrupted_while_waited_for_reaches_the_model_with_exit_code_130()
     send(
         &harness,
         &mut store,
-        vec![read_finished(&read, "blk-1", "listening on 3000\n^C\n", 130)],
+        vec![read_finished(
+            &read,
+            "blk-1",
+            "listening on 3000\n^C\n",
+            130,
+        )],
     );
 
     assert_eq!(model_calls_made(&harness), 2);
@@ -3777,10 +3814,13 @@ fn the_other_results_of_the_batch_go_back_at_once_and_reach_the_model_after_the_
             )
         })
         .collect();
-    assert_eq!(results[..2], [
-        ("call_f", "File: /repo/a.rs\n1|alpha"),
-        ("call_c", "Exit code: 0\nOutput:\nbye"),
-    ]);
+    assert_eq!(
+        results[..2],
+        [
+            ("call_f", "File: /repo/a.rs\n1|alpha"),
+            ("call_c", "Exit code: 0\nOutput:\nbye"),
+        ]
+    );
     assert_eq!(results[2].0, "call_d");
     assert!(
         results[2].1.starts_with("The call has no result."),
@@ -3788,7 +3828,6 @@ fn the_other_results_of_the_batch_go_back_at_once_and_reach_the_model_after_the_
         results[2].1
     );
 }
-
 
 #[test]
 fn a_read_left_without_a_result_reaches_the_model_as_possibly_still_running() {

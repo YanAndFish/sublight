@@ -354,10 +354,19 @@ fn results_of_other_tools_are_not_this_tools_to_render() {
 #[test]
 fn a_stored_call_expects_its_own_duration_or_the_default() {
     for (arguments, seconds) in [
-        (r#"{"command": "make", "expected_duration_seconds": 30}"#, 30),
+        (
+            r#"{"command": "make", "expected_duration_seconds": 30}"#,
+            30,
+        ),
         (r#"{"command": "make"}"#, 600),
-        (r#"{"command": "make", "expected_duration_seconds": "soon"}"#, 600),
-        (r#"{"command": "make", "expected_duration_seconds": 0}"#, 600),
+        (
+            r#"{"command": "make", "expected_duration_seconds": "soon"}"#,
+            600,
+        ),
+        (
+            r#"{"command": "make", "expected_duration_seconds": 0}"#,
+            600,
+        ),
         ("[]", 600),
         ("not json", 600),
     ] {
@@ -436,7 +445,9 @@ fn a_wait_a_hook_denied_says_why_and_that_the_command_may_still_run() {
 
 #[test]
 fn a_wait_says_how_long_it_went_on_only_when_the_command_was_still_running() {
-    let running = read(Read::LongRunningCommandSnapshot(snapshot("still listening")));
+    let running = read(Read::LongRunningCommandSnapshot(snapshot(
+        "still listening",
+    )));
     let finished = read(Read::CommandFinished(finished("bye\n", 0)));
 
     assert!(
