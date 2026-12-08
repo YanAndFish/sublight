@@ -4876,12 +4876,9 @@ fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
     );
 }
 
-/// The harness's real answer to a command that comes back still running goes through the
-/// controller: it calls no model and adds one read of the command, which the controller runs at
-/// once. When the command ends, the read's result goes back and the model sees one call with its
-/// final result. The test pane has no shell, so the command's block is simulated in the terminal
-/// model and tied to the call, as the terminal ties an agent's command to its block; the snapshot
-/// and the final result are the executor's own.
+/// The test pane has no shell, so the command's block is simulated in the terminal model and tied
+/// to the call, as the terminal ties an agent's command to its block; the snapshot and the final
+/// result are the executor's own.
 #[test]
 fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
     App::test((), |mut app| async move {

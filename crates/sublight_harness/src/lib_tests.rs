@@ -3187,10 +3187,8 @@ fn read_finished(
     })
 }
 
-/// `run_shell_command` arguments that expect the command to take five minutes.
 const RUN_ARGS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 300}"#;
 
-/// A round that runs `arguments` as the call `call_c`.
 fn running(arguments: &str) -> Canned {
     calling(&[("call_c", "run_shell_command", arguments)], "tool_calls")
 }
@@ -3205,7 +3203,6 @@ fn command_started(harness: &Harness) -> (Store, String) {
     (store, id)
 }
 
-/// Sends `items` on the conversation in `store` and applies the answer.
 fn send(
     harness: &Harness,
     store: &mut Store,
@@ -3254,7 +3251,6 @@ fn only_tool_text(harness: &Harness) -> String {
     result["content"].as_str().unwrap().to_owned()
 }
 
-/// The text the model reads for a command whose wait was cut short by a new message or a restart.
 const WAIT_CANCELLED: &str = "The command started, and this call waited for it to end, but the \
                               wait was cancelled before it returned a result, for example because \
                               the user sent a new message or the app restarted. The command \
