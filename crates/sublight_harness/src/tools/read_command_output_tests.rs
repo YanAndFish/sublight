@@ -5,7 +5,6 @@ use api::read_shell_command_output_result::Result as Read;
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::super::command_results::{self, COMMAND_ID_LINE};
 use super::TOOL;
 
 fn object(arguments: Value) -> Map<String, Value> {
@@ -56,11 +55,8 @@ fn the_model_sees_a_command_id_and_an_optional_wait() {
 
 #[test]
 fn the_description_says_where_the_id_comes_from_and_what_each_wait_does() {
-    assert!(
-        TOOL.description
-            .contains(&format!("`{}` line", COMMAND_ID_LINE.trim_end()))
-    );
     for needed in [
+        "the id on the `Command id:` line",
         "Leave out `wait_seconds` to wait until the command ends, for up to 120 seconds",
         "`wait_seconds: 0` returns the output so far at once",
         "120 at most, and returns as soon as the command ends",
@@ -162,17 +158,23 @@ fn a_finished_or_running_command_reads_like_a_command_result() {
 
     assert_eq!(
         rendered(
-            &result(Some(Read::CommandFinished(finished.clone()))),
+            &result(Some(Read::CommandFinished(finished))),
             arguments.clone()
         ),
-        command_results::finished(&finished)
+        "Exit code: 130\nThe user most likely interrupted this command. Do not run it again on \
+         your own: ask the user whether it is still needed.\nOutput:\nbye"
     );
     assert_eq!(
         rendered(
-            &result(Some(Read::LongRunningCommandSnapshot(snapshot.clone()))),
+            &result(Some(Read::LongRunningCommandSnapshot(snapshot))),
             arguments
         ),
-        command_results::still_running(&snapshot)
+        "The command was still running when this result was taken.\nCommand id: blk-1\nOutput so \
+         far:\nstill listening\n\nYou have no tool that writes input to a running command. To \
+         keep waiting for it, call `read_command_output` with this command id. Until it ends the \
+         terminal is busy: do not send it again, and do not start another command. If it is \
+         waiting for input, tell the user: once this turn has ended, they can type into it \
+         themselves."
     );
 }
 

@@ -5,8 +5,7 @@ use api::run_shell_command_result::{Result as Ran, TerminalBusy};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::super::command_results;
-use super::{DENYLISTED, TOOL};
+use super::TOOL;
 
 fn object(arguments: Value) -> Map<String, Value> {
     let Value::Object(arguments) = arguments else {
@@ -206,30 +205,34 @@ fn malformed_arguments_say_what_is_wrong() {
 
 #[test]
 fn a_finished_command_reads_as_its_exit_code_and_output() {
-    let finished = finished("hello\n", 0);
-
     assert_eq!(
         rendered(
-            &result("echo hello", Ran::CommandFinished(finished.clone())),
+            &result("echo hello", Ran::CommandFinished(finished("hello\n", 0))),
             json!({ "command": "echo hello" })
         ),
-        command_results::finished(&finished)
+        "Exit code: 0\nOutput:\nhello"
     );
 }
 
 #[test]
 fn a_running_command_reads_as_its_snapshot() {
-    let snapshot = snapshot("listening on 3000");
-
     let text = rendered(
         &result(
             "npm run dev",
-            Ran::LongRunningCommandSnapshot(snapshot.clone()),
+            Ran::LongRunningCommandSnapshot(snapshot("listening on 3000")),
         ),
         json!({ "command": "npm run dev" }),
     );
 
-    assert_eq!(text, command_results::still_running(&snapshot));
+    assert_eq!(
+        text,
+        "The command was still running when this result was taken.\nCommand id: blk-1\nOutput so \
+         far:\nlistening on 3000\n\nYou have no tool that writes input to a running command. To \
+         keep waiting for it, call `read_command_output` with this command id. Until it ends the \
+         terminal is busy: do not send it again, and do not start another command. If it is \
+         waiting for input, tell the user: once this turn has ended, they can type into it \
+         themselves."
+    );
 }
 
 #[test]
@@ -318,9 +321,9 @@ fn a_denied_command_says_it_did_not_run() {
             &denied(Some(api::permission_denied::Reason::DenylistedCommand(()))),
             json!({ "command": "curl example.com" })
         ),
-        DENYLISTED
+        "Not run: the command matches the user's denylist of commands the agent may not run. Do \
+         not try another command that does the same; tell the user instead."
     );
-    assert!(DENYLISTED.starts_with("Not run: the command matches the user's denylist"));
     assert_eq!(
         rendered(&denied(None), json!({ "command": "curl example.com" })),
         "Not run: permission to run the command was denied."
