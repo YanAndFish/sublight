@@ -15,6 +15,7 @@ use super::{Tool, not_run};
 pub(super) const TOOL: Tool = Tool {
     name: "read_files",
     declared_as: api::ToolType::ReadFiles,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,

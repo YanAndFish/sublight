@@ -14,6 +14,7 @@ use super::{Tool, command_results, only_arguments};
 pub(super) const TOOL: Tool = Tool {
     name: "read_command_output",
     declared_as: api::ToolType::ReadShellCommandOutput,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,

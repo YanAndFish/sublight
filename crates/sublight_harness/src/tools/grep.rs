@@ -17,6 +17,7 @@ use super::{
 pub(super) const TOOL: Tool = Tool {
     name: "grep",
     declared_as: api::ToolType::Grep,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,

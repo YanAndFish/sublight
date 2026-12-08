@@ -20,6 +20,7 @@ use crate::server_data::ModelCall;
 pub(super) const TOOL: Tool = Tool {
     name: "run_shell_command",
     declared_as: api::ToolType::RunShellCommand,
+    one_per_batch: false,
     description: DESCRIPTION,
     parameters,
     parse,
