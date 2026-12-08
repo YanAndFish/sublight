@@ -267,7 +267,7 @@ fn spoken(duration: Duration) -> String {
     match duration.as_secs() {
         1 => "1 second".to_owned(),
         seconds @ 0..120 => format!("{seconds} seconds"),
-        seconds => format!("about {} minutes", (seconds + 30) / 60),
+        seconds => format!("about {} minutes", seconds.saturating_add(30) / 60),
     }
 }
 

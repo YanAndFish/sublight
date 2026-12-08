@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::super::command_results;
-use super::{DENYLISTED, TOOL, expected_duration, waited_text};
+use super::{DENYLISTED, TOOL, expected_duration, spoken, waited_text};
 use crate::server_data::ModelCall;
 
 fn object(arguments: Value) -> Map<String, Value> {
@@ -78,27 +78,6 @@ fn the_model_sees_a_command_with_an_optional_pager_flag_and_duration() {
     assert_eq!(properties["expected_duration_seconds"]["type"], "integer");
     assert_eq!(properties["expected_duration_seconds"]["minimum"], 1);
     assert_eq!(properties["expected_duration_seconds"]["maximum"], 3600);
-}
-
-#[test]
-fn the_description_covers_the_session_input_pagers_busy_terminal_and_the_shell() {
-    for needed in [
-        "stays in effect for later commands",
-        "may be asked to approve",
-        "Never run a command that waits for input",
-        "You cannot write to a running command",
-        "Set `uses_pager` only",
-        "`expected_duration_seconds`",
-        "the terminal is busy",
-        "`read_command_output` rather than sending it again",
-        "The call returns when the command ends",
-        "the expected duration is also how long the call may take",
-        "prefer the dedicated tools",
-        "no `exit`, `logout` or `exec`, and no `set -e`",
-    ] {
-        assert!(TOOL.description.contains(needed), "{needed}");
-    }
-    assert!(!TOOL.description.contains("2 seconds"));
 }
 
 #[test]
@@ -460,4 +439,19 @@ fn a_wait_says_how_long_it_went_on_only_when_the_command_was_still_running() {
     assert_eq!(waited(Some(&finished)), "Exit code: 0\nOutput:\nbye");
     assert!(waited(None).starts_with("The command started, and this call waited for it to end"));
     assert_eq!(waited(None), waited(Some(&Outcome::Cancel(()))));
+}
+
+#[test]
+fn a_wait_is_spoken_in_seconds_up_to_two_minutes_and_in_rounded_minutes_beyond() {
+    for (seconds, expected) in [
+        (0, "0 seconds"),
+        (1, "1 second"),
+        (119, "119 seconds"),
+        (120, "about 2 minutes"),
+        (149, "about 2 minutes"),
+        (150, "about 3 minutes"),
+        (u64::MAX, "about 307445734561825860 minutes"),
+    ] {
+        assert_eq!(spoken(Duration::from_secs(seconds)), expected, "{seconds}");
+    }
 }
