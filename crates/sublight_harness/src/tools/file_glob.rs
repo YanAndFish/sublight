@@ -7,7 +7,8 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::{
-    Tool, capped_lines, non_empty_strings, only_arguments, path_or_working_directory, quoted,
+    Tool, capped_lines, non_empty_strings, not_run, only_arguments, path_or_working_directory,
+    quoted,
 };
 
 pub(super) const TOOL: Tool = Tool {
@@ -17,6 +18,7 @@ pub(super) const TOOL: Tool = Tool {
     parameters,
     parse,
     render,
+    no_result: not_run,
 };
 
 const DESCRIPTION: &str = "Finds files by name below a directory and returns their absolute paths.
@@ -65,7 +67,7 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
 }
 
 fn glob(arguments: &Map<String, Value>) -> Result<FileGlobV2, String> {
-    only_arguments(arguments, ARGUMENTS)?;
+    only_arguments(arguments, &ARGUMENTS)?;
     let patterns = non_empty_strings(arguments, "patterns")?;
     // Outside a git repository the client matches patterns with `find -name`, which compares the
     // file name alone, so a pattern with a directory in it would silently match nothing.

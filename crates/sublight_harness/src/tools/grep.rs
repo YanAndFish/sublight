@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::{
-    Tool, capped_lines, non_empty_strings, only_arguments, path_or_working_directory, quoted,
+    Tool, capped_lines, non_empty_strings, not_run, only_arguments, path_or_working_directory,
+    quoted,
 };
 
 pub(super) const TOOL: Tool = Tool {
@@ -20,6 +21,7 @@ pub(super) const TOOL: Tool = Tool {
     parameters,
     parse,
     render,
+    no_result: not_run,
 };
 
 const DESCRIPTION: &str = "Searches the contents of files for lines that match regular \
@@ -77,7 +79,7 @@ fn parameters() -> Value {
 }
 
 fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
-    only_arguments(arguments, ARGUMENTS)?;
+    only_arguments(arguments, &ARGUMENTS)?;
     Ok(Action::Grep(Grep {
         queries: vec![one_pattern(non_empty_strings(arguments, "queries")?)],
         path: path_or_working_directory(arguments, "path")?,

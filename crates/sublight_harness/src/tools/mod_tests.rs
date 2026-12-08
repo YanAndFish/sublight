@@ -29,6 +29,7 @@ const GREP: Tool = Tool {
     parameters: grep_parameters,
     parse: grep_parse,
     render: grep_render,
+    no_result: not_run,
 };
 
 fn call(name: &str, arguments: &str) -> ModelCall {

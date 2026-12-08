@@ -10,7 +10,7 @@ use api::read_files_result::{FailedRead, Result as Read};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::Tool;
+use super::{Tool, not_run};
 
 pub(super) const TOOL: Tool = Tool {
     name: "read_files",
@@ -19,6 +19,7 @@ pub(super) const TOOL: Tool = Tool {
     parameters,
     parse,
     render,
+    no_result: not_run,
 };
 
 const DESCRIPTION: &str = "Reads files from the local filesystem and returns their contents.
