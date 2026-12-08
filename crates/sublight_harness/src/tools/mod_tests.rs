@@ -78,6 +78,57 @@ fn a_request_offers_the_tools_its_client_declared() {
         names(&[api::ToolType::WriteToLongRunningShellCommand]),
         Vec::<&str>::new()
     );
+    assert_eq!(
+        names(&[api::ToolType::ApplyFileDiffs]),
+        ["edit_files", "create_file"],
+        "one declared tool offers both"
+    );
+    assert_eq!(
+        names(&[
+            api::ToolType::ApplyFileDiffs,
+            api::ToolType::RunShellCommand,
+            api::ToolType::ReadFiles,
+        ]),
+        [
+            "read_files",
+            "run_shell_command",
+            "edit_files",
+            "create_file"
+        ],
+        "the file changing tools come last"
+    );
+}
+
+#[test]
+fn a_change_reads_the_same_whatever_its_stored_arguments_and_may_have_been_saved_without_one() {
+    let outcome = Outcome::ApplyFileDiffs(api::ApplyFileDiffsResult {
+        result: Some(api::apply_file_diffs_result::Result::Error(
+            api::apply_file_diffs_result::Error {
+                message: "/repo/a.rs does not exist. Is the path correct?".to_owned(),
+            },
+        )),
+    });
+
+    for name in ["edit_files", "create_file"] {
+        let good = result_text(
+            &call(name, r#"{"file_path": "/repo/a.rs"}"#),
+            Some(&outcome),
+        );
+        let broken = result_text(&call(name, r#"{"diffs": "#), Some(&outcome));
+        assert_eq!(good, broken, "{name}");
+        assert!(
+            good.starts_with("Error: /repo/a.rs does not exist."),
+            "{good}"
+        );
+        for missing in [None, Some(&Outcome::Cancel(()))] {
+            let text = result_text(&call(name, r#"{"diffs": "#), missing);
+            assert_ne!(text, CANCELLED, "{name}");
+            assert!(
+                text.contains("may also have been accepted and saved"),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]

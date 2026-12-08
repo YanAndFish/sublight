@@ -248,7 +248,7 @@ struct Line<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LineKind {
+pub(super) enum LineKind {
     /// The line that names the file of a read, or the blank line before it.
     Header,
     /// A line of the file, with its line number.
@@ -259,14 +259,14 @@ enum LineKind {
 
 /// The lines of a result, read by read.
 #[derive(Default)]
-struct Output<'a> {
+pub(super) struct Output<'a> {
     lines: Vec<Line<'a>>,
     parts: usize,
 }
 
 impl<'a> Output<'a> {
     /// Starts the lines of the next read, about `path`.
-    fn start(&mut self, path: &'a str) {
+    pub(super) fn start(&mut self, path: &'a str) {
         let part = self.parts;
         self.parts += 1;
         if part > 0 {
@@ -285,7 +285,7 @@ impl<'a> Output<'a> {
         });
     }
 
-    fn push(&mut self, kind: LineKind, text: String) {
+    pub(super) fn push(&mut self, kind: LineKind, text: String) {
         let last = self.lines.last().expect("a read starts with its header");
         let (path, part) = (last.path, last.part);
         self.lines.push(Line {
@@ -296,10 +296,19 @@ impl<'a> Output<'a> {
         });
     }
 
-    fn push_numbered<'l>(&mut self, first: u32, lines: impl Iterator<Item = &'l str>) {
+    pub(super) fn push_numbered<'l>(&mut self, first: u32, lines: impl Iterator<Item = &'l str>) {
         for (number, line) in (first..=u32::MAX).zip(lines) {
             self.push(LineKind::Numbered(number), format!("{number}|{line}"));
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The lines joined, cut short at [`MAX_RESULT_BYTES`].
+    pub(super) fn text(&self) -> String {
+        capped(&self.lines)
     }
 }
 
@@ -335,10 +344,10 @@ fn render_files<'a>(
         output.start(&failed.path);
         output.push(LineKind::Note, format!("Error: {}", failed.message));
     }
-    capped(&output.lines)
+    output.text()
 }
 
-fn whole_file(output: &mut Output, content: &str) {
+pub(super) fn whole_file(output: &mut Output, content: &str) {
     if content.is_empty() {
         output.push(LineKind::Note, "The file is empty.".to_owned());
     }
