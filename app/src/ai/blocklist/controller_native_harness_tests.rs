@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ai::agent::{AskUserQuestionAction, AskUserQuestionEffect, AskUserQuestionSession};
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::diff_validation::{
     AIRequestedCodeDiff, DiffType, ParsedDiff, SearchAndReplace, parse_line_numbers,
@@ -55,11 +56,12 @@ use crate::ai::agent::conversation::{AIConversation, AIConversationId, Conversat
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, AIIdentifiers, AnyFileContent, CancellationReason, FileContext, FileEdit,
-    FileGlobV2Result, FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch, GrepResult,
-    PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult,
-    RequestCommandOutputResult, RequestFileEditsResult, RunningCommand, ShellCommandDelay,
-    UserQueryMode,
+    AIAgentOutputStatus, AIIdentifiers, AnyFileContent, AskUserQuestionAnswerItem,
+    AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType, CancellationReason,
+    FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch,
+    GrepResult, PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult,
+    ReadShellCommandOutputResult, RequestCommandOutputResult, RequestFileEditsResult,
+    RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -77,6 +79,7 @@ use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::LLMId;
 use crate::auth::auth_state::AuthState;
+use crate::features::FeatureFlag;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
     AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
@@ -5651,4 +5654,332 @@ fn a_rejected_change_sends_nothing_and_reaches_the_model_without_a_result() {
             "{text}"
         );
     });
+}
+
+/// The model's two questions for the question tests: a single-select one that recommends its second
+/// option, then a multi-select one without a recommendation.
+fn two_questions_arguments() -> String {
+    serde_json::json!({ "questions": [
+        { "question": "Which database?", "options": ["PostgreSQL", "SQLite"],
+          "recommended_option_index": 1 },
+        { "question": "Which features?", "options": ["Search", "Export", "Audit log"],
+          "multi_select": true }
+    ] })
+    .to_string()
+}
+
+/// The `AskUserQuestion` action of the first exchange of the conversation, once it has one.
+fn pending_question(
+    app: &App,
+    conversation_id: AIConversationId,
+) -> Option<(AIAgentActionId, Vec<AskUserQuestionItem>)> {
+    with_conversation(app, conversation_id, |conversation| {
+        let exchange = conversation.root_task_exchanges().next()?;
+        let output = exchange.output_status.output()?.get();
+        output.actions().find_map(|action| {
+            let AIAgentActionType::AskUserQuestion { questions } = &action.action else {
+                return None;
+            };
+            Some((action.id.clone(), questions.clone()))
+        })
+    })
+}
+
+/// Sends the harness's real `ask_user_question` round through the controller and waits until the
+/// question is blocked on the user. Returns the endpoint's request bodies, the conversation, the
+/// action and its questions as the client converted them.
+async fn ask_through_the_controller(
+    app: &mut App,
+    harness: &ControllerHarness,
+    endpoint: &mut mockito::Server,
+    answer: &'static [&'static str],
+) -> (
+    Bodies,
+    mockito::Mock,
+    AIConversationId,
+    AIAgentActionId,
+    Vec<AskUserQuestionItem>,
+) {
+    let arguments = two_questions_arguments();
+    let bodies = Bodies::default();
+    let recorded = bodies.clone();
+    let chat = endpoint
+        .mock("POST", "/v1/chat/completions")
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |request| {
+            let mut bodies = recorded.lock().unwrap();
+            bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+            match bodies.len() {
+                1 => chat_call(
+                    "Two questions first.",
+                    "call_ask",
+                    "ask_user_question",
+                    &arguments,
+                ),
+                _ => chat_answer(answer),
+            }
+        })
+        .create();
+    use_local_endpoint(app, harness, &endpoint.url());
+    let conversation_id = new_conversation(app, harness);
+
+    harness_request(
+        app,
+        harness,
+        conversation_id,
+        vec![user_query_input("set up the service")],
+    )
+    .await;
+    settle(app, |app| {
+        pending_question(app, conversation_id).is_some_and(|(id, _)| {
+            matches!(
+                action_status(app, harness, &id),
+                Some(AIActionStatus::Blocked)
+            )
+        })
+    })
+    .await;
+    let (ask_id, questions) = pending_question(app, conversation_id).unwrap();
+    (bodies, chat, conversation_id, ask_id, questions)
+}
+
+/// The harness's real `ask_user_question` round goes through the real controller. In the default
+/// profile of a logged-out pane, with the feature flag on, the request declares the tool and the
+/// question waits for the user without sending anything. The client's own questionnaire state,
+/// which shows multi-select questions first, answers it, and the answers go to the executor and
+/// the action model the way the question view submits them. The result goes back to the harness as
+/// the next request and reaches the model in the order the model asked.
+#[test]
+fn a_harness_question_waits_for_the_user_and_the_answers_reach_the_model_in_the_order_asked() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _asking = FeatureFlag::AskUserQuestion.override_enabled(true);
+        let mut endpoint = mockito::Server::new();
+        let harness = logged_out_pane(&mut app);
+        let (bodies, _chat, conversation_id, ask_id, questions) =
+            ask_through_the_controller(&mut app, &harness, &mut endpoint, &["SQLite with search."])
+                .await;
+
+        let offered: Vec<_> = bodies.lock().unwrap()[0]["tools"]
+            .as_array()
+            .expect("the request offers tools")
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            offered.contains(&"ask_user_question".to_owned()),
+            "{offered:?}"
+        );
+        let shown: Vec<_> = questions
+            .iter()
+            .map(|question| {
+                let recommended: Vec<_> = question
+                    .multiple_choice_options()
+                    .unwrap()
+                    .iter()
+                    .map(|option| option.recommended)
+                    .collect();
+                (
+                    question.question_id.as_str(),
+                    question.is_multiselect(),
+                    question.supports_other(),
+                    recommended,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("q1", false, true, vec![false, true]),
+                ("q2", true, true, vec![false, false, false]),
+            ],
+            "the client reads -1 as no recommendation"
+        );
+        let_background_work_settle(&mut app).await;
+        assert!(
+            matches!(
+                action_status(&app, &harness, &ask_id),
+                Some(AIActionStatus::Blocked)
+            ),
+            "the question waits for the user"
+        );
+        assert!(matches!(
+            conversation_status(&app, conversation_id),
+            Some(ConversationStatus::Blocked { .. })
+        ));
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            1,
+            "nothing goes out meanwhile"
+        );
+
+        let mut session = AskUserQuestionSession::new(questions);
+        assert_eq!(
+            session.current().unwrap().question.question_id,
+            "q2",
+            "the client shows the multi-select question first"
+        );
+        session.apply(AskUserQuestionAction::ToggleOption { option_index: 0 });
+        session.apply(AskUserQuestionAction::ToggleOption { option_index: 2 });
+        session.apply(AskUserQuestionAction::Confirm);
+        session.apply(AskUserQuestionAction::ToggleOption { option_index: 1 });
+        let AskUserQuestionEffect::Submit(answers) = session.apply(AskUserQuestionAction::Confirm)
+        else {
+            panic!("the last question submits the answers");
+        };
+        let answered: Vec<_> = answers
+            .iter()
+            .map(|answer| match answer {
+                AskUserQuestionAnswerItem::Answered { question_id, .. }
+                | AskUserQuestionAnswerItem::Skipped { question_id } => question_id.as_str(),
+            })
+            .collect();
+        assert_eq!(answered, ["q2", "q1"]);
+        harness.terminal.update(&mut app, |view, ctx| {
+            view.ai_action_model().update(ctx, |actions, ctx| {
+                actions
+                    .ask_user_question_executor(ctx)
+                    .update(ctx, |executor, _| executor.complete(answers));
+                actions.execute_action(&ask_id, conversation_id, ctx);
+            });
+        });
+        settle_slowly(&mut app, |app| {
+            bodies.lock().unwrap().len() == 2
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        assert_eq!(
+            last_tool_text(&bodies.lock().unwrap()[1]).as_deref(),
+            Some(
+                "The user's answers:\n\n1. Which database?\nChose: \"SQLite\"\n\n2. Which \
+                 features?\nChose: \"Search\", \"Audit log\""
+            )
+        );
+    });
+}
+
+/// A follow-up the user sends instead of answering goes through the controller's real query path:
+/// it cancels the waiting question, whose result goes out ahead of the follow-up in the same
+/// request, and the model reads that the questions were cancelled before the user answered.
+#[test]
+fn a_follow_up_instead_of_an_answer_cancels_the_question_and_reaches_the_model_with_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _asking = FeatureFlag::AskUserQuestion.override_enabled(true);
+        let mut endpoint = mockito::Server::new();
+        let harness = logged_out_pane(&mut app);
+        let (bodies, _chat, conversation_id, ask_id, _) =
+            ask_through_the_controller(&mut app, &harness, &mut endpoint, &["SQLite it is."]).await;
+
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.send_user_query_in_conversation(
+                "never mind, use SQLite".to_owned(),
+                conversation_id,
+                None,
+                ctx,
+            );
+        });
+        settle_slowly(&mut app, |app| {
+            bodies.lock().unwrap().len() == 2
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        assert!(
+            matches!(
+                action_result(&app, &harness, &ask_id).map(|result| result.result.clone()),
+                Some(AIAgentActionResultType::AskUserQuestion(
+                    AskUserQuestionResult::Cancelled
+                ))
+            ),
+            "{:?}",
+            action_result(&app, &harness, &ask_id)
+        );
+        let bodies = bodies.lock().unwrap();
+        let text = last_tool_text(&bodies[1]).expect("the call has a tool message");
+        assert!(
+            text.starts_with("The questions were cancelled before the user answered"),
+            "{text}"
+        );
+        let last = bodies[1]["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .expect("the request has messages");
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("never mind, use SQLite")),
+            "{last}"
+        );
+    });
+}
+
+/// The protocol result cannot tell a user who skipped every question from a profile that skips
+/// them while the conversation approves actions on its own, and a cancelled question goes out as
+/// an error with a fixed message: both pinned against the client's own conversion.
+#[test]
+fn skipping_all_reads_like_the_auto_approve_skip_and_a_cancel_is_a_fixed_error() {
+    let questions = vec![
+        AskUserQuestionItem {
+            question_id: "q1".to_owned(),
+            question: "Which?".to_owned(),
+            question_type: AskUserQuestionType::MultipleChoice {
+                is_multiselect: false,
+                options: Vec::new(),
+                supports_other: true,
+            },
+        },
+        AskUserQuestionItem {
+            question_id: "q2".to_owned(),
+            question: "And?".to_owned(),
+            question_type: AskUserQuestionType::MultipleChoice {
+                is_multiselect: true,
+                options: Vec::new(),
+                supports_other: true,
+            },
+        },
+    ];
+    let AskUserQuestionEffect::Submit(answers) =
+        AskUserQuestionSession::new(questions).apply(AskUserQuestionAction::SkipAll)
+    else {
+        panic!("skip all submits");
+    };
+
+    let skipped_by_the_user = SentResult::from(AskUserQuestionResult::Success { answers });
+    let skipped_by_auto_approve = SentResult::from(AskUserQuestionResult::SkippedByAutoApprove {
+        question_ids: vec!["q1".to_owned(), "q2".to_owned()],
+    });
+    let SentResult::AskUserQuestion(skipped) = &skipped_by_auto_approve else {
+        panic!("an AskUserQuestion result");
+    };
+    assert!(matches!(
+        skipped.result,
+        Some(api::ask_user_question_result::Result::Success(_))
+    ));
+    let order_free = |result: SentResult| match result {
+        SentResult::AskUserQuestion(api::AskUserQuestionResult {
+            result: Some(api::ask_user_question_result::Result::Success(success)),
+        }) => {
+            let mut answers = success.answers;
+            answers.sort_by(|a, b| a.question_id.cmp(&b.question_id));
+            answers
+        }
+        other => panic!("expected answers, got {other:?}"),
+    };
+    assert_eq!(
+        order_free(skipped_by_the_user),
+        order_free(skipped_by_auto_approve)
+    );
+    assert_eq!(
+        SentResult::from(AskUserQuestionResult::Cancelled),
+        SentResult::AskUserQuestion(api::AskUserQuestionResult {
+            result: Some(api::ask_user_question_result::Result::Error(
+                api::ask_user_question_result::Error {
+                    message: "Cancelled by user".to_owned(),
+                }
+            )),
+        })
+    );
 }
