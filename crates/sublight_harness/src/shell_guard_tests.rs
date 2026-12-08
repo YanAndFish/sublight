@@ -1,0 +1,704 @@
+use std::io::{Read, Write as _};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use std::{fs, thread};
+
+use instant::Instant;
+
+use super::Hazard::{Exits, ExitsOnError, KillsShell, ReplacesShell};
+use super::{Found, Hazard, hazard};
+
+#[derive(Clone, Copy)]
+struct Row {
+    command: &'static str,
+    expected: Option<Hazard>,
+    probe: Probe,
+}
+
+/// How [`the_real_shells_agree_with_the_table`] treats a row.
+#[derive(Clone, Copy, Debug)]
+enum Probe {
+    Run,
+    /// The real shells keep the session where the row flags it, or lose it where the row lets the
+    /// command through, for the reason given.
+    Diverges(&'static str),
+    /// Never run for real, for the reason given.
+    Skip(&'static str),
+}
+
+const fn flags(command: &'static str, hazard: Hazard) -> Row {
+    Row {
+        command,
+        expected: Some(hazard),
+        probe: Probe::Run,
+    }
+}
+
+const fn safe(command: &'static str) -> Row {
+    Row {
+        command,
+        expected: None,
+        probe: Probe::Run,
+    }
+}
+
+impl Row {
+    const fn diverges(self, reason: &'static str) -> Self {
+        Self {
+            probe: Probe::Diverges(reason),
+            ..self
+        }
+    }
+
+    const fn skip(self, reason: &'static str) -> Self {
+        Self {
+            probe: Probe::Skip(reason),
+            ..self
+        }
+    }
+}
+
+const ONLY_OWN_PID: &str = "only `kill` of the probe's own shell runs for real";
+const BY_NAME: &str = "would signal every matching process on the machine";
+const STOPS: &str = "would stop the probe's shell";
+const SUDO: &str = "runs sudo";
+const NOT_CALLED: &str = "defining the function does not run it";
+const PIPELINE: &str = "every element but the last runs in a subshell; all are flagged";
+const BACKGROUND: &str = "runs in a background subshell; flagged all the same";
+const STDERR: &str = "the probe watches stdout; zsh draws its prompt on stderr";
+const HIGH_FD: &str = "a descriptor above 2 leaves the session alone; every `exec` is flagged";
+const FISH: &str = "fish's `set -e NAME` erases a variable; bash and zsh turn on errexit";
+const NOEXEC: &str = "an interactive shell ignores it; a `-c` shell stops running commands";
+const RETURN: &str = "an interactive shell stays; a `-c` shell exits on a top-level return";
+const SWALLOWS: &str = "the unterminated body would swallow the probe's own lines";
+const EXTERNAL: &str = "would reach outside the probe's directory";
+
+const ROWS: &[Row] = &[
+    // Exits: the command words, however they are quoted.
+    flags("exit", Exits),
+    flags("exit 0", Exits),
+    flags("exit 1", Exits),
+    flags("exit;", Exits),
+    flags("logout", Exits),
+    flags("bye", Exits),
+    flags("\\exit", Exits),
+    flags("'exit'", Exits),
+    flags("\"exit\"", Exits),
+    flags("e\\xit", Exits),
+    flags("e\"x\"it", Exits),
+    flags("$'exit'", Exits),
+    safe("echo exit"),
+    safe("echo logout bye"),
+    safe("man exit"),
+    safe("which logout"),
+    safe("type exit"),
+    safe("command -v exit"),
+    safe("command -V exit"),
+    safe("sudo exit").skip(SUDO),
+    safe("env exit"),
+    safe("nohup exit"),
+    // Exits: what may come before the command word.
+    flags("2>/dev/null exit", Exits),
+    flags("exit 2>/dev/null", Exits),
+    flags("FOO=1 exit", Exits),
+    flags("! exit", Exits),
+    flags("time exit", Exits),
+    flags("time -p exit", Exits),
+    flags("builtin exit", Exits),
+    flags("command exit", Exits),
+    flags("command -p exit", Exits),
+    flags("noglob exit", Exits),
+    flags("nocorrect exit", Exits),
+    flags("- exit", Exits),
+    // Exits: lists, pipelines and compound commands.
+    flags("true && exit", Exits),
+    flags("false || exit 1", Exits),
+    flags("cd /nonexistent || exit", Exits),
+    flags("echo start; exit", Exits),
+    flags("echo build\nexit", Exits),
+    flags("echo hi | exit", Exits),
+    flags("exit | cat", Exits).diverges(PIPELINE),
+    flags("exit &", Exits).diverges(BACKGROUND),
+    flags("{ exit; }", Exits),
+    flags("{ echo hi; exit; }", Exits),
+    flags("if true; then exit; fi", Exits),
+    flags("if false; then :; elif true; then exit; fi", Exits),
+    flags("if false; then :; else exit; fi", Exits),
+    flags("if exit; then :; fi", Exits),
+    flags("while true; do exit; done", Exits),
+    flags("until false; do exit; done", Exits),
+    flags("for x in a b; do exit; done", Exits),
+    flags("for ((i = 0; i < 1; i++)); do exit; done", Exits),
+    flags("select x in a; do exit; done", Exits),
+    flags("case a in a) exit;; esac", Exits),
+    flags("case a in (a) exit;; esac", Exits),
+    flags("case a in b) ;; a) exit ;; esac", Exits),
+    flags("f() { exit; }; f", Exits),
+    flags("f() { exit; }", Exits).diverges(NOT_CALLED),
+    flags("function f { exit; }", Exits).diverges(NOT_CALLED),
+    flags("() { exit }", Exits),
+    safe("f() ( exit ); f"),
+    safe("case $x in exit) echo bye;; esac"),
+    safe("case exit in *) echo bye;; esac"),
+    safe("for exit in a b; do echo $exit; done"),
+    safe("for x in exit logout; do echo $x; done"),
+    safe("select x in exit; do break; done </dev/null"),
+    safe("exit() { echo bye; }"),
+    safe("function exit { echo bye; }"),
+    safe("[[ $x == exit ]]"),
+    safe("[[ exit ]] && echo yes"),
+    safe("test exit = exit"),
+    safe("[ exit = exit ]"),
+    safe("return").diverges(RETURN),
+    // Exits: eval runs its literal arguments.
+    flags("eval exit", Exits),
+    flags("eval 'exit 1'", Exits),
+    flags("eval \"exit\"", Exits),
+    flags("eval eval exit", Exits),
+    flags("eval 'echo hi; exit'", Exits),
+    safe("eval echo exit"),
+    safe("eval \"$unset_variable\""),
+    safe("eval '(exit)'"),
+    // ReplacesShell.
+    flags("exec zsh", ReplacesShell),
+    flags("exec ls", ReplacesShell),
+    flags("exec -a renamed ls", ReplacesShell),
+    flags("exec >/dev/null", ReplacesShell),
+    flags("exec </dev/null", ReplacesShell),
+    flags("exec 2>/dev/null", ReplacesShell).diverges(STDERR),
+    flags("exec 3>/dev/null", ReplacesShell).diverges(HIGH_FD),
+    flags("command exec ls", ReplacesShell),
+    flags("builtin exec ls", ReplacesShell),
+    flags("cd . && exec ls", ReplacesShell),
+    safe("(exec ls)"),
+    safe("echo \"$(exec echo hi)\""),
+    safe("echo exec"),
+    safe("find . -name '*.rs' -exec grep -l exit {} +"),
+    safe("docker exec -it web sh").skip(EXTERNAL),
+    // ExitsOnError: set.
+    flags("set -e", ExitsOnError),
+    flags("set -u", ExitsOnError),
+    flags("set -eu", ExitsOnError),
+    flags("set -euo pipefail", ExitsOnError),
+    flags("set -eo pipefail", ExitsOnError),
+    flags("set -ex", ExitsOnError),
+    flags("set -x -e", ExitsOnError),
+    flags("set -o errexit", ExitsOnError),
+    flags("set -o nounset", ExitsOnError),
+    flags("set -o ERR_EXIT", ExitsOnError),
+    flags("set -o errreturn", ExitsOnError),
+    flags("set -e --", ExitsOnError),
+    flags("set -e\ncd foo\nmake", ExitsOnError),
+    flags("cd src || true\nset -e", ExitsOnError),
+    flags("set \\\n  -e", ExitsOnError),
+    safe("set +e"),
+    safe("set -x"),
+    safe("set -o pipefail"),
+    safe("set -o vi"),
+    safe("set -- a b"),
+    safe("set +o errexit"),
+    safe("set -e +e"),
+    safe("set -Ux EDITOR vim"),
+    safe("set -e NAME").diverges(FISH),
+    safe("set -e -- a b").diverges(FISH),
+    safe("set -eg NAME").diverges(FISH),
+    safe("set -n").diverges(NOEXEC),
+    safe("echo set -e"),
+    safe("grep -rn \"set -e\" ."),
+    // ExitsOnError: zsh's setopt and unsetopt.
+    flags("setopt errexit", ExitsOnError),
+    flags("setopt ERR_EXIT", ExitsOnError),
+    flags("setopt err_exit", ExitsOnError),
+    flags("setopt nounset", ExitsOnError),
+    flags("setopt no_unset", ExitsOnError),
+    flags("setopt NO_UNSET", ExitsOnError),
+    flags("unsetopt unset", ExitsOnError),
+    flags("unsetopt noerrexit", ExitsOnError),
+    flags("unsetopt no_err_exit", ExitsOnError),
+    flags("setopt err_return", ExitsOnError),
+    flags("setopt -e", ExitsOnError),
+    flags("unsetopt +e", ExitsOnError),
+    flags("setopt extendedglob errexit", ExitsOnError),
+    safe("setopt +e"),
+    safe("unsetopt -e"),
+    safe("unsetopt errexit"),
+    safe("setopt noerrexit"),
+    safe("setopt unset"),
+    safe("unsetopt nounset"),
+    safe("setopt extendedglob"),
+    safe("setopt interactivecomments"),
+    safe("setopt no_nomatch"),
+    // ExitsOnError: bash's shopt.
+    flags("shopt -s -o errexit", ExitsOnError),
+    flags("shopt -so nounset", ExitsOnError),
+    flags("shopt -os errexit", ExitsOnError),
+    safe("shopt -s nullglob"),
+    safe("shopt -o errexit"),
+    safe("shopt -u -o errexit"),
+    safe("shopt -so pipefail"),
+    // ExitsOnError: a trap that ends the shell when a command fails.
+    flags("trap exit ERR", ExitsOnError),
+    flags("trap 'exit 1' ERR", ExitsOnError),
+    flags("trap 'echo failed; exit 1' ERR", ExitsOnError),
+    flags("trap -- 'exit' ERR", ExitsOnError),
+    flags("trap 'exit' ZERR", ExitsOnError),
+    flags("trap 'kill -9 $$' ERR", ExitsOnError),
+    safe("trap 'exit' INT"),
+    safe("trap 'exit' EXIT"),
+    safe("trap 'echo failed' ERR"),
+    safe("trap - ERR"),
+    safe("trap '' ERR"),
+    safe("trap -p ERR"),
+    // KillsShell: kill by pid. `$$` keeps the shell's pid in subshells and wrapped programs.
+    flags("kill $$", KillsShell),
+    flags("kill -9 $$", KillsShell),
+    flags("kill \"$$\"", KillsShell),
+    flags("kill ${$}", KillsShell),
+    flags("kill -KILL $$", KillsShell),
+    flags("kill -SIGKILL $$", KillsShell),
+    flags("kill -s KILL $$", KillsShell),
+    flags("kill -n 9 $$", KillsShell),
+    flags("kill -- -$$", KillsShell),
+    flags("kill -9 -$$", KillsShell),
+    flags("builtin kill -9 $$", KillsShell),
+    flags("command kill -9 $$", KillsShell),
+    flags("/bin/kill -9 $$", KillsShell),
+    flags("(kill -9 $$)", KillsShell),
+    flags("echo $(kill -9 $$)", KillsShell),
+    flags("echo \"$(kill -9 $$)\"", KillsShell),
+    flags("echo `kill -9 $$`", KillsShell),
+    flags("kill -9 $$ &", KillsShell),
+    flags("eval 'kill -9 $$'", KillsShell),
+    flags("sudo kill -9 $$", KillsShell).skip(SUDO),
+    flags("kill -STOP $$", KillsShell).skip(STOPS),
+    flags("kill $PPID", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -9 ${PPID}", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -9 $BASHPID", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill 0", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -9 0", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -- -1", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -9 -1", KillsShell).skip(ONLY_OWN_PID),
+    flags("kill -s KILL -1", KillsShell).skip(ONLY_OWN_PID),
+    safe("kill -0 $$"),
+    safe("kill -s 0 $$"),
+    safe("bash -c 'kill $$'"),
+    safe("echo kill -9 $$"),
+    safe("trap 'kill $$' INT"),
+    safe("kill -1").skip(ONLY_OWN_PID),
+    safe("kill -l").skip(ONLY_OWN_PID),
+    safe("kill -9 1234").skip(ONLY_OWN_PID),
+    safe("kill %1").skip(ONLY_OWN_PID),
+    safe("kill $(pgrep node)").skip(ONLY_OWN_PID),
+    safe("xargs kill").skip(ONLY_OWN_PID),
+    // KillsShell: kill by name.
+    flags("pkill zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -9 zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -f zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -KILL bash", KillsShell).skip(BY_NAME),
+    flags("pkill -TSTP zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -u me zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -- -zsh", KillsShell).skip(BY_NAME),
+    flags("pkill -x fish", KillsShell).skip(BY_NAME),
+    flags("pkill sh", KillsShell).skip(BY_NAME),
+    flags("pkill '^zsh$'", KillsShell).skip(BY_NAME),
+    flags("/usr/bin/pkill zsh", KillsShell).skip(BY_NAME),
+    flags("killall zsh", KillsShell).skip(BY_NAME),
+    flags("killall -9 bash", KillsShell).skip(BY_NAME),
+    flags("killall -- -zsh", KillsShell).skip(BY_NAME),
+    flags("sudo pkill -9 zsh", KillsShell).skip(BY_NAME),
+    safe("pkill node").skip(BY_NAME),
+    safe("pkill -f \"npm run dev\"").skip(BY_NAME),
+    safe("pkill -f \"zsh-autosuggestions\"").skip(BY_NAME),
+    safe("pkill -u zsh node").skip(BY_NAME),
+    safe("pkill -x z").skip(BY_NAME),
+    safe("killall Finder").skip(BY_NAME),
+    safe("killall ssh").skip(BY_NAME),
+    safe("pgrep zsh"),
+    // KillsShell: suspend.
+    flags("suspend", KillsShell).skip(STOPS),
+    flags("suspend -f", KillsShell).skip(STOPS),
+    // Commands that run in a subshell.
+    safe("(exit)"),
+    safe("( exit 1 )"),
+    safe("(set -e)"),
+    safe("(cd /; exit)"),
+    safe("x=$(exit)"),
+    safe("echo $(exit)"),
+    safe("echo \"$(exit)\""),
+    safe("echo \"$(echo \"$(exit)\")\""),
+    safe("echo `exit`"),
+    safe("cat <(exit)"),
+    safe("echo hi > >(exit)"),
+    // Text that is not a command.
+    safe("bash -c 'set -e; exit 1'"),
+    safe("zsh -fc 'exit'"),
+    safe("git commit -m \"exit\"").skip(EXTERNAL),
+    safe("printf '%s\\n' exit"),
+    safe("echo 'exit'"),
+    safe("echo \"exit\""),
+    safe("arr=(exit logout)"),
+    safe("(( exit ))"),
+    safe("(( x = 1 << 2 ))\necho ok"),
+    safe("echo $(( 1 + 2 ))"),
+    safe("echo ${unset_variable:-exit}"),
+    safe("echo ${unset_variable:-$(exit)}"),
+    safe("echo $'exit'"),
+    // Heredocs.
+    safe("cat > build.sh <<'EOF'\nset -e\nexit 1\nEOF\nchmod +x build.sh"),
+    safe("cat <<EOF\nexit\nEOF"),
+    safe("cat <<-EOF\n\texit\n\tEOF"),
+    safe("cat <<\"EOF\"\nexit\nEOF"),
+    safe("cat <<\\EOF\nexit\nEOF"),
+    safe("cat <<E\"O\"F\nexit\nEOF"),
+    safe("cat <<A; cat <<B\nexit\nA\nset -e\nB"),
+    safe("cat <<A <<B\nexit\nA\nset -e\nB"),
+    safe("cat <<EOF | grep x\nexit\nEOF"),
+    safe("x=$(cat <<EOF\nexit\nEOF\n)"),
+    safe("cat <<EOF\nexit").skip(SWALLOWS),
+    flags("cat <<EOF\nbody\nEOF\nexit", Exits),
+    flags("cat <<EOF; exit\nbody\nEOF", Exits),
+    flags("cat <<-EOF\n\tbody\n\tEOF\nexit", Exits),
+    flags("cat <<<EOF\nexit", Exits),
+    flags("(( x = 1 << 2 ))\nexit", Exits),
+    safe("cat <<<'set -e'"),
+    safe("cat <<< exit"),
+    // Comments: bash reads `#` as a comment, interactive zsh as an ordinary character.
+    safe("ls # exit"),
+    safe("# exit"),
+    safe("echo hi # exit"),
+    flags("echo hi # note; exit", Exits),
+    flags("# build it\nexit", Exits),
+    flags("echo a#b; exit", Exits),
+    flags("set -e # stop at the first error", ExitsOnError),
+    safe("echo '#'; echo exit"),
+    safe("echo $#"),
+    // Backslash-newline joins lines.
+    flags("ex\\\nit", Exits),
+    flags("echo hi\\\n; exit", Exits),
+    safe("echo hi \\\nexit"),
+    // Hostile input.
+    safe(""),
+    safe("   "),
+    safe("\n\n"),
+    safe("\\"),
+    flags("exit \\", Exits),
+    safe("\""),
+    safe("'"),
+    safe("("),
+    safe(")"),
+    safe("(("),
+    safe("$("),
+    safe("${"),
+    safe("`"),
+    safe("<<"),
+    safe("<<<"),
+    safe(";;"),
+    safe("|"),
+    safe("&&"),
+    safe("echo \"unterminated; exit"),
+    safe("echo 'unterminated; exit"),
+    safe("(exit"),
+    safe("$(exit"),
+    safe("echo `exit"),
+    flags("exit)", Exits),
+    flags(")exit", Exits),
+    flags("{ exit", Exits),
+    flags("echo 你好; exit", Exits),
+    flags("exit # 退出", Exits),
+    safe("echo 'été'"),
+    safe("退出"),
+];
+
+#[test]
+fn every_row_of_the_table_is_classified_as_expected() {
+    let mismatches: Vec<String> = ROWS
+        .iter()
+        .filter_map(|row| {
+            let got = hazard(row.command).map(|found| found.hazard);
+            (got != row.expected).then(|| {
+                format!(
+                    "{:?}: expected {:?}, got {got:?}",
+                    row.command, row.expected
+                )
+            })
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn the_culprit_is_the_simple_command_as_written() {
+    let cases = [
+        ("set -e\ncd foo\nmake", "set -e"),
+        ("cd foo && 2>/dev/null exit 3 # done", "2>/dev/null exit 3"),
+        ("echo hi # note; exit", "exit"),
+        ("eval 'set -e'", "eval 'set -e'"),
+        ("x=$(echo `kill -9 $$`)", "kill -9 $$"),
+        ("trap 'exit 1' ERR\nmake", "trap 'exit 1' ERR"),
+        ("set \\\n  -euo pipefail", "set \\\n  -euo pipefail"),
+    ];
+    for (command, culprit) in cases {
+        let found = hazard(command).map(|found| found.culprit);
+        assert_eq!(found.as_deref(), Some(culprit), "{command:?}");
+    }
+}
+
+#[test]
+fn the_first_hazard_in_order_is_reported() {
+    assert_eq!(
+        hazard("echo hi\nset -u\nexit"),
+        Some(Found {
+            hazard: ExitsOnError,
+            culprit: "set -u".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn every_prefix_of_every_row_is_handled() {
+    for row in ROWS {
+        let chars: Vec<char> = row.command.chars().collect();
+        for end in 0..=chars.len() {
+            let prefix: String = chars[..end].iter().collect();
+            hazard(&prefix);
+        }
+    }
+}
+
+#[test]
+fn generated_and_deeply_nested_input_is_handled() {
+    const ALPHABET: [char; 30] = [
+        '(', ')', '{', '}', '[', ']', '$', '`', '"', '\'', '\\', '\n', ';', '&', '|', '<', '>',
+        '#', ' ', '=', '-', '*', 'e', 'x', 'i', 't', '0', 'é', '你', '\0',
+    ];
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..20_000 {
+        let len = next() % 48;
+        let input: String = (0..len)
+            .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize])
+            .collect();
+        hazard(&input);
+    }
+
+    for unit in [
+        "(",
+        "$(",
+        "${",
+        "\"$(",
+        "<(",
+        "((",
+        "$((",
+        "{ ",
+        "if a; then ",
+        "a=(",
+    ] {
+        hazard(&unit.repeat(100_000));
+        hazard(&format!("{}exit", unit.repeat(1_000)));
+    }
+    assert_eq!(
+        hazard(&format!("{}exit", "eval ".repeat(10_000))),
+        None,
+        "eval is followed a bounded number of levels"
+    );
+    assert_eq!(
+        hazard(&format!("{}exit", "{ ".repeat(10_000))).map(|found| found.hazard),
+        Some(Exits),
+        "braces do not nest the lexer"
+    );
+}
+
+/// A row loses the session in a shell when `__alive__` never prints after it, a failing command
+/// and an unset variable.
+const ALIVE: &str = "__alive__";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How a probe runs a command line.
+#[derive(Clone, Copy, Debug)]
+enum Shell {
+    /// `bash -c`.
+    Bash,
+    /// `zsh -f -c`, where `#` always starts a comment, whatever `interactivecomments` says.
+    Zsh,
+    /// `zsh -f -i +m` reading the command line on stdin, where `#` is an ordinary character as in
+    /// the user's session.
+    ZshInteractive,
+}
+
+const PROBE_SHELLS: [Shell; 3] = [Shell::Bash, Shell::Zsh, Shell::ZshInteractive];
+
+impl Shell {
+    fn parses(self, command: &str, dir: &Path) -> bool {
+        let ran = run(self, true, &format!("\n{command}\n"), dir);
+        match self {
+            Shell::Bash => ran.success,
+            // `zsh -n` exits with 1 after any `!` pipeline, so only its diagnostics tell.
+            Shell::Zsh | Shell::ZshInteractive => !ran.stderr.contains("zsh:"),
+        }
+    }
+
+    fn survives(self, command: &str, dir: &Path) -> bool {
+        let script = format!("\n{command}\nfalse\n: \"$__shell_guard_unset\"\necho {ALIVE}\n");
+        run(self, false, &script, dir)
+            .stdout
+            .lines()
+            .any(|line| line == ALIVE)
+    }
+}
+
+struct Ran {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut output = String::new();
+        let _ = pipe.read_to_string(&mut output);
+        output
+    })
+}
+
+/// Runs `script` in its own process group with `dir` as both working and home directory.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the probe runs on macOS only, where `std::process::Command` opens no window"
+)]
+fn run(shell: Shell, check_only: bool, script: &str, dir: &Path) -> Ran {
+    let mut command = match shell {
+        Shell::Bash => std::process::Command::new("/bin/bash"),
+        Shell::Zsh | Shell::ZshInteractive => {
+            let mut command = std::process::Command::new("/bin/zsh");
+            command.arg("-f");
+            command
+        }
+    };
+    if let Shell::ZshInteractive = shell {
+        command.args(["-i", "+m"]);
+    }
+    if check_only {
+        command.arg("-n");
+    }
+    let interactive = matches!(shell, Shell::ZshInteractive);
+    if !interactive {
+        command.arg("-c").arg(script);
+    }
+    command
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().expect("the shell starts");
+    if let Some(mut stdin) = child.stdin.take() {
+        // A shell that exits before reading all of it closes the pipe; that is an outcome.
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let stdout = read_all(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_all(child.stderr.take().expect("stderr is piped"));
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the shell can be waited on") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    Ran {
+        success: status.is_some_and(|status| status.success()),
+        stdout: stdout.join().expect("the stdout reader finishes"),
+        stderr: stderr.join().expect("the stderr reader finishes"),
+    }
+}
+
+struct ProbeDir(PathBuf);
+
+impl ProbeDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("shell-guard-probe-{}", std::process::id()));
+        fs::create_dir_all(&path).expect("the probe directory is created");
+        Self(path)
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs every row not marked [`Probe::Skip`] under the real `/bin/bash` and `/bin/zsh`. A row
+/// that flags must lose the session in at least one shell; a row that lets the command through
+/// must keep it in all. [`Probe::Diverges`] rows must do the opposite. A shell that cannot parse
+/// a row is left out for that row.
+#[test]
+#[ignore = "runs commands under the real /bin/bash and /bin/zsh"]
+fn the_real_shells_agree_with_the_table() {
+    let dir = ProbeDir::new();
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    let mut skipped = 0;
+    let mut unparsed_rows = 0;
+    let mut unparsed_pairs = 0;
+    for row in ROWS {
+        let diverges = match row.probe {
+            Probe::Run => false,
+            Probe::Diverges(reason) => {
+                eprintln!("diverges: {:?}: {reason}", row.command);
+                true
+            }
+            Probe::Skip(reason) => {
+                eprintln!("skipped: {:?}: {reason}", row.command);
+                skipped += 1;
+                continue;
+            }
+        };
+        let (parsing, unparsed): (Vec<Shell>, Vec<Shell>) = PROBE_SHELLS
+            .into_iter()
+            .partition(|shell| shell.parses(row.command, &dir.0));
+        if !unparsed.is_empty() {
+            eprintln!("does not parse in {unparsed:?}: {:?}", row.command);
+            unparsed_pairs += unparsed.len();
+        }
+        let outcomes: Vec<(Shell, bool)> = parsing
+            .into_iter()
+            .map(|shell| (shell, shell.survives(row.command, &dir.0)))
+            .collect();
+        if outcomes.is_empty() {
+            unparsed_rows += 1;
+            continue;
+        }
+        ran += 1;
+        let lost = outcomes.iter().any(|&(_, alive)| !alive);
+        if (lost == row.expected.is_some()) == diverges {
+            failures.push(format!(
+                "{:?} expected {:?} ({:?}), alive: {outcomes:?}",
+                row.command, row.expected, row.probe
+            ));
+        }
+    }
+    eprintln!(
+        "ran {ran} rows; skipped {skipped} marked rows and {unparsed_rows} rows no shell parses; \
+         left out {unparsed_pairs} row-shell pairs that do not parse"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
