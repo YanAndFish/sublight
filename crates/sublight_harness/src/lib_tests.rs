@@ -2450,7 +2450,7 @@ fn calls_the_server_gave_no_id_get_one_each() {
 
 #[test]
 fn a_request_that_declares_no_offered_tool_sends_no_tools() {
-    for declared in [vec![], vec![api::ToolType::RunShellCommand]] {
+    for declared in [vec![], vec![api::ToolType::WriteToLongRunningShellCommand]] {
         let harness = Harness::new(vec![answer(&["ok"])]);
 
         harness.run(declaring(first_request("hi"), &declared));
@@ -3091,4 +3091,198 @@ fn search_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
         ]
     );
     assert_extends(&chat_messages_sent(&harness, 1), &sent);
+}
+
+fn with_commands(request: api::Request) -> api::Request {
+    declaring(
+        request,
+        &[
+            api::ToolType::RunShellCommand,
+            api::ToolType::ReadShellCommandOutput,
+        ],
+    )
+}
+
+/// A `RunShellCommand` result as the client sends it for a command still running as `command_id`.
+#[allow(deprecated)]
+fn command_snapshot(tool_call_id: &str, command: &str, command_id: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::RunShellCommand(
+                api::RunShellCommandResult {
+                    command: command.to_owned(),
+                    result: Some(
+                        api::run_shell_command_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "listening on 3000\n<|cursor|>".to_owned(),
+                                cursor: "<|cursor|>".to_owned(),
+                                command_id: command_id.to_owned(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                    output: String::new(),
+                    exit_code: 0,
+                },
+            ),
+        ),
+    })
+}
+
+/// A `ReadShellCommandOutput` result as the client sends it for a command that ended.
+fn read_finished(tool_call_id: &str, command_id: &str, output: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "npm run dev".to_owned(),
+                    result: Some(
+                        api::read_shell_command_output_result::Result::CommandFinished(
+                            api::ShellCommandFinished {
+                                output: output.to_owned(),
+                                exit_code: 0,
+                                command_id: command_id.to_owned(),
+                                start_ts: None,
+                                finish_ts: None,
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    })
+}
+
+#[test]
+fn command_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
+    const RUN_ARGS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 30}"#;
+    const READ_ARGS: &str = r#"{"command_id": "blk-1"}"#;
+    let canned = || {
+        vec![
+            calling(&[("call_c", "run_shell_command", RUN_ARGS)], "tool_calls"),
+            calling(
+                &[("call_r", "read_command_output", READ_ARGS)],
+                "tool_calls",
+            ),
+            answer(&["The server stopped."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+
+    let first = harness.run(with_commands(first_request("start the server")));
+    let run_id = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::RunShellCommand(run)) => {
+                assert_eq!(run.command, "npm run dev");
+                assert!(run.is_risky && !run.is_read_only, "{run:?}");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a RunShellCommand action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&first);
+    let second = harness.run(with_commands(store.request(inputs(
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+        None,
+    ))));
+    let read_id = match added_calls(&second).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)) => {
+                assert_eq!(read.command_id, "blk-1");
+                assert_eq!(
+                    read.delay,
+                    Some(
+                        api::message::tool_call::read_shell_command_output::Delay::OnCompletion(())
+                    )
+                );
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a ReadShellCommandOutput action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&second);
+    store.apply(&harness.run(with_commands(store.request(inputs(
+        vec![read_finished(&read_id, "blk-1", "listening on 3000\nbye\n")],
+        None,
+    )))));
+    let restored = store.restored();
+    harness.run(with_commands(store.request(query_input("thanks", None))));
+    let after_restore = Harness::new(canned()[3..].to_vec());
+    after_restore.run(with_commands(restored.request(query_input("thanks", None))));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    let offered: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["run_shell_command", "read_command_output"]);
+    let sent = chat_messages_sent(&harness, 2);
+    let results = tool_messages(&sent);
+    let [run, read] = results.as_slice() else {
+        panic!("expected two tool messages, got {results:?}");
+    };
+    assert_eq!(run["tool_call_id"], "call_c");
+    assert!(
+        run["content"].as_str().unwrap().starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nlistening on 3000\n\nYou have no tool that writes input"
+        ),
+        "{run}"
+    );
+    assert_eq!(
+        read,
+        &&json!({
+            "role": "tool",
+            "tool_call_id": "call_r",
+            "content": "Exit code: 0\nOutput:\nlistening on 3000\nbye"
+        })
+    );
+    assert_extends(&chat_messages_sent(&harness, 1), &sent);
+    let last = chat_messages_sent(&harness, 3);
+    assert_extends(&sent, &last);
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        last,
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+#[test]
+fn a_read_left_without_a_result_reaches_the_model_as_possibly_still_running() {
+    const READ_ARGS: &str = r#"{"command_id": "blk-1", "wait_seconds": 30}"#;
+    let harness = Harness::new(vec![
+        calling(
+            &[("call_r", "read_command_output", READ_ARGS)],
+            "tool_calls",
+        ),
+        answer(&["Let me check."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_commands(first_request("is it done?"))));
+
+    harness.run(with_commands(
+        store.request(query_input("never mind", None)),
+    ));
+
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        tool_messages(&sent),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_r",
+            "content": "The read of command `blk-1` was cancelled before it returned a result, \
+                        for example because the user sent a new message or the app restarted. \
+                        The command may still be running, or it may have ended. Check with \
+                        `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0 \
+                        before you assume either."
+        })]
+    );
 }

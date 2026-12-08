@@ -91,12 +91,27 @@ SCENARIOS = {
               "call for its words that contain * (default *.md); when it ends with any other result, "
               "a final text quoting the first line of each result. Both calls search the last "
               "absolute path in the query, or the working directory when it has none",
+    "run-command": "from the user's last query: a run_shell_command call with the text of the first "
+                   "pair of backticks in it (default `echo mock`), with expected_duration_seconds when "
+                   "the query has a number followed by s, like 30s, outside the backticks; when the "
+                   "input ends with a result that says its own command was still running (not one "
+                   "that says another command keeps the terminal busy), a read_command_output call "
+                   "with the id on its 'Command id: ' line and no wait_seconds; when it ends with "
+                   "any other result, a final text quoting the result's first lines",
 }
 
 READ_FILES_DEFAULT_PATH = "/etc/hosts"
 SEARCH_DEFAULT_QUERY = "TODO"
 SEARCH_DEFAULT_PATTERN = "*.md"
 BACKTICKED = re.compile(r"`([^`]+)`")
+RUN_COMMAND_DEFAULT = "echo mock"
+DURATION = re.compile(r"\b(\d+)s\b")
+# The line on which the harness names a running command; see COMMAND_ID_LINE in
+# crates/sublight_harness/src/tools/command_results.rs.
+COMMAND_ID = re.compile(r"^Command id: (\S+)$", re.MULTILINE)
+# How the harness says that the command of a result was still running, as opposed to another command
+# keeping the terminal busy; see still_running in the same file.
+STILL_RUNNING = "The command was still running when this result was taken."
 
 
 class Disconnected(Exception):
@@ -159,6 +174,14 @@ def search_inputs(text):
     words = (word.strip("'\"()[],;:!?") for word in BACKTICKED.sub(" ", text).split())
     patterns = [word for word in words if "*" in word] or [SEARCH_DEFAULT_PATTERN]
     return queries, last_absolute_path(text), patterns
+
+
+def command_inputs(text):
+    """The command and the expected duration in seconds (or None) the user's query asks for."""
+    text = ENVIRONMENT_BLOCKS.sub(" ", text)
+    spans = BACKTICKED.findall(text)
+    duration = DURATION.search(BACKTICKED.sub(" ", text))
+    return (spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None)
 
 
 def results_since_last_user(messages):
@@ -413,6 +436,31 @@ class Handler(BaseHTTPRequestHandler):
                     quotes.append(f"The {name or 'unknown'} result had {len(text.splitlines())} "
                                   f"lines and began with: {first_line}")
                 reply = "\n".join(quotes)
+            if tool and not offers_tool(request, tool):
+                reply = f"This request offers no {tool} tool, so there is nothing to call."
+                tool = None
+            stream_tokens(tokens(reply))
+            if tool:
+                call_tool(f"call_mock_{tool}", tool, arguments)
+                finish_reason = "tool_calls"
+        elif model == "run-command":
+            # Only a result that closes the input moves the scenario on, so a later query starts over.
+            last = messages[-1] if messages else None
+            tool_text = (text_of(last.get("content"))
+                         if isinstance(last, dict) and last.get("role") == "tool" else None)
+            running = COMMAND_ID.search(tool_text) if tool_text and STILL_RUNNING in tool_text else None
+            if tool_text is None:
+                command, duration = command_inputs(user)
+                tool, reply = "run_shell_command", "Let me run that."
+                arguments = {"command": command,
+                             **({"expected_duration_seconds": duration} if duration is not None else {})}
+            elif running:
+                tool, reply = "read_command_output", "It is still running, so I will wait for it."
+                arguments = {"command_id": running.group(1)}
+            else:
+                tool = None
+                first_lines = [line for line in tool_text.splitlines() if line.strip()][:3]
+                reply = "The result began with:\n" + "\n".join(f"> {line}" for line in first_lines)
             if tool and not offers_tool(request, tool):
                 reply = f"This request offers no {tool} tool, so there is nothing to call."
                 tool = None

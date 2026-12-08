@@ -1,9 +1,12 @@
 //! The tools the model can call. Each tool lives in a file of its own and is listed in [`TOOLS`];
 //! a request offers the ones the client declared in it.
 
+mod command_results;
 mod file_glob;
 mod grep;
+mod read_command_output;
 mod read_files;
+mod run_shell_command;
 
 use std::collections::HashSet;
 
@@ -20,6 +23,11 @@ use crate::server_data::ModelCall;
 /// What the model reads for a call that has no result: the client sends none for a call the user
 /// cancelled or rejected.
 pub(crate) const CANCELLED: &str = "The call was cancelled and did not run.";
+
+/// The [`Tool::no_result`] of a tool whose calls without a result did not run.
+fn not_run(_: &Map<String, Value>) -> String {
+    CANCELLED.to_owned()
+}
 
 const NOT_RUN_WITH_THE_BATCH: &str =
     "Not run: another call in this batch was invalid. Send this call again.";
@@ -40,9 +48,17 @@ pub(crate) struct Tool {
     /// The text the model reads for the result of a call with these arguments, or `None` for a
     /// result of another tool. The arguments are empty when the stored ones are no JSON object.
     pub(crate) render: fn(&Outcome, &Map<String, Value>) -> Option<String>,
+    /// The text the model reads for a call with these arguments that has no result.
+    pub(crate) no_result: fn(&Map<String, Value>) -> String,
 }
 
-const TOOLS: &[Tool] = &[read_files::TOOL, grep::TOOL, file_glob::TOOL];
+const TOOLS: &[Tool] = &[
+    read_files::TOOL,
+    grep::TOOL,
+    file_glob::TOOL,
+    run_shell_command::TOOL,
+    read_command_output::TOOL,
+];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
 pub(crate) fn offered(supported_tools: &[i32]) -> Vec<&'static Tool> {
@@ -148,18 +164,23 @@ fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Refuses any argument outside `members`, the two a tool takes.
-fn only_arguments(arguments: &Map<String, Value>, members: [&str; 2]) -> Result<(), String> {
-    match arguments
+/// Refuses any argument outside `members`, the arguments a tool takes.
+fn only_arguments(arguments: &Map<String, Value>, members: &[&str]) -> Result<(), String> {
+    let Some(unknown) = arguments
         .keys()
         .find(|key| !members.contains(&key.as_str()))
-    {
-        Some(unknown) => Err(format!(
-            "`{unknown}` is not an argument of this tool, which takes only `{}` and `{}`",
-            members[0], members[1]
-        )),
-        None => Ok(()),
-    }
+    else {
+        return Ok(());
+    };
+    let quoted: Vec<String> = members.iter().map(|member| format!("`{member}`")).collect();
+    let takes = match quoted.split_last() {
+        Some((only, [])) => format!("only {only}"),
+        Some((last, rest)) => format!("only {} and {last}", rest.join(", ")),
+        None => "no arguments".to_owned(),
+    };
+    Err(format!(
+        "`{unknown}` is not an argument of this tool, which takes {takes}"
+    ))
 }
 
 /// The argument `name`: an array of one or more non-empty strings.
@@ -252,23 +273,23 @@ fn capped_lines(
 
 /// The text the model reads for the result of `call`.
 pub(crate) fn result_text(call: &ModelCall, outcome: Option<&Outcome>) -> String {
+    let tool = TOOLS.iter().find(|tool| tool.name == call.name);
+    let arguments = || serde_json::from_str(&call.arguments).unwrap_or_default();
     match outcome {
-        None | Some(Outcome::Cancel(())) => CANCELLED.to_owned(),
+        None | Some(Outcome::Cancel(())) => match tool {
+            Some(tool) => (tool.no_result)(&arguments()),
+            None => CANCELLED.to_owned(),
+        },
         Some(Outcome::DeniedByHook(denied)) => format!(
             "A hook denied the call before it ran. The reason it gave: {}",
             denied.reason
         ),
-        Some(outcome) => {
-            let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
-            TOOLS
-                .iter()
-                .find(|tool| tool.name == call.name)
-                .and_then(|tool| (tool.render)(outcome, &arguments))
-                .unwrap_or_else(|| {
-                    log::debug!("A `{}` call has a result of another tool", call.name);
-                    "The call returned a result that cannot be shown.".to_owned()
-                })
-        }
+        Some(outcome) => tool
+            .and_then(|tool| (tool.render)(outcome, &arguments()))
+            .unwrap_or_else(|| {
+                log::debug!("A `{}` call has a result of another tool", call.name);
+                "The call returned a result that cannot be shown.".to_owned()
+            }),
     }
 }
 

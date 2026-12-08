@@ -29,6 +29,7 @@ const GREP: Tool = Tool {
     parameters: grep_parameters,
     parse: grep_parse,
     render: grep_render,
+    no_result: not_run,
 };
 
 fn call(name: &str, arguments: &str) -> ModelCall {
@@ -56,7 +57,27 @@ fn a_request_offers_the_tools_its_client_declared() {
         "the old file glob is not the one offered"
     );
     assert!(names(&[]).is_empty());
-    assert!(names(&[api::ToolType::RunShellCommand]).is_empty());
+    assert_eq!(
+        names(&[
+            api::ToolType::ReadShellCommandOutput,
+            api::ToolType::RunShellCommand,
+            api::ToolType::Grep,
+            api::ToolType::ReadFiles,
+            api::ToolType::FileGlobV2,
+        ]),
+        [
+            "read_files",
+            "grep",
+            "file_glob",
+            "run_shell_command",
+            "read_command_output"
+        ],
+        "the command tools come after the others"
+    );
+    assert_eq!(
+        names(&[api::ToolType::WriteToLongRunningShellCommand]),
+        Vec::<&str>::new()
+    );
 }
 
 #[test]
@@ -96,6 +117,32 @@ fn empty_arguments_are_kept_as_an_empty_object() {
 
     let arguments: Vec<_> = calls.iter().map(|call| call.arguments.as_str()).collect();
     assert_eq!(arguments, ["{}", "{}", r#"{"q": 1}"#]);
+}
+
+#[test]
+fn an_unknown_argument_is_refused_naming_every_argument_the_tool_takes() {
+    let arguments = json!({ "depth": 2, "path": "." });
+    let arguments = arguments.as_object().unwrap();
+    let refusal = |members: &[&str]| only_arguments(arguments, members).unwrap_err();
+
+    assert_eq!(
+        refusal(&["path"]),
+        "`depth` is not an argument of this tool, which takes only `path`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries"]),
+        "`depth` is not an argument of this tool, which takes only `path` and `queries`"
+    );
+    assert_eq!(
+        refusal(&["path", "queries", "patterns"]),
+        "`depth` is not an argument of this tool, which takes only `path`, `queries` and \
+         `patterns`"
+    );
+    assert_eq!(
+        refusal(&[]),
+        "`depth` is not an argument of this tool, which takes no arguments"
+    );
+    assert_eq!(only_arguments(arguments, &["path", "depth"]), Ok(()));
 }
 
 #[test]
@@ -144,6 +191,36 @@ fn a_result_reads_according_to_the_stored_arguments_of_its_call_even_broken_ones
             ),
             "{several_or_unknown}"
         );
+    }
+}
+
+#[test]
+fn a_read_of_a_command_without_a_result_says_the_command_may_still_be_running() {
+    let read = call("read_command_output", r#"{"command_id": "blk-4"}"#);
+
+    for missing in [None, Some(&Outcome::Cancel(()))] {
+        let text = result_text(&read, missing);
+        assert!(
+            text.starts_with("The read of command `blk-4` was cancelled before it returned"),
+            "{text}"
+        );
+        assert!(text.contains("may still be running"), "{text}");
+    }
+    let broken = call("read_command_output", r#"{"command_id": "#);
+    assert!(result_text(&broken, None).starts_with("The read was cancelled"));
+}
+
+#[test]
+fn a_command_without_a_result_does_not_read_as_surely_not_run() {
+    let run = call("run_shell_command", r#"{"command": "ls"}"#);
+
+    for text in [
+        result_text(&run, None),
+        result_text(&run, Some(&Outcome::Cancel(()))),
+    ] {
+        assert_ne!(text, CANCELLED);
+        assert!(text.contains("did not run"), "{text}");
+        assert!(text.contains("may also have started"), "{text}");
     }
 }
 
