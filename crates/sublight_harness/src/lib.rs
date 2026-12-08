@@ -14,6 +14,11 @@ mod prompt;
 mod reason;
 mod secret;
 mod server_data;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the agent loop does not consult it yet")
+)]
+mod shell_guard;
 mod tool_results;
 mod tools;
 mod transcript;
