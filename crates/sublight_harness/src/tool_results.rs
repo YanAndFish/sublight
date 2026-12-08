@@ -55,8 +55,9 @@ pub(crate) fn to_history(result: Sent) -> Stored {
     }
 }
 
-/// The ids of the calls in `history` that no result answers, in call order. Only calls that record
-/// the model's own call count: the model input leaves out the others together with their results.
+/// The ids of the calls in `history` that no result answers, in call order. Only the calls the model
+/// input accounts for count, the model's own and the reads the harness sent to wait for one: the
+/// input leaves out the others together with their results.
 pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
     let answered: HashSet<&str> = history
         .iter()
@@ -88,13 +89,10 @@ pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
     history
         .iter()
         .filter_map(|message| match message.message.as_ref()? {
-            Kind::ToolCall(call)
-                if !answered.contains(call.tool_call_id.as_str())
-                    && ServerData::read(&message.server_message_data)
-                        .model_call
-                        .is_some() =>
-            {
-                Some(call.tool_call_id.clone())
+            Kind::ToolCall(call) if !answered.contains(call.tool_call_id.as_str()) => {
+                let data = ServerData::read(&message.server_message_data);
+                (data.model_call.is_some() || data.wait.is_some())
+                    .then(|| call.tool_call_id.clone())
             }
             Kind::ToolCall(_)
             | Kind::ToolCallResult(_)

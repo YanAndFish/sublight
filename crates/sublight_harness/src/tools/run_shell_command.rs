@@ -1,16 +1,21 @@
 //! `run_shell_command`: runs a command in the user's terminal session through the client's
 //! `RunShellCommand` action.
 
+use std::time::Duration;
+
 use api::message::tool_call::run_shell_command::WaitUntilCompleteValue;
 use api::message::tool_call::{RunShellCommand, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
 use api::permission_denied::Reason as DeniedBecause;
+use api::read_shell_command_output_result::Result as Read;
 use api::run_shell_command_result::{Result as Ran, TerminalBusy};
+use api::shell_command_error::Type as ReadError;
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::command_results::{self, COMMAND_ID_LINE};
 use super::{Tool, only_arguments};
+use crate::server_data::ModelCall;
 
 pub(super) const TOOL: Tool = Tool {
     name: "run_shell_command",
@@ -107,6 +112,18 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     }))
 }
 
+/// How long a call with these stored arguments expects its command to take; arguments that no
+/// longer parse expect the default.
+pub(crate) fn expected_duration(arguments: &str) -> Duration {
+    let seconds = match serde_json::from_str(arguments) {
+        Ok(Value::Object(arguments)) => {
+            expected_duration_seconds(&arguments).unwrap_or(DEFAULT_DURATION_SECONDS)
+        }
+        Ok(_) | Err(_) => DEFAULT_DURATION_SECONDS,
+    };
+    Duration::from_secs(seconds)
+}
+
 fn expected_duration_seconds(arguments: &Map<String, Value>) -> Result<u64, String> {
     let invalid = || {
         format!(
@@ -152,6 +169,98 @@ fn edited(ran: &str, arguments: &Map<String, Value>) -> String {
             format!("The user edited the command before it ran. It ran as:\n{ran}\n\n")
         }
         Some(_) | None => String::new(),
+    }
+}
+
+/// The text of a call that came back still running and that the harness then waited on: the
+/// outcome of the wait's last read, after what the call's own first result says about what ran.
+/// `waited` is how long the wait went on, when the stored times tell.
+pub(crate) fn waited_text(
+    call: &ModelCall,
+    first: Option<&Outcome>,
+    last_read: Option<&Outcome>,
+    waited: Option<Duration>,
+) -> String {
+    let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let (edited, command_id) = match first {
+        Some(Outcome::RunShellCommand(result)) => (
+            edited(&result.command, &arguments),
+            match &result.result {
+                Some(Ran::LongRunningCommandSnapshot(snapshot)) => Some(snapshot.command_id.as_str()),
+                Some(Ran::CommandFinished(_) | Ran::PermissionDenied(_) | Ran::TerminalBusy(_))
+                | None => None,
+            },
+        ),
+        Some(_) | None => (String::new(), None),
+    };
+    let id = command_id.map_or_else(String::new, |id| format!(" `{id}`"));
+    // The read cannot tell what became of the command: after a follow-up it runs on, after a
+    // restart it is gone, and the history looks the same.
+    let may_have_ended = || {
+        let check = match command_id {
+            Some(command_id) => format!("`command_id` `{command_id}` and `wait_seconds` 0"),
+            None => "`wait_seconds` 0".to_owned(),
+        };
+        format!(
+            "The command{id} may still be running, or it may have ended. Check with \
+             `read_command_output` with {check} before you assume either."
+        )
+    };
+    let unknown_end = "Whether and how it ended is unknown.";
+    let read = match last_read {
+        None | Some(Outcome::Cancel(())) => {
+            return format!(
+                "{edited}The command started, and this call waited for it to end, but the wait was \
+                 cancelled before it returned a result, for example because the user sent a new \
+                 message or the app restarted. {}",
+                may_have_ended()
+            );
+        }
+        Some(Outcome::DeniedByHook(denied)) => {
+            return format!(
+                "{edited}The command started, and this call waited for it to end, but a hook denied \
+                 the wait. The reason it gave: {}\n{}",
+                denied.reason,
+                may_have_ended()
+            );
+        }
+        Some(Outcome::ReadShellCommandOutput(read)) => read,
+        Some(_) => {
+            log::debug!("A read of a wait has a result of another tool");
+            return "The call returned a result that cannot be shown.".to_owned();
+        }
+    };
+    match &read.result {
+        Some(Read::CommandFinished(finished)) => edited + &command_results::finished(finished),
+        Some(Read::LongRunningCommandSnapshot(snapshot)) => {
+            let waited = waited.map_or_else(String::new, |waited| {
+                format!("This call waited {} for the command to end.\n", spoken(waited))
+            });
+            edited + &waited + &command_results::still_running(snapshot)
+        }
+        Some(Read::Error(error)) => match error.r#type {
+            Some(ReadError::CommandNotFound(())) => format!(
+                "{edited}Error: this call waited for the command to end, and then the terminal no \
+                 longer had a command with the id{id}. {unknown_end} Do not read this id again."
+            ),
+            None => format!(
+                "{edited}Error: this call waited for the command to end, and then its output could \
+                 not be read. {unknown_end}"
+            ),
+        },
+        None => format!(
+            "{edited}Error: this call waited for the command to end, and then the read returned no \
+             result. {unknown_end}"
+        ),
+    }
+}
+
+/// `duration` in whole seconds up to two minutes, and in rounded minutes beyond.
+fn spoken(duration: Duration) -> String {
+    match duration.as_secs() {
+        1 => "1 second".to_owned(),
+        seconds @ 0..120 => format!("{seconds} seconds"),
+        seconds => format!("about {} minutes", (seconds + 30) / 60),
     }
 }
 

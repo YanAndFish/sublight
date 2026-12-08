@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
+pub(crate) use run_shell_command::{expected_duration, waited_text};
 use serde_json::{Map, Value};
 use warp_multi_agent_api as api;
 

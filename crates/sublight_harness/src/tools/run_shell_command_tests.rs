@@ -1,12 +1,16 @@
+use std::time::Duration;
+
 use api::message::tool_call::run_shell_command::WaitUntilCompleteValue;
 use api::message::tool_call::{RunShellCommand, Tool as Action};
 use api::message::tool_call_result::Result as Outcome;
+use api::read_shell_command_output_result::Result as Read;
 use api::run_shell_command_result::{Result as Ran, TerminalBusy};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::super::command_results;
-use super::{DENYLISTED, TOOL};
+use super::{DENYLISTED, TOOL, expected_duration, waited_text};
+use crate::server_data::ModelCall;
 
 fn object(arguments: Value) -> Map<String, Value> {
     let Value::Object(arguments) = arguments else {
@@ -342,4 +346,104 @@ fn results_of_other_tools_are_not_this_tools_to_render() {
         rendered(&empty, json!({ "command": "ls" })),
         "Error: the command returned no result."
     );
+}
+
+#[test]
+fn a_stored_call_expects_its_own_duration_or_the_default() {
+    for (arguments, seconds) in [
+        (r#"{"command": "make", "expected_duration_seconds": 30}"#, 30),
+        (r#"{"command": "make"}"#, 600),
+        (r#"{"command": "make", "expected_duration_seconds": "soon"}"#, 600),
+        (r#"{"command": "make", "expected_duration_seconds": 0}"#, 600),
+        ("[]", 600),
+        ("not json", 600),
+    ] {
+        assert_eq!(
+            expected_duration(arguments),
+            Duration::from_secs(seconds),
+            "{arguments}"
+        );
+    }
+}
+
+fn read(read: Read) -> Outcome {
+    Outcome::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+        command: "npm run dev".to_owned(),
+        result: Some(read),
+    })
+}
+
+/// The text of a `npm run dev` call that came back still running as `blk-1` and was then waited
+/// on, given the wait's last read.
+fn waited(last_read: Option<&Outcome>) -> String {
+    waited_text(
+        &ModelCall {
+            id: "call_c".to_owned(),
+            name: "run_shell_command".to_owned(),
+            arguments: json!({ "command": "npm run dev" }).to_string(),
+        },
+        Some(&result(
+            "npm run dev",
+            Ran::LongRunningCommandSnapshot(snapshot("listening")),
+        )),
+        last_read,
+        Some(Duration::from_secs(90)),
+    )
+}
+
+#[test]
+fn a_wait_whose_read_failed_says_how_the_command_ended_is_unknown() {
+    let not_found = read(Read::Error(api::ShellCommandError {
+        r#type: Some(api::shell_command_error::Type::CommandNotFound(())),
+    }));
+    assert_eq!(
+        waited(Some(&not_found)),
+        "Error: this call waited for the command to end, and then the terminal no longer had a \
+         command with the id `blk-1`. Whether and how it ended is unknown. Do not read this id \
+         again."
+    );
+    let unreadable = read(Read::Error(api::ShellCommandError { r#type: None }));
+    assert_eq!(
+        waited(Some(&unreadable)),
+        "Error: this call waited for the command to end, and then its output could not be read. \
+         Whether and how it ended is unknown."
+    );
+    let empty = Outcome::ReadShellCommandOutput(api::ReadShellCommandOutputResult::default());
+    assert_eq!(
+        waited(Some(&empty)),
+        "Error: this call waited for the command to end, and then the read returned no result. \
+         Whether and how it ended is unknown."
+    );
+}
+
+#[test]
+fn a_wait_a_hook_denied_says_why_and_that_the_command_may_still_run() {
+    let denied = Outcome::DeniedByHook(api::DeniedByHook {
+        reason: "no polling after 6 pm".to_owned(),
+    });
+
+    assert_eq!(
+        waited(Some(&denied)),
+        "The command started, and this call waited for it to end, but a hook denied the wait. The \
+         reason it gave: no polling after 6 pm\nThe command `blk-1` may still be running, or it \
+         may have ended. Check with `read_command_output` with `command_id` `blk-1` and \
+         `wait_seconds` 0 before you assume either."
+    );
+}
+
+#[test]
+fn a_wait_says_how_long_it_went_on_only_when_the_command_was_still_running() {
+    let running = read(Read::LongRunningCommandSnapshot(snapshot("still listening")));
+    let finished = read(Read::CommandFinished(finished("bye\n", 0)));
+
+    assert!(
+        waited(Some(&running)).starts_with(
+            "This call waited 90 seconds for the command to end.\nThe command was still running"
+        ),
+        "{}",
+        waited(Some(&running))
+    );
+    assert_eq!(waited(Some(&finished)), "Exit code: 0\nOutput:\nbye");
+    assert!(waited(None).starts_with("The command started, and this call waited for it to end"));
+    assert_eq!(waited(None), waited(Some(&Outcome::Cancel(()))));
 }

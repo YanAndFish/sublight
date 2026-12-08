@@ -2,8 +2,10 @@
 //! conversation rebuilds the same input.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 use api::message::Message as Kind;
+use api::message::tool_call_result::Result as Outcome;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
@@ -19,9 +21,11 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 
 /// The model input for `history`: the system message, then user and assistant messages in turn.
 /// An assistant message holds a round's text and tool calls; one `tool` message per call follows
-/// it, in call order, carrying the call's first result wherever that sits in the history. Texts a
-/// request stored as separate messages join with a blank line, as the client shows them apart. The
-/// input ends with a user message or with `tool` messages.
+/// it, in call order, carrying the call's first result wherever that sits in the history. The reads
+/// the harness sent to wait for a command are no calls of their own: the command's call carries
+/// the first result of the wait's last read instead. Texts a request stored as separate messages
+/// join with a blank line, as the client shows them apart. The input ends with a user message or
+/// with `tool` messages.
 ///
 /// The input of a request's first model call repeats that of the previous request's first model
 /// call, less a closing cut-off reminder, and may add text to the end of the last message it
@@ -33,10 +37,16 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
-    let mut results: HashMap<&str, &api::message::ToolCallResult> = HashMap::new();
+    let mut results: HashMap<&str, &api::Message> = HashMap::new();
+    // The last read of each wait, by the command call it waited for.
+    let mut last_reads: HashMap<String, &str> = HashMap::new();
     for message in history {
         if let Some(Kind::ToolCallResult(result)) = &message.message {
-            results.entry(&result.tool_call_id).or_insert(result);
+            results.entry(&result.tool_call_id).or_insert(message);
+        } else if let Some(Kind::ToolCall(call)) = &message.message
+            && let Some(wait) = ServerData::read(&message.server_message_data).wait
+        {
+            last_reads.insert(wait.for_call, &call.tool_call_id);
         }
     }
     let mut walk = Walk {
@@ -111,10 +121,27 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                 }
             }
             Kind::ToolCall(call) => {
-                let Some(model_call) = ServerData::read(&message.server_message_data).model_call
-                else {
-                    skipped += 1;
+                let data = ServerData::read(&message.server_message_data);
+                let Some(model_call) = data.model_call else {
+                    if data.wait.is_some() {
+                        called.insert(call.tool_call_id.as_str());
+                    } else {
+                        skipped += 1;
+                    }
                     continue;
+                };
+                let result = results.get(call.tool_call_id.as_str()).copied();
+                let text = match last_reads.get(&call.tool_call_id) {
+                    Some(read) => {
+                        let read = results.get(read).copied();
+                        tools::waited_text(
+                            &model_call,
+                            outcome(result),
+                            outcome(read),
+                            between(result, read),
+                        )
+                    }
+                    None => tools::result_text(&model_call, outcome(result)),
                 };
                 let round_reasoning = reasoning
                     .as_ref()
@@ -122,7 +149,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     .and_then(RoundReasoning::to_wire);
                 walk.add_call(
                     model_call,
-                    results.get(call.tool_call_id.as_str()).copied(),
+                    text,
                     round_reasoning,
                     calls_request == Some(&message.request_id),
                 );
@@ -204,6 +231,21 @@ pub(crate) fn rejected_round(
     messages
 }
 
+fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {
+    let Some(Kind::ToolCallResult(result)) = &result?.message else {
+        return None;
+    };
+    result.result.as_ref()
+}
+
+/// The time between two stored messages, when both carry a time and the later one is not earlier.
+fn between(from: Option<&api::Message>, to: Option<&api::Message>) -> Option<Duration> {
+    let time = |message: Option<&api::Message>| {
+        SystemTime::try_from(message?.timestamp.clone()?).ok()
+    };
+    time(to)?.duration_since(time(from)?).ok()
+}
+
 fn is_valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -243,17 +285,18 @@ impl Walk {
     }
 
     /// Adds `call` to the last assistant message when it holds no calls yet, or holds those of the
-    /// same request (`same_request`); otherwise to a new one.
+    /// same request (`same_request`); otherwise to a new one. `result` is the text the model reads
+    /// for the call.
     fn add_call(
         &mut self,
         call: ModelCall,
-        result: Option<&api::message::ToolCallResult>,
+        result: String,
         round_reasoning: Option<Reasoning>,
         same_request: bool,
     ) {
         let result = ChatMessage::Tool {
             tool_call_id: call.id.clone(),
-            content: tools::result_text(&call, result.and_then(|result| result.result.as_ref())),
+            content: result,
         };
         let wire = ToolCall {
             id: call.id,

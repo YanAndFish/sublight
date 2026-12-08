@@ -19,6 +19,7 @@ mod tools;
 mod transcript;
 mod transport;
 mod turn;
+mod wait;
 
 use std::collections::HashSet;
 use std::iter;
@@ -41,6 +42,7 @@ pub use secret::Secret;
 use server_data::ModelCall;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
+use wait::Hop;
 use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
@@ -71,6 +73,9 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// `StreamFinished`, and only when every call of the round can run; otherwise the model is told
 /// what was wrong and called again, a bounded number of times.
 ///
+/// A request whose results say a command the model ran is still running is answered with a read
+/// of that command and no model call, while the time the model expected it to take lasts.
+///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
 /// when a model call finishes after a response from the endpoint. Transient responses later
 /// replaced by an unreachable retry, or cancelled before any output, leave the conversation
@@ -90,17 +95,25 @@ pub fn run(
             .as_deref()
             .is_some_and(is_harness_conversation);
         let offered = tools::offered(&turn.supported_tools);
+        let can_read_output = turn
+            .supported_tools
+            .contains(&(api::ToolType::ReadShellCommandOutput as i32));
         let (opening, opened) = open(turn, &env);
         for event in opening {
             yield event;
         }
-        let Opened { stamp, history } = match opened {
+        let Opened { stamp, history, hop } = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
                 yield events::finished(Finish::Card(refusal.card()), Vec::new());
                 return;
             }
         };
+        if let Some(hop) = hop.filter(|_| can_read_output) {
+            yield events::action(events::wait_read(hop, &stamp));
+            yield events::finished(Finish::Done, Vec::new());
+            return;
+        }
         let card_context = CardContext {
             host: endpoint.host(),
             model: endpoint.model().to_owned(),
@@ -374,6 +387,8 @@ struct Opened {
     stamp: Stamp,
     /// The root task's messages, the written-back inputs included.
     history: Vec<api::Message>,
+    /// The read to send in place of a model call, while a command is waited for.
+    hop: Option<Hop>,
 }
 
 /// Builds the opening events for `turn` and either the context for the model call or a refusal.
@@ -393,10 +408,10 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
     (opening, opened)
 }
 
-/// The actions that set up the root task for the model call. A cancel result goes in first for
-/// every call that neither the history nor the new results answer, so each call has exactly one;
-/// the new results follow, and the queries go in last. The client restores an exchange whose last
-/// input is a cancel result as cancelled.
+/// The actions that set up the root task for the model call, or for the read that replaces it. A
+/// cancel result goes in first for every call that neither the history nor the new results answer,
+/// so each call has exactly one; the new results follow, and the queries go in last. The client
+/// restores an exchange whose last input is a cancel result as cancelled.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -419,6 +434,7 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
+    let mut hop = None;
     match input {
         TurnInput::New { items, context } => {
             let (results, queries): (Vec<_>, Vec<_>) = items
@@ -441,6 +457,7 @@ fn prepare(
             history.extend(events::written_back(queries, context.as_deref(), &stamp));
             let written = history[start..].to_vec();
             log_ignored_context(&written);
+            hop = wait::next_hop(&history[..start], &written, env.clock.now());
             actions.push(events::add_messages(&stamp.task_id, written));
         }
         TurnInput::Resume => {
@@ -462,7 +479,14 @@ fn prepare(
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
     }
-    (actions, Ok(Opened { stamp, history }))
+    (
+        actions,
+        Ok(Opened {
+            stamp,
+            history,
+            hop,
+        }),
+    )
 }
 
 fn log_ignored_context(written: &[api::Message]) {
