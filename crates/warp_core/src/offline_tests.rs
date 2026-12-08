@@ -180,6 +180,14 @@ fn offline_resuming_a_conversation_stays_on() {
     assert!(FeatureFlag::AIResumeButton.is_enabled());
 }
 
+/// An editor selection goes to the agent as `path:start-end` text, which either engine takes.
+#[test]
+fn offline_editor_selections_as_context_stay_on() {
+    let _selection = enable_globally(FeatureFlag::SelectionAsContext);
+    let _offline = override_offline(true);
+    assert!(FeatureFlag::SelectionAsContext.is_enabled());
+}
+
 /// Routers pick a model on the server, so the harness cannot serve one; offline the model picker
 /// must not offer them.
 #[test]
