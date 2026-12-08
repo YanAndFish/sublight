@@ -1,7 +1,9 @@
+use std::ops::RangeInclusive;
+
 use api::{LongRunningShellCommandSnapshot, ShellCommandFinished};
 use warp_multi_agent_api as api;
 
-use super::{COMMAND_ID_LINE, HEAD_BYTES, MAX_OUTPUT_BYTES, finished, still_running};
+use super::{COMMAND_ID_LINE, finished, still_running};
 
 const WAITING_ADVICE: &str = "\n\nYou have no tool that writes input to a running command. To keep \
                               waiting for it, call `read_command_output` with this command id. \
@@ -27,6 +29,12 @@ fn snapshot(output: &str, cursor: &str, is_alt_screen_active: bool) -> String {
         is_alt_screen_active,
         ..Default::default()
     })
+}
+
+/// `line00001` and so on, joined by newlines: each line is 10 bytes with its newline.
+fn numbered_lines(numbers: RangeInclusive<u32>) -> String {
+    let lines: Vec<String> = numbers.map(|n| format!("line{n:05}")).collect();
+    lines.join("\n")
 }
 
 /// The id a reader finds on the line that starts with [`COMMAND_ID_LINE`].
@@ -68,7 +76,7 @@ fn exit_code_130_says_the_user_most_likely_interrupted_it() {
 
 #[test]
 fn output_within_the_cap_is_shown_whole() {
-    let output = "x".repeat(MAX_OUTPUT_BYTES);
+    let output = "x".repeat(30_000);
 
     assert_eq!(
         ended(0, &output),
@@ -78,42 +86,42 @@ fn output_within_the_cap_is_shown_whole() {
 
 #[test]
 fn longer_output_keeps_both_ends_cut_at_line_breaks_and_counts_the_middle() {
-    // 10,000 lines of 9 bytes and a newline each: "line0001\n" and so on.
-    let lines: Vec<String> = (1..=10_000).map(|n| format!("line{n:05}")).collect();
-    let output = lines.join("\n");
+    let output = numbered_lines(1..=10_000);
 
-    let text = ended(0, &output);
-
-    let shown = text.strip_prefix("Exit code: 0\nOutput:\n").unwrap();
-    let (head, rest) = shown.split_once("\n[").unwrap();
-    let (note, tail) = rest.split_once("]\n").unwrap();
-    // The start keeps whole lines within its share: 1,000 lines of 10 bytes with their newlines.
-    assert_eq!(head, lines[..HEAD_BYTES / 10].join("\n"));
-    // The end keeps whole lines within the rest of the cap, 2,000 of them.
-    let tail_lines = (MAX_OUTPUT_BYTES - HEAD_BYTES) / 10;
-    assert_eq!(tail, lines[lines.len() - tail_lines..].join("\n"));
-    let left_out = lines.len() - HEAD_BYTES / 10 - tail_lines;
     assert_eq!(
-        note,
-        format!("{left_out} lines ({} bytes) left out here", left_out * 10)
+        ended(0, &output),
+        format!(
+            "Exit code: 0\nOutput:\n{}\n[7000 lines (70000 bytes) left out here]\n{}",
+            numbered_lines(1..=1_000),
+            numbered_lines(8_001..=10_000)
+        )
     );
-    assert!(head.len() + tail.len() <= MAX_OUTPUT_BYTES);
+}
+
+#[test]
+fn blank_lines_just_before_the_cut_are_kept() {
+    let output = format!("{}\n\n\n\n{}", "h".repeat(9_997), "t".repeat(20_000));
+
+    assert_eq!(
+        ended(0, &output),
+        format!(
+            "Exit code: 0\nOutput:\n{}\n\n\n[1 line (1 byte) left out here]\n{}",
+            "h".repeat(9_997),
+            "t".repeat(20_000)
+        )
+    );
 }
 
 #[test]
 fn a_single_line_longer_than_the_cap_is_cut_inside_it() {
     let output = format!("{}\nend", "y".repeat(50_000));
 
-    let text = ended(0, &output);
-
-    let shown = text.strip_prefix("Exit code: 0\nOutput:\n").unwrap();
-    let left_out = output.len() - MAX_OUTPUT_BYTES;
     assert_eq!(
-        shown,
+        ended(0, &output),
         format!(
-            "{}\n[{left_out} bytes left out here]\n{}\nend",
-            "y".repeat(HEAD_BYTES),
-            "y".repeat(MAX_OUTPUT_BYTES - HEAD_BYTES - 4)
+            "Exit code: 0\nOutput:\n{}\n[20004 bytes left out here]\n{}\nend",
+            "y".repeat(10_000),
+            "y".repeat(19_996)
         )
     );
 }
@@ -121,34 +129,49 @@ fn a_single_line_longer_than_the_cap_is_cut_inside_it() {
 #[test]
 fn a_cut_never_splits_a_character() {
     // The leading "a" puts every two-byte "é" across an even offset, where both cuts fall.
-    let output = format!("a{}", "é".repeat(MAX_OUTPUT_BYTES));
+    let output = format!("a{}", "é".repeat(30_000));
 
-    let text = ended(0, &output);
+    assert_eq!(
+        ended(0, &output),
+        format!(
+            "Exit code: 0\nOutput:\na{}\n[30002 bytes left out here]\n{}",
+            "é".repeat(4_999),
+            "é".repeat(10_000)
+        )
+    );
+}
 
-    let shown = text.strip_prefix("Exit code: 0\nOutput:\n").unwrap();
-    let (head, rest) = shown.split_once("\n[").unwrap();
-    let (_, tail) = rest.split_once("]\n").unwrap();
-    assert_eq!(head, format!("a{}", "é".repeat(HEAD_BYTES / 2 - 1)));
-    assert_eq!(tail, "é".repeat((MAX_OUTPUT_BYTES - HEAD_BYTES) / 2));
+#[test]
+fn one_byte_over_the_cap_leaves_out_one_byte_or_the_character_across_the_cut() {
+    assert_eq!(
+        ended(0, &"x".repeat(30_001)),
+        format!(
+            "Exit code: 0\nOutput:\n{}\n[1 byte left out here]\n{}",
+            "x".repeat(10_000),
+            "x".repeat(20_000)
+        )
+    );
+    assert_eq!(
+        ended(0, &format!("a{}", "é".repeat(15_000))),
+        format!(
+            "Exit code: 0\nOutput:\na{}\n[2 bytes left out here]\n{}",
+            "é".repeat(4_999),
+            "é".repeat(10_000)
+        )
+    );
 }
 
 #[test]
 fn a_line_break_that_would_waste_most_of_an_end_is_not_cut_at() {
-    // A short first line, then one long line, then a short last line.
     let output = format!("start\n{}\nend", "w".repeat(40_000));
 
-    let text = ended(0, &output);
-
-    let shown = text.strip_prefix("Exit code: 0\nOutput:\n").unwrap();
-    let (head, rest) = shown.split_once("\n[").unwrap();
-    let (note, tail) = rest.split_once("]\n").unwrap();
-    assert_eq!(head.len(), HEAD_BYTES);
-    assert!(head.starts_with("start\nwww"));
-    assert_eq!(tail.len(), MAX_OUTPUT_BYTES - HEAD_BYTES);
-    assert!(tail.ends_with("www\nend"));
     assert_eq!(
-        note,
-        format!("{} bytes left out here", output.len() - MAX_OUTPUT_BYTES)
+        ended(0, &output),
+        format!(
+            "Exit code: 0\nOutput:\nstart\n{}\n[10010 bytes left out here]\n{}\nend",
+            "w".repeat(9_994),
+            "w".repeat(19_996)
+        )
     );
 }
 
