@@ -452,6 +452,13 @@ pub fn retain_visible_ai_context_categories(
     }
 }
 
+/// Whether the read and search cards leave out the checkbox that offers to always allow file
+/// access. It writes a legacy setting the read permission check does not consult, so offline,
+/// where the session's workspace decides, it would promise what does not happen.
+pub fn hides_file_access_speedbump() -> bool {
+    is_offline()
+}
+
 /// Filter for editable bindings; see [`warpui::AppContext::set_editable_binding_filter`].
 pub fn is_binding_allowed(name: &str) -> bool {
     !(is_offline() && HIDDEN_BINDINGS.contains(&name))
@@ -460,3 +467,7 @@ pub fn is_binding_allowed(name: &str) -> bool {
 #[cfg(test)]
 #[path = "offline_ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "offline_ui_cards_tests.rs"]
+mod cards_tests;
