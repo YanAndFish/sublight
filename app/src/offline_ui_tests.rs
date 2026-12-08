@@ -794,6 +794,19 @@ fn the_models_page_takes_the_agent_page_place_offline() {
 }
 
 #[test]
+fn the_autonomy_links_open_the_profiles_page_offline() {
+    {
+        let _online = override_offline(false);
+        assert_eq!(autonomy_settings_section(), SettingsSection::WarpAgent);
+    }
+
+    let _offline = override_offline(true);
+    let section = autonomy_settings_section();
+    assert_eq!(section, SettingsSection::AgentProfiles);
+    assert_eq!(visible_settings_section(section), section);
+}
+
+#[test]
 fn the_endpoint_form_offers_chat_completions_offline_and_keeps_another_protocol() {
     use ai::api_keys::CustomEndpointSchema::{
         AnthropicMessages, OpenaiChatCompletions, OpenaiResponses,

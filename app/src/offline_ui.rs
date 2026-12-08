@@ -234,6 +234,16 @@ pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
     }
 }
 
+/// The settings page that "Manage AI Autonomy permissions" links open. Offline the agent page is
+/// not shown, and the profiles page holds the permissions the agent's tools are checked against.
+pub fn autonomy_settings_section() -> SettingsSection {
+    if is_offline() {
+        SettingsSection::AgentProfiles
+    } else {
+        SettingsSection::WarpAgent
+    }
+}
+
 /// Whether the profiles settings page leaves out the AI credit usage summary, which the server
 /// reports.
 pub fn hides_ai_usage_summary() -> bool {
