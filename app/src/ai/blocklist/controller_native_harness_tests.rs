@@ -5425,8 +5425,9 @@ fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
 }
 
 /// The rows of design section 5.10 where the client, given the model's text as it is, would strip
-/// text of the file, lose a blank last line, or overflow. Each search goes through the harness, then
-/// through the client against a file that holds the lines the model meant.
+/// text of the file, lose a blank last line, or overflow. Each diff goes through the harness, then
+/// through the client against a file that holds the lines the model meant. The review keeps an
+/// insertion that ends with a newline as it is.
 #[test]
 fn the_client_matches_exactly_the_lines_of_the_harness_searches() {
     App::test((), |mut app| async move {
@@ -5436,6 +5437,7 @@ fn the_client_matches_exactly_the_lines_of_the_harness_searches() {
             ("}\n\n", Some(5), "}\n", blocks, 5..7, "}"),
             ("5|}\n6|", None, "}", blocks, 5..7, "}"),
             ("\n", Some(6), "", blocks, 6..7, ""),
+            ("b", Some(2), "\n", "a\nb\nc\n", 2..3, "\n"),
             (
                 "1|first\nsecond\n3|third",
                 None,

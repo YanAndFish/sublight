@@ -163,7 +163,7 @@ fn file_diff(index: usize, diff: &Value) -> Result<FileDiff, String> {
     Ok(FileDiff {
         file_path,
         search: numbered_search(search, start),
-        replace: replace.to_owned(),
+        replace: sent_replace(replace),
     })
 }
 
@@ -181,6 +181,17 @@ fn replace_prefix(line: &str) -> Option<&str> {
     static PREFIX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\d+\|").expect("the pattern is valid"));
     PREFIX.find(line).map(|prefix| prefix.as_str())
+}
+
+/// The replace text, written so that the client writes exactly its lines. The client joins the
+/// lines of a replace text without the newline that ends the last one, and the review adds a newline
+/// only to a text that does not end with one, which loses a blank last line: a lone `\n` would
+/// delete the line it replaces. One more newline keeps it.
+fn sent_replace(replace: &str) -> String {
+    match replace.lines().last() {
+        Some("") => format!("{replace}\n"),
+        Some(_) | None => replace.to_owned(),
+    }
 }
 
 /// The digits and the rest of a line that starts with ASCII digits and a bar. The client reads

@@ -336,6 +336,34 @@ fn a_replace_is_refused_for_exactly_the_prefixes_the_client_strips() {
     }
 }
 
+/// The replace text the client receives for one diff with `replace`.
+fn sent_replace(replace: &str) -> String {
+    let mut apply = parsed(json!({ "diffs": [
+        { "file_path": "/repo/a.rs", "search": "s", "replace": replace },
+    ] }))
+    .expect("the diff parses");
+    apply.diffs.remove(0).replace
+}
+
+#[test]
+fn a_replace_that_ends_with_a_blank_line_gets_one_more_newline() {
+    for (replace, sent) in [
+        ("\n", "\n\n"),
+        ("\n\n", "\n\n\n"),
+        ("\r\n", "\r\n\n"),
+        ("x\n\n", "x\n\n\n"),
+    ] {
+        assert_eq!(sent_replace(replace), sent, "{replace:?}");
+    }
+}
+
+#[test]
+fn a_replace_that_ends_with_text_goes_as_it_is() {
+    for replace in ["", "x", "x\n", "x\r\n", "\nx"] {
+        assert_eq!(sent_replace(replace), replace, "{replace:?}");
+    }
+}
+
 fn result(result: Option<Applied>) -> Outcome {
     Outcome::ApplyFileDiffs(ApplyFileDiffsResult { result })
 }
