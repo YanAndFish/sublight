@@ -425,6 +425,13 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
+/// Whether the pane `terminal_view_id` offers to resume the conversation its agent view shows after
+/// a stop or an error. The harness resumes from the conversation's stored history; the external
+/// agent would be sent its last unanswered prompt again, or nothing.
+pub fn offers_resume(terminal_view_id: EntityId, app: &AppContext) -> bool {
+    !agent_takes_text_only(Some(terminal_view_id), app)
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
 /// and context window usage belong to Warp's agent. The model list shows the models the external
 /// agent offers the pane's conversation, or the model endpoints the harness calls.

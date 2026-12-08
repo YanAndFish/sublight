@@ -1,11 +1,14 @@
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use settings::Setting as _;
+use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warpui::{App, ViewHandle};
 
 use super::*;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationDriver};
+use crate::ai::agent::conversation::{
+    AIConversation, AIConversationId, ConversationDriver, ConversationStatus,
+};
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
@@ -14,8 +17,10 @@ use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
 use crate::ai::native_harness::engine::override_engine_setting;
 use crate::menu::MenuItemFields;
+use crate::settings::import::model::ImportedConfigModel;
 use crate::terminal::TerminalView;
 use crate::terminal::view::AskAISource;
+use crate::terminal::view::init::CAN_RESUME_CONVERSATION_KEY;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A token the harness gives the conversations it answers.
@@ -652,6 +657,57 @@ fn a_pane_that_left_its_agent_view_follows_the_setting() {
             (false, false, false),
             "the next prompt starts a conversation the external agent answers"
         );
+    });
+}
+
+/// A pane whose agent view shows a conversation that `answered` and that ended in an error.
+fn pane_after_an_error(app: &mut App, answered: PaneConversation) -> ViewHandle<TerminalView> {
+    let pane = add_window_with_terminal(app, None);
+    let mut conversation = answered.conversation().expect("a conversation");
+    conversation.append_root_exchange_for_test(earlier_exchange());
+    conversation.set_status_for_test(ConversationStatus::Error);
+    open_in_agent_view(app, &pane, conversation);
+    pane
+}
+
+/// Whether the pane's resume keybinding is live. The agent view's message bar and the stopped
+/// block's button ask the same question of [`offers_resume`].
+fn resume_binding_is_live(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
+    pane.read(app, |view, ctx| {
+        view.keymap_context(ctx)
+            .set
+            .contains(CAN_RESUME_CONVERSATION_KEY)
+    })
+}
+
+#[test]
+fn offline_resume_is_offered_for_the_conversations_the_harness_answers() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _resume = FeatureFlag::AIResumeButton.override_enabled(true);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let harness = pane_after_an_error(&mut app, PaneConversation::AnsweredByTheHarness);
+        let external = pane_after_an_error(&mut app, PaneConversation::AnsweredByTheExternalAgent);
+
+        for setting in [AgentEngine::DirectModel, AgentEngine::ExternalAgent] {
+            set_engine(&mut app, setting);
+            assert!(resume_binding_is_live(&app, &harness), "{setting:?}");
+            assert!(!resume_binding_is_live(&app, &external), "{setting:?}");
+        }
+    });
+}
+
+#[test]
+fn online_resume_is_offered_whatever_answered() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let _resume = FeatureFlag::AIResumeButton.override_enabled(true);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let external = pane_after_an_error(&mut app, PaneConversation::AnsweredByTheExternalAgent);
+
+        assert!(resume_binding_is_live(&app, &external));
     });
 }
 

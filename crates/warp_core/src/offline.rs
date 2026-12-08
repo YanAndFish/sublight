@@ -106,10 +106,9 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::ManagedMcpCredentialRefresh,
     // Downloads its remote helper binary from Warp's servers.
     FeatureFlag::SshRemoteServer,
-    // Parts of Warp's own agent that the local agent does not have: its tips, resuming and
-    // rewinding its checkpoints, auto-approving its commands, and editor selections as context.
+    // Parts of Warp's own agent that the local agent does not have: its tips, rewinding its
+    // checkpoints, auto-approving its commands, and editor selections as context.
     FeatureFlag::AgentTips,
-    FeatureFlag::AIResumeButton,
     FeatureFlag::RevertToCheckpoints,
     FeatureFlag::FastForwardAutoexecuteButton,
     FeatureFlag::SelectionAsContext,

@@ -172,6 +172,14 @@ fn offline_adding_execution_profiles_is_off() {
     assert!(!FeatureFlag::MultiProfile.is_enabled());
 }
 
+/// The app decides per pane whether to offer resuming a conversation: the harness resumes one.
+#[test]
+fn offline_resuming_a_conversation_stays_on() {
+    let _resume = enable_globally(FeatureFlag::AIResumeButton);
+    let _offline = override_offline(true);
+    assert!(FeatureFlag::AIResumeButton.is_enabled());
+}
+
 /// Routers pick a model on the server, so the harness cannot serve one; offline the model picker
 /// must not offer them.
 #[test]
