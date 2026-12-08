@@ -5656,8 +5656,6 @@ fn a_rejected_change_sends_nothing_and_reaches_the_model_without_a_result() {
     });
 }
 
-/// The model's two questions for the question tests: a single-select one that recommends its second
-/// option, then a multi-select one without a recommendation.
 fn two_questions_arguments() -> String {
     serde_json::json!({ "questions": [
         { "question": "Which database?", "options": ["PostgreSQL", "SQLite"],

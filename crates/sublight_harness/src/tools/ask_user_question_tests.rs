@@ -23,7 +23,6 @@ fn parsed(arguments: Value) -> Result<Vec<Question>, String> {
     }
 }
 
-/// One single-select question with a recommendation, then one multi-select question without.
 fn two_questions() -> Map<String, Value> {
     object(json!({
         "questions": [
@@ -277,7 +276,6 @@ fn a_recommendation_names_one_of_the_options() {
 
 #[test]
 fn answers_read_in_the_order_the_model_asked_whatever_order_they_come_in() {
-    // The client lists multi-select questions first, and answers them in that order.
     let outcome = answers(vec![
         chose("q2", &["Search", "Audit log"], "also CSV"),
         chose("q1", &["SQLite"], ""),
@@ -303,19 +301,16 @@ fn an_own_answer_and_a_skipped_question_read_as_such() {
 
     assert_eq!(
         text(&outcome, &two_questions()),
-        format!(
-            "The user's answers:\n\n\
-             1. Which database?\n\
-             Their own answer: \"MySQL, \\\"the old one\\\"\"\n\n\
-             2. Which features?\n\
-             Skipped.\n\n\
-             {SOME_UNANSWERED}"
-        )
+        "The user's answers:\n\n\
+         1. Which database?\n\
+         Their own answer: \"MySQL, \\\"the old one\\\"\"\n\n\
+         2. Which features?\n\
+         Skipped.\n\n\
+         Where a question has no answer, decide on your own and tell the user what you assumed. Do \
+         not ask it again."
     );
 }
 
-/// The client answers with every question skipped both for the user's "Skip all" and for a profile
-/// that skips questions while the conversation approves actions on its own.
 #[test]
 fn every_question_skipped_says_so_without_claiming_who_skipped_them() {
     let all_skipped = answers(vec![skipped("q2"), skipped("q1")]);
