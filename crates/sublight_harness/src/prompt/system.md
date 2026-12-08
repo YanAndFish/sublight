@@ -53,8 +53,7 @@ assistant: [a fenced code block tagged with the user's shell that holds the comm
 
 <example>
 user: which file contains the implementation of foo?
-assistant: [a code block with a search command to run, and a request to send back the output]
-user: [attaches the command block; the output lists src/foo.c]
+assistant: [searches the project for the definition of foo with a tool call, without asking the user to run anything; the result lists src/foo.c]
 assistant: `foo` is implemented in src/foo.c
 </example>
 
