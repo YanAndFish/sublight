@@ -7,6 +7,7 @@ use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewConte
 
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::llms::LLMPreferences;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane, engine_setting};
 use crate::menu::MenuItem;
@@ -237,6 +238,46 @@ pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
 /// reports.
 pub fn hides_ai_usage_summary() -> bool {
     is_offline()
+}
+
+/// A row of the execution profile editor and of its summary card on the profiles page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRow {
+    FullTerminalUseModel,
+    ContextWindow,
+    InteractWithRunningCommands,
+    RunOrchestratedAgents,
+    /// The permission and its allow and deny lists.
+    CallMcpServers,
+    WebTools,
+    PlanAutoSync,
+}
+
+/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
+/// these settings, and the external agent reads its own configuration.
+pub fn hides_profile_row(row: ProfileRow) -> bool {
+    is_offline()
+        && match row {
+            ProfileRow::FullTerminalUseModel
+            | ProfileRow::ContextWindow
+            | ProfileRow::InteractWithRunningCommands
+            | ProfileRow::RunOrchestratedAgents
+            | ProfileRow::CallMcpServers
+            | ProfileRow::WebTools
+            | ProfileRow::PlanAutoSync => true,
+        }
+}
+
+/// The description the profile editor shows under "Read files" for `permission`. Offline, leaving
+/// the decision to the agent means the session's workspace rule decides.
+pub fn read_files_description(permission: ActionPermission) -> &'static str {
+    match permission {
+        ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => {
+            "Reads inside the session's workspace (its Git repository, or else its working \
+             directory) run without approval; reads anywhere else ask first."
+        }
+        permission => permission.description(),
+    }
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the

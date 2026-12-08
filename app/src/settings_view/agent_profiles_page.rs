@@ -85,6 +85,7 @@ use crate::view_components::{
     WarningBoxConfig, render_warning_box,
 };
 use crate::workspaces::user_workspaces::{ResolvedTeamScope, TeamContext, UserWorkspacesEvent};
+use crate::offline_ui::{ProfileRow, hides_profile_row};
 use crate::{TelemetryEvent, UserWorkspaces, offline_ui, send_telemetry_from_ctx};
 
 const AI_SETTINGS_DROPDOWN_WIDTH: f32 = 250.;
@@ -2267,7 +2268,7 @@ impl SettingsWidget for AgentsWidget {
     type View = AgentProfilesPageView;
 
     fn search_terms(&self) -> &str {
-        if should_show_mcp_servers() {
+        if should_show_mcp_servers() && !hides_profile_row(ProfileRow::CallMcpServers) {
             "ai a.i. agent autonomy profiles allowlist denylist autoexecute permissions models llms planning mcp server"
         } else {
             "ai a.i. agent autonomy profiles allowlist denylist autoexecute permissions models llms planning"
