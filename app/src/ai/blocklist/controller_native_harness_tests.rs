@@ -10,12 +10,16 @@
 //! a scripted endpoint on loopback.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use ai::diff_validation::{
+    AIRequestedCodeDiff, DiffType, ParsedDiff, SearchAndReplace, parse_line_numbers,
+};
 use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
@@ -26,6 +30,7 @@ use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
 use warp_core::offline::{override_offline, override_offline_on_all_threads};
+use warp_files::FileModel;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
@@ -50,10 +55,11 @@ use crate::ai::agent::conversation::{AIConversation, AIConversationId, Conversat
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, AnyFileContent, CancellationReason, FileContext, FileGlobV2Result,
-    FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch, GrepResult, PassiveSuggestionTrigger,
-    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
-    RunningCommand, ShellCommandDelay, UserQueryMode,
+    AIAgentOutputStatus, AIIdentifiers, AnyFileContent, CancellationReason, FileContext, FileEdit,
+    FileGlobV2Result, FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch, GrepResult,
+    PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult,
+    RequestCommandOutputResult, RequestFileEditsResult, RunningCommand, ShellCommandDelay,
+    UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -62,14 +68,15 @@ use crate::ai::blocklist::hooks::test_utils::{
     has_unfinished_actions, let_background_work_settle, record_statuses, settle,
 };
 use crate::ai::blocklist::{
-    AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, RecordingController,
-    RequestInput, ResponseStream, ResponseStreamId, ShellCommandExecutor,
-    ShellCommandExecutorEvent,
+    AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, FileReadResult,
+    RecordingController, RequestInput, ResponseStream, ResponseStreamId, SessionContext,
+    ShellCommandExecutor, ShellCommandExecutorEvent, apply_edits,
 };
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::LLMId;
+use crate::auth::auth_state::AuthState;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
     AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
@@ -83,6 +90,8 @@ use crate::terminal::model::session::{SessionInfo, Sessions};
 use crate::terminal::model::terminal_model::{BlockIndex, TerminalModel};
 use crate::terminal::model_events::ModelEvent as TerminalModelEvent;
 use crate::terminal::shell::ShellType;
+use crate::vim_registers::VimRegisters;
+use crate::workspace::ToastStack;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
@@ -2188,6 +2197,21 @@ async fn harness_request(
     conversation_id: AIConversationId,
     input: Vec<AIAgentInput>,
 ) {
+    let events = harness_events(app, harness, conversation_id, input.clone()).await;
+    let root = optimistic_root_id(app, conversation_id);
+    let (_, stream) = start_request(app, harness, conversation_id, vec![(root, input)]);
+    emit(app, &stream, events);
+    end_stream(app, &stream);
+}
+
+/// The events the harness answers `input` on the conversation with, sent through the agent request
+/// path while offline.
+async fn harness_events(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    input: Vec<AIAgentInput>,
+) -> Vec<ResponseEvent> {
     let mut params = harness.update_controller(app, |controller, ctx| {
         controller
             .build_passive_suggestions_request_params(
@@ -2199,11 +2223,11 @@ async fn harness_request(
             .expect("the request params build")
             .1
     });
-    params.input = input.clone();
+    params.input = input;
     // The request declares the tools the pane supports, as the controller's own requests do.
     params.supported_tools_override = None;
     let (_cancel, cancellation_rx) = oneshot::channel();
-    let events = generate_multi_agent_output(
+    generate_multi_agent_output(
         ServerApiProvider::new_for_test().get(),
         params,
         RequestTeamScope::from_scope(&TeamlessScopeForTest),
@@ -2213,12 +2237,7 @@ async fn harness_request(
     .expect("the request converts")
     .map(|event| event.expect("the harness reports failures in its events"))
     .collect::<Vec<_>>()
-    .await;
-
-    let root = optimistic_root_id(app, conversation_id);
-    let (_, stream) = start_request(app, harness, conversation_id, vec![(root, input)]);
-    emit(app, &stream, events);
-    end_stream(app, &stream);
+    .await
 }
 
 /// Sends `query` through [`harness_request`] and waits for the turn to succeed.
@@ -2722,7 +2741,9 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
                 "grep",
                 "file_glob",
                 "run_shell_command",
-                "read_command_output"
+                "read_command_output",
+                "edit_files",
+                "create_file"
             ]
         );
         let tool_messages: Vec<_> = third["messages"]
@@ -5091,6 +5112,671 @@ fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
                     AIAgentActionType::ReadShellCommandOutput { .. }
                 )),
             "the restored wait still holds its read"
+        );
+    });
+}
+
+/// Points the pane's agent at a keyless Chat Completions endpoint on loopback at `url`.
+fn use_local_endpoint(app: &mut App, harness: &ControllerHarness, url: &str) {
+    app.update(|ctx| {
+        custom_endpoints::add(
+            CustomEndpointParams {
+                name: "Local endpoint".to_owned(),
+                url: format!("{url}/v1"),
+                api_key: String::new(),
+                models: vec![(
+                    LOCAL_MODEL.to_owned(),
+                    None,
+                    Some(LOCAL_MODEL_ID.to_owned()),
+                )],
+                schema: CustomEndpointSchema::OpenaiChatCompletions,
+            },
+            ctx,
+        )
+    })
+    .expect("a local endpoint without a key is saved");
+    select_model(app, harness, LOCAL_MODEL_ID);
+}
+
+/// Registers what the diff review needs to save, as the app does at startup; the test pane leaves
+/// them out.
+fn register_file_saving(app: &mut App) {
+    app.add_singleton_model(FileModel::new);
+    app.add_singleton_model(|_| VimRegisters::new());
+    app.add_singleton_model(|_| ToastStack);
+}
+
+/// The one `ApplyFileDiffs` call that `events` add.
+fn file_diffs_call(events: &[ResponseEvent]) -> api::message::tool_call::ApplyFileDiffs {
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.r#type {
+            Some(response_event::Type::ClientActions(actions)) => Some(&actions.actions),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|action| match &action.action {
+            Some(Action::AddMessagesToTask(add)) => Some(&add.messages),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|message| match &message.message {
+            Some(Kind::ToolCall(api::message::ToolCall {
+                tool: Some(Tool::ApplyFileDiffs(apply)),
+                ..
+            })) => Some(apply.clone()),
+            _ => None,
+        })
+        .collect();
+    let [call] = calls.as_slice() else {
+        panic!("expected one ApplyFileDiffs call, got {calls:?}");
+    };
+    call.clone()
+}
+
+const SIX_LINES: &str =
+    "fn main() {\n    let a = 1;\n    let b = 2;\n    let a = 1;\n    let b = 2;\n}\n";
+
+/// What the client's diff application, the step before the user's review, makes of `edits` when
+/// every file holds `content`, except those under `/missing/`, which do not exist.
+async fn client_applies(
+    app: &App,
+    content: &str,
+    edits: Vec<FileEdit>,
+) -> Result<Vec<AIRequestedCodeDiff>, String> {
+    let content = content.to_owned();
+    apply_edits(
+        edits,
+        &SessionContext::new_for_test(),
+        &AIIdentifiers::default(),
+        app.background_executor(),
+        Arc::new(AuthState::new_for_test()),
+        false,
+        move |path| {
+            let content = content.clone();
+            async move {
+                if path.starts_with("/missing/") {
+                    FileReadResult::NotFound
+                } else {
+                    FileReadResult::Found(content)
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|errors| format!("{errors:?}"))
+}
+
+fn file_edits(apply: api::message::tool_call::ApplyFileDiffs) -> Vec<FileEdit> {
+    let AIAgentActionType::RequestFileEdits { file_edits, .. } = AIAgentActionType::from(apply)
+    else {
+        unreachable!("an ApplyFileDiffs call is a file edit");
+    };
+    file_edits
+}
+
+/// The lines each of `diffs` replaces and what it puts in their place.
+fn replacements(diffs: &[AIRequestedCodeDiff]) -> Vec<(Range<usize>, String)> {
+    diffs
+        .iter()
+        .flat_map(|diff| match &diff.diff_type {
+            DiffType::Update { deltas, .. } => deltas.iter().map(|delta| {
+                (
+                    delta.replacement_line_range.clone(),
+                    delta.insertion.clone(),
+                )
+            }),
+            other => panic!("expected an update, got {other:?}"),
+        })
+        .collect()
+}
+
+/// The rules of design section 5.10 on the line numbers of `edit_files`, pinned against the
+/// client's own parsing: the harness's real search texts go through the client's conversion and
+/// the diff application that runs before the review, against files that hold the same block of two
+/// lines twice.
+#[test]
+fn the_client_reads_the_harness_edits_by_the_line_number_rules() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let twice = "    let a = 1;\n    let b = 2;\n";
+        let arguments = serde_json::json!({
+            "title": "Rules",
+            "diffs": [
+                { "file_path": "/v/start.rs", "search": twice, "replace": "    let c = 3;\n",
+                  "search_start_line_number": 4 },
+                { "file_path": "/v/no-start.rs", "search": twice, "replace": "    let c = 3;\n" },
+                { "file_path": "/v/copied.rs", "search": "4|    let a = 1;\n9|    let b = 2;",
+                  "replace": "    let c = 3;" },
+                { "file_path": "/v/wrong-start.rs", "search": "fn main() {",
+                  "replace": "fn start() {", "search_start_line_number": 5 },
+                { "file_path": "/v/insert.rs", "search": "", "replace": "// head\n",
+                  "search_start_line_number": 3 },
+                { "file_path": "/v/partly.rs", "search": "    let a = 1;\n3|    let b = 2;",
+                  "replace": "x" },
+            ]
+        })
+        .to_string();
+        let mut endpoint = mockito::Server::new();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                chat_call("Editing.", "call_edit", "edit_files", &arguments)
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        let apply = file_diffs_call(
+            &harness_events(
+                &mut app,
+                &harness,
+                conversation_id,
+                vec![user_query_input("edit")],
+            )
+            .await,
+        );
+
+        let sent: Vec<&str> = apply
+            .diffs
+            .iter()
+            .map(|diff| diff.search.as_str())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "4|    let a = 1;\n5|    let b = 2;",
+                twice,
+                "4|    let a = 1;\n5|    let b = 2;",
+                "5|fn main() {",
+                "",
+                "    let a = 1;\n3|    let b = 2;",
+            ]
+        );
+        assert_eq!(
+            parse_line_numbers(sent[0]),
+            (Some(4..6), "    let a = 1;\n    let b = 2;".to_owned()),
+            "the client takes the range from the first and the last line and strips every number"
+        );
+        assert_eq!(
+            parse_line_numbers("4|a\nb\n6|c"),
+            (Some(4..7), "a\nb\nc".to_owned()),
+            "lines in between need no number"
+        );
+        assert_eq!(
+            parse_line_numbers(sent[5]),
+            (None, sent[5].to_owned()),
+            "without a number on the first line the range is void and the numbers stay in the text"
+        );
+        assert_eq!(parse_line_numbers(""), (Some(0..0), String::new()));
+        assert_eq!(
+            parse_line_numbers("3|"),
+            (Some(3..4), String::new()),
+            "a numbered empty search would no longer insert at the start"
+        );
+
+        let mut applied = Vec::new();
+        for edit in file_edits(apply).into_iter().take(5) {
+            let diffs = client_applies(&app, SIX_LINES, vec![edit])
+                .await
+                .expect("the edit applies");
+            applied.push(replacements(&diffs));
+        }
+        let c = "    let c = 3;".to_owned();
+        assert_eq!(
+            applied,
+            [
+                vec![(4..6, c.clone())],
+                vec![(2..4, c.clone())],
+                vec![(4..6, c)],
+                vec![(1..2, "fn start() {".to_owned())],
+                vec![(0..0, "// head".to_owned())],
+            ],
+            "the start line picks the second block and copied numbers are counted again; a wrong \
+             start line is only a hint; an empty search inserts at the start; a replace text loses \
+             its last newline"
+        );
+
+        let copied_as_is = ParsedDiff::StrReplaceEdit {
+            file: Some("/v/as-is.rs".to_owned()),
+            search: Some("4|    let a = 1;\n9|    let b = 2;".to_owned()),
+            replace: Some("    let c = 3;".to_owned()),
+        };
+        assert_eq!(
+            replacements(
+                &client_applies(&app, SIX_LINES, vec![FileEdit::Edit(copied_as_is)])
+                    .await
+                    .unwrap()
+            ),
+            [(2..4, "    let c = 3;".to_owned())],
+            "copied numbers that skip, sent as they are, name a range past the end of the file, \
+             which the client drops before matching the first block"
+        );
+
+        let replace = SearchAndReplace::try_from(ParsedDiff::StrReplaceEdit {
+            file: Some("/v/a.rs".to_owned()),
+            search: Some("fn main() {".to_owned()),
+            replace: Some("12|fn start() {\n13|}\n".to_owned()),
+        })
+        .expect("a search and a replace");
+        assert_eq!(
+            replace.replace, "fn start() {\n}",
+            "the client strips numbers from every line of a replace text"
+        );
+        let nothing = file_edits(api::message::tool_call::ApplyFileDiffs {
+            diffs: vec![api::message::tool_call::apply_file_diffs::FileDiff {
+                file_path: "/v/nothing.rs".to_owned(),
+                search: String::new(),
+                replace: String::new(),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            replacements(&client_applies(&app, SIX_LINES, nothing).await.unwrap()).is_empty(),
+            "a block with an empty search and an empty replace is dropped without an error"
+        );
+        let empty_file = file_edits(api::message::tool_call::ApplyFileDiffs {
+            new_files: vec![api::message::tool_call::apply_file_diffs::NewFile {
+                file_path: "/missing/empty.txt".to_owned(),
+                content: String::new(),
+                allow_overwrite: false,
+            }],
+            ..Default::default()
+        });
+        assert!(
+            client_applies(&app, SIX_LINES, empty_file)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a new file without contents is skipped"
+        );
+        let one_bad_block = file_edits(api::message::tool_call::ApplyFileDiffs {
+            diffs: vec![
+                api::message::tool_call::apply_file_diffs::FileDiff {
+                    file_path: "/v/good.rs".to_owned(),
+                    search: "fn main() {".to_owned(),
+                    replace: "fn start() {".to_owned(),
+                },
+                api::message::tool_call::apply_file_diffs::FileDiff {
+                    file_path: "/v/bad.rs".to_owned(),
+                    search: "zzzz qqqq xxxx wwww".to_owned(),
+                    replace: "y".to_owned(),
+                },
+            ],
+            ..Default::default()
+        });
+        let error = client_applies(&app, SIX_LINES, one_bad_block)
+            .await
+            .expect_err("one block that does not match fails the whole call");
+        assert!(error.contains("/v/bad.rs"), "{error}");
+    });
+}
+
+/// The rows of design section 5.10 where the client, given the model's text as it is, would strip
+/// text of the file, lose a blank last line, or overflow. Each diff goes through the harness, then
+/// through the client against a file that holds the lines the model meant. The review keeps an
+/// insertion that ends with a newline as it is.
+#[test]
+fn the_client_matches_exactly_the_lines_of_the_harness_searches() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let blocks = "fn a() {\n}\n\nfn b() {\n}\n\nfn c() {}\n";
+        let rows = [
+            ("}\n\n", Some(5), "}\n", blocks, 5..7, "}"),
+            ("5|}\n6|", None, "}", blocks, 5..7, "}"),
+            ("\n", Some(6), "", blocks, 6..7, ""),
+            ("b", Some(2), "\n", "a\nb\nc\n", 2..3, "\n"),
+            (
+                "1|first\nsecond\n3|third",
+                None,
+                "x",
+                "first\nsecond\nthird\n1|first\nsecond\n3|third\n",
+                4..7,
+                "x",
+            ),
+            (
+                "0|alpha\n1|beta",
+                Some(1),
+                "x",
+                "0|alpha\n1|beta\nalpha\nbeta\n",
+                1..3,
+                "x",
+            ),
+            (
+                "4294967296|a\n4294967297|b",
+                None,
+                "x",
+                "4294967296|a\n4294967297|b\n",
+                1..3,
+                "x",
+            ),
+            (
+                "18446744073709551615|a",
+                None,
+                "x",
+                "18446744073709551615|a\n",
+                1..2,
+                "x",
+            ),
+        ];
+        let diffs: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (search, start, replace, ..))| {
+                serde_json::json!({
+                    "file_path": format!("/v/{index}.rs"),
+                    "search": search,
+                    "replace": replace,
+                    "search_start_line_number": start,
+                })
+            })
+            .collect();
+        let arguments = serde_json::json!({ "diffs": diffs }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                chat_call("Editing.", "call_edit", "edit_files", &arguments)
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        let apply = file_diffs_call(
+            &harness_events(
+                &mut app,
+                &harness,
+                conversation_id,
+                vec![user_query_input("edit")],
+            )
+            .await,
+        );
+
+        assert!(
+            catch_unwind(|| parse_line_numbers("18446744073709551615|a")).is_err(),
+            "sent as it is, the last row's number overflows the client's range"
+        );
+        for ((search, start, _, file, range, insertion), edit) in
+            rows.into_iter().zip(file_edits(apply))
+        {
+            let applied = client_applies(&app, file, vec![edit])
+                .await
+                .unwrap_or_else(|error| panic!("{search:?} at {start:?}: {error}"));
+            assert_eq!(
+                replacements(&applied),
+                [(range, insertion.to_owned())],
+                "{search:?} at {start:?}"
+            );
+        }
+    });
+}
+
+fn new_file_over_six_lines(allow_overwrite: bool) -> Vec<FileEdit> {
+    file_edits(api::message::tool_call::ApplyFileDiffs {
+        new_files: vec![api::message::tool_call::apply_file_diffs::NewFile {
+            file_path: "/v/notes.md".to_owned(),
+            content: "# Notes\n".to_owned(),
+            allow_overwrite,
+        }],
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_client_refuses_a_new_file_that_exists_unless_it_may_overwrite() {
+    App::test((), |app| async move {
+        let error = client_applies(&app, SIX_LINES, new_file_over_six_lines(false))
+            .await
+            .expect_err("the file exists");
+
+        assert!(error.contains("AlreadyExists"), "{error}");
+        assert!(error.contains("/v/notes.md"), "{error}");
+    });
+}
+
+#[test]
+fn the_client_replaces_the_whole_file_when_a_new_file_may_overwrite() {
+    App::test((), |app| async move {
+        let applied = client_applies(&app, SIX_LINES, new_file_over_six_lines(true))
+            .await
+            .expect("the file is replaced");
+
+        assert_eq!(replacements(&applied), [(1..7, "# Notes\n".to_owned())]);
+    });
+}
+
+/// The bodies an endpoint on loopback received.
+type Bodies = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// The text of the last `tool` message in `body`.
+fn last_tool_text(body: &serde_json::Value) -> Option<String> {
+    body["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .map(str::to_owned)
+}
+
+/// The changes run through the real controller on files in a temporary directory, under the
+/// default profile of a logged-out pane. `approve` runs what the review's Accept button runs.
+#[test]
+fn harness_file_changes_wait_for_review_and_once_accepted_reach_disk_and_the_model() {
+    App::test((), |mut app| async move {
+        // The controller sends the follow-ups with the results from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let (_dir, root) = real_temp_dir();
+        let edited = format!("{root}/greet.rs");
+        std::fs::write(&edited, "fn main() {\n    hi();\n}\n").expect("the file is written");
+        let created = format!("{root}/notes/new.md");
+        let edit_arguments = serde_json::json!({
+            "title": "Greet",
+            "diffs": [{ "file_path": edited, "search": "    hi();", "replace": "    hello();",
+                        "search_start_line_number": 2 }]
+        })
+        .to_string();
+        let create_arguments =
+            serde_json::json!({ "file_path": created, "contents": "# Notes\n" }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Bodies::default();
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call("Let me greet.", "call_edit", "edit_files", &edit_arguments),
+                    2 => chat_call("Now notes.", "call_new", "create_file", &create_arguments),
+                    _ => chat_answer(&["Both done."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        register_file_saving(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+        let pending_change = |app: &App, index: usize| {
+            with_conversation(app, conversation_id, |conversation| {
+                let exchange = conversation.root_task_exchanges().nth(index)?;
+                let output = exchange.output_status.output()?.get();
+                let action = output.actions().next()?;
+                assert!(
+                    matches!(&action.action, AIAgentActionType::RequestFileEdits { .. }),
+                    "{:?}",
+                    action.action
+                );
+                Some(action.id.clone())
+            })
+        };
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("greet, then take notes")],
+        )
+        .await;
+        settle(&mut app, |app| {
+            pending_change(app, 0).is_some_and(|id| {
+                matches!(
+                    action_status(app, &harness, &id),
+                    Some(AIActionStatus::Blocked)
+                )
+            })
+        })
+        .await;
+        let edit_id = pending_change(&app, 0).unwrap();
+        let_background_work_settle(&mut app).await;
+        assert!(
+            matches!(
+                action_status(&app, &harness, &edit_id),
+                Some(AIActionStatus::Blocked)
+            ),
+            "the edit waits for the review"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "fn main() {\n    hi();\n}\n"
+        );
+
+        approve(&mut app, &harness, conversation_id, &edit_id);
+        settle_slowly(&mut app, |app| {
+            pending_change(app, 1).is_some_and(|id| {
+                matches!(
+                    action_status(app, &harness, &id),
+                    Some(AIActionStatus::Blocked)
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "fn main() {\n    hello();\n}\n"
+        );
+        assert!(
+            !std::path::Path::new(&created).exists(),
+            "the new file waits for the review"
+        );
+        let create_id = pending_change(&app, 1).unwrap();
+
+        approve(&mut app, &harness, conversation_id, &create_id);
+        settle_slowly(&mut app, |app| {
+            bodies.lock().unwrap().len() == 3
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "# Notes\n");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(
+            last_tool_text(&bodies[1]).as_deref(),
+            Some(
+                format!(
+                    "The edit was applied.\n\nFile: {edited}\n1|fn main() {{\n2|    hello();\n3|}}"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            last_tool_text(&bodies[2]).as_deref(),
+            Some(format!("The file was written.\n\nFile: {created}\n1|# Notes").as_str())
+        );
+    });
+}
+
+/// `cancel_action_with_id` is what the review's Reject button runs.
+#[test]
+fn a_rejected_change_sends_nothing_and_reaches_the_model_without_a_result() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let (_dir, root) = real_temp_dir();
+        let edited = format!("{root}/greet.rs");
+        std::fs::write(&edited, "hi\n").expect("the file is written");
+        let arguments = serde_json::json!({
+            "diffs": [{ "file_path": edited, "search": "hi", "replace": "hello" }]
+        })
+        .to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Bodies::default();
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call("Let me greet.", "call_edit", "edit_files", &arguments),
+                    _ => chat_answer(&["Understood."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        register_file_saving(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("greet")],
+        )
+        .await;
+        settle(&mut app, |app| {
+            matches!(
+                conversation_status(app, conversation_id),
+                Some(ConversationStatus::Blocked { .. })
+            )
+        })
+        .await;
+        let edit_id = with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().next().expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            output
+                .actions()
+                .next()
+                .expect("the call is an action")
+                .id
+                .clone()
+        });
+        harness.terminal.update(&mut app, |view, ctx| {
+            view.ai_action_model().update(ctx, |actions, ctx| {
+                actions.cancel_action_with_id(
+                    conversation_id,
+                    &edit_id,
+                    CancellationReason::ManuallyCancelled,
+                    ctx,
+                )
+            });
+        });
+        let_background_work_settle(&mut app).await;
+
+        assert!(
+            matches!(
+                action_result(&app, &harness, &edit_id).map(|result| result.result.clone()),
+                Some(AIAgentActionResultType::RequestFileEdits(
+                    RequestFileEditsResult::Cancelled
+                ))
+            ),
+            "{:?}",
+            action_result(&app, &harness, &edit_id)
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1, "no request goes out");
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "hi\n");
+
+        harness_turn(&mut app, &harness, conversation_id, "why not?").await;
+        let bodies = bodies.lock().unwrap();
+        let text = last_tool_text(&bodies[1]).expect("the call has a tool message");
+        assert!(
+            text.starts_with("The call has no result. Most likely the user rejected"),
+            "{text}"
         );
     });
 }

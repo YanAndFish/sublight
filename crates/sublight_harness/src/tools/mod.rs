@@ -2,6 +2,9 @@
 //! a request offers the ones the client declared in it.
 
 mod command_results;
+mod create_file;
+mod edit_files;
+mod edit_results;
 mod file_glob;
 mod grep;
 mod read_command_output;
@@ -59,6 +62,8 @@ const TOOLS: &[Tool] = &[
     file_glob::TOOL,
     run_shell_command::TOOL,
     read_command_output::TOOL,
+    edit_files::TOOL,
+    create_file::TOOL,
 ];
 
 /// The tools a request with `supported_tools` offers, in a fixed order.
@@ -203,6 +208,24 @@ fn non_empty_strings(arguments: &Map<String, Value>, name: &str) -> Result<Vec<S
             _ => Err(format!("`{name}[{index}]` must be a non-empty string")),
         })
         .collect()
+}
+
+/// `value`, the argument or member that `name` refers to, as a string that is not blank.
+fn non_blank(value: Option<&Value>, name: &str) -> Result<String, String> {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        Some(_) => Err(format!("`{name}` must be a non-empty string")),
+        None => Err(format!("`{name}` is missing")),
+    }
+}
+
+/// The argument `name`, or an empty string when it is left out.
+fn optional_string(arguments: &Map<String, Value>, name: &str) -> Result<String, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("`{name}` must be a string")),
+    }
 }
 
 /// The path in the argument `name`, or `working_directory`, what the client reads there as the
