@@ -529,10 +529,10 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
-/// Whether the pane `terminal_view_id` offers to attach images and files: the attach buttons and
-/// binding, pasted images and image paths, and dropped image files. Where it does not, a paste or a
-/// drop inserts text. A CLI agent running in the pane receives what is attached through its own
-/// input, whichever engine answers the pane's agent.
+/// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
+/// staged in its input: unless the agent that answers its next prompt takes only text. A CLI agent
+/// running in the pane is the exception, since it is sent what is attached through its own input
+/// whichever engine answers the pane's agent.
 pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool {
     !agent_takes_text_only(Some(terminal_view_id), app)
         || CLIAgentSessionsModel::as_ref(app)
