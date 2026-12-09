@@ -1,6 +1,7 @@
-//! Sublight: offline, the "agent decides" read level lets the agent read and search the session's
-//! workspace and the directory allowlist without asking, and asks before it reads or searches
-//! anything else.
+//! Sublight: offline, under the "agent decides" and "always ask" read levels, the agent reads and
+//! searches without asking only where each path resolves into the directory allowlist, into the
+//! session's workspace under "agent decides", or to a file read earlier in the conversation, and
+//! asks before it reads or searches anything else.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -48,7 +49,7 @@ impl BlocklistAIPermissions {
             scope,
             ctx,
         );
-        if !is_offline() {
+        if !is_offline() || paths.is_empty() {
             return permission;
         }
         let agent_decides = match permission {
@@ -95,7 +96,7 @@ impl BlocklistAIPermissions {
             );
             needs_approval(&paths, &roots, self.resolved_reads.get(conversation_id))
         } else {
-            !paths.is_empty()
+            true
         };
         match (needs_approval, agent_decides) {
             (false, _) => permission,
@@ -168,27 +169,43 @@ fn is_local(session: &ActiveSession, ctx: &AppContext) -> bool {
     }
 }
 
-/// The resolved directories read without asking: the workspace (see [`workspace`]), and each entry
-/// of `allowlist` that can be placed (see [`placed`]). An entry that is a link counts as where it
-/// leads.
+/// The resolved directories read without asking: the workspace (see [`workspace`]), and where the
+/// entries of `allowlist` lead (see [`allowlisted`]).
 fn roots(
     working_directory: Option<&Path>,
     git_root: Option<&Path>,
     home: Option<&Path>,
     allowlist: &[PathBuf],
 ) -> Vec<PathBuf> {
+    let home = home.and_then(resolve);
     working_directory
-        .and_then(|dir| workspace(dir, git_root, home?))
+        .and_then(|dir| workspace(dir, git_root, home.as_deref()?))
         .into_iter()
-        .chain(allowlist.iter().filter_map(|entry| placed(entry)))
+        .chain(
+            allowlist
+                .iter()
+                .filter_map(|entry| allowlisted(entry, home.as_deref())),
+        )
         .collect()
+}
+
+/// The existing directory that allowlist `entry` leads to once placed (see [`placed`]), so an entry
+/// that is a link counts as where it leads. An entry is looked up at each read, and a link in it
+/// may have been pointed elsewhere since the user listed it: an entry that leads to the resolved
+/// `home` directory or one of its ancestors counts only when it names that place as written, and
+/// without a home directory every entry must.
+fn allowlisted(entry: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let place = placed(entry).filter(|place| place.is_dir())?;
+    let covers_home = home.is_none_or(|home| home.starts_with(&place));
+    (!covers_home || place == entry).then_some(place)
 }
 
 /// Whether reading `paths` needs the user's approval. A path is read without asking when it lies
 /// under one of `roots`, or is one of `read_before`, where the files read earlier in the
-/// conversation resolved when they were read. A path is compared once its symlinks are resolved,
-/// so a link under a root that points out of it is outside. A path that cannot be placed (see
-/// [`placed`]) always asks.
+/// conversation resolved when they were read, while it is still a regular file: a directory put in
+/// its place would open what lies under it to a search. A path is compared once its symlinks are
+/// resolved, so a link under a root that points out of it is outside. A path that cannot be placed
+/// (see [`placed`]) always asks.
 fn needs_approval(
     paths: &[PathBuf],
     roots: &[PathBuf],
@@ -199,7 +216,7 @@ fn needs_approval(
             return true;
         };
         let under_root = roots.iter().any(|root| resolved.starts_with(root));
-        let read = read_before.is_some_and(|reads| reads.contains(&resolved));
+        let read = read_before.is_some_and(|reads| reads.contains(&resolved)) && resolved.is_file();
         !(under_root || read)
     })
 }
@@ -215,11 +232,10 @@ fn placed(path: &Path) -> Option<PathBuf> {
 }
 
 /// The resolved directory the agent may read without asking: the git root that contains the
-/// working directory, else the working directory, skipping a candidate that is the home directory
-/// or one of its ancestors. A dotfiles repository rooted at the home directory thus does not open
-/// the whole home directory, and a session in the home directory asks for every read.
+/// working directory, else the working directory, skipping a candidate that is the resolved `home`
+/// directory or one of its ancestors. A dotfiles repository rooted at the home directory thus does
+/// not open the whole home directory, and a session in the home directory asks for every read.
 fn workspace(working_directory: &Path, git_root: Option<&Path>, home: &Path) -> Option<PathBuf> {
-    let home = resolve(home)?;
     git_root
         .into_iter()
         .chain([working_directory])
