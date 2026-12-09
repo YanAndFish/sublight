@@ -4833,25 +4833,43 @@ fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model()
     );
 }
 
-/// Bash and zsh turn on errexit for `set -e VAR`, which fish reads as erasing `VAR`. Only the latest
-/// context that names a shell tells which the session runs.
+/// An input context that names `shell` and nothing else, or no context.
+fn naming(shell: Option<&str>) -> Option<api::InputContext> {
+    shell.map(|name| api::InputContext {
+        shell: Some(api::input_context::Shell {
+            name: name.to_owned(),
+            version: String::new(),
+        }),
+        ..Default::default()
+    })
+}
+
+fn resume_with(context: Option<api::InputContext>) -> api::request::Input {
+    api::request::Input {
+        context,
+        ..resume_input()
+    }
+}
+
+/// The calls of the model's own that the stream sends to the client.
+fn dispatched(events: &[api::ResponseEvent]) -> Vec<ModelCall> {
+    added_calls(events)
+        .into_iter()
+        .filter_map(|(_, recorded)| recorded)
+        .collect()
+}
+
+/// Bash and zsh turn on errexit for `set -e VAR`, which fish reads as erasing `VAR`. Only the
+/// latest context that names a shell tells which the session runs.
 #[test]
 fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names_fish() {
-    let naming = |shell: Option<&str>| {
-        shell.map(|name| api::InputContext {
-            shell: Some(api::input_context::Shell {
-                name: name.to_owned(),
-                version: String::new(),
-            }),
-            ..Default::default()
-        })
-    };
     // The shell named by the first request, then by the second, whether the command runs, and
     // whether the model hears how fish erases a variable when it does not.
     let cases = [
         (Some("zsh"), Some("fish"), true, false),
         (Some("fish"), None, true, false),
         (Some("fish"), Some("zsh"), false, false),
+        (Some("fish"), Some(" "), true, false),
         (None, None, false, true),
     ];
     for (earlier, latest, runs, hears_erase) in cases {
@@ -4873,10 +4891,7 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
         ));
 
         assert!(is_done(&events), "{case}");
-        let dispatched: Vec<_> = added_calls(&events)
-            .into_iter()
-            .filter_map(|(_, recorded)| recorded)
-            .collect();
+        let dispatched = dispatched(&events);
         if runs {
             assert_eq!(
                 dispatched,
@@ -4902,4 +4917,106 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
             );
         }
     }
+}
+
+/// A tool result's context names the shell as a query's does: the user may have switched shells
+/// while the model's earlier command ran.
+#[test]
+fn set_e_with_a_name_is_judged_by_the_shell_a_stored_tool_result_names() {
+    // The shell named by the query, then by the result of the first command, and whether the
+    // command sent after the result of a second, which names none, runs.
+    let cases = [
+        (Some("zsh"), Some("fish"), true),
+        (Some("fish"), Some("zsh"), false),
+        (Some("fish"), None, true),
+    ];
+    for (query, result, runs) in cases {
+        let case = format!("{query:?} then {result:?}");
+        let harness = Harness::new(vec![
+            running_command("Listing.", "call_y", "ls"),
+            running_command("Looking.", "call_z", "pwd"),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        let listing = harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("erase VAR", naming(query)),
+        )));
+        store.apply(&listing);
+        let ls = added_calls(&listing)[0].0.tool_call_id.clone();
+        let looking = harness.run(with_commands(store.request(inputs(
+            vec![command_finished(&ls, "ls", "")],
+            naming(result),
+        ))));
+        store.apply(&looking);
+        let pwd = added_calls(&looking)[0].0.tool_call_id.clone();
+
+        let events = harness.run(with_commands(
+            store.request(inputs(vec![command_finished(&pwd, "pwd", "")], None)),
+        ));
+
+        assert!(is_done(&events), "{case}");
+        assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
+    }
+}
+
+/// A Retry comes from the pane as it is now, which may have changed shell, or finished starting
+/// one, since the request it retries.
+#[test]
+fn a_retry_judges_set_e_with_a_name_by_the_shell_its_own_context_names_first() {
+    // The shell named by the failed request, then by its Retry, and whether the command runs.
+    let cases = [
+        (Some("fish"), Some("zsh"), false),
+        (None, Some("fish"), true),
+        (Some("fish"), None, true),
+        (Some("zsh"), None, false),
+    ];
+    for (failed, retry, runs) in cases {
+        let case = format!("{failed:?} then {retry:?}");
+        let harness = Harness::new(vec![
+            Canned::Error(TransportError::ConnectionRefused),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        let first = harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("erase VAR", naming(failed)),
+        )));
+        assert_eq!(card(&first).code, "connection_refused", "{case}");
+        store.apply(&first);
+
+        let events = harness.run(with_commands(store.request(resume_with(naming(retry)))));
+
+        assert!(is_done(&events), "{case}");
+        assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
+    }
+}
+
+#[test]
+fn a_retry_sends_the_model_input_of_the_request_it_retries_whatever_its_own_context_says() {
+    let harness = Harness::new(vec![
+        Canned::Error(TransportError::ConnectionRefused),
+        answer(&["Recovered."]),
+        answer(&["Recovered."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(first_request("are you there?")));
+    let mut elsewhere = context("/elsewhere", 1_800_000_000);
+    elsewhere.shell = naming(Some("fish")).and_then(|context| context.shell);
+
+    harness.run(store.request(resume_input()));
+    harness.run(store.request(resume_with(Some(elsewhere))));
+
+    let bodies: Vec<_> = harness
+        .transport
+        .requests()
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(bodies[2], bodies[1]);
+    assert_eq!(bodies[1], bodies[0]);
 }
