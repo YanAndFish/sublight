@@ -115,6 +115,9 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::RememberFastForwardState,
     // Adding execution profiles: no pane can choose one offline, so only the default one is read.
     FeatureFlag::MultiProfile,
+    // Computer use on this machine: neither engine is handed the tool, so its profile rows would
+    // configure nothing.
+    FeatureFlag::LocalComputerUse,
     // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.

@@ -196,3 +196,12 @@ fn offline_custom_model_routers_are_off() {
     let _offline = override_offline(true);
     assert!(!FeatureFlag::CustomModelRouters.is_enabled());
 }
+
+/// Neither the harness nor the external agent is handed a computer use tool, so the profile card
+/// and editor must offer no computer use rows offline, whatever the channel enables.
+#[test]
+fn offline_local_computer_use_is_off() {
+    let _computer_use = enable_globally(FeatureFlag::LocalComputerUse);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::LocalComputerUse.is_enabled());
+}
