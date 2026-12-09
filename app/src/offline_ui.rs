@@ -282,12 +282,13 @@ pub fn hides_profile_row(row: ProfileRow) -> bool {
 }
 
 /// The description the profile editor shows under "Read files" for `permission`. Offline, leaving
-/// the decision to the agent means the session's workspace rule decides.
+/// the decision to the agent means the session's workspace and the directory allowlist decide.
 pub fn read_files_description(permission: ActionPermission) -> &'static str {
     match permission {
         ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => {
             "Reads inside the session's workspace (its Git repository, or else its working \
-             directory) run without approval; reads anywhere else ask first."
+             directory) or the directory allowlist run without approval; reads anywhere else ask \
+             first."
         }
         ActionPermission::AgentDecides
         | ActionPermission::Unknown
@@ -550,7 +551,8 @@ pub fn accept_menu_items<A: Action + Clone>(
 
 /// Whether the read and search cards leave out the checkbox that offers to always allow file
 /// access. It writes a legacy setting the read permission check does not consult, so offline,
-/// where the session's workspace decides, it would promise what does not happen.
+/// where the read level, the directory allowlist and the files read earlier decide, it would
+/// promise what does not happen.
 pub fn hides_file_access_speedbump() -> bool {
     is_offline()
 }
