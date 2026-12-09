@@ -315,7 +315,7 @@ fn an_own_answer_and_a_skipped_question_read_as_such() {
 fn every_question_skipped_says_so_without_claiming_who_skipped_them() {
     let all_skipped = answers(vec![skipped("q2"), skipped("q1")]);
     assert_eq!(text(&all_skipped, &two_questions()), ALL_SKIPPED);
-    assert!(ALL_SKIPPED.contains("the user skipped them all, or the app is set to skip"));
+    assert!(ALL_SKIPPED.contains("the user skipped them all, or the user's settings keep you"));
     assert!(ALL_SKIPPED.contains("Do not ask them again"));
 
     let chose_nothing = answers(vec![

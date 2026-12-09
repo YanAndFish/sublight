@@ -35,7 +35,12 @@ Usage:
 - The command runs in the user's own shell session, the one their terminal shows. A `cd`, an \
 exported variable or any other change to the shell stays in effect for later commands and for the \
 user.
-- The user may be asked to approve the command before it runs, and may edit it first.
+- Do not `cd` somewhere just to run one command there: give absolute paths instead, so that a \
+single command does not move the session. A `cd` is fine when you settle into the directory you \
+will work in.
+- The user may be asked to approve the command before it runs, and may edit it first. When the \
+result says the user edited the command, the edited command is what they want: go on from it and \
+do not send your original again.
 - The terminal runs one command at a time. Send one `run_shell_command` call per response, with \
 commands that belong together in one command line. A second call in the same response does not \
 run when the first is still running after two seconds.
@@ -53,7 +58,14 @@ expected duration is also how long the call may take. While the command runs the
 and will not run another command: wait for it with `read_command_output` rather than sending it \
 again.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
-`cat`, `grep` or `find`.
+`cat`, `grep` or `find`. For changing files, prefer `edit_files` and `create_file` when you have \
+them, since the user reviews those changes. Edit with a command only where a command is the better \
+tool, such as one replacement across many files.
+- Do not run a command only to tell the user something, such as `echo`. Write it in your reply.
+- Avoid piping the output through filters such as `| grep`, `| sort`, `| uniq` or `| tail`. A \
+filter can hold the output back until the command ends and can hide a prompt the command is \
+waiting at, so a long command looks stuck. Let the output through: long output is shortened for \
+you.
 - The session is interactive and the user goes on using it, so a command must not end it or \
 change its options: no `exit`, `logout`, `exec` or killing the shell, and no `set -e`, `set -u` or \
 other option that makes the shell exit when a later command fails. Put such a command in a \
@@ -174,7 +186,10 @@ fn render(outcome: &Outcome, arguments: &Map<String, Value>) -> Option<String> {
 fn edited(ran: &str, arguments: &Map<String, Value>) -> String {
     match arguments.get("command").and_then(Value::as_str) {
         Some(sent) if !ran.is_empty() && ran != sent => {
-            format!("The user edited the command before it ran. It ran as:\n{ran}\n\n")
+            format!(
+                "The user edited the command before it ran. The edited command is what they want: \
+                 do not send your original again. It ran as:\n{ran}\n\n"
+            )
         }
         Some(_) | None => String::new(),
     }
