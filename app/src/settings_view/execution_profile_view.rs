@@ -771,7 +771,7 @@ fn render_ask_user_question_permission_line_with_icon(
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
-    let permission_text = match permission {
+    let permission_text = match offline_ui::shown_ask_question_permission(*permission) {
         AskUserQuestionPermission::Never => "Never ask",
         AskUserQuestionPermission::AskExceptInAutoApprove | AskUserQuestionPermission::Unknown => {
             "Ask unless auto-approve"
