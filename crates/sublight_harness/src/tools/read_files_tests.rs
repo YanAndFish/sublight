@@ -4,7 +4,7 @@ use api::read_files_result::{AnyFilesSuccess, FailedRead, Result as Read};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::{MAX_RESULT_BYTES, TOOL};
+use super::{MAX_RESULT_BYTES, TOOL, images};
 use crate::test_support::FilesRead;
 
 fn parsed(arguments: Value) -> Result<FilesRead, String> {
@@ -325,6 +325,74 @@ fn binary_files_give_their_type_and_size_and_images_point_to_where_they_are_show
         "File: /repo/logo.png\nPNG image, 10 bytes. The image is shown in the message after the \
          results.\n\nFile: /repo/app.bin\nBinary file (.bin), 3 bytes. The contents are not \
          shown.\n\nFile: /repo/doc.pdf\nPDF document, 8 bytes. The contents are not shown."
+    );
+}
+
+/// The data URL of each image the model is shown for `files`.
+fn shown_images(files: Vec<api::AnyFileContent>) -> Vec<(String, String)> {
+    let outcome = Outcome::ReadFiles(api::ReadFilesResult {
+        result: Some(Read::AnyFilesSuccess(AnyFilesSuccess {
+            files,
+            failed_reads: Vec::new(),
+        })),
+    });
+    images(&outcome)
+        .into_iter()
+        .map(|(path, image)| {
+            let url = serde_json::to_value(image).unwrap()["url"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (path, url)
+        })
+        .collect()
+}
+
+#[test]
+fn jpeg_gif_and_webp_files_are_shown_as_images() {
+    let files = vec![
+        binary_file("/repo/a.jpg", &[0xFF, 0xD8, 0xFF, 0xE0]),
+        binary_file("/repo/b.gif", b"GIF87a"),
+        binary_file("/repo/c.gif", b"GIF89a"),
+        binary_file("/repo/d.webp", b"RIFF\x10\0\0\0WEBPVP8 "),
+    ];
+
+    assert_eq!(
+        shown_images(files.clone()),
+        [
+            ("/repo/a.jpg".to_owned(), "data:image/jpeg;base64,/9j/4A==".to_owned()),
+            ("/repo/b.gif".to_owned(), "data:image/gif;base64,R0lGODdh".to_owned()),
+            ("/repo/c.gif".to_owned(), "data:image/gif;base64,R0lGODlh".to_owned()),
+            (
+                "/repo/d.webp".to_owned(),
+                "data:image/webp;base64,UklGRhAAAABXRUJQVlA4IA==".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        rendered(files, &[]),
+        "File: /repo/a.jpg\nJPEG image, 4 bytes. The image is shown in the message after the \
+         results.\n\nFile: /repo/b.gif\nGIF image, 6 bytes. The image is shown in the message \
+         after the results.\n\nFile: /repo/c.gif\nGIF image, 6 bytes. The image is shown in the \
+         message after the results.\n\nFile: /repo/d.webp\nWebP image, 16 bytes. The image is \
+         shown in the message after the results."
+    );
+}
+
+#[test]
+fn data_that_only_starts_like_an_image_is_not_shown() {
+    let files = vec![
+        binary_file("/repo/a.png", b"\x89PNG-not"),
+        binary_file("/repo/b.gif", b"GIF8-not"),
+        binary_file("/repo/c.wav", b"RIFF\x10\0\0\0WAVEfmt "),
+    ];
+
+    assert!(shown_images(files.clone()).is_empty());
+    assert_eq!(
+        rendered(files, &[]),
+        "File: /repo/a.png\nBinary file (.png), 8 bytes. The contents are not shown.\n\nFile: \
+         /repo/b.gif\nBinary file (.gif), 8 bytes. The contents are not shown.\n\nFile: \
+         /repo/c.wav\nBinary file (.wav), 16 bytes. The contents are not shown."
     );
 }
 

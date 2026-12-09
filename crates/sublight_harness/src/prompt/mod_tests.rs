@@ -290,6 +290,78 @@ fn attached_images_follow_the_text_as_image_parts_with_data_urls() {
     );
 }
 
+/// The first bytes of a PNG file, which are `iVBORw0KGgo=` in base64.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// The first bytes of a JPEG file, which are `/9j/4A==` in base64.
+const JPEG: [u8; 4] = [0xFF, 0xD8, 0xFF, 0xE0];
+
+fn query_with(images: Vec<api::input_context::Image>) -> api::message::UserQuery {
+    api::message::UserQuery {
+        query: "look".to_owned(),
+        context: Some(api::InputContext {
+            images,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn image(data: &[u8], mime_type: &str) -> api::input_context::Image {
+    api::input_context::Image {
+        data: data.to_vec(),
+        mime_type: mime_type.to_owned(),
+    }
+}
+
+/// The URL of each image part `query` sends.
+fn image_urls(query: &api::message::UserQuery) -> Vec<String> {
+    sent(query)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn an_image_is_sent_as_the_type_its_bytes_hold_whatever_type_it_is_named() {
+    let query = query_with(vec![
+        image(&JPEG, "image/png"),
+        image(&PNG, "image/jpeg"),
+        image(&PNG, "image/tiff"),
+    ]);
+
+    assert_eq!(
+        image_urls(&query),
+        [
+            "data:image/jpeg;base64,/9j/4A==",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/png;base64,iVBORw0KGgo=",
+        ]
+    );
+}
+
+#[test]
+fn an_image_whose_bytes_hold_no_known_type_is_sent_as_the_type_it_is_named_in_any_case() {
+    let query = query_with(vec![
+        image(b"ok", "IMAGE/PNG"),
+        image(b"ok", "Image/WebP"),
+        image(b"ok", "image/JPG"),
+        image(b"ok", "image/GIF"),
+    ]);
+
+    assert_eq!(
+        image_urls(&query),
+        [
+            "data:image/png;base64,b2s=",
+            "data:image/webp;base64,b2s=",
+            "data:image/jpeg;base64,b2s=",
+            "data:image/gif;base64,b2s=",
+        ]
+    );
+}
+
 #[test]
 fn an_image_of_an_unsupported_type_or_without_data_is_left_out_with_a_note() {
     let query = |images| api::message::UserQuery {

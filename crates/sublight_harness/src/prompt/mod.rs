@@ -181,7 +181,10 @@ pub(crate) fn query_message(query: &api::message::UserQuery) -> UserContent {
     let mut images = Vec::new();
     let mut left_out = 0;
     for image in query.context.iter().flat_map(|context| &context.images) {
-        match ImageKind::from_mime_type(&image.mime_type).filter(|_| !image.data.is_empty()) {
+        // The client names the type by the file's extension but encodes the image by its contents.
+        let kind =
+            ImageKind::sniff(&image.data).or_else(|| ImageKind::from_mime_type(&image.mime_type));
+        match kind.filter(|_| !image.data.is_empty()) {
             Some(kind) => images.push(Image::new(kind, &image.data)),
             None => left_out += 1,
         }
