@@ -1296,7 +1296,6 @@ fn png_bytes() -> Vec<u8> {
         .expect("the PNG is base64")
 }
 
-/// Writes a one-pixel PNG into `dir` and returns its path.
 fn png_file(dir: &Path) -> String {
     let path = dir.join("dot.png");
     std::fs::write(&path, png_bytes()).expect("the PNG is written");

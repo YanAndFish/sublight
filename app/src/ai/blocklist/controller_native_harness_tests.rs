@@ -6628,8 +6628,6 @@ fn an_attached_image_reaches_the_model_and_the_restored_query_holds_its_bytes() 
     });
 }
 
-/// A file that is not an image, staged in the input, goes out with the query through the
-/// controller and the harness, and reaches the endpoint as its path in the query's text.
 #[test]
 fn an_attached_file_reaches_the_model_as_its_path_in_the_query_text() {
     App::test((), |mut app| async move {
