@@ -108,7 +108,12 @@ pub fn run(
         for event in opening {
             yield event;
         }
-        let Opened { stamp, history, hop } = match opened {
+        let Opened {
+            stamp,
+            history,
+            hop,
+            shell,
+        } = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
                 yield events::finished(Finish::Card(refusal.card()), Vec::new());
@@ -146,7 +151,6 @@ pub fn run(
             .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
             .map(|call| call.id)
             .collect();
-        let shell = session_shell(&history);
         let ending = loop {
             let http_request =
                 client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
@@ -421,6 +425,7 @@ struct Opened {
     history: Vec<api::Message>,
     /// The read to send in place of a model call, while a command is waited for.
     hop: Option<Hop>,
+    shell: ShellKind,
 }
 
 /// Builds the opening events for `turn` and either the context for the model call or a refusal.
@@ -467,7 +472,7 @@ fn prepare(
         clock: env.clock.clone(),
     };
     let mut hop = None;
-    match input {
+    let context = match input {
         TurnInput::New { items, context } => {
             let (results, queries): (Vec<_>, Vec<_>) = items
                 .into_iter()
@@ -491,8 +496,9 @@ fn prepare(
             log_ignored_context(&written);
             hop = wait::next_hop(&history[..start], &written, env.clock.now());
             actions.push(events::add_messages(&stamp.task_id, written));
+            context
         }
-        TurnInput::Resume => {
+        TurnInput::Resume { context } => {
             let has_query = history
                 .iter()
                 .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
@@ -505,36 +511,40 @@ fn prepare(
                 actions.push(events::add_messages(&stamp.task_id, cancels.clone()));
                 history.extend(cancels);
             }
+            context
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
-    }
+    };
+    let shell = session_shell(context.as_deref(), &history);
     (
         actions,
         Ok(Opened {
             stamp,
             history,
             hop,
+            shell,
         }),
     )
 }
 
-/// The shell the session runs, as the latest input context that names one says.
-fn session_shell(history: &[api::Message]) -> ShellKind {
-    history
-        .iter()
-        .rev()
-        .filter_map(|message| {
-            if let Some(MessageKind::UserQuery(query)) = &message.message {
-                query.context.as_ref()
-            } else if let Some(MessageKind::ToolCallResult(result)) = &message.message {
-                result.context.as_ref()
-            } else {
-                None
-            }
-        })
+/// The shell the session runs: the one the request's `context` names, or else the one named by the
+/// latest input context in `history` that names a shell.
+fn session_shell(context: Option<&api::InputContext>, history: &[api::Message]) -> ShellKind {
+    let earlier = history.iter().rev().filter_map(|message| {
+        if let Some(MessageKind::UserQuery(query)) = &message.message {
+            query.context.as_ref()
+        } else if let Some(MessageKind::ToolCallResult(result)) = &message.message {
+            result.context.as_ref()
+        } else {
+            None
+        }
+    });
+    context
+        .into_iter()
+        .chain(earlier)
         .filter_map(|context| context.shell.as_ref())
         .find(|shell| !shell.name.is_empty())
         .map_or(ShellKind::Unknown, |shell| {
