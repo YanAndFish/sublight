@@ -1148,12 +1148,17 @@ fn online_the_profile_and_base_model_descriptions_stay_upstream() {
 fn offline_the_profile_and_base_model_descriptions_say_what_the_harness_does() {
     let _offline = override_offline(true);
     let profiles = profiles_section_description(UPSTREAM_TEXT);
+    let profiles = profiles.as_ref();
     let base_model = base_model_description(UPSTREAM_TEXT);
 
-    assert!(
-        profiles.contains("when it asks for your approval"),
-        "{profiles}"
-    );
+    for fact in [
+        "when it asks for your approval",
+        engine_label(AgentEngine::DirectModel),
+        engine_label(AgentEngine::ExternalAgent),
+        "keeps its own permissions and model",
+    ] {
+        assert!(profiles.contains(fact), "{fact:?} is missing: {profiles}");
+    }
     assert!(base_model.contains("every request"), "{base_model}");
     for (text, claim) in [
         (profiles, "planning"),

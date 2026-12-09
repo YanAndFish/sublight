@@ -1,6 +1,8 @@
 //! UI surfaces that Sublight hides in offline mode because they need a Warp account or server,
 //! or Warp's own agent where the local agent answers instead.
 
+use std::borrow::Cow;
+
 use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
@@ -19,7 +21,7 @@ use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
-use crate::settings_view::SettingsSection;
+use crate::settings_view::{SettingsSection, engine_label};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::workspace::WorkspaceAction;
@@ -362,7 +364,7 @@ pub fn selected_ask_question_choice(
 pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'static str {
     match shown_ask_question_permission(permission) {
         AskUserQuestionPermission::AlwaysAsk if is_offline() => {
-            "The agent may ask a question and waits for your answer."
+            "The Agent may ask a question and waits for your answer."
         }
         shown @ (AskUserQuestionPermission::Never
         | AskUserQuestionPermission::AskExceptInAutoApprove
@@ -371,15 +373,21 @@ pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'stat
     }
 }
 
-/// The description of the profiles section of the profiles settings page, `upstream` online.
-/// Offline only the default profile applies, in every pane, and the harness uses only its base
-/// model.
-pub fn profiles_section_description(upstream: &'static str) -> &'static str {
+/// The description of the profiles section, `upstream` online. Offline it names the engine that
+/// reads the profile: the harness checks the default profile's permissions and uses its base model,
+/// and the external agent reads neither.
+pub fn profiles_section_description(upstream: &'static str) -> Cow<'static, str> {
     if is_offline() {
-        "The profile sets what the agent may do, when it asks for your approval, and which model \
-         it uses by default."
+        format!(
+            "Under the {} engine, the profile sets what the agent may do, when it asks for your \
+             approval, and which model it uses by default. Under the {} engine, that agent keeps \
+             its own permissions and model.",
+            engine_label(AgentEngine::DirectModel),
+            engine_label(AgentEngine::ExternalAgent),
+        )
+        .into()
     } else {
-        upstream
+        upstream.into()
     }
 }
 
