@@ -62,6 +62,19 @@ impl Word {
         }
     }
 
+    /// The code `eval` or a trap runs for this word, with the session's expansions left in place: a
+    /// parameter as `${name}` and any other expansion as `$(:)`, which lex back to the same parts.
+    pub(super) fn source(&self) -> String {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Literal(text) => text.clone(),
+                Part::Param(name) => format!("${{{name}}}"),
+                Part::Other => "$(:)".to_owned(),
+            })
+            .collect()
+    }
+
     /// The word's text, if it can be a reserved word or operator of the shell's grammar.
     fn reserved(&self) -> Option<&str> {
         if self.quoted { None } else { self.literal() }

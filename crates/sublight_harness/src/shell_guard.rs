@@ -379,9 +379,6 @@ fn trap_exits_on_error(args: &[Word], nesting: u8) -> bool {
     let Some((action, signals)) = operands.split_first() else {
         return false;
     };
-    let Some(action) = action.literal() else {
-        return false;
-    };
     let on_error = signals.iter().filter_map(Word::literal).any(|signal| {
         let signal = signal.to_ascii_uppercase();
         matches!(
@@ -389,20 +386,21 @@ fn trap_exits_on_error(args: &[Word], nesting: u8) -> bool {
             "ERR" | "ZERR"
         )
     });
-    on_error && nesting < MAX_NESTING && find(action, Scope::Current, nesting + 1).is_some()
+    on_error && nesting < MAX_NESTING && find(&action.source(), Scope::Current, nesting + 1).is_some()
 }
 
-/// The hazard of what `eval` runs, when its arguments hold no expansion.
+/// The hazard of what `eval` runs: its arguments joined, as written. What an expansion in them
+/// holds is not known, so it stays an expansion.
 fn eval(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
     if nesting >= MAX_NESTING {
         return None;
     }
-    let source = args
-        .iter()
-        .map(Word::literal)
-        .collect::<Option<Vec<_>>>()?
-        .join(" ");
-    find(&source, scope, nesting + 1).map(|found| found.hazard)
+    let args = match args.split_first() {
+        Some((dashes, rest)) if dashes.literal() == Some("--") => rest,
+        _ => args,
+    };
+    let code = args.iter().map(Word::source).collect::<Vec<_>>().join(" ");
+    find(&code, scope, nesting + 1).map(|found| found.hazard)
 }
 
 /// Whether the command signals the shell, its parent or every process, by pid or by name.
