@@ -237,8 +237,9 @@ pub fn run(
                 }
             }
         };
-        // A round that ends in a card ran nothing. Kept, its text would read as the answer above
-        // the card, and the card's Retry would ask the model to continue it.
+        // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept, its
+        // text would read as the answer above the card, and the card's Retry would ask the model
+        // to continue it. What a failed round streamed stays for its card's Retry to continue.
         let closing = match ending {
             Ending::Done(_) | Ending::Failed(_) => writer.commit(),
             Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
