@@ -2247,7 +2247,7 @@ fn render_stopped_output(props: Props, app: &AppContext) -> Box<dyn Element> {
         .model
         .is_latest_exchange_in_terminal_pane(props.terminal_view_id, app)
         && FeatureFlag::AIResumeButton.is_enabled()
-        && crate::offline_ui::offers_resume(props.terminal_view_id, app)
+        && crate::offline_ui::offers_resume(props.model.conversation(app), app)
     {
         let ui_builder = appearance.ui_builder().clone();
 

@@ -5,11 +5,14 @@ use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
 
+use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
 use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::llms::LLMPreferences;
-use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane, engine_setting};
+use crate::ai::native_harness::engine::{
+    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
+};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
@@ -425,11 +428,13 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
-/// Whether the pane `terminal_view_id` offers to resume the conversation its agent view shows after
-/// a stop or an error. The harness resumes from the conversation's stored history; the external
-/// agent would be sent its last unanswered prompt again, or nothing.
-pub fn offers_resume(terminal_view_id: EntityId, app: &AppContext) -> bool {
-    !agent_takes_text_only(Some(terminal_view_id), app)
+/// Whether resuming `conversation` is offered after a stop or an error; never without one. The
+/// harness resumes from the conversation's stored history; the external agent would be sent its
+/// last unanswered prompt again, or nothing.
+pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) -> bool {
+    conversation.is_some_and(|conversation| {
+        !(is_offline() && engine_for_conversation(conversation, app) == AgentEngine::ExternalAgent)
+    })
 }
 
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments

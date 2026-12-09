@@ -29745,7 +29745,7 @@ impl View for TerminalView {
         // Set CanResumeConversation flag if the latest exchange (across all tasks,
         // including subtasks) was manually cancelled or finished with an error.
         if FeatureFlag::AIResumeButton.is_enabled()
-            && crate::offline_ui::offers_resume(self.id(), app)
+            && crate::offline_ui::offers_resume(active_conversation, app)
         {
             let latest_exchange = active_conversation.and_then(|c| c.latest_exchange());
             let was_manually_cancelled = latest_exchange

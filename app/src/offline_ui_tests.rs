@@ -699,6 +699,79 @@ fn offline_resume_is_offered_for_the_conversations_the_harness_answers() {
     });
 }
 
+/// A pane, with the agent view off, whose active conversation is one that `answered` and that
+/// ended in an error.
+fn pane_without_the_agent_view_after_an_error(
+    app: &mut App,
+    answered: PaneConversation,
+) -> ViewHandle<TerminalView> {
+    let pane = add_window_with_terminal(app, None);
+    let mut conversation = answered.conversation().expect("a conversation");
+    conversation.append_root_exchange_for_test(earlier_exchange());
+    conversation.set_status_for_test(ConversationStatus::Error);
+    let id = conversation.id();
+    let surface = pane.id();
+    BlocklistAIHistoryModel::handle(&*app).update(app, |history, ctx| {
+        history.restore_conversations(surface, vec![conversation], ctx);
+        history.set_active_conversation_id(id, surface, ctx);
+    });
+    pane
+}
+
+#[test]
+fn without_the_agent_view_resume_is_offered_for_a_harness_conversation() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _resume = FeatureFlag::AIResumeButton.override_enabled(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let pane = pane_without_the_agent_view_after_an_error(
+            &mut app,
+            PaneConversation::AnsweredByTheHarness,
+        );
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(
+            resume_binding_is_live(&app, &pane),
+            "under the direct engine"
+        );
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(
+            resume_binding_is_live(&app, &pane),
+            "under the external agent"
+        );
+    });
+}
+
+#[test]
+fn without_the_agent_view_resume_is_not_offered_for_an_external_agent_conversation() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _resume = FeatureFlag::AIResumeButton.override_enabled(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let pane = pane_without_the_agent_view_after_an_error(
+            &mut app,
+            PaneConversation::AnsweredByTheExternalAgent,
+        );
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(
+            !resume_binding_is_live(&app, &pane),
+            "under the direct engine"
+        );
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(
+            !resume_binding_is_live(&app, &pane),
+            "under the external agent"
+        );
+    });
+}
+
 #[test]
 fn the_agent_message_bar_redraws_when_the_engine_setting_changes() {
     App::test((), |mut app| async move {
