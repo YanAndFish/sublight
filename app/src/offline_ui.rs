@@ -382,13 +382,24 @@ pub fn base_model_description(upstream: &'static str) -> &'static str {
     }
 }
 
-/// The profiles the profiles settings page lists, out of `all`. Offline only the default profile
-/// is listed: no pane can choose another one, so no other one is ever read.
+/// Whether every pane runs under the default profile, whatever profile the pane holds. Offline no
+/// pane can choose a profile, so one a pane holds from a restored snapshot, or from the pane it was
+/// copied from, would apply without being shown.
+pub fn applies_only_the_default_profile() -> bool {
+    is_offline()
+}
+
+/// The profiles out of `all` that can be viewed and edited: only `default` where
+/// [`applies_only_the_default_profile`].
 pub fn listed_profile_ids(
     all: Vec<ExecutionProfileId>,
     default: ExecutionProfileId,
 ) -> Vec<ExecutionProfileId> {
-    if is_offline() { vec![default] } else { all }
+    if applies_only_the_default_profile() {
+        vec![default]
+    } else {
+        all
+    }
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
