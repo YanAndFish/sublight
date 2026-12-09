@@ -1,6 +1,8 @@
 //! Sublight: offline, the "agent decides" read level lets the agent read and search the session's
-//! workspace without asking, and asks before it reads or searches anything else.
+//! workspace and the directory allowlist without asking, and asks before it reads or searches
+//! anything else.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::{io, iter};
 
@@ -24,10 +26,12 @@ use crate::workspaces::user_workspaces::TeamScope;
 
 impl BlocklistAIPermissions {
     /// [`Self::can_read_files_with_conversation`] for a read or search in `active_session`.
-    /// Offline, where the read level leaves the decision to the agent, it also asks unless every
-    /// path is in the session's workspace or under a place read earlier in the conversation (see
-    /// `needs_approval`). Under "always ask", a path read earlier is not asked again only while it
-    /// still lies under what was read.
+    /// Offline, a read that upstream lets run without asking because of the "agent decides" level,
+    /// the allowlist, or an earlier read runs only while every path lies under a root (see `roots`)
+    /// or is a file read earlier in the conversation (see `needs_approval`); under "always allow"
+    /// nothing changes. The roots are the directory allowlist and, under "agent decides", the
+    /// session's workspace. A remote session's paths cannot be placed on this machine, so each of
+    /// them asks.
     pub fn can_read_files_in_session(
         &self,
         active_session: &ModelHandle<ActiveSession>,
@@ -49,17 +53,18 @@ impl BlocklistAIPermissions {
         }
         let agent_decides = match permission {
             FileReadPermission::Allowed(FileReadPermissionAllowedReason::AgentDecided) => true,
-            // Upstream matches the names read earlier as written, which a link may redirect since.
-            FileReadPermission::Allowed(FileReadPermissionAllowedReason::AlreadyReadInConvo) => {
-                match self.get_read_files_setting(terminal_view_id, scope, ctx) {
-                    ActionPermission::AgentDecides | ActionPermission::Unknown => true,
-                    ActionPermission::AlwaysAsk => false,
-                    ActionPermission::AlwaysAllow => return permission,
-                }
-            }
+            // Upstream matches the names read earlier and the allowlist as written, where a link or
+            // a `..` component may lead elsewhere.
+            FileReadPermission::Allowed(
+                FileReadPermissionAllowedReason::AlreadyReadInConvo
+                | FileReadPermissionAllowedReason::ExplicitlyAllowlisted,
+            ) => match self.get_read_files_setting(terminal_view_id, scope, ctx) {
+                ActionPermission::AgentDecides | ActionPermission::Unknown => true,
+                ActionPermission::AlwaysAsk => false,
+                ActionPermission::AlwaysAllow => return permission,
+            },
             FileReadPermission::Allowed(
                 FileReadPermissionAllowedReason::Dispatched
-                | FileReadPermissionAllowedReason::ExplicitlyAllowlisted
                 | FileReadPermissionAllowedReason::AutoreadSettingEnabled
                 | FileReadPermissionAllowedReason::RunToCompletion,
             )
@@ -82,31 +87,30 @@ impl BlocklistAIPermissions {
                     .get_root_for_path(&LocalOrRemotePath::Local(dir.clone()))
                     .and_then(|root| root.to_local_path().map(Path::to_path_buf))
             });
-            needs_approval(
-                &paths,
+            let roots = roots(
                 working_directory.as_deref(),
                 git_root.as_deref(),
                 dirs::home_dir().as_deref(),
-                self.resolved_reads
-                    .get(conversation_id)
-                    .into_iter()
-                    .flatten(),
-            )
+                &self.get_read_files_allowlist(terminal_view_id, scope, ctx),
+            );
+            needs_approval(&paths, &roots, self.resolved_reads.get(conversation_id))
         } else {
-            true
+            !paths.is_empty()
         };
         match (needs_approval, agent_decides) {
             (false, _) => permission,
             (true, true) => {
                 FileReadPermission::Denied(FileReadPermissionDeniedReason::AgentDecided)
             }
-            // The answer for paths never read.
-            (true, false) => self.can_read_files(None, paths, terminal_view_id, scope, ctx),
+            (true, false) => {
+                FileReadPermission::Denied(FileReadPermissionDeniedReason::AlwaysAskEnabled)
+            }
         }
     }
 
-    /// Offline, remembers where `locations`, read in `conversation_id`, resolve now: a later read is
-    /// not asked again where it lies under one of them (see `needs_approval`).
+    /// Offline, remembers where those of `locations`, read in `conversation_id`, that are files
+    /// resolve now: a later read of the same file is not asked again (see `needs_approval`). A
+    /// directory is not remembered, so approving a read of one does not open what lies under it.
     pub fn record_reads_in_session(
         &mut self,
         active_session: &ModelHandle<ActiveSession>,
@@ -120,13 +124,16 @@ impl BlocklistAIPermissions {
         }
         let working_directory = session.current_working_directory().cloned();
         let shell = session.shell_launch_data(ctx);
-        let resolved = locations.iter().filter_map(|file| {
-            placed(Path::new(&host_native_absolute_path(
-                &file.name,
-                &shell,
-                &working_directory,
-            )))
-        });
+        let resolved = locations
+            .iter()
+            .filter_map(|file| {
+                placed(Path::new(&host_native_absolute_path(
+                    &file.name,
+                    &shell,
+                    &working_directory,
+                )))
+            })
+            .filter(|place| place.is_file());
         self.resolved_reads
             .entry(conversation_id)
             .or_default()
@@ -161,29 +168,39 @@ fn is_local(session: &ActiveSession, ctx: &AppContext) -> bool {
     }
 }
 
-/// Whether reading `paths` needs the user's approval. A path is read without asking when it lies
-/// in the workspace (see [`workspace`]), or under a place in `read_before`, where the paths read
-/// earlier in the conversation resolved when they were read. A path is compared once its symlinks
-/// are resolved, so a link inside the workspace that points out of it is outside. A path that
-/// cannot be placed (see [`placed`]) always asks.
-fn needs_approval<'a>(
-    paths: &[PathBuf],
+/// The resolved directories read without asking: the workspace (see [`workspace`]), and each entry
+/// of `allowlist` that can be placed (see [`placed`]). An entry that is a link counts as where it
+/// leads.
+fn roots(
     working_directory: Option<&Path>,
     git_root: Option<&Path>,
     home: Option<&Path>,
-    read_before: impl IntoIterator<Item = &'a PathBuf>,
+    allowlist: &[PathBuf],
+) -> Vec<PathBuf> {
+    working_directory
+        .and_then(|dir| workspace(dir, git_root, home?))
+        .into_iter()
+        .chain(allowlist.iter().filter_map(|entry| placed(entry)))
+        .collect()
+}
+
+/// Whether reading `paths` needs the user's approval. A path is read without asking when it lies
+/// under one of `roots`, or is one of `read_before`, where the files read earlier in the
+/// conversation resolved when they were read. A path is compared once its symlinks are resolved,
+/// so a link under a root that points out of it is outside. A path that cannot be placed (see
+/// [`placed`]) always asks.
+fn needs_approval(
+    paths: &[PathBuf],
+    roots: &[PathBuf],
+    read_before: Option<&HashSet<PathBuf>>,
 ) -> bool {
-    let workspace = working_directory.and_then(|dir| workspace(dir, git_root, home?));
-    let read_before: Vec<&PathBuf> = read_before.into_iter().collect();
     paths.iter().any(|path| {
         let Some(resolved) = placed(path) else {
             return true;
         };
-        let in_workspace = workspace
-            .as_ref()
-            .is_some_and(|root| resolved.starts_with(root));
-        let read_under = read_before.iter().any(|place| resolved.starts_with(place));
-        !(in_workspace || read_under)
+        let under_root = roots.iter().any(|root| resolved.starts_with(root));
+        let read = read_before.is_some_and(|reads| reads.contains(&resolved));
+        !(under_root || read)
     })
 }
 

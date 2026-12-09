@@ -52,6 +52,17 @@ fn set_read_files(app: &mut App, pane: &Pane, permission: ActionPermission) {
     });
 }
 
+fn add_to_allowlist(app: &mut App, pane: &Pane, directory: &Path) {
+    let terminal_id = pane.harness.terminal_view_id;
+    AIExecutionProfilesModel::handle(&*app).update(app, |profiles, ctx| {
+        profiles.add_to_directory_allowlist(
+            profiles.active_profile(Some(terminal_id), ctx).id(),
+            &directory.to_path_buf(),
+            ctx,
+        );
+    });
+}
+
 fn read_files_level(app: &App, pane: &Pane) -> ActionPermission {
     let terminal_id = pane.harness.terminal_view_id;
     app.read(|ctx| {
@@ -440,28 +451,156 @@ fn offline_a_dangling_link_asks_and_still_asks_once_its_target_appears() {
 
 /// An earlier read covers what the path led to then, not what it leads to now.
 #[test]
-fn offline_a_directory_read_once_and_then_replaced_by_a_link_asks_for_what_the_link_reaches() {
+fn offline_a_file_read_once_and_then_replaced_by_a_link_asks_for_what_the_link_reaches() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         let pane = logged_out_pane(&mut app);
         let (_project_dir, project) = directory_with_file("notes.txt");
-        let data = project.join("data");
-        std::fs::create_dir(&data).unwrap();
         let (_other_dir, other) = directory_with_file("secret.txt");
         set_working_directory(&mut app, &pane.harness, &project);
+        let notes = project.join("notes.txt");
 
         assert_eq!(
-            outcome(&mut app, &pane, read("data", &[&data])).await,
+            outcome(&mut app, &pane, read("notes", &[&notes])).await,
             Outcome::Ran
         );
-        std::fs::remove_dir(&data).unwrap();
-        symlink(&other, &data).unwrap();
+        std::fs::remove_file(&notes).unwrap();
+        symlink(other.join("secret.txt"), &notes).unwrap();
+
+        assert_eq!(
+            outcome(&mut app, &pane, read("through_link", &[&notes])).await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// Approving a read of a directory, which fails, must not open what lies under it.
+async fn assert_a_file_under_a_directory_approved_earlier_asks(
+    app: &mut App,
+    level: ActionPermission,
+) {
+    let _offline = override_offline(true);
+    let pane = logged_out_pane(app);
+    let (_project_dir, project) = directory_with_file("notes.txt");
+    let (_approved_dir, approved) = directory_with_file("listed.txt");
+    set_working_directory(app, &pane.harness, &project);
+    set_read_files(app, &pane, level);
+
+    assert_eq!(
+        queue_until_decided(app, &pane, read("directory", &[&approved])).await,
+        Outcome::Asked
+    );
+    approve(app, &pane, "directory").await;
+
+    assert_eq!(
+        outcome(app, &pane, read("listed", &[&approved.join("listed.txt")])).await,
+        Outcome::Asked
+    );
+}
+
+#[test]
+fn offline_agent_decides_asks_for_a_file_under_a_directory_approved_earlier() {
+    App::test((), |mut app| async move {
+        assert_a_file_under_a_directory_approved_earlier_asks(
+            &mut app,
+            ActionPermission::AgentDecides,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_for_a_file_under_a_directory_approved_earlier() {
+    App::test((), |mut app| async move {
+        assert_a_file_under_a_directory_approved_earlier_asks(
+            &mut app,
+            ActionPermission::AlwaysAsk,
+        )
+        .await;
+    });
+}
+
+async fn assert_a_link_out_of_an_allowlisted_directory_asks(
+    app: &mut App,
+    level: ActionPermission,
+) {
+    let _offline = override_offline(true);
+    let pane = logged_out_pane(app);
+    let (_project_dir, project) = directory_with_file("notes.txt");
+    let (_listed_dir, listed) = directory_with_file("listed.txt");
+    let (_secret_dir, secret) = directory_with_file("secret.txt");
+    symlink(&secret, listed.join("link_out")).unwrap();
+    set_working_directory(app, &pane.harness, &project);
+    set_read_files(app, &pane, level);
+    add_to_allowlist(app, &pane, &listed);
+
+    assert_eq!(
+        outcome(app, &pane, read("listed", &[&listed.join("listed.txt")])).await,
+        Outcome::Ran
+    );
+    assert_eq!(
+        outcome(
+            app,
+            &pane,
+            read("through_link", &[&listed.join("link_out/secret.txt")])
+        )
+        .await,
+        Outcome::Asked
+    );
+}
+
+#[test]
+fn offline_agent_decides_asks_for_a_link_out_of_an_allowlisted_directory() {
+    App::test((), |mut app| async move {
+        assert_a_link_out_of_an_allowlisted_directory_asks(
+            &mut app,
+            ActionPermission::AgentDecides,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_for_a_link_out_of_an_allowlisted_directory() {
+    App::test((), |mut app| async move {
+        assert_a_link_out_of_an_allowlisted_directory_asks(&mut app, ActionPermission::AlwaysAsk)
+            .await;
+    });
+}
+
+#[test]
+fn offline_agent_decides_reads_and_searches_an_allowlisted_directory_without_asking() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_listed_dir, listed) = directory_with_file("listed.txt");
+        let (_other_dir, other) = directory_with_file("secret.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+        add_to_allowlist(&mut app, &pane, &listed);
 
         assert_eq!(
             outcome(
                 &mut app,
                 &pane,
-                read("through_link", &[&data.join("secret.txt")])
+                read("listed", &[&listed.join("listed.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, grep("grep_listed", &listed)).await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, file_glob("glob_listed", Some(&listed))).await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("outside", &[&other.join("secret.txt")])
             )
             .await,
             Outcome::Asked
@@ -469,29 +608,28 @@ fn offline_a_directory_read_once_and_then_replaced_by_a_link_asks_for_what_the_l
     });
 }
 
+/// Each read names its own file, since a file read once is not asked again whatever the allowlist.
 #[test]
-fn offline_always_ask_asks_for_a_link_out_of_a_directory_approved_earlier() {
+fn offline_an_allowlist_entry_that_is_a_link_counts_as_where_it_leads() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         let pane = logged_out_pane(&mut app);
         let (_project_dir, project) = directory_with_file("notes.txt");
-        let (_approved_dir, approved) = directory_with_file("listed.txt");
-        let (_secret_dir, secret) = directory_with_file("secret.txt");
-        symlink(&secret, approved.join("link_out")).unwrap();
+        let (_listed_dir, listed) = directory_with_file("by_target.txt");
+        for file in ["by_entry.txt", "always_ask.txt"] {
+            std::fs::write(listed.join(file), "").unwrap();
+        }
+        let (_links_dir, links) = directory_with_file("unrelated.txt");
+        let entry = links.join("entry");
+        symlink(&listed, &entry).unwrap();
         set_working_directory(&mut app, &pane.harness, &project);
-        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
-
-        assert_eq!(
-            queue_until_decided(&mut app, &pane, read("directory", &[&approved])).await,
-            Outcome::Asked
-        );
-        approve(&mut app, &pane, "directory").await;
+        add_to_allowlist(&mut app, &pane, &entry);
 
         assert_eq!(
             outcome(
                 &mut app,
                 &pane,
-                read("listed", &[&approved.join("listed.txt")])
+                read("by_target", &[&listed.join("by_target.txt")])
             )
             .await,
             Outcome::Ran
@@ -500,7 +638,62 @@ fn offline_always_ask_asks_for_a_link_out_of_a_directory_approved_earlier() {
             outcome(
                 &mut app,
                 &pane,
-                read("through_link", &[&approved.join("link_out/secret.txt")])
+                read("by_entry", &[&entry.join("by_entry.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("always_ask", &[&entry.join("always_ask.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+    });
+}
+
+/// The session has no working directory, so the read keeps the path as written.
+#[test]
+fn offline_always_ask_asks_for_a_path_that_leaves_its_allowlist_through_dot_dot() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_listed_dir, listed) = directory_with_file("listed.txt");
+        let (_secret_dir, secret) = directory_with_file("secret.txt");
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+        add_to_allowlist(&mut app, &pane, &listed);
+        let secret_name = secret.file_name().expect("a directory name");
+        let escape = listed.join("..").join(secret_name).join("secret.txt");
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("listed", &[&listed.join("listed.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, read("escape", &[&escape])).await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                action(
+                    "glob_escape",
+                    AIAgentActionType::FileGlobV2 {
+                        patterns: vec!["../*.txt".to_owned()],
+                        search_dir: Some(listed.display().to_string()),
+                    },
+                )
             )
             .await,
             Outcome::Asked
@@ -580,14 +773,7 @@ fn offline_always_ask_asks_outside_its_allowlist_even_in_the_working_directory()
         let (_other_dir, other) = directory_with_file("listed.txt");
         set_working_directory(&mut app, &pane.harness, &project);
         set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
-        let terminal_id = pane.harness.terminal_view_id;
-        AIExecutionProfilesModel::handle(&app).update(&mut app, |profiles, ctx| {
-            profiles.add_to_directory_allowlist(
-                profiles.active_profile(Some(terminal_id), ctx).id(),
-                &other,
-                ctx,
-            );
-        });
+        add_to_allowlist(&mut app, &pane, &other);
 
         assert_eq!(
             outcome(

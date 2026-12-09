@@ -282,12 +282,13 @@ pub fn hides_profile_row(row: ProfileRow) -> bool {
 }
 
 /// The description the profile editor shows under "Read files" for `permission`. Offline, leaving
-/// the decision to the agent means the session's workspace rule decides.
+/// the decision to the agent means the session's workspace and the directory allowlist decide.
 pub fn read_files_description(permission: ActionPermission) -> &'static str {
     match permission {
         ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => {
             "Reads inside the session's workspace (its Git repository, or else its working \
-             directory) run without approval; reads anywhere else ask first."
+             directory) or the directory allowlist run without approval; reads anywhere else ask \
+             first."
         }
         ActionPermission::AgentDecides
         | ActionPermission::Unknown
