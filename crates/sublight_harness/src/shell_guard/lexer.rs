@@ -629,6 +629,7 @@ impl Lexer {
                 Token::Newline
             }
             ';' => self.semicolon(),
+            '&' if self.peek(1) == Some('>') => self.redirect(),
             '&' => self.ampersand(),
             '|' => {
                 self.pos += 1;
@@ -694,20 +695,10 @@ impl Lexer {
 
     fn ampersand(&mut self) -> Token {
         self.pos += 1;
-        match self.peek(0) {
-            Some('>') => {
-                self.pos += 1;
-                if self.peek(0) == Some('>') {
-                    self.pos += 1;
-                }
-                Token::Redirect(Redirect::Other)
-            }
-            Some('&' | '|' | '!') => {
-                self.pos += 1;
-                Token::Separator
-            }
-            _ => Token::Separator,
+        if matches!(self.peek(0), Some('&' | '|' | '!')) {
+            self.pos += 1;
         }
+        Token::Separator
     }
 
     fn fd_redirect_follows(&self) -> bool {
@@ -748,10 +739,18 @@ impl Lexer {
                 _ => Token::Redirect(Redirect::Other),
             };
         }
+        // `>`, `>>`, `&>` or `&>>`; then `&` after `>` or `>>`; then zsh's `|` or `!`, which
+        // writes over a file in spite of `noclobber`.
+        if first == Some('&') {
+            self.pos += 1;
+        }
         if self.peek(0) == Some('>') {
             self.pos += 1;
         }
-        if matches!(self.peek(0), Some('|' | '!' | '&')) {
+        if first == Some('>') && self.peek(0) == Some('&') {
+            self.pos += 1;
+        }
+        if matches!(self.peek(0), Some('|' | '!')) {
             self.pos += 1;
         }
         Token::Redirect(Redirect::Other)

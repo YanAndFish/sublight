@@ -130,6 +130,7 @@ fn redirections_are_not_words() {
         lex("2>/dev/null a >x b 2>&1 &>y c <z d 3<>w >|v >>u e"),
         ["a b c d e"]
     );
+    assert_eq!(lex("&>|v a &>>!w b >&|x c >>&!y d >>&z e"), ["a b c d e"]);
     assert_eq!(lex("a > >(b)"), ["(b)", "a"]);
 }
 
