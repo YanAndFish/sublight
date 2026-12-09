@@ -80,6 +80,14 @@ pub(in crate::ai) fn engine_for(
     setting
 }
 
+/// The engine that answers the next request of `conversation`; see [`engine_for`].
+pub(crate) fn engine_for_conversation(
+    conversation: &AIConversation,
+    ctx: &AppContext,
+) -> AgentEngine {
+    engine_for(Some(conversation), &SessionLinks::in_app_state(), ctx)
+}
+
 /// The engine that answers the next prompt sent in the pane `terminal_surface_id`: the engine of
 /// the conversation the pane's agent view shows, or the setting for a pane that shows none and for
 /// `None`.

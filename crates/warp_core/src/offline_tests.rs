@@ -163,6 +163,31 @@ fn override_offline_false_unforces_disabled_features_on_current_thread_only() {
     assert!(!disabled_flag.is_enabled());
 }
 
+/// No pane can choose an execution profile offline, so the profiles page offers no "Add Profile".
+#[test]
+fn offline_adding_execution_profiles_is_off() {
+    let _multi_profile = enable_globally(FeatureFlag::MultiProfile);
+    assert!(FeatureFlag::MultiProfile.is_enabled());
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::MultiProfile.is_enabled());
+}
+
+/// The app decides per pane whether to offer resuming a conversation: the harness resumes one.
+#[test]
+fn offline_resuming_a_conversation_stays_on() {
+    let _resume = enable_globally(FeatureFlag::AIResumeButton);
+    let _offline = override_offline(true);
+    assert!(FeatureFlag::AIResumeButton.is_enabled());
+}
+
+/// An editor selection goes to the agent as `path:start-end` text, which either engine takes.
+#[test]
+fn offline_editor_selections_as_context_stay_on() {
+    let _selection = enable_globally(FeatureFlag::SelectionAsContext);
+    let _offline = override_offline(true);
+    assert!(FeatureFlag::SelectionAsContext.is_enabled());
+}
+
 /// Routers pick a model on the server, so the harness cannot serve one; offline the model picker
 /// must not offer them.
 #[test]
@@ -170,4 +195,13 @@ fn offline_custom_model_routers_are_off() {
     let _routers = enable_globally(FeatureFlag::CustomModelRouters);
     let _offline = override_offline(true);
     assert!(!FeatureFlag::CustomModelRouters.is_enabled());
+}
+
+/// Neither the harness nor the external agent is handed a computer use tool, so the profile card
+/// and editor must offer no computer use rows offline, whatever the channel enables.
+#[test]
+fn offline_local_computer_use_is_off() {
+    let _computer_use = enable_globally(FeatureFlag::LocalComputerUse);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::LocalComputerUse.is_enabled());
 }

@@ -18,6 +18,7 @@ use crate::ai::execution_profiles::{
     long_context_pricing_warning_title,
 };
 use crate::editor::EditorView;
+use crate::offline_ui::{self, ProfileRow};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
 use crate::view_components::{
@@ -275,16 +276,20 @@ pub fn render_models_section(
             &view.base_model_dropdown,
         ));
 
-    if let Some(row) = render_context_window_row(appearance, view, app) {
+    if !offline_ui::hides_profile_row(ProfileRow::ContextWindow)
+        && let Some(row) = render_context_window_row(appearance, view, app)
+    {
         column.add_child(row);
     }
 
-    column = column.with_child(render_filterable_dropdown_row(
-        appearance,
-        "Full terminal use model",
-        "The model used when the agent operates inside interactive terminal applications like database shells, debuggers, REPLs, or dev servers—reading live output and writing commands to the PTY.",
-        &view.full_terminal_use_model_dropdown,
-    ));
+    if !offline_ui::hides_profile_row(ProfileRow::FullTerminalUseModel) {
+        column = column.with_child(render_filterable_dropdown_row(
+            appearance,
+            "Full terminal use model",
+            "The model used when the agent operates inside interactive terminal applications like database shells, debuggers, REPLs, or dev servers—reading live output and writing commands to the PTY.",
+            &view.full_terminal_use_model_dropdown,
+        ));
+    }
 
     if FeatureFlag::LocalComputerUse.is_enabled() {
         column.add_child(render_filterable_dropdown_row(
@@ -472,7 +477,7 @@ pub fn render_permissions_section(
             Icon::Notebook,
             "Read files",
             &view.read_files_dropdown,
-            profile_data.read_files.description(),
+            offline_ui::read_files_description(profile_data.read_files),
             !ai_settings.is_read_files_permissions_editable(&scope, app),
             view.tooltip_mouse_state_handles
                 .read_files_tooltip_mouse_state
@@ -528,17 +533,19 @@ pub fn render_permissions_section(
         }
     }
 
-    column.add_child(render_permission_row(
-        appearance,
-        Icon::Workflow,
-        "Interact with running commands",
-        &view.write_to_pty_dropdown,
-        profile_data.write_to_pty.description(),
-        !ai_settings.is_write_to_pty_permissions_editable(&scope, app),
-        view.tooltip_mouse_state_handles
-            .write_to_pty_tooltip_mouse_state
-            .clone(),
-    ));
+    if !offline_ui::hides_profile_row(ProfileRow::InteractWithRunningCommands) {
+        column.add_child(render_permission_row(
+            appearance,
+            Icon::Workflow,
+            "Interact with running commands",
+            &view.write_to_pty_dropdown,
+            profile_data.write_to_pty.description(),
+            !ai_settings.is_write_to_pty_permissions_editable(&scope, app),
+            view.tooltip_mouse_state_handles
+                .write_to_pty_tooltip_mouse_state
+                .clone(),
+        ));
+    }
 
     if FeatureFlag::LocalComputerUse.is_enabled() {
         column.add_child(render_permission_row(
@@ -565,56 +572,61 @@ pub fn render_permissions_section(
             .ask_user_question_tooltip_mouse_state
             .clone(),
     ));
-    column.add_child(render_permission_row(
-        appearance,
-        Icon::Atom,
-        "Run orchestrated agents",
-        &view.run_agents_dropdown,
-        profile_data.run_agents.description(),
-        !ai_settings.is_run_agents_permissions_editable(app),
-        view.tooltip_mouse_state_handles
-            .run_agents_tooltip_mouse_state
-            .clone(),
-    ));
+    if !offline_ui::hides_profile_row(ProfileRow::RunOrchestratedAgents) {
+        column.add_child(render_permission_row(
+            appearance,
+            Icon::Atom,
+            "Run orchestrated agents",
+            &view.run_agents_dropdown,
+            profile_data.run_agents.description(),
+            !ai_settings.is_run_agents_permissions_editable(app),
+            view.tooltip_mouse_state_handles
+                .run_agents_tooltip_mouse_state
+                .clone(),
+        ));
+    }
 
-    column.add_child(render_permission_row(
-        appearance,
-        Icon::Dataflow,
-        "Call MCP servers",
-        &view.call_mcp_servers_dropdown,
-        profile_data.mcp_permissions.description(),
-        !ai_settings.is_mcp_permission_editable(app), // Use MCP override for this permission
-        view.tooltip_mouse_state_handles
-            .call_mcp_servers_tooltip_mouse_state
-            .clone(),
-    ));
+    if !offline_ui::hides_profile_row(ProfileRow::CallMcpServers) {
+        column.add_child(render_permission_row(
+            appearance,
+            Icon::Dataflow,
+            "Call MCP servers",
+            &view.call_mcp_servers_dropdown,
+            profile_data.mcp_permissions.description(),
+            !ai_settings.is_mcp_permission_editable(app), // Use MCP override for this permission
+            view.tooltip_mouse_state_handles
+                .call_mcp_servers_tooltip_mouse_state
+                .clone(),
+        ));
 
-    match profile_data.mcp_permissions {
-        ActionPermission::AlwaysAllow => {
-            column.add_child(render_mcp_denylist_section(
-                view,
-                profile_data,
-                app,
-                appearance,
-            ));
-        }
-        ActionPermission::AlwaysAsk => {
-            column.add_child(render_mcp_allowlist_section(
-                view,
-                profile_data,
-                app,
-                appearance,
-            ));
-        }
-        ActionPermission::AgentDecides | ActionPermission::Unknown => {
-            column.add_children([
-                render_mcp_allowlist_section(view, profile_data, app, appearance),
-                render_mcp_denylist_section(view, profile_data, app, appearance),
-            ]);
+        match profile_data.mcp_permissions {
+            ActionPermission::AlwaysAllow => {
+                column.add_child(render_mcp_denylist_section(
+                    view,
+                    profile_data,
+                    app,
+                    appearance,
+                ));
+            }
+            ActionPermission::AlwaysAsk => {
+                column.add_child(render_mcp_allowlist_section(
+                    view,
+                    profile_data,
+                    app,
+                    appearance,
+                ));
+            }
+            ActionPermission::AgentDecides | ActionPermission::Unknown => {
+                column.add_children([
+                    render_mcp_allowlist_section(view, profile_data, app, appearance),
+                    render_mcp_denylist_section(view, profile_data, app, appearance),
+                ]);
+            }
         }
     }
 
-    if FeatureFlag::WebSearchUI.is_enabled() {
+    if FeatureFlag::WebSearchUI.is_enabled() && !offline_ui::hides_profile_row(ProfileRow::WebTools)
+    {
         column.add_child(
             Container::new(render_web_search_toggle(appearance, view, profile_data))
                 .with_margin_top(16.)
@@ -622,11 +634,13 @@ pub fn render_permissions_section(
         );
     }
 
-    column.add_child(
-        Container::new(render_plan_auto_sync_toggle(appearance, view, profile_data))
-            .with_margin_top(16.)
-            .finish(),
-    );
+    if !offline_ui::hides_profile_row(ProfileRow::PlanAutoSync) {
+        column.add_child(
+            Container::new(render_plan_auto_sync_toggle(appearance, view, profile_data))
+                .with_margin_top(16.)
+                .finish(),
+        );
+    }
 
     Container::new(column.finish())
         .with_margin_bottom(24.)

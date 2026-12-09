@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use parking_lot::FairMutex;
 use pathfinder_color::ColorU;
-use warp_core::offline::is_offline;
 use warp_core::ui::Icon;
 use warp_core::ui::theme::WarpTheme;
 use warpui::elements::{Container, Element, MouseStateHandle};
@@ -21,6 +20,7 @@ use crate::ai::pricing_promotion::{
     PricingPromotionState, PricingPromotionStateEvent, PricingPromotionSurface,
 };
 use crate::appearance::Appearance;
+use crate::offline_ui::{agent_takes_text_only, observe_engine_setting};
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::terminal::input::SET_INPUT_MODE_TERMINAL_ACTION_NAME;
 use crate::terminal::input::inline_history::{AcceptHistoryItem, HistoryTab};
@@ -88,6 +88,7 @@ impl TerminalInputMessageBar {
                 ctx.notify();
             }
         });
+        observe_engine_setting(ctx);
         Self {
             terminal_model,
             ai_input_model,
@@ -186,7 +187,8 @@ impl MessageProvider<TerminalMessageArgs<'_>> for ErroredBlockMessageProducer {
         if block.exit_code().was_successful()
             || !args.current_input.is_empty()
             || !context_block_ids.is_empty()
-            || is_offline()
+            // A prompt from the terminal input starts a new conversation.
+            || agent_takes_text_only(None, args.app)
         {
             return None;
         }
@@ -514,3 +516,7 @@ fn message_magenta(theme: &WarpTheme) -> ColorU {
     color.a = (255. * 0.65) as u8;
     color
 }
+
+#[cfg(test)]
+#[path = "terminal_message_bar_tests.rs"]
+mod tests;

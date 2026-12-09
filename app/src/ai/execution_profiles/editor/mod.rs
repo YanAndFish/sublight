@@ -1558,6 +1558,10 @@ mod ui_helpers;
 #[path = "mod_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "offline_tests.rs"]
+mod offline_tests;
+
 impl View for ExecutionProfileEditorView {
     fn ui_name() -> &'static str {
         "ExecutionProfileEditorView"

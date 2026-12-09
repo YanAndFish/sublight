@@ -23,6 +23,7 @@ use crate::ai::execution_profiles::{
 use crate::ai::llms::LLMPreferences;
 use crate::appearance::Appearance;
 use crate::cloud_object::model::generic_string_model::StringModel;
+use crate::offline_ui::{self, ProfileRow};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
@@ -182,15 +183,17 @@ impl View for ExecutionProfileView {
                             is_any_ai_enabled,
                         ),
                     ));
-                    model_flex.add_child(with_standard_vertical_margin(
-                        render_model_line_with_icon(
-                            Icon::Terminal,
-                            "Full terminal use:",
-                            cli_agent_model,
-                            appearance,
-                            is_any_ai_enabled,
-                        ),
-                    ));
+                    if !offline_ui::hides_profile_row(ProfileRow::FullTerminalUseModel) {
+                        model_flex.add_child(with_standard_vertical_margin(
+                            render_model_line_with_icon(
+                                Icon::Terminal,
+                                "Full terminal use:",
+                                cli_agent_model,
+                                appearance,
+                                is_any_ai_enabled,
+                            ),
+                        ));
+                    }
                     if FeatureFlag::LocalComputerUse.is_enabled() {
                         model_flex.add_child(with_standard_vertical_margin(
                             render_model_line_with_icon(
@@ -289,15 +292,17 @@ impl View for ExecutionProfileView {
                             }
                         }
 
-                        permissions_column.add_child(with_standard_vertical_margin(
-                            render_write_to_pty_permission_line_with_icon(
-                                Icon::Workflow,
-                                "Interact with running commands:",
-                                &profile.write_to_pty,
-                                appearance,
-                                is_any_ai_enabled,
-                            ),
-                        ));
+                        if !offline_ui::hides_profile_row(ProfileRow::InteractWithRunningCommands) {
+                            permissions_column.add_child(with_standard_vertical_margin(
+                                render_write_to_pty_permission_line_with_icon(
+                                    Icon::Workflow,
+                                    "Interact with running commands:",
+                                    &profile.write_to_pty,
+                                    appearance,
+                                    is_any_ai_enabled,
+                                ),
+                            ));
+                        }
 
                         if FeatureFlag::LocalComputerUse.is_enabled() {
                             permissions_column.add_child(with_standard_vertical_margin(
@@ -320,60 +325,66 @@ impl View for ExecutionProfileView {
                                 is_any_ai_enabled,
                             ),
                         ));
-                        permissions_column.add_child(with_standard_vertical_margin(
-                            render_run_agents_permission_line_with_icon(
-                                Icon::Workflow,
-                                "Run agents:",
-                                &profile.run_agents,
-                                appearance,
-                                is_any_ai_enabled,
-                            ),
-                        ));
+                        if !offline_ui::hides_profile_row(ProfileRow::RunOrchestratedAgents) {
+                            permissions_column.add_child(with_standard_vertical_margin(
+                                render_run_agents_permission_line_with_icon(
+                                    Icon::Workflow,
+                                    "Run agents:",
+                                    &profile.run_agents,
+                                    appearance,
+                                    is_any_ai_enabled,
+                                ),
+                            ));
+                        }
 
-                        permissions_column.add_child(with_standard_vertical_margin(
-                            render_action_permission_line_with_icon(
-                                Icon::Dataflow,
-                                "Call MCP servers:",
-                                &profile.mcp_permissions,
-                                appearance,
-                                is_any_ai_enabled,
-                            ),
-                        ));
+                        if !offline_ui::hides_profile_row(ProfileRow::CallMcpServers) {
+                            permissions_column.add_child(with_standard_vertical_margin(
+                                render_action_permission_line_with_icon(
+                                    Icon::Dataflow,
+                                    "Call MCP servers:",
+                                    &profile.mcp_permissions,
+                                    appearance,
+                                    is_any_ai_enabled,
+                                ),
+                            ));
 
-                        match profile.mcp_permissions {
-                            ActionPermission::AlwaysAllow => {
-                                permissions_column.add_child(render_mcp_denylist(
-                                    &profile,
-                                    appearance,
-                                    app,
-                                    is_any_ai_enabled,
-                                ));
-                            }
-                            ActionPermission::AlwaysAsk => {
-                                permissions_column.add_child(render_mcp_allowlist(
-                                    &profile,
-                                    appearance,
-                                    app,
-                                    is_any_ai_enabled,
-                                ));
-                            }
-                            ActionPermission::AgentDecides | ActionPermission::Unknown => {
-                                permissions_column.add_child(render_mcp_allowlist(
-                                    &profile,
-                                    appearance,
-                                    app,
-                                    is_any_ai_enabled,
-                                ));
-                                permissions_column.add_child(render_mcp_denylist(
-                                    &profile,
-                                    appearance,
-                                    app,
-                                    is_any_ai_enabled,
-                                ));
+                            match profile.mcp_permissions {
+                                ActionPermission::AlwaysAllow => {
+                                    permissions_column.add_child(render_mcp_denylist(
+                                        &profile,
+                                        appearance,
+                                        app,
+                                        is_any_ai_enabled,
+                                    ));
+                                }
+                                ActionPermission::AlwaysAsk => {
+                                    permissions_column.add_child(render_mcp_allowlist(
+                                        &profile,
+                                        appearance,
+                                        app,
+                                        is_any_ai_enabled,
+                                    ));
+                                }
+                                ActionPermission::AgentDecides | ActionPermission::Unknown => {
+                                    permissions_column.add_child(render_mcp_allowlist(
+                                        &profile,
+                                        appearance,
+                                        app,
+                                        is_any_ai_enabled,
+                                    ));
+                                    permissions_column.add_child(render_mcp_denylist(
+                                        &profile,
+                                        appearance,
+                                        app,
+                                        is_any_ai_enabled,
+                                    ));
+                                }
                             }
                         }
 
-                        if FeatureFlag::WebSearchUI.is_enabled() {
+                        if FeatureFlag::WebSearchUI.is_enabled()
+                            && !offline_ui::hides_profile_row(ProfileRow::WebTools)
+                        {
                             permissions_column.add_child(with_standard_vertical_margin(
                                 render_bool_permission_line_with_icon(
                                     Icon::Globe,
@@ -385,15 +396,17 @@ impl View for ExecutionProfileView {
                             ));
                         }
 
-                        permissions_column.add_child(with_standard_vertical_margin(
-                            render_bool_permission_line_with_icon(
-                                Icon::Compass,
-                                "Auto-sync plans to Drive:",
-                                profile.autosync_plans_to_warp_drive,
-                                appearance,
-                                is_any_ai_enabled,
-                            ),
-                        ));
+                        if !offline_ui::hides_profile_row(ProfileRow::PlanAutoSync) {
+                            permissions_column.add_child(with_standard_vertical_margin(
+                                render_bool_permission_line_with_icon(
+                                    Icon::Compass,
+                                    "Auto-sync plans to Drive:",
+                                    profile.autosync_plans_to_warp_drive,
+                                    appearance,
+                                    is_any_ai_enabled,
+                                ),
+                            ));
+                        }
 
                         permissions_column.finish()
                     })

@@ -260,6 +260,7 @@ impl AgentMessageBar {
                 ctx.notify();
             }
         });
+        crate::offline_ui::observe_engine_setting(ctx);
 
         let message_bar = Self {
             agent_view_controller,
@@ -601,6 +602,7 @@ impl MessageProvider<AgentMessageArgs<'_>> for ZeroStateMessageProducer {
         let mut items = Vec::new();
 
         let show_resume = FeatureFlag::AIResumeButton.is_enabled()
+            && crate::offline_ui::offers_resume(Some(active_conversation), app)
             && !active_conversation.is_entirely_passive()
             && (active_conversation.status().is_cancelled()
                 || active_conversation.status().is_error());
