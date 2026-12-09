@@ -1148,7 +1148,7 @@ fn online_the_profile_and_base_model_descriptions_stay_upstream() {
 fn offline_the_profile_and_base_model_descriptions_say_what_the_harness_does() {
     let _offline = override_offline(true);
     let profiles = profiles_section_description(UPSTREAM_TEXT);
-    let profiles = profiles.as_ref();
+    let profiles: &str = &profiles;
     let base_model = base_model_description(UPSTREAM_TEXT);
 
     for fact in [
