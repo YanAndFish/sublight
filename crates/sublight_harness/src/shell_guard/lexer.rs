@@ -346,8 +346,10 @@ impl Lexer {
         let empty_parens_end = self.closing_paren_after_blanks(self.pos);
         match (&*state, empty_parens_end) {
             (State::Start, _) if self.peek(0) == Some('(') => {
-                self.pos += 1;
-                self.skip_arithmetic();
+                match self.arithmetic_end(self.pos + 1) {
+                    Ok(end) => self.arithmetic(end),
+                    Err(_) => self.list(Scope::Subshell, Closer::Paren),
+                }
             }
             // zsh's anonymous function, whose body follows and runs at once.
             (State::Start, Some(end)) => self.pos = end,
@@ -440,8 +442,8 @@ impl Lexer {
     fn loop_head(&mut self) {
         self.skip_blanks();
         if self.peek(0) == Some('(') && self.peek(1) == Some('(') {
-            self.pos += 2;
-            self.skip_arithmetic();
+            let (Ok(end) | Err(end)) = self.arithmetic_end(self.pos + 2);
+            self.arithmetic(end);
             return;
         }
         let mut after_newline = false;
@@ -534,34 +536,64 @@ impl Lexer {
         self.leave();
     }
 
-    /// Skips `(( … ))` or `$(( … ))` after its opening parentheses.
-    fn skip_arithmetic(&mut self) {
+    /// Where the `((` just before `from` ends if it opens arithmetic, as bash and zsh decide it:
+    /// its inner parenthesis closes right before a second `)`, or never closes. Otherwise it opens
+    /// a subshell in a subshell, and the error holds where the inner one ends.
+    fn arithmetic_end(&self, from: usize) -> Result<usize, usize> {
+        let mut depth = 0usize;
+        let mut index = from;
+        while let Some(&c) = self.chars.get(index) {
+            index += 1;
+            match c {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                ')' if self.chars.get(index) == Some(&')') => return Ok(index + 1),
+                ')' => return Err(index),
+                '\\' => index += 1,
+                '\'' | '"' | '`' => index = self.after_quote(index, c),
+                _ => {}
+            }
+        }
+        Ok(self.chars.len())
+    }
+
+    /// Where quoted text ends that starts at `index`, after its opening `quote`.
+    fn after_quote(&self, mut index: usize, quote: char) -> usize {
+        while let Some(&c) = self.chars.get(index) {
+            index += 1;
+            if c == quote {
+                return index;
+            }
+            if c == '\\' && quote != '\'' {
+                index += 1;
+            }
+        }
+        self.chars.len()
+    }
+
+    /// Moves past arithmetic that ends at `end`, finding the commands substituted in it.
+    fn arithmetic(&mut self, end: usize) {
         if !self.enter() {
             return;
         }
-        let mut open = 0usize;
-        while let Some(c) = self.peek(0) {
+        self.substitutions(end, true);
+        self.leave();
+        self.pos = self.pos.max(end);
+    }
+
+    /// Finds the commands substituted before `end`: in arithmetic, where quotes quote, or in the
+    /// body of an unquoted heredoc, where they are ordinary characters.
+    fn substitutions(&mut self, end: usize, quotes: bool) {
+        while self.pos < end
+            && let Some(c) = self.peek(0)
+        {
             match c {
-                '(' => {
-                    open += 1;
-                    self.pos += 1;
-                }
-                ')' => {
-                    self.pos += 1;
-                    if open == 0 {
-                        if self.peek(0) == Some(')') {
-                            self.pos += 1;
-                        }
-                        break;
-                    }
-                    open -= 1;
-                }
                 '\\' => self.pos = (self.pos + 2).min(self.chars.len()),
-                '\'' => {
+                '\'' if quotes => {
                     self.pos += 1;
                     self.single_quoted();
                 }
-                '"' => {
+                '"' if quotes => {
                     self.pos += 1;
                     self.double_quoted(&mut Word::default());
                 }
@@ -569,11 +601,10 @@ impl Lexer {
                     self.pos += 1;
                     self.backticks();
                 }
-                '$' => self.dollar(&mut Word::default(), false),
+                '$' => self.dollar(&mut Word::default(), !quotes),
                 _ => self.pos += 1,
             }
         }
-        self.leave();
     }
 
     fn blanks_from(&self, mut index: usize) -> usize {
@@ -872,14 +903,17 @@ impl Lexer {
     fn dollar(&mut self, word: &mut Word, quoted: bool) {
         self.pos += 1;
         match self.peek(0) {
-            Some('(') if self.peek(1) == Some('(') => {
-                self.pos += 2;
-                self.skip_arithmetic();
-                word.parts.push(Part::Other);
-            }
             Some('(') => {
-                self.pos += 1;
-                self.list(Scope::Subshell, Closer::Paren);
+                let arithmetic = (self.peek(1) == Some('('))
+                    .then(|| self.arithmetic_end(self.pos + 2).ok())
+                    .flatten();
+                match arithmetic {
+                    Some(end) => self.arithmetic(end),
+                    None => {
+                        self.pos += 1;
+                        self.list(Scope::Subshell, Closer::Paren);
+                    }
+                }
                 word.parts.push(Part::Other);
             }
             Some('{') => {

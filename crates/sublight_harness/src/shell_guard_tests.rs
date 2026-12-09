@@ -405,6 +405,20 @@ const ROWS: &[Row] = &[
     safe("echo `exit`"),
     safe("cat <(exit)"),
     safe("echo hi > >(exit)"),
+    // Commands in a subshell: `((` is arithmetic only when it closes with `))`, otherwise a
+    // subshell in a subshell.
+    flags("((kill -9 $$); echo hi)", KillsShell),
+    flags("((kill -9 $$) && true)", KillsShell),
+    flags("echo $((kill -9 $$); true)", KillsShell),
+    flags("echo $((kill -9 $$) )", KillsShell),
+    flags("((exit)); exit", Exits),
+    safe("((true) && exit)"),
+    safe("((cd /tmp); set -e; echo hi)"),
+    safe("((exit) )"),
+    safe("((exit))"),
+    safe("(( (exit) ))"),
+    safe("x=$(( (1) + 2 ))"),
+    safe("echo $(( (1) + (2) ))"),
     // Text that is not a command.
     safe("bash -c 'set -e; exit 1'"),
     safe("zsh -fc 'exit'"),

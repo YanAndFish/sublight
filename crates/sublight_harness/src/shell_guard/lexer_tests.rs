@@ -161,6 +161,14 @@ fn arithmetic_and_conditionals_yield_no_commands() {
 }
 
 #[test]
+fn double_parentheses_that_do_not_close_together_are_nested_subshells() {
+    assert_eq!(lex("((a); b) && c"), ["(a)", "(b)", "c"]);
+    assert_eq!(lex("x=$((a); b)"), ["(a)", "(b)", "x=…"]);
+    assert_eq!(lex("((a) )"), ["(a)"]);
+    assert_eq!(lex("(( (a) ))"), Vec::<String>::new());
+}
+
+#[test]
 fn array_values_and_glob_groups_are_not_commands() {
     assert_eq!(lex("a=(b c) d"), ["a=… d"]);
     assert_eq!(lex("ls *(.) @(x|y)"), ["ls *… @…"]);
