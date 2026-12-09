@@ -270,18 +270,24 @@ impl Lexer {
                         pending.end = end;
                     }
                 }
-                Token::Word(word) => match &mut state {
-                    State::Start if closer == Closer::CaseItem && word.is_reserved("esac") => {
-                        self.push_back(start, Token::Word(word));
-                        break;
+                Token::Word(word) => {
+                    // zsh ends a command at a lone `}` anywhere, so `{ set -e }` needs no `;`.
+                    if word.is_reserved("}") {
+                        self.finish(&mut state, scope);
                     }
-                    State::Start => state = self.command_start(word, start, scope),
-                    State::Simple(pending) => {
-                        pending.words.push(word);
-                        pending.end = self.pos;
+                    match &mut state {
+                        State::Start if closer == Closer::CaseItem && word.is_reserved("esac") => {
+                            self.push_back(start, Token::Word(word));
+                            break;
+                        }
+                        State::Start => state = self.command_start(word, start, scope),
+                        State::Simple(pending) => {
+                            pending.words.push(word);
+                            pending.end = self.pos;
+                        }
+                        State::AfterCompound => {}
                     }
-                    State::AfterCompound => {}
-                },
+                }
             }
         }
         self.finish(&mut state, scope);

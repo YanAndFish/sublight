@@ -74,6 +74,7 @@ const NOEXEC: &str = "an interactive shell ignores it; a `-c` shell stops runnin
 const RETURN: &str = "an interactive shell stays; a `-c` shell exits on a top-level return";
 const SWALLOWS: &str = "the unterminated body would swallow the probe's own lines";
 const EXTERNAL: &str = "would reach outside the probe's directory";
+const LONE_BRACE: &str = "zsh cannot parse a lone `}` here; bash takes it as an argument";
 
 const ROWS: &[Row] = &[
     // Exits: the command words, however they are quoted.
@@ -139,6 +140,13 @@ const ROWS: &[Row] = &[
     flags("f() { exit; }", Exits).diverges(NOT_CALLED),
     flags("function f { exit; }", Exits).diverges(NOT_CALLED),
     flags("() { exit }", Exits),
+    flags("{ exit }", Exits),
+    flags("f() { exit }; f", Exits),
+    flags("{ true } always { exit }", Exits),
+    flags("echo } exit", Exits).diverges(LONE_BRACE),
+    safe("echo '}' exit"),
+    safe("echo \\} exit"),
+    safe("{ echo '}'; }"),
     safe("f() ( exit ); f"),
     safe("case $x in exit) echo bye;; esac"),
     safe("case exit in *) echo bye;; esac"),
@@ -205,6 +213,12 @@ const ROWS: &[Row] = &[
     flags("set -e\ncd foo\nmake", ExitsOnError),
     flags("cd src || true\nset -e", ExitsOnError),
     flags("set \\\n  -e", ExitsOnError),
+    flags("{ set -e }", ExitsOnError),
+    flags("{ set -u }", ExitsOnError),
+    flags("{ set -o errexit }", ExitsOnError),
+    flags("() { set -e }", ExitsOnError),
+    flags("() { set -euo pipefail }", ExitsOnError),
+    flags("{ true } always { set -e }", ExitsOnError),
     safe("set +e"),
     safe("set -x"),
     safe("set -o pipefail"),
