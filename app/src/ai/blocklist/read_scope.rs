@@ -1,6 +1,7 @@
-//! Sublight: offline, the "agent decides" read level lets the agent read and search the session's
-//! workspace and the directory allowlist without asking, and asks before it reads or searches
-//! anything else.
+//! Sublight: offline, under the "agent decides" and "always ask" read levels, the agent reads and
+//! searches without asking only where each path resolves into the directory allowlist, into the
+//! session's workspace under "agent decides", or to a file read earlier in the conversation, and
+//! asks before it reads or searches anything else.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

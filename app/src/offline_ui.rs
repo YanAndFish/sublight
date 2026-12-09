@@ -551,7 +551,8 @@ pub fn accept_menu_items<A: Action + Clone>(
 
 /// Whether the read and search cards leave out the checkbox that offers to always allow file
 /// access. It writes a legacy setting the read permission check does not consult, so offline,
-/// where the session's workspace decides, it would promise what does not happen.
+/// where the read level, the directory allowlist and the files read earlier decide, it would
+/// promise what does not happen.
 pub fn hides_file_access_speedbump() -> bool {
     is_offline()
 }
