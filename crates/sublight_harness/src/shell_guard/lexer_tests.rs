@@ -147,6 +147,20 @@ fn heredoc_bodies_are_skipped() {
 }
 
 #[test]
+fn unquoted_heredoc_bodies_yield_their_substitutions() {
+    assert_eq!(lex("cat <<EOF\n$(a) `b` 'c'\nEOF\nd"), ["(a)", "(b)", "cat", "d"]);
+    assert_eq!(lex("cat <<EOF\n\\$(a)\nEOF"), ["cat"]);
+    assert_eq!(lex("cat <<'EOF'\n$(a)\nEOF"), ["cat"]);
+}
+
+#[test]
+fn a_heredoc_delimiter_is_its_word_as_written() {
+    assert_eq!(lex("cat <<${E}\na\n${E}\nb"), ["cat", "b"]);
+    assert_eq!(lex("cat <<a$()b\nc\na$()b\nd"), ["cat", "d"]);
+    assert_eq!(lex("cat <<\"$x\"\na\n$x\nb"), ["cat", "b"]);
+}
+
+#[test]
 fn a_here_string_is_not_a_heredoc() {
     assert_eq!(lex("cat <<<EOF\nb"), ["cat", "b"]);
     assert_eq!(lex("cat <<< 'a b' c"), ["cat c"]);

@@ -84,18 +84,6 @@ impl Word {
             _ => self.parts.push(Part::Literal(s.to_owned())),
         }
     }
-
-    /// The heredoc delimiter this word spells: quotes removed, expansions as written.
-    fn delimiter(&self) -> String {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Literal(text) => text.clone(),
-                Part::Param(name) => format!("${name}"),
-                Part::Other => String::new(),
-            })
-            .collect()
-    }
 }
 
 /// The simple commands `source` runs, in order, each with the scope it runs in. Commands at the
@@ -125,6 +113,8 @@ struct Lexer {
 struct Heredoc {
     delimiter: String,
     strip_tabs: bool,
+    /// Whether the body's expansions run, as they do when no part of the delimiter is quoted.
+    expands: bool,
 }
 
 enum Token {
@@ -371,8 +361,9 @@ impl Lexer {
             Token::Word(word) => {
                 if let Redirect::Heredoc { strip_tabs } = redirect {
                     self.heredocs.push(Heredoc {
-                        delimiter: word.delimiter(),
+                        delimiter: heredoc_delimiter(&self.chars[start..self.pos]),
                         strip_tabs,
+                        expands: !word.quoted,
                     });
                 }
                 Some(self.pos)
@@ -768,7 +759,10 @@ impl Lexer {
 
     fn read_heredoc_bodies(&mut self) {
         for heredoc in mem::take(&mut self.heredocs) {
+            let body_start = self.pos;
+            let mut body_end = self.chars.len();
             while self.pos < self.chars.len() {
+                let line_start = self.pos;
                 let end = self.chars[self.pos..]
                     .iter()
                     .position(|&c| c == '\n')
@@ -781,8 +775,15 @@ impl Lexer {
                     line.as_str()
                 };
                 if line == heredoc.delimiter {
+                    body_end = line_start;
                     break;
                 }
+            }
+            if heredoc.expands {
+                let body: String = self.chars[body_start..body_end].iter().collect();
+                let mut body = Lexer::new(&body, self.comments, self.depth + 1);
+                body.substitutions(body.chars.len(), false);
+                self.commands.append(&mut body.commands);
             }
         }
     }
@@ -1051,6 +1052,32 @@ impl Lexer {
         inner.list(Scope::Subshell, Closer::End);
         self.commands.append(&mut inner.commands);
     }
+}
+
+/// The delimiter a heredoc's word spells: the word as written, with quotes and escapes removed and
+/// expansions left as they are.
+fn heredoc_delimiter(word: &[char]) -> String {
+    let mut text = String::new();
+    let mut quote = None;
+    let mut chars = word.iter().copied();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some('\''), c) => text.push(c),
+            (None, '\\') => text.extend(chars.next().filter(|&c| c != '\n')),
+            (Some(_), '\\') => match chars.next() {
+                Some(escaped @ ('$' | '`' | '"' | '\\')) => text.push(escaped),
+                Some('\n') => {}
+                other => {
+                    text.push('\\');
+                    text.extend(other);
+                }
+            },
+            (_, c) => text.push(c),
+        }
+    }
+    text
 }
 
 fn is_parameter_name(name: &str) -> bool {
