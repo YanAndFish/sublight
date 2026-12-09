@@ -66,10 +66,10 @@ const QUESTION_MEMBERS: [&str; 4] = [
 ];
 
 /// The client answers with every question skipped both when the user skips them all and when the
-/// profile skips questions while the conversation approves actions on its own.
-const ALL_SKIPPED: &str = "No question was answered: the user skipped them all, or the app is set \
-                           to skip questions while it approves actions on its own. Do not ask them \
-                           again. Decide on your own and tell the user what you assumed.";
+/// profile keeps the agent from asking.
+const ALL_SKIPPED: &str = "No question was answered: the user skipped them all, or the user's \
+                           settings keep you from asking questions. Do not ask them again. Decide \
+                           on your own and tell the user what you assumed.";
 
 const SOME_UNANSWERED: &str = "Where a question has no answer, decide on your own and tell the \
                                user what you assumed. Do not ask it again.";

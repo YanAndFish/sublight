@@ -224,7 +224,8 @@ fn a_running_command_reads_as_its_snapshot() {
 #[test]
 fn a_command_the_user_edited_says_what_ran() {
     let arguments = json!({ "command": "rm -rf build" });
-    let edited = "The user edited the command before it ran. It ran as:\nrm -rf build/tmp\n\n";
+    let edited = "The user edited the command before it ran. The edited command is what they want: \
+                  do not send your original again. It ran as:\nrm -rf build/tmp\n\n";
 
     assert_eq!(
         rendered(

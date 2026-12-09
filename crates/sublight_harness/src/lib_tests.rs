@@ -3866,7 +3866,8 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
         [&json!({
             "role": "tool",
             "tool_call_id": "call_c",
-            "content": "The user edited the command before it ran. It ran as:\n\
+            "content": "The user edited the command before it ran. The edited command is \
+                        what they want: do not send your original again. It ran as:\n\
                         npm run dev -- --port 4000\n\n\
                         Exit code: 0\nOutput:\nlistening on 4000\nbye"
         })]
@@ -4826,7 +4827,8 @@ fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model()
     assert_eq!(transaction_actions(&events), ["begin", "commit"]);
     let text = only_tool_text(&harness);
     assert!(
-        text.starts_with("The user edited the command before it ran. It ran as:\nexit\n"),
+        text.starts_with("The user edited the command before it ran.")
+            && text.contains("It ran as:\nexit\n"),
         "{text}"
     );
 }
