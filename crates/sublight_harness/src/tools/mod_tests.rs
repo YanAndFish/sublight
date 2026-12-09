@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::test_support::FakeSplitter;
+use crate::test_support::{CountingIds, FakeSplitter};
 
 fn grep_parameters() -> Value {
     json!({ "type": "object" })
@@ -233,15 +233,46 @@ fn empty_arguments_are_kept_as_an_empty_object() {
         name: "grep".to_owned(),
         arguments: arguments.to_owned(),
     };
-    let ids = crate::test_support::CountingIds::default();
+    let ids = CountingIds::default();
 
     let calls = model_calls(
         vec![streamed(""), streamed(" \n"), streamed(r#"{"q": 1}"#)],
+        &mut HashSet::new(),
         &ids,
     );
 
     let arguments: Vec<_> = calls.iter().map(|call| call.arguments.as_str()).collect();
     assert_eq!(arguments, ["{}", "{}", r#"{"q": 1}"#]);
+}
+
+#[test]
+fn an_id_that_is_empty_or_already_given_to_a_call_is_replaced() {
+    let streamed = |id: &str| StreamedCall {
+        index: None,
+        id: id.to_owned(),
+        name: "grep".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let ids = CountingIds::default();
+    let mut taken = HashSet::from(["call_0".to_owned()]);
+
+    let calls = model_calls(
+        vec![
+            streamed("call_0"),
+            streamed("call_1"),
+            streamed("call_1"),
+            streamed(""),
+            streamed("call_2"),
+        ],
+        &mut taken,
+        &ids,
+    );
+
+    let given: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(given, ["id-1", "call_1", "id-2", "id-3", "call_2"]);
+    let mut taken: Vec<_> = taken.into_iter().collect();
+    taken.sort();
+    assert_eq!(taken, ["call_0", "call_1", "call_2", "id-1", "id-2", "id-3"]);
 }
 
 #[test]

@@ -18,8 +18,9 @@ pub(crate) struct ServerData {
     pub(crate) wait: Option<Wait>,
 }
 
-/// A tool call as the model sent it, empty arguments as `{}`, repeated byte for byte in every later
-/// model input.
+/// A tool call as the model sent it, except that empty arguments become `{}`, and an empty id, or
+/// one another call of the conversation already has, a fresh one. Repeated byte for byte in every
+/// later model input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelCall {
     pub(crate) id: String,

@@ -91,20 +91,25 @@ pub(crate) fn definitions(offered: &[&Tool]) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// The streamed calls, each with an id no other call in the batch has. Empty arguments become
-/// `{}`: some servers send them for a call without any, and strict ones refuse them in a later
-/// request.
-pub(crate) fn model_calls(streamed: Vec<StreamedCall>, ids: &dyn IdSource) -> Vec<ModelCall> {
-    let mut seen = HashSet::new();
+/// The streamed calls, each with an id no other call of the conversation has: an empty id, or one
+/// in `taken`, is replaced by a fresh one from `ids`. Some servers number calls from `call_0` in
+/// every response, and strict ones refuse a request that repeats an id. `taken` holds the ids
+/// already given to calls and gains those of `streamed`. Empty arguments become `{}`: some servers
+/// send them for a call without any, and strict ones refuse them in a later request.
+pub(crate) fn model_calls(
+    streamed: Vec<StreamedCall>,
+    taken: &mut HashSet<String>,
+    ids: &dyn IdSource,
+) -> Vec<ModelCall> {
     streamed
         .into_iter()
         .map(|call| {
-            let id = if call.id.is_empty() || seen.contains(&call.id) {
+            let id = if call.id.is_empty() || taken.contains(&call.id) {
                 ids.new_id()
             } else {
                 call.id
             };
-            seen.insert(id.clone());
+            taken.insert(id.clone());
             let arguments = if call.arguments.trim().is_empty() {
                 "{}".to_owned()
             } else {

@@ -40,7 +40,7 @@ use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::ModelCall;
+use server_data::{ModelCall, ServerData};
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
@@ -140,6 +140,11 @@ pub fn run(
         let mut writer = OutputWriter::new(stamp.clone());
         let mut usage: Option<Usage> = None;
         let mut rejected_rounds = 0;
+        let mut taken_ids: HashSet<String> = history
+            .iter()
+            .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
+            .map(|call| call.id)
+            .collect();
         let ending = loop {
             let http_request =
                 client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
@@ -193,7 +198,7 @@ pub fn run(
                 }
                 break Ending::Done(Vec::new());
             }
-            let calls = tools::model_calls(finished.calls, &*env.ids);
+            let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
             match tools::check(&offered, &calls, finished.finish_reason, &*env.splitter) {
                 Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
                 Err(rejected) => {

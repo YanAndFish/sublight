@@ -2486,6 +2486,75 @@ fn calls_the_server_gave_no_id_get_one_each() {
     assert_ne!(ids[0], ids[1]);
 }
 
+/// Checks that no two calls in `messages` share an id and that each `tool` message answers exactly
+/// one of them.
+fn assert_call_ids_pair_up(messages: &[Value]) {
+    let mut call_ids: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["tool_calls"].as_array())
+        .flatten()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    call_ids.sort_unstable();
+    let distinct = call_ids.iter().collect::<HashSet<_>>().len();
+    assert_eq!(distinct, call_ids.len(), "repeated call ids: {call_ids:?}");
+    let mut answered: Vec<&str> = tool_messages(messages)
+        .iter()
+        .map(|message| message["tool_call_id"].as_str().unwrap())
+        .collect();
+    answered.sort_unstable();
+    assert_eq!(answered, call_ids);
+}
+
+#[test]
+fn ids_an_endpoint_numbers_anew_in_every_response_stay_unique_in_the_conversation() {
+    let reading = |path| format!(r#"{{"files": [{{"path": "{path}"}}]}}"#);
+    let harness = Harness::new(vec![
+        read_files_round("call_0", "Reading a.", &reading("/repo/a.rs")),
+        read_files_round("call_0", "Reading b.", &reading("/repo/b.rs")),
+        answer(&["Both hold alpha."]),
+    ]);
+    let mut store = Store::default();
+    let mut stored_ids = Vec::new();
+    let mut events = harness.run(with_read_files(first_request("read a.rs and b.rs")));
+    for path in ["/repo/a.rs", "/repo/b.rs"] {
+        let calls = added_calls(&events);
+        let [(call, Some(recorded))] = calls.as_slice() else {
+            panic!("expected one call, got {calls:?}");
+        };
+        stored_ids.push(recorded.id.clone());
+        let result = read_files_result(&call.tool_call_id, &[(path, "alpha\n")]);
+        store.apply(&events);
+        events = harness.run(with_read_files(
+            store.request(inputs(vec![result], None)),
+        ));
+    }
+
+    assert!(is_done(&events));
+    assert_eq!(stored_ids[0], "call_0", "an id no other call has is kept as sent");
+    assert_ne!(stored_ids[1], stored_ids[0]);
+    let third = chat_messages_sent(&harness, 2);
+    assert_eq!(tool_messages(&third).len(), 2);
+    assert_call_ids_pair_up(&third);
+}
+
+#[test]
+fn rounds_rejected_with_the_same_id_do_not_share_it_in_the_input_after_them() {
+    let rejected = || calling(&[("call_0", "read_files", "{}")], "tool_calls");
+    let harness = Harness::new(vec![
+        rejected(),
+        rejected(),
+        read_files_round("call_0", "Again.", READ_ARGS),
+    ]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    assert!(is_done(&events));
+    let third = chat_messages_sent(&harness, 2);
+    assert_eq!(tool_messages(&third).len(), 2);
+    assert_call_ids_pair_up(&third);
+}
+
 #[test]
 fn a_request_that_declares_no_offered_tool_sends_no_tools() {
     for declared in [vec![], vec![api::ToolType::WriteToLongRunningShellCommand]] {
