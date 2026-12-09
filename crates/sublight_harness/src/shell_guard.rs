@@ -388,7 +388,9 @@ fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
         .iter()
         .take_while(|word| {
             word.literal().is_some_and(|text| {
-                text.len() > 1 && text.starts_with('-') && text[1..].chars().all(|c| "lLR".contains(c))
+                text.len() > 1
+                    && text.starts_with('-')
+                    && text[1..].chars().all(|c| "lLR".contains(c))
             })
         })
         .count();
@@ -446,7 +448,8 @@ fn shopt(args: &[Word]) -> Option<Hazard> {
     }
 }
 
-/// When a trap's action runs with nothing more from the user than the next command.
+/// When a trap's action runs with nothing more from the user than the next command, ordered from
+/// the latest to the soonest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Trigger {
     /// After a command fails: bash's `ERR`, zsh's `ZERR`.

@@ -280,8 +280,10 @@ impl Lexer {
                     if word.is_reserved("}") {
                         self.finish(&mut state, scope);
                     }
+                    let ends_case_item =
+                        matches!(closer, Closer::CaseItem(end) if word.is_reserved(end));
                     match &mut state {
-                        State::Start if matches!(closer, Closer::CaseItem(end) if word.is_reserved(end)) => {
+                        State::Start if ends_case_item => {
                             self.push_back(start, Token::Word(word));
                             break;
                         }
@@ -461,7 +463,8 @@ impl Lexer {
                     return;
                 }
                 // zsh takes several names: `for key value in …`.
-                Token::Word(word) if !after_newline && !matches!(word.reserved(), Some("do" | "{")) => {}
+                Token::Word(word)
+                    if !after_newline && !matches!(word.reserved(), Some("do" | "{")) => {}
                 // zsh's `for name (words)`.
                 Token::LParen => {
                     self.skip_group();

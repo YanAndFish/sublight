@@ -149,7 +149,10 @@ fn heredoc_bodies_are_skipped() {
 
 #[test]
 fn unquoted_heredoc_bodies_yield_their_substitutions() {
-    assert_eq!(lex("cat <<EOF\n$(a) `b` 'c'\nEOF\nd"), ["(a)", "(b)", "cat", "d"]);
+    assert_eq!(
+        lex("cat <<EOF\n$(a) `b` 'c'\nEOF\nd"),
+        ["(a)", "(b)", "cat", "d"]
+    );
     assert_eq!(lex("cat <<EOF\n\\$(a)\nEOF"), ["cat"]);
     assert_eq!(lex("cat <<'EOF'\n$(a)\nEOF"), ["cat"]);
 }
