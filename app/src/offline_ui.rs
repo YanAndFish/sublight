@@ -472,6 +472,12 @@ pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
     let options = LocalAgentOptions::store(ctx);
     ctx.subscribe_to_model(&options, |_, _, _, ctx| ctx.notify());
     ctx.subscribe_to_model(&LLMPreferences::handle(ctx), |_, _, _, ctx| ctx.notify());
+    observe_engine_setting(ctx);
+}
+
+/// Re-renders the view whenever the engine setting changes, on which [`agent_takes_text_only`]
+/// and [`offers_resume`] depend.
+pub fn observe_engine_setting<V: View>(ctx: &mut ViewContext<V>) {
     ctx.subscribe_to_model(&AISettings::handle(ctx), |_, _, event, ctx| {
         if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
             ctx.notify();
@@ -557,3 +563,7 @@ mod cards_tests;
 #[cfg(test)]
 #[path = "offline_ui_profiles_tests.rs"]
 mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_test_util.rs"]
+pub(crate) mod test_util;

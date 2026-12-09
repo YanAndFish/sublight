@@ -6,6 +6,7 @@ use warp_core::offline::override_offline;
 use warpui::{App, SingletonEntity as _, View as _, ViewHandle};
 
 use crate::ai::native_harness::engine::AgentEngine;
+use crate::offline_ui::test_util::move_to_an_undrawn_window;
 use crate::settings::AISettings;
 use crate::terminal::TerminalView;
 use crate::terminal::model::ansi::{
@@ -97,6 +98,25 @@ fn offline_the_failed_command_hint_shows_when_the_harness_answers_the_next_promp
         set_engine(&mut app, AgentEngine::ExternalAgent);
         let text = message_bar_text(&app, &pane);
         assert!(!text.contains(HINT), "{text}");
+    })
+}
+
+#[test]
+fn the_message_bar_redraws_when_the_engine_setting_changes() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = add_window_with_terminal(&mut app, None);
+        let (bar, pane_window) = pane.read(&app, |view, ctx| {
+            let bar = view.input().as_ref(ctx).terminal_input_message_bar.id();
+            (bar, pane.window_id(ctx))
+        });
+        let window = move_to_an_undrawn_window(&mut app, bar, pane_window);
+        assert!(!app.has_window_invalidations(window));
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+
+        assert!(app.has_window_invalidations(window));
     })
 }
 

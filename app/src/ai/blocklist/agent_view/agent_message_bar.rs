@@ -260,6 +260,7 @@ impl AgentMessageBar {
                 ctx.notify();
             }
         });
+        crate::offline_ui::observe_engine_setting(ctx);
 
         let message_bar = Self {
             agent_view_controller,

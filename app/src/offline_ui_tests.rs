@@ -4,6 +4,7 @@ use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warpui::{App, ViewHandle};
 
+use super::test_util::move_to_an_undrawn_window;
 use super::*;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::{
@@ -12,7 +13,7 @@ use crate::ai::agent::conversation::{
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
-use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
+use crate::ai::blocklist::agent_view::{AgentMessageBar, AgentViewEntryOrigin};
 use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
 use crate::ai::native_harness::engine::override_engine_setting;
@@ -695,6 +696,26 @@ fn offline_resume_is_offered_for_the_conversations_the_harness_answers() {
             assert!(resume_binding_is_live(&app, &harness), "{setting:?}");
             assert!(!resume_binding_is_live(&app, &external), "{setting:?}");
         }
+    });
+}
+
+#[test]
+fn the_agent_message_bar_redraws_when_the_engine_setting_changes() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = add_window_with_terminal(&mut app, None);
+        let pane_window = app.read(|ctx| pane.window_id(ctx));
+        let bars = app
+            .views_of_type::<AgentMessageBar>(pane_window)
+            .expect("the pane's window is open");
+        assert_eq!(bars.len(), 1, "the pane has one agent message bar");
+        let window = move_to_an_undrawn_window(&mut app, bars[0].id(), pane_window);
+        assert!(!app.has_window_invalidations(window));
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+
+        assert!(app.has_window_invalidations(window));
     });
 }
 

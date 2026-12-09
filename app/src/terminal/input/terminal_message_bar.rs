@@ -20,7 +20,7 @@ use crate::ai::pricing_promotion::{
     PricingPromotionState, PricingPromotionStateEvent, PricingPromotionSurface,
 };
 use crate::appearance::Appearance;
-use crate::offline_ui::agent_takes_text_only;
+use crate::offline_ui::{agent_takes_text_only, observe_engine_setting};
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::terminal::input::SET_INPUT_MODE_TERMINAL_ACTION_NAME;
 use crate::terminal::input::inline_history::{AcceptHistoryItem, HistoryTab};
@@ -88,6 +88,7 @@ impl TerminalInputMessageBar {
                 ctx.notify();
             }
         });
+        observe_engine_setting(ctx);
         Self {
             terminal_model,
             ai_input_model,
