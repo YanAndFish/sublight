@@ -89,7 +89,7 @@ fn classify(command: &Command, nesting: u8) -> Option<Hazard> {
         "unsetopt" if in_session && setopt_exits_on_error(args, true) => Some(Hazard::ExitsOnError),
         "emulate" => emulate(args, command.scope, nesting),
         "shopt" if in_session && shopt_exits_on_error(args) => Some(Hazard::ExitsOnError),
-        "trap" if in_session && trap_exits_on_error(args, nesting) => Some(Hazard::ExitsOnError),
+        "trap" if in_session => trap(args, nesting),
         "suspend" if in_session => Some(Hazard::KillsShell),
         "eval" => eval(args, command.scope, nesting),
         _ => kills_shell(words).then_some(Hazard::KillsShell),
@@ -368,25 +368,48 @@ fn shopt_exits_on_error(args: &[Word]) -> bool {
     set && set_options && options.any()
 }
 
-/// Whether `trap` sets an action on bash's `ERR` or zsh's `ZERR` that would itself end or break
-/// the session, so the next failing command does.
-fn trap_exits_on_error(args: &[Word], nesting: u8) -> bool {
+/// When a trap's action runs with nothing more from the user than the next command.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trigger {
+    /// After a command fails: bash's `ERR`, zsh's `ZERR`.
+    Failure,
+    /// Around every command: `DEBUG`.
+    EveryCommand,
+}
+
+impl Trigger {
+    fn of(condition: &str) -> Option<Self> {
+        let condition = condition.to_ascii_uppercase();
+        match condition.strip_prefix("SIG").unwrap_or(&condition) {
+            "ERR" | "ZERR" => Some(Self::Failure),
+            "DEBUG" => Some(Self::EveryCommand),
+            _ => None,
+        }
+    }
+}
+
+/// The hazard of `trap` setting an action that would itself end or break the session on a
+/// [`Trigger`]: on every command it does so at the next one; on failures, at the next that fails.
+fn trap(args: &[Word], nesting: u8) -> Option<Hazard> {
     let operands = match args.first().and_then(Word::literal) {
         Some("--") => &args[1..],
-        Some(option) if option.len() > 1 && option.starts_with('-') => return false,
+        Some(option) if option.len() > 1 && option.starts_with('-') => return None,
         _ => args,
     };
-    let Some((action, signals)) = operands.split_first() else {
-        return false;
-    };
-    let on_error = signals.iter().filter_map(Word::literal).any(|signal| {
-        let signal = signal.to_ascii_uppercase();
-        matches!(
-            signal.strip_prefix("SIG").unwrap_or(&signal),
-            "ERR" | "ZERR"
-        )
-    });
-    on_error && nesting < MAX_NESTING && find(&action.source(), Scope::Current, nesting + 1).is_some()
+    let (action, conditions) = operands.split_first()?;
+    let trigger = conditions
+        .iter()
+        .filter_map(Word::literal)
+        .filter_map(Trigger::of)
+        .max()?;
+    if nesting >= MAX_NESTING {
+        return None;
+    }
+    let hazard = find(&action.source(), Scope::Current, nesting + 1)?.hazard;
+    Some(match trigger {
+        Trigger::EveryCommand => hazard,
+        Trigger::Failure => Hazard::ExitsOnError,
+    })
 }
 
 /// The hazard of what `eval` runs: its arguments joined, as written. What an expansion in them
