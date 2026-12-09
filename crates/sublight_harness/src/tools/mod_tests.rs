@@ -292,6 +292,27 @@ fn an_id_that_is_empty_or_already_given_to_a_call_is_replaced() {
 }
 
 #[test]
+fn a_replacement_id_skips_the_ids_the_model_already_gave_its_calls() {
+    let streamed = |id: &str| StreamedCall {
+        index: None,
+        id: id.to_owned(),
+        name: "grep".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let ids = CountingIds::default();
+    let mut taken = HashSet::from(["id-2".to_owned()]);
+
+    let calls = model_calls(
+        vec![streamed("id-1"), streamed(""), streamed("id-1")],
+        &mut taken,
+        &ids,
+    );
+
+    let given: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(given, ["id-1", "id-3", "id-4"]);
+}
+
+#[test]
 fn an_unknown_argument_is_refused_naming_every_argument_the_tool_takes() {
     let arguments = json!({ "depth": 2, "path": "." });
     let arguments = arguments.as_object().unwrap();
