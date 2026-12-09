@@ -5273,42 +5273,94 @@ fn a_refused_input_without_images_is_not_sent_again() {
 #[test]
 fn which_failures_send_an_input_with_images_again_without_them() {
     let stream_error = || Canned::sse(&[json!({ "error": { "message": "upstream said no" } })]);
+    let no_image_route = "none of the routes for this model take image input";
     // The responses before an answer, and whether the input then goes again without images.
     let cases = [
-        (vec![Canned::status(400, &error_body("bad image"))], true),
-        (vec![Canned::status(413, "payload too large")], true),
-        (vec![Canned::status(422, "{}")], true),
-        (vec![Canned::status(500, ""); 4], true),
-        (vec![stream_error(); 4], true),
+        ("400", vec![Canned::status(400, &error_body("bad image"))], true),
+        ("413", vec![Canned::status(413, "payload too large")], true),
+        ("415", vec![Canned::status(415, "")], true),
+        ("422", vec![Canned::status(422, "{}")], true),
+        ("500", vec![Canned::status(500, ""); 4], true),
+        ("501", vec![Canned::status(501, ""); 4], true),
         (
+            "404 naming image input",
+            vec![Canned::status(404, &error_body(no_image_route))],
+            true,
+        ),
+        (
+            "unstructured 404 naming image input",
+            vec![Canned::status(404, no_image_route)],
+            true,
+        ),
+        (
+            "400 naming the model and image input",
+            vec![Canned::status(
+                400,
+                &error_body("model test-model not found: this build does not support images"),
+            )],
+            true,
+        ),
+        (
+            "422 naming the model and image input",
+            vec![Canned::status(
+                422,
+                &error_body("model does not exist for image_url content"),
+            )],
+            true,
+        ),
+        ("402", vec![Canned::status(402, &error_body("top up"))], false),
+        ("405", vec![Canned::status(405, "")], false),
+        ("451", vec![Canned::status(451, "")], false),
+        ("502", vec![Canned::status(502, ""); 4], false),
+        ("503", vec![Canned::status(503, ""); 4], false),
+        ("504", vec![Canned::status(504, ""); 4], false),
+        ("stream error without a status", vec![stream_error(); 4], false),
+        (
+            "401",
             vec![Canned::status(401, &error_body("invalid api key"))],
             false,
         ),
-        (vec![Canned::status(403, "forbidden")], false),
+        ("403", vec![Canned::status(403, "forbidden")], false),
         (
+            "404 naming the model",
             vec![Canned::status(
                 404,
                 r#"{"error":{"message":"no such model","code":"model_not_found"}}"#,
             )],
             false,
         ),
-        (vec![Canned::status(404, "<html>Not Found</html>")], false),
         (
+            "404 of a wrong address",
+            vec![Canned::status(404, "<html>Not Found</html>")],
+            false,
+        ),
+        (
+            "context overflow",
             vec![Canned::status(
                 400,
                 r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
             )],
             false,
         ),
-        (vec![Canned::status(429, ""); 4], false),
-        (vec![Canned::status(408, ""); 4], false),
+        ("429", vec![Canned::status(429, ""); 4], false),
+        ("408", vec![Canned::status(408, ""); 4], false),
         (
+            "connection refused",
             vec![Canned::Error(TransportError::ConnectionRefused)],
             false,
         ),
-        (vec![Canned::Error(TransportError::Timeout); 4], false),
-        (vec![Canned::sse(&[finish("content_filter")])], false),
         (
+            "timeout",
+            vec![Canned::Error(TransportError::Timeout); 4],
+            false,
+        ),
+        (
+            "content filter",
+            vec![Canned::sse(&[finish("content_filter")])],
+            false,
+        ),
+        (
+            "error after output",
             vec![Canned::sse(&[
                 text("I see"),
                 json!({ "error": { "message": "upstream said no" } }),
@@ -5316,7 +5368,7 @@ fn which_failures_send_an_input_with_images_again_without_them() {
             false,
         ),
     ];
-    for (index, (failures, falls_back)) in cases.into_iter().enumerate() {
+    for (case, failures, falls_back) in cases {
         let attempts = failures.len();
         let mut canned = failures;
         canned.push(answer(&["Without the image."]));
@@ -5335,8 +5387,8 @@ fn which_failures_send_an_input_with_images_again_without_them() {
         } else {
             vec![1; attempts]
         };
-        assert_eq!(sent, expected, "case {index}");
-        assert_eq!(is_done(&events), falls_back, "case {index}");
+        assert_eq!(sent, expected, "{case}");
+        assert_eq!(is_done(&events), falls_back, "{case}");
     }
 }
 

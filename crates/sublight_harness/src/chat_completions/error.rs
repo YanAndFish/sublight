@@ -23,14 +23,15 @@ pub(crate) enum Failure {
     ModelNotFound {
         reason: Option<EndpointReason>,
     },
-    /// A 404 that does not name the model: usually a wrong address.
+    /// A 404 that names neither the model nor image input: usually a wrong address.
     EndpointNotFound {
         reason: Option<EndpointReason>,
     },
     ContextOverflow {
         reason: Option<EndpointReason>,
     },
-    /// Any other unsuccessful status: a client error, or a redirect, which is not followed.
+    /// Any other unsuccessful status: a client error, or a redirect, which is not followed. A 404,
+    /// or a 400 or 422 that names the model, is one when its text names image input.
     Rejected {
         status: u16,
         reason: Option<EndpointReason>,
@@ -67,17 +68,16 @@ impl Failure {
         }
     }
 
-    /// Whether the endpoint may have refused what the model input holds, as one that takes no
-    /// images does: a client error that names neither the key, the address, the model nor the
-    /// input's length, a server error, or an error inside the stream that names no client error.
+    /// Whether the endpoint may have refused the images the model input holds, as one that takes
+    /// none does: a request rejected as malformed (400), too large (413), of a media type it does
+    /// not take (415) or unprocessable (422), a rejected 404, which names image input, or a server
+    /// error that is internal (500) or names a feature it lacks (501). Gateway, overload, billing
+    /// and rate limit failures, and errors inside the stream without a status, are about something
+    /// else.
     pub(crate) fn may_refuse_input(&self) -> bool {
         match self {
-            Self::Rejected { status, .. } => (400..=499).contains(status),
-            Self::Unavailable {
-                status: Some(status),
-                ..
-            } => (500..=599).contains(status),
-            Self::Unavailable { status: None, .. } => true,
+            Self::Rejected { status, .. } => matches!(status, 400 | 404 | 413 | 415 | 422),
+            Self::Unavailable { status, .. } => matches!(status, Some(500 | 501)),
             Self::ConnectionRefused
             | Self::HostNotFound
             | Self::ConnectFailed
@@ -147,6 +147,8 @@ pub(crate) fn from_status(
             status: Some(status),
         },
         400 | 413 if says_context_overflow(error) => Failure::ContextOverflow { reason },
+        // Some gateways answer this way for a model that takes no images.
+        400 | 404 | 422 if says_image_input(error) => Failure::Rejected { status, reason },
         404 if says_model_not_found(error) => Failure::ModelNotFound { reason },
         404 => Failure::EndpointNotFound { reason },
         400 | 422 if says_model_not_found(error) => Failure::ModelNotFound { reason },
@@ -269,6 +271,24 @@ fn says_model_not_found(error: &WireError) -> bool {
     }
     let message = error.message.to_lowercase();
     message.contains("model") && MODEL_NOT_FOUND_PHRASES.iter().any(|p| message.contains(p))
+}
+
+/// Phrases of a message that says the model input may not hold images. A model's name, which may
+/// hold "image" or "multimodal", must not match.
+const IMAGE_INPUT_PHRASES: &[&str] = &[
+    "image input",
+    "image_input",
+    "image_url",
+    "image url",
+    "image content",
+    "support image",
+    "accept image",
+    "not a multimodal",
+    "not multimodal",
+];
+
+fn says_image_input(error: &WireError) -> bool {
+    mentions_any(error, IMAGE_INPUT_PHRASES)
 }
 
 fn mentions_any(error: &WireError, phrases: &[&str]) -> bool {
