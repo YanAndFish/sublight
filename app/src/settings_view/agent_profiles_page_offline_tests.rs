@@ -48,20 +48,26 @@ fn online_the_page_shows_the_usage_summary() {
 
 #[test]
 fn offline_the_page_is_not_found_by_the_mcp_rows_it_leaves_out() {
-    let _mcp = FeatureFlag::McpServer.override_enabled(true);
-    for (offline, found) in [(true, false), (false, true)] {
-        App::test((), |mut app| async move {
-            let _offline = override_offline(offline);
-            initialize_app(&mut app);
-            let page = add_page(&mut app);
+    App::test((), |mut app| async move {
+        let _mcp = FeatureFlag::McpServer.override_enabled(true);
+        let _offline = override_offline(true);
+        initialize_app(&mut app);
+        let page = add_page(&mut app);
 
-            assert_eq!(
-                matches(&mut app, &page, "mcp server"),
-                found,
-                "offline: {offline}"
-            );
-        })
-    }
+        assert!(!matches(&mut app, &page, "mcp server"));
+    })
+}
+
+#[test]
+fn online_the_page_is_found_by_its_mcp_rows() {
+    App::test((), |mut app| async move {
+        let _mcp = FeatureFlag::McpServer.override_enabled(true);
+        let _online = override_offline(false);
+        initialize_app(&mut app);
+        let page = add_page(&mut app);
+
+        assert!(matches(&mut app, &page, "mcp server"));
+    })
 }
 
 #[test]
