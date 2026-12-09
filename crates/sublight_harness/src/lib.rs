@@ -212,7 +212,7 @@ pub fn run(
             };
             input_accepted = true;
             if let Some(used) = finished.usage {
-                log::debug!(
+                log::info!(
                     "A model call to {} used {} prompt and {} completion tokens",
                     endpoint.model(),
                     used.input,

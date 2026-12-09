@@ -1340,7 +1340,7 @@ fn each_model_call_logs_its_model_and_token_counts_and_nothing_else() {
     let lines = logged_lines();
     for (input, output) in [(48_211, 3_907), (48_377, 1_204)] {
         let expected = format!(
-            "DEBUG A model call to {MODEL} used {input} prompt and {output} completion tokens"
+            "INFO A model call to {MODEL} used {input} prompt and {output} completion tokens"
         );
         assert!(lines.contains(&expected), "{expected:?} not in {lines:#?}");
     }
