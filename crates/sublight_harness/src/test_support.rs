@@ -742,7 +742,6 @@ pub(crate) fn shape(events: &[api::ResponseEvent]) -> Vec<&'static str> {
         .collect()
 }
 
-/// The transaction actions in order: `begin`, `commit` or `rollback`.
 pub(crate) fn transaction_actions(events: &[api::ResponseEvent]) -> Vec<&'static str> {
     shape(events)
         .into_iter()

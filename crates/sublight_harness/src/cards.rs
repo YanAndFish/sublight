@@ -316,8 +316,7 @@ pub(crate) fn rejected_rounds(cause: &Cause, context: &CardContext) -> Card {
                 Hazard::Exits => "end your shell session",
                 Hazard::ReplacesShell => "replace your shell, or redirect its input or output",
                 Hazard::ExitsOnError => {
-                    "make your shell exit, or its prompt fail, when a later \
-                                         command fails"
+                    "make your shell exit, or its prompt fail, when a later command fails"
                 }
                 Hazard::KillsShell => "kill or stop your shell",
             };

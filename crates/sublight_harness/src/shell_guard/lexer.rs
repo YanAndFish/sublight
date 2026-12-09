@@ -39,6 +39,8 @@ pub(super) struct Command {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Word {
     pub(super) parts: Vec<Part>,
+    /// Whether any of it was quoted or escaped, which keeps it from being a reserved word.
+    quoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +62,26 @@ impl Word {
         }
     }
 
-    fn is(&self, text: &str) -> bool {
-        self.literal() == Some(text)
+    /// The code `eval` or a trap runs for this word, with the session's expansions left in place: a
+    /// parameter as `${name}` and any other expansion as `$(:)`, which lex back to the same parts.
+    pub(super) fn source(&self) -> String {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Literal(text) => text.clone(),
+                Part::Param(name) => format!("${{{name}}}"),
+                Part::Other => "$(:)".to_owned(),
+            })
+            .collect()
+    }
+
+    /// The word's text, if it can be a reserved word or operator of the shell's grammar.
+    fn reserved(&self) -> Option<&str> {
+        if self.quoted { None } else { self.literal() }
+    }
+
+    fn is_reserved(&self, text: &str) -> bool {
+        self.reserved() == Some(text)
     }
 
     fn push_char(&mut self, c: char) {
@@ -76,18 +96,6 @@ impl Word {
             Some(Part::Literal(text)) => text.push_str(s),
             _ => self.parts.push(Part::Literal(s.to_owned())),
         }
-    }
-
-    /// The heredoc delimiter this word spells: quotes removed, expansions as written.
-    fn delimiter(&self) -> String {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Literal(text) => text.clone(),
-                Part::Param(name) => format!("${name}"),
-                Part::Other => String::new(),
-            })
-            .collect()
     }
 }
 
@@ -118,6 +126,8 @@ struct Lexer {
 struct Heredoc {
     delimiter: String,
     strip_tabs: bool,
+    /// Whether the body's expansions run, as they do when no part of the delimiter is quoted.
+    expands: bool,
 }
 
 enum Token {
@@ -143,16 +153,15 @@ enum Redirect {
 enum Closer {
     End,
     Paren,
-    /// `;;` and its variants, or `esac` in command position.
-    CaseItem,
+    /// `;;` and its variants, or the case clause's closing word (`esac`, or zsh's `}`) in command
+    /// position.
+    CaseItem(&'static str),
 }
 
 enum State {
     /// At the start of a command, where a reserved word is one.
     Start,
     Simple(Pending),
-    /// After a compound command; what follows up to the separator is not a command.
-    AfterCompound,
 }
 
 struct Pending {
@@ -167,23 +176,26 @@ enum Reserved {
     Transparent,
     Time,
     Case,
-    /// `for` and `select`.
+    /// `for`, `select` and zsh's `foreach`.
     Loop,
     Function,
     /// `[[`.
     Conditional,
+    /// zsh's `repeat`, whose count comes before the command.
+    Repeat,
 }
 
 impl Reserved {
     fn of(word: &Word) -> Option<Self> {
-        Some(match word.literal()? {
+        Some(match word.reserved()? {
             "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "{"
-            | "}" | "!" | "always" | "esac" => Self::Transparent,
+            | "}" | "!" | "always" | "esac" | "end" | "coproc" => Self::Transparent,
             "time" => Self::Time,
             "case" => Self::Case,
-            "for" | "select" => Self::Loop,
+            "for" | "select" | "foreach" => Self::Loop,
             "function" => Self::Function,
             "[[" => Self::Conditional,
+            "repeat" => Self::Repeat,
             _ => return None,
         })
     }
@@ -238,7 +250,7 @@ impl Lexer {
                 Token::Newline | Token::Separator => self.finish(&mut state, scope),
                 Token::CaseEnd => {
                     self.finish(&mut state, scope);
-                    if closer == Closer::CaseItem {
+                    if let Closer::CaseItem(_) = closer {
                         break;
                     }
                 }
@@ -263,18 +275,25 @@ impl Lexer {
                         pending.end = end;
                     }
                 }
-                Token::Word(word) => match &mut state {
-                    State::Start if closer == Closer::CaseItem && word.is("esac") => {
-                        self.push_back(start, Token::Word(word));
-                        break;
+                Token::Word(word) => {
+                    // zsh ends a command at a lone `}` anywhere, so `{ set -e }` needs no `;`.
+                    if word.is_reserved("}") {
+                        self.finish(&mut state, scope);
                     }
-                    State::Start => state = self.command_start(word, start, scope),
-                    State::Simple(pending) => {
-                        pending.words.push(word);
-                        pending.end = self.pos;
+                    let ends_case_item =
+                        matches!(closer, Closer::CaseItem(end) if word.is_reserved(end));
+                    match &mut state {
+                        State::Start if ends_case_item => {
+                            self.push_back(start, Token::Word(word));
+                            break;
+                        }
+                        State::Start => state = self.command_start(word, start, scope),
+                        State::Simple(pending) => {
+                            pending.words.push(word);
+                            pending.end = self.pos;
+                        }
                     }
-                    State::AfterCompound => {}
-                },
+                }
             }
         }
         self.finish(&mut state, scope);
@@ -302,7 +321,7 @@ impl Lexer {
             }
             Some(Reserved::Case) => {
                 self.case_clause(scope);
-                State::AfterCompound
+                State::Start
             }
             Some(Reserved::Loop) => {
                 self.loop_head();
@@ -314,7 +333,11 @@ impl Lexer {
             }
             Some(Reserved::Conditional) => {
                 self.skip_conditional();
-                State::AfterCompound
+                State::Start
+            }
+            Some(Reserved::Repeat) => {
+                self.skip_word();
+                State::Start
             }
             None => State::Simple(Pending {
                 start,
@@ -328,18 +351,16 @@ impl Lexer {
         let empty_parens_end = self.closing_paren_after_blanks(self.pos);
         match (&*state, empty_parens_end) {
             (State::Start, _) if self.peek(0) == Some('(') => {
-                self.pos += 1;
-                self.skip_arithmetic();
-                *state = State::AfterCompound;
+                match self.arithmetic_end(self.pos + 1) {
+                    Ok(end) => self.arithmetic(end),
+                    Err(_) => self.list(Scope::Subshell, Closer::Paren),
+                }
             }
             // zsh's anonymous function, whose body follows and runs at once.
             (State::Start, Some(end)) => self.pos = end,
-            (State::Start, None) => {
-                self.list(Scope::Subshell, Closer::Paren);
-                *state = State::AfterCompound;
-            }
-            // A function definition; its body follows.
-            (State::Simple(pending), Some(end)) if pending.words.len() == 1 => {
+            (State::Start, None) => self.list(Scope::Subshell, Closer::Paren),
+            // A function definition, of every name before it in zsh; its body follows.
+            (State::Simple(_), Some(end)) => {
                 self.pos = end;
                 *state = State::Start;
             }
@@ -355,8 +376,9 @@ impl Lexer {
             Token::Word(word) => {
                 if let Redirect::Heredoc { strip_tabs } = redirect {
                     self.heredocs.push(Heredoc {
-                        delimiter: word.delimiter(),
+                        delimiter: heredoc_delimiter(&self.chars[start..self.pos]),
                         strip_tabs,
+                        expands: !word.quoted,
                     });
                 }
                 Some(self.pos)
@@ -368,27 +390,37 @@ impl Lexer {
         }
     }
 
-    fn skip_word_if(&mut self, text: &str) {
+    fn skip_word(&mut self) {
         let token = self.next_token();
         let start = self.token_start;
-        if !matches!(&token, Token::Word(word) if word.is(text)) {
+        if !matches!(token, Token::Word(_)) {
             self.push_back(start, token);
         }
     }
 
+    fn skip_word_if(&mut self, text: &str) {
+        let token = self.next_token();
+        let start = self.token_start;
+        if !matches!(&token, Token::Word(word) if word.is_reserved(text)) {
+            self.push_back(start, token);
+        }
+    }
+
+    /// Reads `case word in … esac`, or zsh's `case word { … }`.
     fn case_clause(&mut self, scope: Scope) {
         let _subject = self.next_token();
-        loop {
+        let end = loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("in") => break,
+                Token::Word(word) if word.is_reserved("in") => break "esac",
+                Token::Word(word) if word.is_reserved("{") => break "}",
                 _ => {}
             }
-        }
+        };
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("esac") => return,
+                Token::Word(word) if word.is_reserved(end) => return,
                 Token::Newline | Token::Separator | Token::CaseEnd => continue,
                 Token::RParen => {}
                 Token::LParen | Token::Word(_) | Token::Redirect(_) => {
@@ -397,7 +429,7 @@ impl Lexer {
                     }
                 }
             }
-            self.list(scope, Closer::CaseItem);
+            self.list(scope, Closer::CaseItem(end));
         }
     }
 
@@ -412,28 +444,27 @@ impl Lexer {
         }
     }
 
-    /// Skips the head of `for` or `select` up to where the body's command words start.
+    /// Skips the head of `for`, `select` or `foreach` up to where the body's command words start.
     fn loop_head(&mut self) {
         self.skip_blanks();
         if self.peek(0) == Some('(') && self.peek(1) == Some('(') {
-            self.pos += 2;
-            self.skip_arithmetic();
+            let (Ok(end) | Err(end)) = self.arithmetic_end(self.pos + 2);
+            self.arithmetic(end);
             return;
         }
-        let token = self.next_token();
-        if !matches!(token, Token::Word(_)) {
-            self.push_back(self.token_start, token);
-            return;
-        }
+        let mut after_newline = false;
         loop {
             let token = self.next_token();
             let start = self.token_start;
             match token {
-                Token::Newline => {}
-                Token::Word(word) if word.is("in") => {
+                Token::Newline => after_newline = true,
+                Token::Word(word) if word.is_reserved("in") => {
                     self.skip_word_list();
                     return;
                 }
+                // zsh takes several names: `for key value in …`.
+                Token::Word(word)
+                    if !after_newline && !matches!(word.reserved(), Some("do" | "{")) => {}
                 // zsh's `for name (words)`.
                 Token::LParen => {
                     self.skip_group();
@@ -456,17 +487,26 @@ impl Lexer {
         }
     }
 
+    /// Skips the names of a `function` definition, of which zsh takes several, and the `()` after
+    /// them.
     fn function_head(&mut self) {
-        let token = self.next_token();
-        if !matches!(token, Token::Word(_)) {
-            self.push_back(self.token_start, token);
-            return;
-        }
-        let open = self.blanks_from(self.pos);
-        if self.chars.get(open) == Some(&'(')
-            && let Some(end) = self.closing_paren_after_blanks(open + 1)
-        {
-            self.pos = end;
+        loop {
+            let token = self.next_token();
+            let start = self.token_start;
+            match token {
+                Token::Word(word) if !word.is_reserved("{") => {}
+                Token::LParen => {
+                    match self.closing_paren_after_blanks(self.pos) {
+                        Some(end) => self.pos = end,
+                        None => self.push_back(start, Token::LParen),
+                    }
+                    return;
+                }
+                other => {
+                    self.push_back(start, other);
+                    return;
+                }
+            }
         }
     }
 
@@ -474,7 +514,7 @@ impl Lexer {
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("]]") => return,
+                Token::Word(word) if word.is_reserved("]]") => return,
                 _ => {}
             }
         }
@@ -503,34 +543,64 @@ impl Lexer {
         self.leave();
     }
 
-    /// Skips `(( … ))` or `$(( … ))` after its opening parentheses.
-    fn skip_arithmetic(&mut self) {
+    /// Where the `((` just before `from` ends if it opens arithmetic, as bash and zsh decide it:
+    /// its inner parenthesis closes right before a second `)`, or never closes. Otherwise it opens
+    /// a subshell in a subshell, and the error holds where the inner one ends.
+    fn arithmetic_end(&self, from: usize) -> Result<usize, usize> {
+        let mut depth = 0usize;
+        let mut index = from;
+        while let Some(&c) = self.chars.get(index) {
+            index += 1;
+            match c {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                ')' if self.chars.get(index) == Some(&')') => return Ok(index + 1),
+                ')' => return Err(index),
+                '\\' => index += 1,
+                '\'' | '"' | '`' => index = self.after_quote(index, c),
+                _ => {}
+            }
+        }
+        Ok(self.chars.len())
+    }
+
+    /// Where quoted text ends that starts at `index`, after its opening `quote`.
+    fn after_quote(&self, mut index: usize, quote: char) -> usize {
+        while let Some(&c) = self.chars.get(index) {
+            index += 1;
+            if c == quote {
+                return index;
+            }
+            if c == '\\' && quote != '\'' {
+                index += 1;
+            }
+        }
+        self.chars.len()
+    }
+
+    /// Moves past arithmetic that ends at `end`, finding the commands substituted in it.
+    fn arithmetic(&mut self, end: usize) {
         if !self.enter() {
             return;
         }
-        let mut open = 0usize;
-        while let Some(c) = self.peek(0) {
+        self.substitutions(end, true);
+        self.leave();
+        self.pos = self.pos.max(end);
+    }
+
+    /// Finds the commands substituted before `end`: in arithmetic, where quotes quote, or in the
+    /// body of an unquoted heredoc, where they are ordinary characters.
+    fn substitutions(&mut self, end: usize, quotes: bool) {
+        while self.pos < end
+            && let Some(c) = self.peek(0)
+        {
             match c {
-                '(' => {
-                    open += 1;
-                    self.pos += 1;
-                }
-                ')' => {
-                    self.pos += 1;
-                    if open == 0 {
-                        if self.peek(0) == Some(')') {
-                            self.pos += 1;
-                        }
-                        break;
-                    }
-                    open -= 1;
-                }
                 '\\' => self.pos = (self.pos + 2).min(self.chars.len()),
-                '\'' => {
+                '\'' if quotes => {
                     self.pos += 1;
                     self.single_quoted();
                 }
-                '"' => {
+                '"' if quotes => {
                     self.pos += 1;
                     self.double_quoted(&mut Word::default());
                 }
@@ -538,11 +608,10 @@ impl Lexer {
                     self.pos += 1;
                     self.backticks();
                 }
-                '$' => self.dollar(&mut Word::default(), false),
+                '$' => self.dollar(&mut Word::default(), !quotes),
                 _ => self.pos += 1,
             }
         }
-        self.leave();
     }
 
     fn blanks_from(&self, mut index: usize) -> usize {
@@ -576,6 +645,7 @@ impl Lexer {
                 Token::Newline
             }
             ';' => self.semicolon(),
+            '&' if self.peek(1) == Some('>') => self.redirect(),
             '&' => self.ampersand(),
             '|' => {
                 self.pos += 1;
@@ -641,20 +711,10 @@ impl Lexer {
 
     fn ampersand(&mut self) -> Token {
         self.pos += 1;
-        match self.peek(0) {
-            Some('>') => {
-                self.pos += 1;
-                if self.peek(0) == Some('>') {
-                    self.pos += 1;
-                }
-                Token::Redirect(Redirect::Other)
-            }
-            Some('&' | '|' | '!') => {
-                self.pos += 1;
-                Token::Separator
-            }
-            _ => Token::Separator,
+        if matches!(self.peek(0), Some('&' | '|' | '!')) {
+            self.pos += 1;
         }
+        Token::Separator
     }
 
     fn fd_redirect_follows(&self) -> bool {
@@ -695,10 +755,18 @@ impl Lexer {
                 _ => Token::Redirect(Redirect::Other),
             };
         }
+        // `>`, `>>`, `&>` or `&>>`; then `&` after `>` or `>>`; then zsh's `|` or `!`, which
+        // writes over a file in spite of `noclobber`.
+        if first == Some('&') {
+            self.pos += 1;
+        }
         if self.peek(0) == Some('>') {
             self.pos += 1;
         }
-        if matches!(self.peek(0), Some('|' | '!' | '&')) {
+        if first == Some('>') && self.peek(0) == Some('&') {
+            self.pos += 1;
+        }
+        if matches!(self.peek(0), Some('|' | '!')) {
             self.pos += 1;
         }
         Token::Redirect(Redirect::Other)
@@ -706,7 +774,10 @@ impl Lexer {
 
     fn read_heredoc_bodies(&mut self) {
         for heredoc in mem::take(&mut self.heredocs) {
+            let body_start = self.pos;
+            let mut body_end = self.chars.len();
             while self.pos < self.chars.len() {
+                let line_start = self.pos;
                 let end = self.chars[self.pos..]
                     .iter()
                     .position(|&c| c == '\n')
@@ -719,8 +790,15 @@ impl Lexer {
                     line.as_str()
                 };
                 if line == heredoc.delimiter {
+                    body_end = line_start;
                     break;
                 }
+            }
+            if heredoc.expands {
+                let body: String = self.chars[body_start..body_end].iter().collect();
+                let mut body = Lexer::new(&body, self.comments, self.depth + 1);
+                body.substitutions(body.chars.len(), false);
+                self.commands.append(&mut body.commands);
             }
         }
     }
@@ -757,6 +835,7 @@ impl Lexer {
                         Some(escaped) => {
                             self.pos += 1;
                             word.push_char(escaped);
+                            word.quoted = true;
                         }
                         None => {}
                     }
@@ -765,10 +844,12 @@ impl Lexer {
                     self.pos += 1;
                     let text = self.single_quoted();
                     word.push_str(&text);
+                    word.quoted = true;
                 }
                 '"' => {
                     self.pos += 1;
                     self.double_quoted(&mut word);
+                    word.quoted = true;
                 }
                 '`' => {
                     self.pos += 1;
@@ -838,14 +919,17 @@ impl Lexer {
     fn dollar(&mut self, word: &mut Word, quoted: bool) {
         self.pos += 1;
         match self.peek(0) {
-            Some('(') if self.peek(1) == Some('(') => {
-                self.pos += 2;
-                self.skip_arithmetic();
-                word.parts.push(Part::Other);
-            }
             Some('(') => {
-                self.pos += 1;
-                self.list(Scope::Subshell, Closer::Paren);
+                let arithmetic = (self.peek(1) == Some('('))
+                    .then(|| self.arithmetic_end(self.pos + 2).ok())
+                    .flatten();
+                match arithmetic {
+                    Some(end) => self.arithmetic(end),
+                    None => {
+                        self.pos += 1;
+                        self.list(Scope::Subshell, Closer::Paren);
+                    }
+                }
                 word.parts.push(Part::Other);
             }
             Some('{') => {
@@ -855,6 +939,7 @@ impl Lexer {
             }
             Some('\'') if !quoted => {
                 self.pos += 1;
+                word.quoted = true;
                 match self.ansi_c() {
                     Some(text) => word.push_str(&text),
                     None => word.parts.push(Part::Other),
@@ -863,6 +948,7 @@ impl Lexer {
             // A locale-translated string.
             Some('"') if !quoted => {
                 self.pos += 1;
+                word.quoted = true;
                 self.double_quoted(word);
             }
             Some(c) if c == '_' || c.is_ascii_alphabetic() => {
@@ -981,6 +1067,32 @@ impl Lexer {
         inner.list(Scope::Subshell, Closer::End);
         self.commands.append(&mut inner.commands);
     }
+}
+
+/// The delimiter a heredoc's word spells: the word as written, with quotes and escapes removed and
+/// expansions left as they are.
+fn heredoc_delimiter(word: &[char]) -> String {
+    let mut text = String::new();
+    let mut quote = None;
+    let mut chars = word.iter().copied();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some('\''), c) => text.push(c),
+            (None, '\\') => text.extend(chars.next().filter(|&c| c != '\n')),
+            (Some(_), '\\') => match chars.next() {
+                Some(escaped @ ('$' | '`' | '"' | '\\')) => text.push(escaped),
+                Some('\n') => {}
+                other => {
+                    text.push('\\');
+                    text.extend(other);
+                }
+            },
+            (_, c) => text.push(c),
+        }
+    }
+    text
 }
 
 fn is_parameter_name(name: &str) -> bool {
