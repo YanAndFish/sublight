@@ -10,6 +10,7 @@ use std::iter::{self, Peekable};
 use std::slice;
 
 use lexer::{Command, Comments, Part, Scope, Word};
+use regex::RegexBuilder;
 
 /// Why a command must not be sent to the user's interactive shell session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +50,13 @@ const WRAPPERS: [&str; 8] = [
 
 /// Options of `pkill` that take a value, in the macOS and procps versions.
 const PKILL_VALUE_OPTIONS: &str = "FGgPstUu";
-/// Options of `killall` that take a value, in the macOS and psmisc versions.
-const KILLALL_VALUE_OPTIONS: &str = "cnostuyZ";
+
+/// Signal names, without `SIG`, of macOS and Linux.
+const SIGNALS: [&str; 36] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS",
+    "PIPE", "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "CLD", "TTIN", "TTOU", "IO",
+    "POLL", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2", "PWR", "STKFLT",
+];
 
 /// The first simple command in `command` that would end or break the shell session it runs in.
 pub(crate) fn hazard(command: &str) -> Option<Found> {
@@ -428,7 +434,7 @@ fn eval(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
 
 /// Whether the command signals the shell, its parent or every process, by pid or by name.
 fn kills_shell(words: &[Word]) -> bool {
-    let start = match words.first().and_then(Word::literal) {
+    let start = match words.first().and_then(program) {
         Some(wrapper) if WRAPPERS.contains(&wrapper) => {
             match words.iter().position(|word| kill_tool(word).is_some()) {
                 Some(index) => index,
@@ -442,29 +448,20 @@ fn kills_shell(words: &[Word]) -> bool {
     };
     match kill_tool(tool) {
         Some("kill") => kill_targets_shell(args),
-        Some("pkill") => {
-            let (patterns, exact) = name_patterns(args, PKILL_VALUE_OPTIONS);
-            patterns.into_iter().any(|pattern| {
-                if exact {
-                    is_shell_name(pattern)
-                } else {
-                    pattern_matches_shell(pattern)
-                }
-            })
-        }
-        Some("killall") => name_patterns(args, KILLALL_VALUE_OPTIONS)
-            .0
-            .into_iter()
-            .any(is_shell_name),
+        Some("pkill") => pkill_matches_shell(args),
+        Some("killall") => killall_matches_shell(args),
         _ => false,
     }
 }
 
-/// The name of the `kill`, `pkill` or `killall` program `word` runs, by path or by name.
+/// The name of the program `word` runs, by path or by name.
+fn program(word: &Word) -> Option<&str> {
+    let path = word.literal()?;
+    path.rsplit('/').next()
+}
+
 fn kill_tool(word: &Word) -> Option<&str> {
-    let name = word.literal()?;
-    let name = name.rsplit('/').next().unwrap_or(name);
-    matches!(name, "kill" | "pkill" | "killall").then_some(name)
+    program(word).filter(|name| matches!(*name, "kill" | "pkill" | "killall"))
 }
 
 /// Whether `kill` signals the shell, its parent, the shell's process group or every process.
@@ -495,23 +492,57 @@ fn kill_targets_shell(args: &[Word]) -> bool {
 }
 
 /// Whether a `kill` operand is the shell, its parent, the shell's process group (`0`, `-$$`) or
-/// every process (`-1`).
+/// every process (`-1`), in any spelling bash, zsh or `/bin/kill` takes for one: blanks around
+/// it, a sign, leading zeros.
 fn is_shell_pid(word: &Word) -> bool {
-    match word.parts.as_slice() {
-        [Part::Param(name)] => SHELL_PIDS.contains(&name.as_str()),
-        [Part::Literal(dash), Part::Param(name)] => {
-            dash == "-" && SHELL_PIDS.contains(&name.as_str())
-        }
-        _ => matches!(word.literal(), Some("0" | "-1")),
-    }
+    const BLANKS: [char; 2] = [' ', '\t'];
+    let (prefix, rest) = match word.parts.as_slice() {
+        [Part::Literal(text)] => return is_group_or_every_process(text),
+        [Part::Literal(prefix), rest @ ..] => (prefix.as_str(), rest),
+        rest => ("", rest),
+    };
+    let (name, suffix) = match rest {
+        [Part::Param(name)] => (name, ""),
+        [Part::Param(name), Part::Literal(suffix)] => (name, suffix.as_str()),
+        _ => return false,
+    };
+    SHELL_PIDS.contains(&name.as_str())
+        && matches!(prefix.trim_start_matches(BLANKS), "" | "-" | "+")
+        && suffix.trim_matches(BLANKS).is_empty()
 }
 
-/// The process name patterns of a `pkill` or `killall` command line, and whether `-x` asks for
-/// exact matches. A word that looks like an option but spells a login shell's name (`-zsh`)
-/// counts as a pattern.
-fn name_patterns<'a>(args: &'a [Word], value_options: &str) -> (Vec<&'a str>, bool) {
-    let mut patterns = Vec::new();
+/// Whether a literal pid is 0 or -1. bash and `/bin/kill` allow blanks and a sign around the
+/// digits; zsh reads them with `atoi`, which keeps only the low 32 bits of a saturated value.
+fn is_group_or_every_process(text: &str) -> bool {
+    let text = text.trim_matches([' ', '\t']);
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let magnitude = digits.parse::<i128>().unwrap_or(i128::MAX);
+    let value = if negative { -magnitude } else { magnitude };
+    let value = value.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+    matches!(value as i32, 0 | -1)
+}
+
+/// Whether the letters after `-` name a signal: a number, or a name in any case, with or without
+/// `SIG`.
+fn is_signal(letters: &str) -> bool {
+    let name = letters.to_ascii_uppercase();
+    letters.bytes().all(|byte| byte.is_ascii_digit())
+        || SIGNALS.contains(&name.strip_prefix("SIG").unwrap_or(&name))
+}
+
+/// Whether `pkill` would signal a shell by name. macOS reads a signal only as the first word and
+/// stops reading options at the first pattern; procps reads a signal among the options anywhere.
+/// What either would match counts.
+fn pkill_matches_shell(args: &[Word]) -> bool {
     let mut exact = false;
+    let mut ignore_case = false;
+    let mut patterns = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
@@ -521,27 +552,25 @@ fn name_patterns<'a>(args: &'a [Word], value_options: &str) -> (Vec<&'a str>, bo
             patterns.extend(words.filter_map(Word::literal));
             break;
         }
-        let Some(letters) = text
-            .strip_prefix('-')
-            .filter(|letters| !letters.is_empty() && !is_shell_name(letters))
-        else {
-            patterns.push(text);
-            continue;
-        };
-        if letters == "-signal" {
+        if text == "--signal" {
             words.next();
             continue;
         }
-        let is_signal = letters.len() > 1
-            && letters
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        if letters.starts_with('-') || is_signal {
+        if text.starts_with("--") {
+            continue;
+        }
+        let Some(letters) = text.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+            patterns.push(text);
+            patterns.extend(words.filter_map(Word::literal));
+            break;
+        };
+        if is_signal(letters) {
             continue;
         }
         for (index, letter) in letters.char_indices() {
             exact |= letter == 'x';
-            if value_options.contains(letter) {
+            ignore_case |= letter == 'i';
+            if PKILL_VALUE_OPTIONS.contains(letter) {
                 if index + letter.len_utf8() == letters.len() {
                     words.next();
                 }
@@ -549,7 +578,62 @@ fn name_patterns<'a>(args: &'a [Word], value_options: &str) -> (Vec<&'a str>, bo
             }
         }
     }
-    (patterns, exact)
+    patterns
+        .into_iter()
+        .any(|pattern| pattern_matches_shell(pattern, exact, ignore_case))
+}
+
+/// Whether macOS's `killall` would signal a shell: by name, by a regular expression with `-m`, or
+/// as one of every process of a user or terminal, which `-u` or `-t` without a name selects.
+fn killall_matches_shell(args: &[Word]) -> bool {
+    let mut names = Vec::new();
+    let mut regex = false;
+    let mut every_process = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let Some(text) = word.literal() else {
+            continue;
+        };
+        if text == "--" {
+            names.extend(words.filter_map(Word::literal));
+            break;
+        }
+        let Some(letters) = text.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+            names.push(text);
+            continue;
+        };
+        if is_signal(letters) || letters == "help" {
+            continue;
+        }
+        for (index, letter) in letters.char_indices() {
+            match letter {
+                'm' => regex = true,
+                'c' | 't' | 'u' => {
+                    let glued = &letters[index + 1..];
+                    let value = match glued {
+                        "" => words.next().and_then(Word::literal),
+                        glued => Some(glued),
+                    };
+                    match letter {
+                        'c' => names.extend(value),
+                        _ => every_process = true,
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if names.is_empty() {
+        return every_process;
+    }
+    names.into_iter().any(|name| {
+        if regex {
+            pattern_matches_shell(name, false, false)
+        } else {
+            is_shell_name(name)
+        }
+    })
 }
 
 /// Whether `name` is a shell's process name, or a login shell's, which starts with `-`.
@@ -557,15 +641,22 @@ fn is_shell_name(name: &str) -> bool {
     SHELLS.contains(&name.strip_prefix('-').unwrap_or(name))
 }
 
-/// Whether an unanchored `pkill` pattern of plain characters matches a shell's process name.
-fn pattern_matches_shell(pattern: &str) -> bool {
-    let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
-    let pattern = pattern.strip_suffix('$').unwrap_or(pattern);
-    !pattern.is_empty()
-        && !pattern.contains(|c| "\\.[]()*+?{}|^$".contains(c))
-        && SHELLS
-            .iter()
-            .any(|shell| format!("-{shell}").contains(pattern))
+/// Whether `pattern`, a regular expression, matches a shell's process name or a login shell's,
+/// anywhere in it or, when `exact`, as a whole.
+fn pattern_matches_shell(pattern: &str, exact: bool, ignore_case: bool) -> bool {
+    let pattern = if exact {
+        format!("^(?:{pattern})$")
+    } else {
+        pattern.to_owned()
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .is_ok_and(|regex| {
+            SHELLS
+                .iter()
+                .any(|shell| regex.is_match(shell) || regex.is_match(&format!("-{shell}")))
+        })
 }
 
 #[cfg(test)]
