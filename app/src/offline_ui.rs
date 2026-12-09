@@ -21,8 +21,8 @@ use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
-use crate::settings_view::{SettingsSection, engine_label};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
+use crate::settings_view::{SettingsSection, engine_label};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::workspace::WorkspaceAction;
 
