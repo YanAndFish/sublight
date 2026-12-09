@@ -104,6 +104,20 @@ fn file_glob(id: &str, search_dir: Option<&Path>) -> AIAgentAction {
     )
 }
 
+/// A file glob of `patterns` in the working directory.
+fn glob(id: &str, patterns: &[&str]) -> AIAgentAction {
+    action(
+        id,
+        AIAgentActionType::FileGlobV2 {
+            patterns: patterns
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+            search_dir: None,
+        },
+    )
+}
+
 #[derive(Debug, PartialEq)]
 enum Outcome {
     /// It ran without a card and has a result.
@@ -283,6 +297,38 @@ fn offline_a_search_of_root_waits_even_in_a_directory_outside_home() {
                 Outcome::Asked
             );
         }
+    });
+}
+
+/// The search joins each pattern to its directory, so a pattern decides what it lists as much as
+/// the directory does.
+#[test]
+fn offline_a_search_whose_pattern_leads_out_of_the_working_directory_waits() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_parent_dir, parent) = directory_with_file("above.txt");
+        let project = parent.join("project");
+        std::fs::create_dir(&project).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+        let absolute = parent.join("above.txt").display().to_string();
+
+        assert_eq!(
+            outcome(&mut app, &pane, glob("file_names", &["*.txt"])).await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("parent", &[".."])).await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("into_parent", &["*.txt", "../*.txt"])).await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("absolute", &[&absolute])).await,
+            Outcome::Asked
+        );
     });
 }
 

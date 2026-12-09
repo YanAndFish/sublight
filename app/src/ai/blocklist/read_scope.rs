@@ -1,6 +1,7 @@
 //! Sublight: offline, the "agent decides" read level lets the agent read and search the session's
 //! workspace without asking, and asks before it reads or searches anything else.
 
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use repo_metadata::repositories::DetectedRepositories;
@@ -14,6 +15,8 @@ use super::{
 };
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::execution_profiles::ActionPermission;
+use crate::ai::paths::join_paths;
+use crate::terminal::ShellLaunchData;
 use crate::terminal::model::session::SessionType;
 use crate::terminal::model::session::active_session::ActiveSession;
 use crate::workspaces::user_workspaces::TeamScope;
@@ -94,6 +97,24 @@ impl BlocklistAIPermissions {
             permission
         }
     }
+}
+
+/// The paths a file glob of `patterns` in `search_dir` reads: the directory, and each pattern
+/// joined to it as the search joins them, so that a pattern naming a parent directory or an
+/// absolute path is checked where it leads.
+pub fn file_glob_paths(
+    search_dir: &str,
+    patterns: &[String],
+    shell: Option<&ShellLaunchData>,
+) -> Vec<PathBuf> {
+    iter::once(search_dir.to_owned())
+        .chain(
+            patterns
+                .iter()
+                .map(|pattern| join_paths(&[search_dir, pattern], shell)),
+        )
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Whether reading `paths` needs the user's approval. A path is read without asking when it lies

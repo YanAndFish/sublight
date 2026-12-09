@@ -87,6 +87,19 @@ fn glob(arguments: &Map<String, Value>) -> Result<FileGlobV2, String> {
              \"*.rs\". Patterns match at any depth, so `**/` is never needed"
         ));
     }
+    // The client joins each pattern to the search directory as written, and `git ls-files` reads
+    // `DIR/..` as the parent directory. A backslash separates directories in Windows paths.
+    if let Some((index, pattern)) = patterns
+        .iter()
+        .enumerate()
+        .find(|(_, pattern)| pattern.split('\\').any(|part| part == ".."))
+    {
+        return Err(format!(
+            "`patterns[{index}]` is {pattern:?}, which names the parent directory. Patterns match \
+             file names below `search_dir` only: to search a parent directory, put its absolute \
+             path in `search_dir`"
+        ));
+    }
     // A file name with a newline never comes back whole: the client splits `find`'s output into
     // lines, and `git ls-files` lists such a name quoted, with the newline escaped.
     if let Some(index) = patterns.iter().position(|pattern| pattern.contains('\n')) {

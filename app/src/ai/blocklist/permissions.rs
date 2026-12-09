@@ -1273,7 +1273,7 @@ pub(crate) fn is_agent_mode_autonomy_allowed<S: TeamScope + ?Sized>(
 }
 
 #[path = "read_scope.rs"]
-mod read_scope;
+pub(super) mod read_scope;
 
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
