@@ -537,7 +537,9 @@ fn session_shell(history: &[api::Message]) -> ShellKind {
         })
         .filter_map(|context| context.shell.as_ref())
         .find(|shell| !shell.name.is_empty())
-        .map_or(ShellKind::Unknown, |shell| ShellKind::from_name(&shell.name))
+        .map_or(ShellKind::Unknown, |shell| {
+            ShellKind::from_name(&shell.name)
+        })
 }
 
 fn log_ignored_context(written: &[api::Message]) {

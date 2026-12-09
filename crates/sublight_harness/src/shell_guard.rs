@@ -437,7 +437,12 @@ fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
             _ => continue,
         };
         if &text[1..] == "c" {
-            return eval(slice::from_ref(words.next()?), scope, ShellKind::Zsh, nesting);
+            return eval(
+                slice::from_ref(words.next()?),
+                scope,
+                ShellKind::Zsh,
+                nesting,
+            );
         }
         options.set_letters(&text[1..], on, Dialect::Zsh, &mut words);
     }

@@ -1339,8 +1339,9 @@ fn each_model_call_logs_its_model_and_token_counts_and_nothing_else() {
 
     let lines = logged_lines();
     for (input, output) in [(48_211, 3_907), (48_377, 1_204)] {
-        let expected =
-            format!("DEBUG A model call to {MODEL} used {input} prompt and {output} completion tokens");
+        let expected = format!(
+            "DEBUG A model call to {MODEL} used {input} prompt and {output} completion tokens"
+        );
         assert!(lines.contains(&expected), "{expected:?} not in {lines:#?}");
     }
     assert!(
@@ -2566,13 +2567,14 @@ fn ids_an_endpoint_numbers_anew_in_every_response_stay_unique_in_the_conversatio
         stored_ids.push(recorded.id.clone());
         let result = read_files_result(&call.tool_call_id, &[(path, "alpha\n")]);
         store.apply(&events);
-        events = harness.run(with_read_files(
-            store.request(inputs(vec![result], None)),
-        ));
+        events = harness.run(with_read_files(store.request(inputs(vec![result], None))));
     }
 
     assert!(is_done(&events));
-    assert_eq!(stored_ids[0], "call_0", "an id no other call has is kept as sent");
+    assert_eq!(
+        stored_ids[0], "call_0",
+        "an id no other call has is kept as sent"
+    );
     assert_ne!(stored_ids[1], stored_ids[0]);
     let third = chat_messages_sent(&harness, 2);
     assert_eq!(tool_messages(&third).len(), 2);
@@ -2817,7 +2819,9 @@ fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
     assert_only_the_query_is_stored(&events);
     assert_eq!(
         transaction_actions(&events),
-        ["begin", "rollback", "begin", "rollback", "begin", "rollback"]
+        [
+            "begin", "rollback", "begin", "rollback", "begin", "rollback"
+        ]
     );
     let shape = shape(&events);
     assert_eq!(
@@ -2847,13 +2851,18 @@ fn a_retry_after_a_card_asks_the_question_again() {
         call_pieces(&[(Some(0), Some("call_1"), Some("ls"), Some("{}"))]),
         finish("tool_calls"),
     ]);
-    let cases: [(_, _, fn(api::Request) -> api::Request); 2] = [
+    type Declare = fn(api::Request) -> api::Request;
+    let cases: [(_, _, Declare); 2] = [
         (
             "rejected rounds",
             vec![bad("First."), bad("Second."), bad("Third.")],
             with_read_files,
         ),
-        ("a call while no tool is offered", vec![only_calls], |request| request),
+        (
+            "a call while no tool is offered",
+            vec![only_calls],
+            |request| request,
+        ),
     ];
     for (case, failing, declare) in cases {
         let model_calls_failed = failing.len();

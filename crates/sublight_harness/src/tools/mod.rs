@@ -173,7 +173,16 @@ pub(crate) fn check(
     let mut called_once = HashSet::new();
     let checked: Vec<_> = calls
         .iter()
-        .map(|call| check_one(offered, call, finish_reason, shell, splitter, &mut called_once))
+        .map(|call| {
+            check_one(
+                offered,
+                call,
+                finish_reason,
+                shell,
+                splitter,
+                &mut called_once,
+            )
+        })
         .collect();
     if checked.iter().all(Result::is_ok) {
         return Ok(checked.into_iter().flatten().collect());

@@ -121,7 +121,16 @@ fn a_batch_asks_the_user_once() {
             .to_string(),
     };
 
-    assert!(check(&offered, &[ask("call_1", "Which?")], None, ZSH, &FakeSplitter).is_ok());
+    assert!(
+        check(
+            &offered,
+            &[ask("call_1", "Which?")],
+            None,
+            ZSH,
+            &FakeSplitter
+        )
+        .is_ok()
+    );
     let errors = check(
         &offered,
         &[ask("call_1", "Which?"), ask("call_2", "And which?")],
@@ -276,7 +285,10 @@ fn an_id_that_is_empty_or_already_given_to_a_call_is_replaced() {
     assert_eq!(given, ["id-1", "call_1", "id-2", "id-3", "call_2"]);
     let mut taken: Vec<_> = taken.into_iter().collect();
     taken.sort();
-    assert_eq!(taken, ["call_0", "call_1", "call_2", "id-1", "id-2", "id-3"]);
+    assert_eq!(
+        taken,
+        ["call_0", "call_1", "call_2", "id-1", "id-2", "id-3"]
+    );
 }
 
 #[test]
