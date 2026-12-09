@@ -7,7 +7,7 @@ M3 要让 `AISettings::is_any_ai_enabled`（`app/src/settings/ai.rs:2277`）在�
 
 切片 S3 已处理下文全部 `hide` 行，所用机制写在 TSV 的 note 列里。下文保留审计时的建议，未逐条改写。
 
-M4 第 1 步起，下面"只接收纯文本"的判断依据只对外部代理成立：直连引擎（harness）还收附带的命令块和选中的文字。按引擎区分的入口（命令块右键的提问、回形针按钮、`@` 菜单的命令块、模型芯片）由 `offline_ui::agent_takes_text_only` 判定，见 [native-harness.md](native-harness.md) 3.6 节。TSV 里 `input.rs` 的 `@` 菜单和提交两行已按此改写；其余以纯文本为理由的行没有逐条重审。
+M4 第 1 步起，下面"只接收纯文本"的判断依据只对外部代理成立：直连引擎（harness）还收附带的命令块和选中的文字。按引擎区分的入口（命令块右键的提问、回形针按钮、`@` 菜单的命令块、模型芯片）由 `offline_ui::agent_takes_text_only` 判定，见 [native-harness.md](native-harness.md) 3.6 节。M4 第 2 步后续轮起，直连引擎还收附的图片和文件：附件入口（工具栏的附件按钮、开发者输入里的"+ Attach file"、`terminal:attach_file` 及其命令面板条目、粘贴图片和图片路径、拖放图片）由 `offline_ui::offers_attachments` 判定，直连引擎下可用，外部代理引擎下不可用（面板里跑着 CLI 代理时例外，附件走那个代理自己的输入）；其中后三类入口原先离线没有门槛，附上的东西被悄悄丢掉。TSV 里 `process_paste_event` 一行已改写。TSV 里 `input.rs` 的 `@` 菜单和提交两行已按此改写；其余以纯文本为理由的行没有逐条重审。
 
 `./script/sublight/audit_ai_gates` 重新生成两个文件，结论按"文件 + 函数（或绑定名）+ 源码行"保留，与行号无关；`--check` 在任一行缺结论时退出 1。本文件中的行号以 `832a849e` 为准。
 
