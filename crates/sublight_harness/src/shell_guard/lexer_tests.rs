@@ -130,6 +130,7 @@ fn redirections_are_not_words() {
         lex("2>/dev/null a >x b 2>&1 &>y c <z d 3<>w >|v >>u e"),
         ["a b c d e"]
     );
+    assert_eq!(lex("&>|v a &>>!w b >&|x c >>&!y d >>&z e"), ["a b c d e"]);
     assert_eq!(lex("a > >(b)"), ["(b)", "a"]);
 }
 
@@ -147,6 +148,23 @@ fn heredoc_bodies_are_skipped() {
 }
 
 #[test]
+fn unquoted_heredoc_bodies_yield_their_substitutions() {
+    assert_eq!(
+        lex("cat <<EOF\n$(a) `b` 'c'\nEOF\nd"),
+        ["(a)", "(b)", "cat", "d"]
+    );
+    assert_eq!(lex("cat <<EOF\n\\$(a)\nEOF"), ["cat"]);
+    assert_eq!(lex("cat <<'EOF'\n$(a)\nEOF"), ["cat"]);
+}
+
+#[test]
+fn a_heredoc_delimiter_is_its_word_as_written() {
+    assert_eq!(lex("cat <<${E}\na\n${E}\nb"), ["cat", "b"]);
+    assert_eq!(lex("cat <<a$()b\nc\na$()b\nd"), ["cat", "d"]);
+    assert_eq!(lex("cat <<\"$x\"\na\n$x\nb"), ["cat", "b"]);
+}
+
+#[test]
 fn a_here_string_is_not_a_heredoc() {
     assert_eq!(lex("cat <<<EOF\nb"), ["cat", "b"]);
     assert_eq!(lex("cat <<< 'a b' c"), ["cat c"]);
@@ -158,6 +176,14 @@ fn arithmetic_and_conditionals_yield_no_commands() {
     assert_eq!(lex("((a)) && b"), ["b"]);
     assert_eq!(lex("[[ a && b ]] && c"), ["c"]);
     assert_eq!(lex("[[ $(a) == b ]]"), ["(a)"]);
+}
+
+#[test]
+fn double_parentheses_that_do_not_close_together_are_nested_subshells() {
+    assert_eq!(lex("((a); b) && c"), ["(a)", "(b)", "c"]);
+    assert_eq!(lex("x=$((a); b)"), ["(a)", "(b)", "x=…"]);
+    assert_eq!(lex("((a) )"), ["(a)"]);
+    assert_eq!(lex("(( (a) ))"), Vec::<String>::new());
 }
 
 #[test]

@@ -341,7 +341,6 @@ impl OutputWriter {
         ]
     }
 
-    /// Adds `message`, opening the round's transaction first if this is its first message.
     fn add(&mut self, message: api::Message, actions: &mut Vec<Action>) {
         if !mem::replace(&mut self.in_transaction, true) {
             actions.push(Action::BeginTransaction(BeginTransaction {}));
