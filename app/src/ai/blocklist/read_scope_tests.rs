@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::needs_approval;
+use super::{needs_approval, placed};
 use crate::ai::paths::host_native_absolute_path;
 
 /// A home directory holding a project and a credentials directory, next to a directory outside
@@ -14,6 +14,8 @@ use crate::ai::paths::host_native_absolute_path;
 /// home/project/README.md
 /// home/project/link_out -> home/.ssh
 /// home/project/key -> home/.ssh/id_rsa
+/// home/project/dangling -> home/.ssh/future_key
+/// home/project/loop -> home/project/loop
 /// home/.ssh/id_rsa
 /// home/notes.txt
 /// outside/file.txt
@@ -44,6 +46,16 @@ impl Tree {
         symlink(root.join("home/.ssh"), root.join("home/project/link_out")).unwrap();
         symlink(root.join("home/.ssh/id_rsa"), root.join("home/project/key")).unwrap();
         symlink(root.join("home/project/src"), root.join("outside/link_in")).unwrap();
+        symlink(
+            root.join("home/.ssh/future_key"),
+            root.join("home/project/dangling"),
+        )
+        .unwrap();
+        symlink(
+            root.join("home/project/loop"),
+            root.join("home/project/loop"),
+        )
+        .unwrap();
         Self { dir, root }
     }
 
@@ -60,6 +72,7 @@ struct Case {
     working_directory: Option<PathBuf>,
     git_root: Option<PathBuf>,
     home: Option<PathBuf>,
+    /// Where the paths approved earlier in the conversation resolved when they were read.
     approved: Vec<PathBuf>,
     asks: bool,
 }
@@ -92,8 +105,9 @@ impl Case {
         self
     }
 
-    fn with_approved(mut self, approved: Vec<PathBuf>) -> Self {
-        self.approved = approved;
+    /// Approves `paths` as a read of them does, where they resolve now.
+    fn with_approved(mut self, paths: Vec<PathBuf>) -> Self {
+        self.approved = paths.iter().filter_map(|path| placed(path)).collect();
         self
     }
 }
@@ -252,6 +266,30 @@ fn paths_are_compared_once_symlinks_are_resolved() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// Where such a link leads is unknown: a dangling one may point anywhere once its target appears.
+#[test]
+fn a_link_that_does_not_resolve_is_outside() {
+    let tree = Tree::new();
+    let cases = vec![
+        Case::new("a dangling link", &tree, &["home/project/dangling"], true),
+        Case::new(
+            "a path through a dangling link",
+            &tree,
+            &["home/project/dangling/key"],
+            true,
+        ),
+        Case::new("a link to itself", &tree, &["home/project/loop"], true),
+        Case::new(
+            "a path through a link to itself",
+            &tree,
+            &["home/project/loop/file.rs"],
+            true,
+        ),
+    ];
+    let mismatches = mismatches(cases);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
 #[test]
 fn the_git_root_widens_the_workspace_unless_it_is_the_home_directory_or_above() {
     let tree = Tree::new();
@@ -361,12 +399,20 @@ fn paths_approved_in_the_conversation_are_not_asked_again() {
         )
         .with_approved(vec![tree.path("home/project/link_out")]),
         Case::new(
-            "an approved link does not cover its target by another name",
+            "an approved link covers its target by its own name",
             &tree,
             &["home/.ssh/id_rsa"],
-            true,
+            false,
         )
         .with_approved(vec![tree.path("home/project/link_out")]),
+        Case::new(
+            "a file approved through a link above it, read the same way",
+            &tree,
+            &[],
+            false,
+        )
+        .with_paths(vec![tree.dir.path().join("outside/file.txt")])
+        .with_approved(vec![tree.dir.path().join("outside/file.txt")]),
         Case::new(
             "an empty approved path covers nothing",
             &tree,
@@ -436,6 +482,13 @@ fn letter_case_does_not_move_a_path_across_the_boundary_on_a_case_insensitive_vo
             true,
         )
         .in_directory(Some(tree.path("HOME"))),
+        Case::new(
+            "an approved file read again in other case",
+            &tree,
+            &["HOME/.SSH/ID_RSA"],
+            false,
+        )
+        .with_approved(vec![tree.path("home/.ssh/id_rsa")]),
     ];
     let mismatches = mismatches(cases);
     assert!(mismatches.is_empty(), "{mismatches:#?}");

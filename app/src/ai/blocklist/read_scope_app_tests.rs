@@ -1,6 +1,7 @@
 //! Whether a read or search the agent asks for runs or waits on the user, through the real
 //! executors of a logged-out pane with the default execution profile.
 
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use repo_metadata::repositories::DetectedRepositories;
@@ -403,6 +404,103 @@ fn offline_a_file_approved_once_is_not_asked_again() {
                 &mut app,
                 &pane,
                 read("sibling", &[&other.join("sibling.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// A link whose target does not exist yet may point anywhere once the target appears.
+#[test]
+fn offline_a_dangling_link_asks_and_still_asks_once_its_target_appears() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_other_dir, other) = directory_with_file("unrelated.txt");
+        let target = other.join("future_key");
+        let link = project.join("dangling");
+        symlink(&target, &link).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            queue_until_decided(&mut app, &pane, read("first", &[&link])).await,
+            Outcome::Asked
+        );
+        approve(&mut app, &pane, "first").await;
+        std::fs::write(&target, "secret\n").unwrap();
+
+        assert_eq!(
+            outcome(&mut app, &pane, read("again", &[&link])).await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// An earlier read covers what the path led to then, not what it leads to now.
+#[test]
+fn offline_a_directory_read_once_and_then_replaced_by_a_link_asks_for_what_the_link_reaches() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let data = project.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let (_other_dir, other) = directory_with_file("secret.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            outcome(&mut app, &pane, read("data", &[&data])).await,
+            Outcome::Ran
+        );
+        std::fs::remove_dir(&data).unwrap();
+        symlink(&other, &data).unwrap();
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("through_link", &[&data.join("secret.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_for_a_link_out_of_a_directory_approved_earlier() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_approved_dir, approved) = directory_with_file("listed.txt");
+        let (_secret_dir, secret) = directory_with_file("secret.txt");
+        symlink(&secret, approved.join("link_out")).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+
+        assert_eq!(
+            queue_until_decided(&mut app, &pane, read("directory", &[&approved])).await,
+            Outcome::Asked
+        );
+        approve(&mut app, &pane, "directory").await;
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("listed", &[&approved.join("listed.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("through_link", &[&approved.join("link_out/secret.txt")])
             )
             .await,
             Outcome::Asked
