@@ -809,6 +809,30 @@ fn offline_an_allowlist_entry_that_names_the_file_system_root_opens_it() {
     });
 }
 
+/// Upstream matches an allowlist entry by name, and every path starts with the empty one.
+#[test]
+fn offline_always_ask_asks_under_an_empty_allowlist_entry() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_other_dir, other) = directory_with_file("secret.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+        add_to_allowlist(&mut app, &pane, Path::new(""));
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("outside", &[&other.join("secret.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+    });
+}
+
 /// The session has no working directory, so the read keeps the path as written.
 #[test]
 fn offline_always_ask_asks_for_a_path_that_leaves_its_allowlist_through_dot_dot() {
@@ -853,40 +877,52 @@ fn offline_always_ask_asks_for_a_path_that_leaves_its_allowlist_through_dot_dot(
     });
 }
 
-/// Its paths name files on another machine, so neither the working directory nor an earlier
-/// approval can be placed on this one.
-#[test]
-fn offline_a_remote_session_asks_for_every_read() {
-    App::test((), |mut app| async move {
-        let _offline = override_offline(true);
-        let pane = logged_out_pane(&mut app);
-        let session_id = SessionId::from(7);
-        pane.harness.sessions.update(&mut app, |sessions, _| {
-            sessions.register_session_for_test(
-                SessionInfo::new_for_test()
-                    .with_id(session_id)
-                    .with_session_type(BootstrapSessionType::WarpifiedRemote),
-            );
-        });
-        pane.harness.dispatcher.update(&mut app, |dispatcher, _| {
-            dispatcher.set_active_session_id(session_id);
-        });
-        let (_project_dir, project) = directory_with_file("notes.txt");
-        set_working_directory(&mut app, &pane.harness, &project);
+/// Its paths name files on another machine, so neither the working directory, the allowlist, nor an
+/// earlier approval can be placed on this one. A read of no files reads nothing there.
+async fn assert_a_remote_session_asks_for_every_read(app: &mut App, level: ActionPermission) {
+    let _offline = override_offline(true);
+    let pane = logged_out_pane(app);
+    let session_id = SessionId::from(7);
+    pane.harness.sessions.update(app, |sessions, _| {
+        sessions.register_session_for_test(
+            SessionInfo::new_for_test()
+                .with_id(session_id)
+                .with_session_type(BootstrapSessionType::WarpifiedRemote),
+        );
+    });
+    pane.harness.dispatcher.update(app, |dispatcher, _| {
+        dispatcher.set_active_session_id(session_id);
+    });
+    let (_project_dir, project) = directory_with_file("notes.txt");
+    set_working_directory(app, &pane.harness, &project);
+    set_read_files(app, &pane, level);
+    add_to_allowlist(app, &pane, &project);
 
-        assert_eq!(
-            outcome(
-                &mut app,
-                &pane,
-                read("inside", &[&project.join("notes.txt")])
-            )
-            .await,
-            Outcome::Asked
-        );
-        assert_eq!(
-            outcome(&mut app, &pane, grep("grep_inside", &project)).await,
-            Outcome::Asked
-        );
+    assert_eq!(
+        outcome(app, &pane, read("inside", &[&project.join("notes.txt")])).await,
+        Outcome::Asked
+    );
+    assert_eq!(
+        outcome(app, &pane, grep("grep_inside", &project)).await,
+        Outcome::Asked
+    );
+    assert_eq!(
+        outcome(app, &pane, read("nothing", &[])).await,
+        Outcome::Ran
+    );
+}
+
+#[test]
+fn offline_agent_decides_asks_for_every_read_in_a_remote_session() {
+    App::test((), |mut app| async move {
+        assert_a_remote_session_asks_for_every_read(&mut app, ActionPermission::AgentDecides).await;
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_for_every_read_in_a_remote_session_even_one_the_allowlist_names() {
+    App::test((), |mut app| async move {
+        assert_a_remote_session_asks_for_every_read(&mut app, ActionPermission::AlwaysAsk).await;
     });
 }
 

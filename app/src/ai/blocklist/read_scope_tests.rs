@@ -1,7 +1,7 @@
 use std::collections::HashSet;
-use std::iter;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::{iter, slice};
 
 use tempfile::TempDir;
 
@@ -607,6 +607,24 @@ fn an_allowlist_entry_counts_only_as_a_directory_that_does_not_open_home_unless_
     .collect();
     let mismatches = mismatches(cases);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn an_allowlist_entry_that_leads_nowhere_is_not_a_root() {
+    let tree = Tree::new();
+    for entry in [
+        PathBuf::new(),
+        tree.path("home/project/dangling"),
+        tree.path("home/project/loop"),
+    ] {
+        let roots = roots(
+            None,
+            None,
+            Some(&tree.path("home")),
+            slice::from_ref(&entry),
+        );
+        assert!(roots.is_empty(), "{entry:?}: {roots:?}");
+    }
 }
 
 /// On a case-insensitive volume a path in other letter case names the same file, and resolving it
