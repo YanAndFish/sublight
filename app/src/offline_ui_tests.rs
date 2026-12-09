@@ -1192,3 +1192,33 @@ fn offline_the_profiles_page_lists_only_the_default_profile() {
         [default]
     );
 }
+
+#[test]
+fn the_read_files_description_tells_where_reads_run_without_approval_offline() {
+    use ActionPermission::{AgentDecides, AlwaysAllow, AlwaysAsk, Unknown};
+    {
+        let _online = override_offline(false);
+        for permission in [AgentDecides, Unknown, AlwaysAllow, AlwaysAsk] {
+            assert_eq!(
+                read_files_description(permission),
+                permission.description(),
+                "{permission:?}"
+            );
+        }
+    }
+    let _offline = override_offline(true);
+    for permission in [AgentDecides, Unknown] {
+        let description = read_files_description(permission);
+        assert!(
+            description.contains("workspace") && description.contains("directory allowlist"),
+            "{permission:?}: {description}"
+        );
+    }
+    for permission in [AlwaysAllow, AlwaysAsk] {
+        assert_eq!(
+            read_files_description(permission),
+            permission.description(),
+            "{permission:?}"
+        );
+    }
+}

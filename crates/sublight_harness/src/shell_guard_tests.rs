@@ -718,10 +718,17 @@ fn only_a_session_known_to_run_fish_erases_variables_with_set_e() {
         ("set -e NAME", [FLAGS, FLAGS, None, FLAGS]),
         ("set -eg NAME", [FLAGS, FLAGS, None, FLAGS]),
         ("set -e --global NAME", [FLAGS, FLAGS, None, FLAGS]),
+        ("set -e -- NAME", [FLAGS, FLAGS, None, FLAGS]),
         ("set -e", [FLAGS; 4]),
+        ("set -e --global --local", [FLAGS; 4]),
+        ("set -e --global --", [FLAGS; 4]),
+        ("set -e +x", [FLAGS; 4]),
         ("set -eu NAME", [FLAGS; 4]),
         ("set --erase NAME", [None; 4]),
         ("set -e NAME; exit", [FLAGS, FLAGS, Some(Exits), FLAGS]),
+        // fish runs what `eval` is given as fish, while `emulate -c` runs its code in zsh.
+        ("eval \"set -e NAME\"", [FLAGS, FLAGS, None, FLAGS]),
+        ("emulate zsh -c 'set -e NAME'", [FLAGS; 4]),
     ];
     for (command, expected) in cases {
         let got = shells.map(|shell| hazard(command, shell).map(|found| found.hazard));
