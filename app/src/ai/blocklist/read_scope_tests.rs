@@ -388,6 +388,13 @@ fn files_read_earlier_in_the_conversation_are_not_asked_again() {
         )
         .with_approved(vec![tree.path("home/.ssh")]),
         Case::new(
+            "a place read earlier that is now a directory",
+            &tree,
+            &["home/.ssh"],
+            true,
+        )
+        .with_approved(vec![tree.path("home/.ssh")]),
+        Case::new(
             "a sibling of a file read earlier",
             &tree,
             &["home/.ssh/other"],

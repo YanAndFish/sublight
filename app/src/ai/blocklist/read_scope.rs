@@ -186,9 +186,10 @@ fn roots(
 
 /// Whether reading `paths` needs the user's approval. A path is read without asking when it lies
 /// under one of `roots`, or is one of `read_before`, where the files read earlier in the
-/// conversation resolved when they were read. A path is compared once its symlinks are resolved,
-/// so a link under a root that points out of it is outside. A path that cannot be placed (see
-/// [`placed`]) always asks.
+/// conversation resolved when they were read, while it is still a regular file: a directory put in
+/// its place would open what lies under it to a search. A path is compared once its symlinks are
+/// resolved, so a link under a root that points out of it is outside. A path that cannot be placed
+/// (see [`placed`]) always asks.
 fn needs_approval(
     paths: &[PathBuf],
     roots: &[PathBuf],
@@ -199,7 +200,7 @@ fn needs_approval(
             return true;
         };
         let under_root = roots.iter().any(|root| resolved.starts_with(root));
-        let read = read_before.is_some_and(|reads| reads.contains(&resolved));
+        let read = read_before.is_some_and(|reads| reads.contains(&resolved)) && resolved.is_file();
         !(under_root || read)
     })
 }

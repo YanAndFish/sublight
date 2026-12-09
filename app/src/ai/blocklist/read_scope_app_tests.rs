@@ -474,6 +474,61 @@ fn offline_a_file_read_once_and_then_replaced_by_a_link_asks_for_what_the_link_r
     });
 }
 
+/// An earlier read covers the file it read, not a directory put in its place, which a search
+/// would walk.
+async fn assert_a_file_read_once_and_then_replaced_by_a_directory_asks_for_a_search(
+    app: &mut App,
+    level: ActionPermission,
+) {
+    let _offline = override_offline(true);
+    let pane = logged_out_pane(app);
+    let (_project_dir, project) = directory_with_file("notes.txt");
+    let (_other_dir, other) = directory_with_file("config.txt");
+    set_working_directory(app, &pane.harness, &project);
+    set_read_files(app, &pane, level);
+    let config = other.join("config.txt");
+
+    assert_eq!(
+        queue_until_decided(app, &pane, read("first", &[&config])).await,
+        Outcome::Asked
+    );
+    approve(app, &pane, "first").await;
+    assert_eq!(
+        outcome(app, &pane, grep("grep_file", &config)).await,
+        Outcome::Ran
+    );
+
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("secret.txt"), "needle\n").unwrap();
+    assert_eq!(
+        outcome(app, &pane, grep("grep_directory", &config)).await,
+        Outcome::Asked
+    );
+}
+
+#[test]
+fn offline_agent_decides_asks_to_search_a_directory_that_replaced_a_file_read_earlier() {
+    App::test((), |mut app| async move {
+        assert_a_file_read_once_and_then_replaced_by_a_directory_asks_for_a_search(
+            &mut app,
+            ActionPermission::AgentDecides,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_to_search_a_directory_that_replaced_a_file_read_earlier() {
+    App::test((), |mut app| async move {
+        assert_a_file_read_once_and_then_replaced_by_a_directory_asks_for_a_search(
+            &mut app,
+            ActionPermission::AlwaysAsk,
+        )
+        .await;
+    });
+}
+
 /// Approving a read of a directory, which fails, must not open what lies under it.
 async fn assert_a_file_under_a_directory_approved_earlier_asks(
     app: &mut App,
