@@ -21,6 +21,7 @@ use crate::ai::blocklist::hooks::test_utils::{
 use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::auth::AuthStateProvider;
+use crate::terminal::model::session::{BootstrapSessionType, SessionId, SessionInfo};
 
 struct Pane {
     harness: HookTestApp,
@@ -503,6 +504,43 @@ fn offline_always_ask_asks_for_a_link_out_of_a_directory_approved_earlier() {
                 read("through_link", &[&approved.join("link_out/secret.txt")])
             )
             .await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// Its paths name files on another machine, so neither the working directory nor an earlier
+/// approval can be placed on this one.
+#[test]
+fn offline_a_remote_session_asks_for_every_read() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let session_id = SessionId::from(7);
+        pane.harness.sessions.update(&mut app, |sessions, _| {
+            sessions.register_session_for_test(
+                SessionInfo::new_for_test()
+                    .with_id(session_id)
+                    .with_session_type(BootstrapSessionType::WarpifiedRemote),
+            );
+        });
+        pane.harness.dispatcher.update(&mut app, |dispatcher, _| {
+            dispatcher.set_active_session_id(session_id);
+        });
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("inside", &[&project.join("notes.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, grep("grep_inside", &project)).await,
             Outcome::Asked
         );
     });
