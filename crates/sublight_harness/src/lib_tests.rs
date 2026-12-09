@@ -4554,7 +4554,7 @@ fn a_round_with_a_refused_command_and_an_unusable_call_is_named_for_the_command(
 }
 
 #[test]
-fn rounds_that_stream_nothing_waits_and_refusals_open_no_transaction() {
+fn rounds_that_stream_only_tool_calls_open_no_transaction() {
     let only_call = |id, command: &str| {
         let arguments = json!({ "command": command }).to_string();
         Canned::sse(&[
@@ -4568,27 +4568,47 @@ fn rounds_that_stream_nothing_waits_and_refusals_open_no_transaction() {
         ])
     };
     let harness = Harness::new(vec![only_call("call_x", "exit"), only_call("call_y", "ls")]);
+
     let events = harness.run(with_commands(first_request("go")));
+
     assert_eq!(added_calls(&events).len(), 1);
     assert_eq!(transaction_actions(&events), Vec::<&str>::new());
+}
 
+#[test]
+fn waiting_for_a_running_command_opens_no_transaction() {
     let harness = Harness::new(vec![running(RUN_ARGS)]);
     let (mut store, run_id) = command_started(&harness);
+
     let hop = send(
         &harness,
         &mut store,
         vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
     );
+
     assert_eq!(model_calls_made(&harness), 1, "the wait calls no model");
     assert_eq!(transaction_actions(&hop), Vec::<&str>::new());
+}
+
+#[test]
+fn a_request_refused_before_any_model_call_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
 
     let refused = collect(refuse(
         first_request("hi"),
         ResolveError::NoEndpointConfigured,
         harness.env(),
     ));
+
     assert_eq!(transaction_actions(&refused), Vec::<&str>::new());
+}
+
+#[test]
+fn an_unsupported_input_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
+
     let unsupported = harness.run(request(Vec::new(), "", code_review_input()));
+
     assert!(card(&unsupported).code.starts_with("unsupported_input"));
     assert_eq!(transaction_actions(&unsupported), Vec::<&str>::new());
 }

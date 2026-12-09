@@ -468,7 +468,7 @@ fn every_prefix_of_every_row_is_handled() {
 }
 
 #[test]
-fn generated_and_deeply_nested_input_is_handled() {
+fn generated_input_is_handled() {
     const ALPHABET: [char; 30] = [
         '(', ')', '{', '}', '[', ']', '$', '`', '"', '\'', '\\', '\n', ';', '&', '|', '<', '>',
         '#', ' ', '=', '-', '*', 'e', 'x', 'i', 't', '0', 'é', '你', '\0',
@@ -487,7 +487,10 @@ fn generated_and_deeply_nested_input_is_handled() {
             .collect();
         hazard(&input);
     }
+}
 
+#[test]
+fn deeply_nested_input_is_handled() {
     for unit in [
         "(",
         "$(",
@@ -503,16 +506,20 @@ fn generated_and_deeply_nested_input_is_handled() {
         hazard(&unit.repeat(100_000));
         hazard(&format!("{}exit", unit.repeat(1_000)));
     }
-    assert_eq!(
-        hazard(&format!("{}exit", "eval ".repeat(10_000))),
-        None,
-        "eval is followed a bounded number of levels"
-    );
-    assert_eq!(
-        hazard(&format!("{}exit", "{ ".repeat(10_000))).map(|found| found.hazard),
-        Some(Exits),
-        "braces do not nest the lexer"
-    );
+}
+
+#[test]
+fn eval_is_followed_a_bounded_number_of_levels() {
+    let command = format!("{}exit", "eval ".repeat(10_000));
+
+    assert_eq!(hazard(&command), None);
+}
+
+#[test]
+fn braces_do_not_nest_the_lexer() {
+    let command = format!("{}exit", "{ ".repeat(10_000));
+
+    assert_eq!(hazard(&command).map(|found| found.hazard), Some(Exits));
 }
 
 /// A row loses the session in a shell when `__alive__` never prints after it, a failing command
