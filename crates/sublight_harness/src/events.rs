@@ -15,6 +15,8 @@ use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
 };
 use api::response_event::stream_finished::{self, Reason, chat_gpt_subscription_error};
 use api::response_event::{ClientActions, StreamFinished, StreamInit, Type};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use instant::Instant;
 use prost_types::FieldMask;
 use warp_multi_agent_api as api;
@@ -155,7 +157,8 @@ impl Stamp {
     }
 }
 
-/// The messages that record the new inputs, each sharing the request's input context.
+/// The messages that record the new inputs, each sharing the request's input context. Only a query
+/// keeps the context's images.
 pub(crate) fn written_back(
     items: Vec<NewInput>,
     context: Option<&api::InputContext>,
@@ -168,7 +171,7 @@ pub(crate) fn written_back(
                 let query = *query;
                 stamp.message(Kind::UserQuery(api::message::UserQuery {
                     query: query.query,
-                    context: context.cloned(),
+                    context: context.map(query_context),
                     referenced_attachments: query.referenced_attachments,
                     mode: query.mode,
                     intended_agent: query.intended_agent,
@@ -182,11 +185,27 @@ pub(crate) fn written_back(
                 result,
             } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
                 tool_call_id,
-                context: context.cloned(),
+                context: context.map(|context| api::InputContext {
+                    images: Vec::new(),
+                    ..context.clone()
+                }),
                 result: Some(*result),
             })),
         })
         .collect()
+}
+
+/// `context` with each image stored as its bytes: the client sends an image as its base64 text, and
+/// encodes a stored one when it restores a conversation. Data that is no base64 text is stored as it
+/// came.
+fn query_context(context: &api::InputContext) -> api::InputContext {
+    let mut context = context.clone();
+    for image in &mut context.images {
+        if let Ok(bytes) = STANDARD.decode(&image.data) {
+            image.data = bytes;
+        }
+    }
+    context
 }
 
 pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {

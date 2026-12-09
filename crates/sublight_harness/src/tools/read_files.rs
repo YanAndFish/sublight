@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::{Tool, not_run};
+use crate::chat_completions::wire::{Image, ImageKind};
 
 pub(super) const TOOL: Tool = Tool {
     name: "read_files",
@@ -37,7 +38,8 @@ range.
 - If the user gives you a path, assume it is valid. Reading a file that does not exist is fine: you \
 get an error back.
 - Only files can be read, not directories.
-- Images and other binary files are not shown: the result gives their type and size.
+- PNG, JPEG, GIF and WebP images are shown, in a message that follows the result. Other binary \
+files are not shown: the result gives their type and size.
 - You can read several files in one call. Reading the files that are likely to be useful in one \
 batch is better than one call per file.";
 
@@ -330,10 +332,14 @@ fn render_files<'a>(
             Segment::Binary(file) => {
                 let path = file.file_path.as_str();
                 output.start(path);
+                let shown = match image_kind(&file.data) {
+                    Some(_) => "The image is shown in the message after the results.",
+                    None => "The contents are not shown.",
+                };
                 output.push(
                     LineKind::Note,
                     format!(
-                        "{}, {} bytes. The contents are not shown.",
+                        "{}, {} bytes. {shown}",
                         binary_kind(path, &file.data),
                         file.data.len()
                     ),
@@ -484,12 +490,33 @@ fn fits_alone(line: &Line) -> bool {
     header(line.path).len() + 1 + line.text.len() <= MAX_RESULT_BYTES
 }
 
-/// The kind of binary data, told by its first bytes, else by the file's extension.
-fn binary_kind(path: &str, data: &[u8]) -> String {
-    let kind = match data {
-        [0x89, b'P', b'N', b'G', ..] => "PNG image",
-        [0xFF, 0xD8, 0xFF, ..] => "JPEG image",
-        [b'G', b'I', b'F', b'8', ..] => "GIF image",
+/// The images among the files `outcome` returns, each with the path of its file.
+pub(super) fn images(outcome: &Outcome) -> Vec<(String, Image)> {
+    let Outcome::ReadFiles(api::ReadFilesResult {
+        result: Some(Read::AnyFilesSuccess(success)),
+    }) = outcome
+    else {
+        return Vec::new();
+    };
+    success
+        .files
+        .iter()
+        .filter_map(|file| {
+            let Some(Content::BinaryContent(binary)) = &file.content else {
+                return None;
+            };
+            let kind = image_kind(&binary.data)?;
+            Some((binary.file_path.clone(), Image::new(kind, &binary.data)))
+        })
+        .collect()
+}
+
+/// The kind of image `data` holds, told by its first bytes, when the model can be shown it.
+fn image_kind(data: &[u8]) -> Option<ImageKind> {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageKind::Png),
+        [0xFF, 0xD8, 0xFF, ..] => Some(ImageKind::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(ImageKind::Gif),
         [
             b'R',
             b'I',
@@ -504,9 +531,20 @@ fn binary_kind(path: &str, data: &[u8]) -> String {
             b'B',
             b'P',
             ..,
-        ] => "WebP image",
-        [b'%', b'P', b'D', b'F', ..] => "PDF document",
-        _ => {
+        ] => Some(ImageKind::WebP),
+        _ => None,
+    }
+}
+
+/// The kind of binary data, told by its first bytes, else by the file's extension.
+fn binary_kind(path: &str, data: &[u8]) -> String {
+    let kind = match (image_kind(data), data) {
+        (Some(ImageKind::Png), _) => "PNG image",
+        (Some(ImageKind::Jpeg), _) => "JPEG image",
+        (Some(ImageKind::Gif), _) => "GIF image",
+        (Some(ImageKind::WebP), _) => "WebP image",
+        (None, [b'%', b'P', b'D', b'F', ..]) => "PDF document",
+        (None, _) => {
             return match Path::new(path).extension().and_then(|ext| ext.to_str()) {
                 Some(extension) => format!("Binary file (.{extension})"),
                 None => "Binary file".to_owned(),

@@ -4903,3 +4903,148 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
         }
     }
 }
+
+/// The first bytes of a PNG file.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// [`PNG`] in base64, as the client sends an attached image.
+const PNG_BASE64: &str = "iVBORw0KGgo=";
+
+/// `input` with an image attached whose data is `data`.
+fn with_image(mut input: api::request::Input, data: &[u8]) -> api::request::Input {
+    input
+        .context
+        .get_or_insert_with(|| context("/repo", 1_700_000_000))
+        .images
+        .push(api::input_context::Image {
+            data: data.to_vec(),
+            mime_type: "image/png".to_owned(),
+        });
+    input
+}
+
+/// The URL of every image part in `messages`, in order.
+fn image_urls(messages: &[Value]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The images each stored message's context holds, as `(kind of message, data)`.
+fn stored_images<'a>(
+    messages: impl IntoIterator<Item = &'a api::Message>,
+) -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let (kind, context) = if let Some(Kind::UserQuery(query)) = &message.message {
+                ("query", query.context.as_ref())
+            } else if let Some(Kind::ToolCallResult(result)) = &message.message {
+                ("result", result.context.as_ref())
+            } else {
+                return None;
+            };
+            let images = context
+                .map(|context| {
+                    context
+                        .images
+                        .iter()
+                        .map(|image| image.data.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((kind, images))
+        })
+        .collect()
+}
+
+#[test]
+fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_query_alone() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["A logo."]),
+        answer(&["You are welcome."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(with_image(
+        inputs(
+            vec![
+                read_files_result(&id, &[("/repo/a.rs", "alpha\n")]),
+                UserInputKind::UserQuery(api::request::input::UserQuery {
+                    query: "and what is this?".to_owned(),
+                    ..Default::default()
+                }),
+            ],
+            None,
+        ),
+        PNG_BASE64.as_bytes(),
+    ))));
+    store.apply(&events);
+    let restored = store.restored();
+    harness.run(with_read_files(
+        restored.request(query_input("thanks", None)),
+    ));
+
+    assert_eq!(
+        stored_images(written_inputs(&events)),
+        [("result", vec![]), ("query", vec![PNG.to_vec()])]
+    );
+    let with_image = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        with_image.last().unwrap()["content"][1],
+        json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:image/png;base64,{PNG_BASE64}") }
+        })
+    );
+    assert!(
+        with_image.last().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("and what is this?")
+    );
+    let after_restore = chat_messages_sent(&harness, 2);
+    assert_eq!(
+        after_restore[..with_image.len()],
+        with_image[..],
+        "the next request rebuilds the same input from the stored bytes"
+    );
+    assert_eq!(
+        after_restore.last(),
+        Some(&json!({ "role": "user", "content": "thanks" })),
+        "a message without an image stays a plain string"
+    );
+}
+
+#[test]
+fn image_data_that_is_not_base64_text_is_stored_as_it_came() {
+    let cases: [(&[u8], &str); 2] = [(b"not base64!", "bm90IGJhc2U2NCE="), (&PNG, PNG_BASE64)];
+    for (data, sent) in cases {
+        let harness = Harness::new(vec![answer(&["ok"])]);
+
+        let events = harness.run(request(
+            vec![],
+            "",
+            with_image(query_input("look", None), data),
+        ));
+
+        assert!(is_done(&events));
+        let mut store = Store::default();
+        store.apply(&events);
+        assert_eq!(
+            stored_images(&store.root().messages),
+            [("query", vec![data.to_vec()])]
+        );
+        assert_eq!(
+            image_urls(&chat_messages_sent(&harness, 0)),
+            [format!("data:image/png;base64,{sent}")]
+        );
+    }
+}

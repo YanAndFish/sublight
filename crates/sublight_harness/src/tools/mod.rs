@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::client::StreamedCall;
-use crate::chat_completions::wire::{FinishReason, ToolDefinition};
+use crate::chat_completions::wire::{FinishReason, Image, ToolDefinition};
 use crate::server_data::ModelCall;
 use crate::shell_guard::ShellKind;
 use crate::{CommandSplitter, IdSource};
@@ -406,6 +406,14 @@ pub(crate) fn result_text(call: &ModelCall, outcome: Option<&Outcome>) -> String
                 log::debug!("A `{}` call has a result of another tool", call.name);
                 "The call returned a result that cannot be shown.".to_owned()
             }),
+    }
+}
+
+/// The images the model is shown with the result of `call`, each with the path of its file.
+pub(crate) fn result_images(call: &ModelCall, outcome: Option<&Outcome>) -> Vec<(String, Image)> {
+    match outcome {
+        Some(outcome) if call.name == read_files::TOOL.name => read_files::images(outcome),
+        Some(_) | None => Vec::new(),
     }
 }
 

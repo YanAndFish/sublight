@@ -8,16 +8,19 @@ use api::attachment::Value as AttachmentValue;
 use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
+use crate::chat_completions::wire::{Image, ImageKind, UserContent};
+
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
 /// them.
-const HARNESS_TAGS: [&str; 4] = [
+const HARNESS_TAGS: [&str; 5] = [
     "system-reminder",
     "environment",
     "attached_command",
     "selected_text",
+    "attached_files",
 ];
 
 /// Follows an answer that was cut off, when the model is called again on that history.
@@ -125,8 +128,9 @@ pub(crate) fn environment_message(context: &api::InputContext) -> Option<String>
     ))
 }
 
-/// The query followed by the command blocks and the text the user attached to it.
-pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
+/// The query followed by the command blocks, the text and the paths of the files the user attached
+/// to it, then the images. The model input leaves out an image it cannot show, and says so.
+pub(crate) fn query_message(query: &api::message::UserQuery) -> UserContent {
     let mut message = escape_harness_tags(&query.query);
     let mut referenced: Vec<_> = query
         .referenced_attachments
@@ -169,7 +173,72 @@ pub(crate) fn query_message(query: &api::message::UserQuery) -> String {
             escape_harness_tags(&selection.text)
         );
     }
-    message
+    push_files(&mut message, query);
+    let mut images = Vec::new();
+    let mut left_out = 0;
+    for image in query.context.iter().flat_map(|context| &context.images) {
+        match ImageKind::from_mime_type(&image.mime_type).filter(|_| !image.data.is_empty()) {
+            Some(kind) => images.push(Image::new(kind, &image.data)),
+            None => left_out += 1,
+        }
+    }
+    match left_out {
+        0 => {}
+        1 => message.push_str("\n\n[An attached image of an unsupported type was left out.]"),
+        count => {
+            let _ = write!(
+                message,
+                "\n\n[{count} attached images of an unsupported type were left out.]"
+            );
+        }
+    }
+    let mut content = UserContent::from(message);
+    for image in images {
+        content.push_image(image);
+    }
+    content
+}
+
+/// Adds the paths of the files the query references, sorted by reference. The client sends a path
+/// without the file's contents.
+fn push_files(message: &mut String, query: &api::message::UserQuery) {
+    let mut files: Vec<_> = query
+        .referenced_attachments
+        .iter()
+        .filter_map(|(reference, attachment)| {
+            let Some(AttachmentValue::FilePathReference(file)) = &attachment.value else {
+                return None;
+            };
+            Some((reference, file.file_path.as_str()))
+        })
+        .filter(|(_, path)| !path.is_empty())
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    files.sort_by_key(|(reference, _)| *reference);
+    let paths: Vec<_> = files
+        .into_iter()
+        .map(|(_, path)| escape_harness_tags(path))
+        .collect();
+    let _ = write!(
+        message,
+        "\n\n<attached_files>\nI attached these files. Read them with `read_files` when you need \
+         their contents.\n{}\n</attached_files>",
+        paths.join("\n")
+    );
+}
+
+/// The user message that shows the images the results of a round return, each after the path of
+/// its file.
+pub(crate) fn images_message(images: Vec<(String, Image)>) -> UserContent {
+    let mut content =
+        UserContent::from("[The images that read_files returned, each after its path.]".to_owned());
+    for (path, image) in images {
+        content.push_text(&format!("File: {}", escape_harness_tags(&path)));
+        content.push_image(image);
+    }
+    content
 }
 
 fn push_command(
@@ -218,7 +287,6 @@ pub(crate) fn ignored_context(query: &api::message::UserQuery) -> Vec<&'static s
             ("git", context.git.is_some()),
             ("skills", context.updated_skills_context.is_some()),
             ("lsp_servers", context.updated_lsp_servers_context.is_some()),
-            ("images", !context.images.is_empty()),
             ("files", !context.files.is_empty()),
         ];
         ignored.extend(
@@ -231,14 +299,15 @@ pub(crate) fn ignored_context(query: &api::message::UserQuery) -> Vec<&'static s
     for attachment in query.referenced_attachments.values() {
         #[allow(deprecated)]
         let kind = match &attachment.value {
-            Some(AttachmentValue::ExecutedShellCommand(_)) => continue,
+            Some(
+                AttachmentValue::ExecutedShellCommand(_) | AttachmentValue::FilePathReference(_),
+            ) => continue,
             Some(AttachmentValue::PlainText(_)) => "plain_text_attachment",
             Some(AttachmentValue::RunningShellCommand(_)) => "running_command_attachment",
             Some(AttachmentValue::DriveObject(_)) => "drive_object_attachment",
             Some(AttachmentValue::DiffHunk(_)) => "diff_hunk_attachment",
             Some(AttachmentValue::DiffSet(_)) => "diff_set_attachment",
             Some(AttachmentValue::DocumentContent(_)) => "document_attachment",
-            Some(AttachmentValue::FilePathReference(_)) => "file_reference_attachment",
             None => "unknown_attachment",
         };
         if !ignored.contains(&kind) {

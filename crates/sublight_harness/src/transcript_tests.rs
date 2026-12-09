@@ -35,7 +35,7 @@ fn output(text: &str) -> Kind {
 
 fn user(content: &str) -> ChatMessage {
     ChatMessage::User {
-        content: content.to_owned(),
+        content: content.to_owned().into(),
     }
 }
 
@@ -188,11 +188,16 @@ fn the_environment_and_the_query_of_a_turn_are_one_user_message() {
         }),
     )];
 
-    let messages = chat_messages("system".to_owned(), &history);
+    let sent = serde_json::to_value(chat_messages("system".to_owned(), &history)).unwrap();
 
-    let [ChatMessage::System { .. }, ChatMessage::User { content }] = messages.as_slice() else {
-        panic!("expected the system message and one user message, got {messages:?}");
+    let [system, user] = sent.as_array().unwrap().as_slice() else {
+        panic!("expected the system message and one user message, got {sent}");
     };
+    assert_eq!(
+        (&system["role"], &user["role"]),
+        (&json!("system"), &json!("user"))
+    );
+    let content = user["content"].as_str().unwrap();
     let (environment, query) = content.rsplit_once("\n\n").unwrap();
     assert!(
         environment.contains("Working directory: /repo"),
@@ -314,6 +319,78 @@ fn each_call_gets_one_tool_message_after_its_round_in_call_order() {
             assistant("Both read."),
             user("thanks"),
         ]
+    );
+}
+
+/// The first bytes of a PNG file, which are `iVBORw0KGgo=` in base64.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn binary_read(path: &str, data: &[u8]) -> Outcome {
+    Outcome::ReadFiles(api::ReadFilesResult {
+        result: Some(api::read_files_result::Result::AnyFilesSuccess(
+            api::read_files_result::AnyFilesSuccess {
+                files: vec![api::AnyFileContent {
+                    content: Some(api::any_file_content::Content::BinaryContent(
+                        api::BinaryFileContent {
+                            file_path: path.to_owned(),
+                            data: data.to_vec(),
+                        },
+                    )),
+                }],
+                failed_reads: Vec::new(),
+            },
+        )),
+    })
+}
+
+#[test]
+fn images_a_round_reads_follow_all_its_tool_messages_in_one_user_message() {
+    let history = [
+        message("r1", query("what do these hold?")),
+        message("r1", output("Let me look.")),
+        call("r1", "p-a", "call_a", "/repo/logo.png"),
+        call("r1", "p-b", "call_b", "/repo/b.rs"),
+        result("r2", "p-b", file_read("/repo/b.rs", "fn b() {}\n")),
+        result("r2", "p-a", binary_read("/repo/logo.png", &PNG)),
+        message("r2", output("A logo and a function.")),
+        message("r3", query("thanks")),
+    ];
+
+    let sent = serde_json::to_value(chat_messages("system".to_owned(), &history)).unwrap();
+
+    let calls_at = 2;
+    assert_eq!(sent[calls_at]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sent.as_array().unwrap()[calls_at + 1..],
+        [
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_a",
+                "content": "File: /repo/logo.png\nPNG image, 8 bytes. The image is shown in the \
+                            message after the results."
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /repo/b.rs\n1|fn b() {}" }),
+            json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "[The images that read_files returned, each after its path.]\n\n\
+                                 File: /repo/logo.png"
+                    },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } },
+                ]
+            }),
+            json!({ "role": "assistant", "content": "A logo and a function." }),
+            json!({ "role": "user", "content": "thanks" }),
+        ]
+    );
+    let just_read =
+        serde_json::to_value(chat_messages("system".to_owned(), &history[..6])).unwrap();
+    assert_eq!(
+        just_read.as_array().unwrap()[..],
+        sent.as_array().unwrap()[..calls_at + 4],
+        "the request that brings the results ends with the images"
     );
 }
 

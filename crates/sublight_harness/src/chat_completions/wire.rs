@@ -4,9 +4,14 @@
 use std::fmt;
 use std::ops::Add;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::ser::SerializeMap as _;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+
+/// What sets apart texts that one message joins: a blank line, as the client shows them apart.
+pub(crate) const PART_SEPARATOR: &str = "\n\n";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ChatMessage {
@@ -14,7 +19,7 @@ pub(crate) enum ChatMessage {
         content: String,
     },
     User {
-        content: String,
+        content: UserContent,
     },
     Assistant {
         content: String,
@@ -81,6 +86,163 @@ impl Serialize for ChatMessage {
             }
         }
         map.end()
+    }
+}
+
+/// The content of a user message: text, with images in between. Text that follows text joins it
+/// after [`PART_SEPARATOR`], so content without an image goes out as the plain string and content
+/// with one as a list of parts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UserContent {
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Part {
+    /// Never empty.
+    Text(String),
+    Image(Image),
+}
+
+impl UserContent {
+    /// Adds `text` at the end; empty text adds nothing.
+    pub(crate) fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.parts.last_mut() {
+            Some(Part::Text(last)) => {
+                last.push_str(PART_SEPARATOR);
+                last.push_str(text);
+            }
+            Some(Part::Image(_)) | None => self.parts.push(Part::Text(text.to_owned())),
+        }
+    }
+
+    pub(crate) fn push_image(&mut self, image: Image) {
+        self.parts.push(Part::Image(image));
+    }
+
+    /// Adds the parts of `other` at the end.
+    pub(crate) fn append(&mut self, other: Self) {
+        for part in other.parts {
+            match part {
+                Part::Text(text) => self.push_text(&text),
+                Part::Image(image) => self.push_image(image),
+            }
+        }
+    }
+}
+
+impl From<String> for UserContent {
+    fn from(text: String) -> Self {
+        let parts = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Part::Text(text)]
+        };
+        Self { parts }
+    }
+}
+
+impl Serialize for UserContent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.parts.as_slice() {
+            [] => serializer.serialize_str(""),
+            [Part::Text(text)] => serializer.serialize_str(text),
+            parts => parts.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for Part {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        match self {
+            Self::Text(text) => {
+                map.serialize_entry("type", "text")?;
+                map.serialize_entry("text", text)?;
+            }
+            Self::Image(image) => {
+                map.serialize_entry("type", "image_url")?;
+                map.serialize_entry("image_url", image)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Image {
+    kind: ImageKind,
+    /// The image's bytes in base64.
+    data: String,
+}
+
+impl Image {
+    pub(crate) fn new(kind: ImageKind, bytes: &[u8]) -> Self {
+        Self {
+            kind,
+            data: STANDARD.encode(bytes),
+        }
+    }
+}
+
+/// Serializes as the `image_url` member of an image part, whose `url` is a data URL.
+impl Serialize for Image {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct DataUrl<'a>(&'a Image);
+        impl Serialize for DataUrl<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let Image { kind, data } = self.0;
+                serializer.collect_str(&format_args!("data:{};base64,{data}", kind.mime_type()))
+            }
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("url", &DataUrl(self))?;
+        map.end()
+    }
+}
+
+/// Leaves the data out.
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("kind", &self.kind)
+            .field("base64_len", &self.data.len())
+            .finish()
+    }
+}
+
+/// The image formats the model input can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageKind {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+}
+
+impl ImageKind {
+    const ALL: [Self; 4] = [Self::Png, Self::Jpeg, Self::Gif, Self::WebP];
+
+    pub(crate) fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::WebP => "image/webp",
+        }
+    }
+
+    /// The kind `mime_type` names, in any case. The client also sends `image/jpg` for JPEG.
+    pub(crate) fn from_mime_type(mime_type: &str) -> Option<Self> {
+        if mime_type.eq_ignore_ascii_case("image/jpg") {
+            return Some(Self::Jpeg);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.mime_type().eq_ignore_ascii_case(mime_type))
     }
 }
 

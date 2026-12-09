@@ -310,19 +310,21 @@ fn failures_read_as_the_client_reports_them() {
 }
 
 #[test]
-fn binary_files_give_their_type_and_size_only() {
+fn binary_files_give_their_type_and_size_and_images_point_to_where_they_are_shown() {
     let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
     let text = rendered(
         vec![
             binary_file("/repo/logo.png", &png),
             binary_file("/repo/app.bin", &[0, 1, 2]),
+            binary_file("/repo/doc.pdf", b"%PDF-1.7"),
         ],
         &[],
     );
     assert_eq!(
         text,
-        "File: /repo/logo.png\nPNG image, 10 bytes. The contents are not shown.\n\nFile: \
-         /repo/app.bin\nBinary file (.bin), 3 bytes. The contents are not shown."
+        "File: /repo/logo.png\nPNG image, 10 bytes. The image is shown in the message after the \
+         results.\n\nFile: /repo/app.bin\nBinary file (.bin), 3 bytes. The contents are not \
+         shown.\n\nFile: /repo/doc.pdf\nPDF document, 8 bytes. The contents are not shown."
     );
 }
 
