@@ -58,7 +58,8 @@ pub(crate) fn agent_engine_context_flag(engine: AgentEngine) -> &'static str {
     }
 }
 
-fn engine_label(engine: AgentEngine) -> &'static str {
+/// The name of `engine` in the engine dropdown.
+pub(crate) fn engine_label(engine: AgentEngine) -> &'static str {
     match engine {
         AgentEngine::DirectModel => "Model endpoint",
         AgentEngine::ExternalAgent => "External agent",

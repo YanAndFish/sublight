@@ -67,7 +67,6 @@ fn stored_ask_question(app: &App) -> AskUserQuestionPermission {
     })
 }
 
-/// The choice the first-use bar shows as selected.
 fn shown_choice(
     app: &App,
     card: &ViewHandle<AskUserQuestionView>,
@@ -81,7 +80,8 @@ fn shown_choice(
     })
 }
 
-/// Whether the first-use bar has a choice for `permission`. Selects it if so.
+/// Whether the first-use bar has a choice for `permission`. The dropdown tells only by selecting
+/// it, so the selection is put back afterwards.
 fn offers_choice(
     app: &mut App,
     card: &ViewHandle<AskUserQuestionView>,
@@ -92,9 +92,15 @@ fn offers_choice(
         .read(app, |card, _| card.speedbump_dropdown.clone())
         .expect("the bar has its dropdown");
     dropdown.update(app, |dropdown, ctx| {
+        let shown = dropdown.selected_action();
         dropdown.set_selected_by_action(choice.clone(), ctx);
-    });
-    dropdown.read(app, |dropdown, _| dropdown.selected_action()) == Some(choice)
+        let offered = dropdown.selected_action() == Some(choice);
+        match shown {
+            Some(shown) => dropdown.set_selected_by_action(shown, ctx),
+            None => dropdown.set_selected_to_none(ctx),
+        }
+        offered
+    })
 }
 
 #[test]

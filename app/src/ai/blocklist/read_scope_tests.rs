@@ -1,7 +1,7 @@
 use std::collections::HashSet;
-use std::iter;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::{iter, slice};
 
 use tempfile::TempDir;
 
@@ -388,6 +388,13 @@ fn files_read_earlier_in_the_conversation_are_not_asked_again() {
         )
         .with_approved(vec![tree.path("home/.ssh")]),
         Case::new(
+            "a place read earlier that is now a directory",
+            &tree,
+            &["home/.ssh"],
+            true,
+        )
+        .with_approved(vec![tree.path("home/.ssh")]),
+        Case::new(
             "a sibling of a file read earlier",
             &tree,
             &["home/.ssh/other"],
@@ -513,6 +520,111 @@ fn the_allowlist_is_read_without_asking_where_its_entries_lead() {
     ];
     let mismatches = mismatches(cases);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// An entry is looked up at each read, so a link listed in it may have been pointed elsewhere since
+/// the user listed it.
+#[test]
+fn an_allowlist_entry_counts_only_as_a_directory_that_does_not_open_home_unless_named() {
+    let tree = Tree::new();
+    let to_home = tree.path("outside/to_home");
+    let to_root = tree.path("outside/to_root");
+    symlink(tree.path("home"), &to_home).unwrap();
+    symlink("/", &to_root).unwrap();
+    let cases = vec![
+        Case::new(
+            "an entry that is a file",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .with_allowlist(vec![tree.path("outside/file.txt")]),
+        Case::new(
+            "an entry that does not exist",
+            &tree,
+            &["outside/missing/new.txt"],
+            true,
+        )
+        .with_allowlist(vec![tree.path("outside/missing")]),
+        Case::new(
+            "a link to the home directory",
+            &tree,
+            &["home/notes.txt"],
+            true,
+        )
+        .with_allowlist(vec![to_home]),
+        Case::new(
+            "a link to the file system root",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .with_allowlist(vec![to_root]),
+        Case::new(
+            "the home directory as written",
+            &tree,
+            &["home/notes.txt"],
+            false,
+        )
+        .with_allowlist(vec![tree.path("home")]),
+        Case::new(
+            "an ancestor of the home directory as written",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(vec![tree.root.clone()]),
+        Case::new(
+            "the file system root as written",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(vec![PathBuf::from("/")]),
+        Case {
+            home: None,
+            ..Case::new(
+                "without a home directory, an entry as written",
+                &tree,
+                &["outside/file.txt"],
+                false,
+            )
+            .with_allowlist(vec![tree.path("outside")])
+        },
+        Case {
+            home: None,
+            ..Case::new(
+                "without a home directory, a link",
+                &tree,
+                &["home/project/src/main.rs"],
+                true,
+            )
+            .with_allowlist(vec![tree.path("outside/link_in")])
+        },
+    ]
+    .into_iter()
+    .map(|case| case.in_directory(None))
+    .collect();
+    let mismatches = mismatches(cases);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn an_allowlist_entry_that_leads_nowhere_is_not_a_root() {
+    let tree = Tree::new();
+    for entry in [
+        PathBuf::new(),
+        tree.path("home/project/dangling"),
+        tree.path("home/project/loop"),
+    ] {
+        let roots = roots(
+            None,
+            None,
+            Some(&tree.path("home")),
+            slice::from_ref(&entry),
+        );
+        assert!(roots.is_empty(), "{entry:?}: {roots:?}");
+    }
 }
 
 /// On a case-insensitive volume a path in other letter case names the same file, and resolving it
