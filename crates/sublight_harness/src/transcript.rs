@@ -32,8 +32,9 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// The input of a request's first model call repeats that of the previous request's first model
 /// call, less a closing cut-off reminder, and may add to the end of the last message it repeats: a
 /// query after a failed turn joins the failed turn's user message, and a resumed answer joins the
-/// answer it continues. The input of a later model call of a request, which adds a rejected round,
-/// is not repeated: the rejected round is withdrawn from the task.
+/// answer it continues. The input of a later model call of a request, which adds a rejected round
+/// or leaves out the images, is not repeated: the rejected round is withdrawn from the task, and
+/// the task keeps the images.
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
@@ -233,6 +234,30 @@ pub(crate) fn rejected_round(
             }),
     );
     messages
+}
+
+/// `messages` with [`prompt::IMAGE_NOT_ACCEPTED`] in place of each image, or `None` when they hold
+/// no image.
+pub(crate) fn without_images(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+    let has_images = messages.iter().any(|message| match message {
+        ChatMessage::User { content } => content.has_images(),
+        ChatMessage::System { .. } | ChatMessage::Assistant { .. } | ChatMessage::Tool { .. } => {
+            false
+        }
+    });
+    has_images.then(|| {
+        messages
+            .iter()
+            .map(|message| match message {
+                ChatMessage::User { content } => ChatMessage::User {
+                    content: content.with_images_as(prompt::IMAGE_NOT_ACCEPTED),
+                },
+                ChatMessage::System { .. }
+                | ChatMessage::Assistant { .. }
+                | ChatMessage::Tool { .. } => message.clone(),
+            })
+            .collect()
+    })
 }
 
 fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {

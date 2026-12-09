@@ -132,6 +132,22 @@ impl UserContent {
             }
         }
     }
+
+    pub(crate) fn has_images(&self) -> bool {
+        self.parts.iter().any(|part| matches!(part, Part::Image(_)))
+    }
+
+    /// The content with `text` in place of each image.
+    pub(crate) fn with_images_as(&self, text: &str) -> Self {
+        let mut replaced = Self::default();
+        for part in &self.parts {
+            match part {
+                Part::Text(part) => replaced.push_text(part),
+                Part::Image(_) => replaced.push_text(text),
+            }
+        }
+        replaced
+    }
 }
 
 impl From<String> for UserContent {

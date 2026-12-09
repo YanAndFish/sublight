@@ -5048,3 +5048,172 @@ fn image_data_that_is_not_base64_text_is_stored_as_it_came() {
         );
     }
 }
+
+/// A request with an attached image to an endpoint at `host`.
+fn image_request(host: &str) -> api::Request {
+    with_read_files(request_to(
+        provider(
+            &format!("http://{host}/v1"),
+            "",
+            CustomEndpointSchema::OpenaiChatCompletions,
+            &[(MODEL, CONFIG_KEY)],
+        ),
+        vec![],
+        "",
+        with_image(query_input("what is this?", None), PNG_BASE64.as_bytes()),
+    ))
+}
+
+#[test]
+fn an_endpoint_that_refuses_images_is_called_again_with_a_note_in_their_place() {
+    capture_logs();
+    const MARKER: &str = "image-reason-7f3a";
+    let harness = Harness::new(vec![
+        Canned::status(
+            400,
+            &error_body(&format!("image_url is not supported {MARKER}")),
+        ),
+        calling(&[("call_a", "read_files", "{")], "tool_calls"),
+        answer(&["I cannot see it."]),
+        answer(&["Still not."]),
+    ]);
+
+    let events = harness.run(image_request("image-refusal.test"));
+    let mut store = Store::default();
+    store.apply(&events);
+    harness.run(with_read_files(
+        store.request(query_input("and now?", None)),
+    ));
+
+    assert!(is_done(&events));
+    assert_eq!(stored_texts(&events), ["I cannot see it."]);
+    assert_eq!(
+        image_urls(&chat_messages_sent(&harness, 3)).len(),
+        1,
+        "the next request sends the image again"
+    );
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(image_urls(&sent[0]).len(), 1);
+    let user = sent[1][1]["content"].as_str().unwrap();
+    assert!(
+        user.ends_with(&format!("what is this?\n\n{}", prompt::IMAGE_NOT_ACCEPTED)),
+        "{user}"
+    );
+    assert_eq!(
+        sent[2][..sent[1].len()],
+        sent[1][..],
+        "later rounds keep the input without images"
+    );
+    assert!(image_urls(&sent[2]).is_empty());
+    let lines: Vec<_> = logged_lines()
+        .into_iter()
+        .filter(|line| line.contains("image-refusal.test"))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("DEBUG") && line.contains("calling again without images")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains(MARKER)),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_second_refusal_ends_with_the_card_for_it() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("image_url is not supported")),
+        Canned::status(400, &error_body("still refused")),
+    ]);
+
+    let events = harness.run(image_request("127.0.0.1:8123"));
+
+    let card = card(&events);
+    assert_eq!(card.code, "rejected");
+    assert_eq!(quoted_reason(card), Some("still refused"));
+    assert_eq!(harness.transport.requests().len(), 2);
+}
+
+#[test]
+fn a_refused_input_without_images_is_not_sent_again() {
+    let harness = Harness::new(vec![Canned::status(400, &error_body("bad request"))]);
+
+    let events = harness.run(first_request("no image here"));
+
+    assert_eq!(card(&events).code, "rejected");
+    assert_eq!(harness.transport.requests().len(), 1);
+}
+
+#[test]
+fn which_failures_send_an_input_with_images_again_without_them() {
+    let stream_error = || Canned::sse(&[json!({ "error": { "message": "upstream said no" } })]);
+    // The responses before an answer, and whether the input then goes again without images.
+    let cases = [
+        (vec![Canned::status(400, &error_body("bad image"))], true),
+        (vec![Canned::status(413, "payload too large")], true),
+        (vec![Canned::status(422, "{}")], true),
+        (vec![Canned::status(500, ""); 4], true),
+        (vec![stream_error(); 4], true),
+        (
+            vec![Canned::status(401, &error_body("invalid api key"))],
+            false,
+        ),
+        (vec![Canned::status(403, "forbidden")], false),
+        (
+            vec![Canned::status(
+                404,
+                r#"{"error":{"message":"no such model","code":"model_not_found"}}"#,
+            )],
+            false,
+        ),
+        (vec![Canned::status(404, "<html>Not Found</html>")], false),
+        (
+            vec![Canned::status(
+                400,
+                r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
+            )],
+            false,
+        ),
+        (vec![Canned::status(429, ""); 4], false),
+        (vec![Canned::status(408, ""); 4], false),
+        (
+            vec![Canned::Error(TransportError::ConnectionRefused)],
+            false,
+        ),
+        (vec![Canned::Error(TransportError::Timeout); 4], false),
+        (vec![Canned::sse(&[finish("content_filter")])], false),
+        (
+            vec![Canned::sse(&[
+                text("I see"),
+                json!({ "error": { "message": "upstream said no" } }),
+            ])],
+            false,
+        ),
+    ];
+    for (index, (failures, falls_back)) in cases.into_iter().enumerate() {
+        let attempts = failures.len();
+        let mut canned = failures;
+        canned.push(answer(&["Without the image."]));
+        let harness = Harness::new(canned);
+
+        let events = harness.run(image_request("127.0.0.1:8123"));
+
+        let sent: Vec<_> = harness
+            .transport
+            .bodies()
+            .iter()
+            .map(|body| image_urls(body["messages"].as_array().unwrap()).len())
+            .collect();
+        let expected = if falls_back {
+            [vec![1; attempts], vec![0]].concat()
+        } else {
+            vec![1; attempts]
+        };
+        assert_eq!(sent, expected, "case {index}");
+        assert_eq!(is_done(&events), falls_back, "case {index}");
+    }
+}

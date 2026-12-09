@@ -67,6 +67,32 @@ impl Failure {
         }
     }
 
+    /// Whether the endpoint may have refused what the model input holds, as one that takes no
+    /// images does: a client error that names neither the key, the address, the model nor the
+    /// input's length, a server error, or an error inside the stream that names no client error.
+    pub(crate) fn may_refuse_input(&self) -> bool {
+        match self {
+            Self::Rejected { status, .. } => (400..=499).contains(status),
+            Self::Unavailable {
+                status: Some(status),
+                ..
+            } => (500..=599).contains(status),
+            Self::Unavailable { status: None, .. } => true,
+            Self::ConnectionRefused
+            | Self::HostNotFound
+            | Self::ConnectFailed
+            | Self::Unauthorized { .. }
+            | Self::ModelNotFound { .. }
+            | Self::EndpointNotFound { .. }
+            | Self::ContextOverflow { .. }
+            | Self::ContentFiltered
+            | Self::NotAStream
+            | Self::Timeout
+            | Self::Incomplete
+            | Self::ReadFailed => false,
+        }
+    }
+
     pub(crate) fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Unavailable { retry_after, .. } => *retry_after,

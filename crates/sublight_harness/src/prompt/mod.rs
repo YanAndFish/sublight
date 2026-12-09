@@ -27,6 +27,10 @@ const HARNESS_TAGS: [&str; 5] = [
 pub(crate) const CUT_OFF_REMINDER: &str = "<system-reminder>Your previous response was cut off. \
      Continue from where it stopped, without repeating what you already wrote.</system-reminder>";
 
+/// Takes the place of each image in a model input sent again to an endpoint that refused it.
+pub(crate) const IMAGE_NOT_ACCEPTED: &str = "[An image was here. The model endpoint did not \
+                                              accept image input, so it is not shown.]";
+
 pub(crate) struct PromptValues<'a> {
     pub(crate) product_name: &'a str,
     pub(crate) model_name: &'a str,

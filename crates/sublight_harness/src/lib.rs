@@ -82,6 +82,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// A request whose results say a command the model ran is still running is answered with a read
 /// of that command and no model call, while the time the model expected it to take lasts.
 ///
+/// When the endpoint refuses a model input that holds images before any output, as one that takes
+/// no images does, the model is called once more with a note in place of each image, and the
+/// request's later model calls keep that input.
+///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
 /// when a model call finishes after a response from the endpoint. Transient responses later
 /// replaced by an unreachable retry, or cancelled before any output, leave the conversation
@@ -157,10 +161,12 @@ pub fn run(
                 card_context.host.clone(),
             ));
             let mut round = RoundOutput::default();
+            let mut streamed = false;
             let mut end = None;
             while let Some(event) = call.next().await {
                 match event {
                     CallEvent::Delta(delta) => {
+                        streamed = true;
                         if let Some(request_id) = pending_pin.take() {
                             let token =
                                 format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
@@ -181,7 +187,20 @@ pub fn run(
             }
             let finished = match outcome {
                 Ok(finished) => finished,
-                Err(failure) => break Ending::Failed(failure),
+                Err(failure) => {
+                    if !streamed
+                        && failure.may_refuse_input()
+                        && let Some(without_images) = transcript::without_images(&messages)
+                    {
+                        log::debug!(
+                            "Model call to {} failed with {failure:?}; calling again without images",
+                            card_context.host
+                        );
+                        messages = without_images;
+                        continue;
+                    }
+                    break Ending::Failed(failure);
+                }
             };
             if let Some(used) = finished.usage {
                 log::debug!(
