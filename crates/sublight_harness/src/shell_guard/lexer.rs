@@ -150,16 +150,15 @@ enum Redirect {
 enum Closer {
     End,
     Paren,
-    /// `;;` and its variants, or `esac` in command position.
-    CaseItem,
+    /// `;;` and its variants, or the case clause's closing word (`esac`, or zsh's `}`) in command
+    /// position.
+    CaseItem(&'static str),
 }
 
 enum State {
     /// At the start of a command, where a reserved word is one.
     Start,
     Simple(Pending),
-    /// After a compound command; what follows up to the separator is not a command.
-    AfterCompound,
 }
 
 struct Pending {
@@ -174,23 +173,26 @@ enum Reserved {
     Transparent,
     Time,
     Case,
-    /// `for` and `select`.
+    /// `for`, `select` and zsh's `foreach`.
     Loop,
     Function,
     /// `[[`.
     Conditional,
+    /// zsh's `repeat`, whose count comes before the command.
+    Repeat,
 }
 
 impl Reserved {
     fn of(word: &Word) -> Option<Self> {
         Some(match word.reserved()? {
             "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "{"
-            | "}" | "!" | "always" | "esac" => Self::Transparent,
+            | "}" | "!" | "always" | "esac" | "end" => Self::Transparent,
             "time" => Self::Time,
             "case" => Self::Case,
-            "for" | "select" => Self::Loop,
+            "for" | "select" | "foreach" => Self::Loop,
             "function" => Self::Function,
             "[[" => Self::Conditional,
+            "repeat" => Self::Repeat,
             _ => return None,
         })
     }
@@ -245,7 +247,7 @@ impl Lexer {
                 Token::Newline | Token::Separator => self.finish(&mut state, scope),
                 Token::CaseEnd => {
                     self.finish(&mut state, scope);
-                    if closer == Closer::CaseItem {
+                    if let Closer::CaseItem(_) = closer {
                         break;
                     }
                 }
@@ -276,7 +278,7 @@ impl Lexer {
                         self.finish(&mut state, scope);
                     }
                     match &mut state {
-                        State::Start if closer == Closer::CaseItem && word.is_reserved("esac") => {
+                        State::Start if matches!(closer, Closer::CaseItem(end) if word.is_reserved(end)) => {
                             self.push_back(start, Token::Word(word));
                             break;
                         }
@@ -285,7 +287,6 @@ impl Lexer {
                             pending.words.push(word);
                             pending.end = self.pos;
                         }
-                        State::AfterCompound => {}
                     }
                 }
             }
@@ -315,7 +316,7 @@ impl Lexer {
             }
             Some(Reserved::Case) => {
                 self.case_clause(scope);
-                State::AfterCompound
+                State::Start
             }
             Some(Reserved::Loop) => {
                 self.loop_head();
@@ -327,7 +328,11 @@ impl Lexer {
             }
             Some(Reserved::Conditional) => {
                 self.skip_conditional();
-                State::AfterCompound
+                State::Start
+            }
+            Some(Reserved::Repeat) => {
+                self.skip_word();
+                State::Start
             }
             None => State::Simple(Pending {
                 start,
@@ -343,14 +348,10 @@ impl Lexer {
             (State::Start, _) if self.peek(0) == Some('(') => {
                 self.pos += 1;
                 self.skip_arithmetic();
-                *state = State::AfterCompound;
             }
             // zsh's anonymous function, whose body follows and runs at once.
             (State::Start, Some(end)) => self.pos = end,
-            (State::Start, None) => {
-                self.list(Scope::Subshell, Closer::Paren);
-                *state = State::AfterCompound;
-            }
+            (State::Start, None) => self.list(Scope::Subshell, Closer::Paren),
             // A function definition; its body follows.
             (State::Simple(pending), Some(end)) if pending.words.len() == 1 => {
                 self.pos = end;
@@ -381,6 +382,14 @@ impl Lexer {
         }
     }
 
+    fn skip_word(&mut self) {
+        let token = self.next_token();
+        let start = self.token_start;
+        if !matches!(token, Token::Word(_)) {
+            self.push_back(start, token);
+        }
+    }
+
     fn skip_word_if(&mut self, text: &str) {
         let token = self.next_token();
         let start = self.token_start;
@@ -389,19 +398,21 @@ impl Lexer {
         }
     }
 
+    /// Reads `case word in … esac`, or zsh's `case word { … }`.
     fn case_clause(&mut self, scope: Scope) {
         let _subject = self.next_token();
-        loop {
+        let end = loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is_reserved("in") => break,
+                Token::Word(word) if word.is_reserved("in") => break "esac",
+                Token::Word(word) if word.is_reserved("{") => break "}",
                 _ => {}
             }
-        }
+        };
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is_reserved("esac") => return,
+                Token::Word(word) if word.is_reserved(end) => return,
                 Token::Newline | Token::Separator | Token::CaseEnd => continue,
                 Token::RParen => {}
                 Token::LParen | Token::Word(_) | Token::Redirect(_) => {
@@ -410,7 +421,7 @@ impl Lexer {
                     }
                 }
             }
-            self.list(scope, Closer::CaseItem);
+            self.list(scope, Closer::CaseItem(end));
         }
     }
 
