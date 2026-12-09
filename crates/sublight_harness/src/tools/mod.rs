@@ -25,6 +25,7 @@ use warp_multi_agent_api as api;
 use crate::chat_completions::client::StreamedCall;
 use crate::chat_completions::wire::{FinishReason, ToolDefinition};
 use crate::server_data::ModelCall;
+use crate::shell_guard::ShellKind;
 use crate::{CommandSplitter, IdSource};
 
 /// What the model reads for a call that has no result: the client sends none for a call the user
@@ -161,17 +162,18 @@ enum Problem {
 
 /// The actions for `calls`, in order, when every call can run; otherwise what the model reads
 /// for each call and why the round cannot run. A command is refused when it would end or break
-/// the user's shell session, or when `splitter` finds no command in it.
+/// the user's shell session, a session of `shell`, or when `splitter` finds no command in it.
 pub(crate) fn check(
     offered: &[&Tool],
     calls: &[ModelCall],
     finish_reason: Option<FinishReason>,
+    shell: ShellKind,
     splitter: &dyn CommandSplitter,
 ) -> Result<Vec<Action>, Rejected> {
     let mut called_once = HashSet::new();
     let checked: Vec<_> = calls
         .iter()
-        .map(|call| check_one(offered, call, finish_reason, splitter, &mut called_once))
+        .map(|call| check_one(offered, call, finish_reason, shell, splitter, &mut called_once))
         .collect();
     if checked.iter().all(Result::is_ok) {
         return Ok(checked.into_iter().flatten().collect());
@@ -188,7 +190,7 @@ pub(crate) fn check(
         .map(|checked| match checked {
             Ok(_) => NOT_RUN_WITH_THE_BATCH.to_owned(),
             Err(Problem::Unusable(text)) => text,
-            Err(Problem::Refused(refusal)) => command_guard::text(&refusal),
+            Err(Problem::Refused(refusal)) => command_guard::text(&refusal, shell),
         })
         .collect();
     Err(Rejected { texts, cause })
@@ -200,6 +202,7 @@ fn check_one(
     offered: &[&Tool],
     call: &ModelCall,
     finish_reason: Option<FinishReason>,
+    shell: ShellKind,
     splitter: &dyn CommandSplitter,
     called_once: &mut HashSet<&'static str>,
 ) -> Result<Action, Problem> {
@@ -229,7 +232,7 @@ fn check_one(
         ))
     })?;
     if let Action::RunShellCommand(run) = &action
-        && let Some(refusal) = command_guard::refusal(&run.command, splitter)
+        && let Some(refusal) = command_guard::refusal(&run.command, shell, splitter)
     {
         return Err(Problem::Refused(refusal));
     }

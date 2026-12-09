@@ -1,7 +1,7 @@
 //! Recognizes commands that would end or break the interactive shell session they are sent to.
 //!
-//! The session's shell may be bash, zsh or fish, so a command is flagged when bash or zsh would
-//! lose the session. The one exception keeps fish's `set -e NAME` usable; see [`set`].
+//! A command is flagged when bash or zsh would lose the session, whatever shell the session runs.
+//! The one exception keeps fish's `set -e NAME` usable in a session known to run fish; see [`set`].
 
 mod lexer;
 
@@ -57,14 +57,36 @@ const SIGNALS: [&str; 36] = [
     "POLL", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2", "PWR", "STKFLT",
 ];
 
-/// The first simple command in `command` that would end or break the shell session it runs in.
-pub(crate) fn hazard(command: &str) -> Option<Found> {
-    find(command, Scope::Current, 0)
+/// The shell a session runs, as the client names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
+    /// Another shell, or one the client did not name.
+    Unknown,
+}
+
+impl ShellKind {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "bash" => Self::Bash,
+            "zsh" => Self::Zsh,
+            "fish" => Self::Fish,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The first simple command in `command` that would end or break the shell session it runs in, a
+/// session of `shell`.
+pub(crate) fn hazard(command: &str, shell: ShellKind) -> Option<Found> {
+    find(command, Scope::Current, shell, 0)
 }
 
 /// Reads `source` with `#` starting a comment, as bash does, and when it holds a `#`, again with
 /// `#` as an ordinary character, as interactive zsh does by default.
-fn find(source: &str, scope: Scope, nesting: u8) -> Option<Found> {
+fn find(source: &str, scope: Scope, shell: ShellKind, nesting: u8) -> Option<Found> {
     let readings: &[Comments] = if source.contains('#') {
         &[Comments::On, Comments::Off]
     } else {
@@ -74,7 +96,7 @@ fn find(source: &str, scope: Scope, nesting: u8) -> Option<Found> {
         lexer::simple_commands(source, comments, scope)
             .into_iter()
             .find_map(|command| {
-                classify(&command, nesting).map(|hazard| Found {
+                classify(&command, shell, nesting).map(|hazard| Found {
                     hazard,
                     culprit: command.text,
                 })
@@ -82,21 +104,21 @@ fn find(source: &str, scope: Scope, nesting: u8) -> Option<Found> {
     })
 }
 
-fn classify(command: &Command, nesting: u8) -> Option<Hazard> {
+fn classify(command: &Command, shell: ShellKind, nesting: u8) -> Option<Hazard> {
     let words = command_words(&command.words)?;
     let (name, args) = words.split_first()?;
     let in_session = command.scope == Scope::Current;
     match name.literal()? {
         "exit" | "logout" | "bye" if in_session => Some(Hazard::Exits),
         "exec" if in_session => Some(Hazard::ReplacesShell),
-        "set" if in_session => set(args),
+        "set" if in_session => set(args, shell),
         "setopt" if in_session => setopt(args, false),
         "unsetopt" if in_session => setopt(args, true),
         "emulate" => emulate(args, command.scope, nesting),
         "shopt" if in_session => shopt(args),
-        "trap" if in_session => trap(args, nesting),
+        "trap" if in_session => trap(args, shell, nesting),
         "suspend" if in_session => Some(Hazard::KillsShell),
-        "eval" => eval(args, command.scope, nesting),
+        "eval" => eval(args, command.scope, shell, nesting),
         _ => kills_shell(words).then_some(Hazard::KillsShell),
     }
 }
@@ -305,14 +327,14 @@ enum Dialect {
     Zsh,
 }
 
-/// The hazard of `set` in bash or zsh. Fish's `set -e NAME`, which erases a variable, is let
-/// through, though bash and zsh would turn on errexit for it.
-fn set(args: &[Word]) -> Option<Hazard> {
+/// The hazard of `set` in bash or zsh. In a fish session, fish's `set -e NAME`, which erases a
+/// variable, is let through, though bash and zsh would turn on errexit for it.
+fn set(args: &[Word], shell: ShellKind) -> Option<Hazard> {
     [Dialect::Bash, Dialect::Zsh]
         .into_iter()
         .find_map(|dialect| {
             let (options, operands) = set_options(args, dialect);
-            if operands && erases_fish_variables(args) {
+            if shell == ShellKind::Fish && operands && erases_fish_variables(args) {
                 return None;
             }
             options.hazard()
@@ -328,7 +350,9 @@ fn set_options(args: &[Word], dialect: Dialect) -> (Options, bool) {
         let Some(text) = word.literal() else {
             return (options, true);
         };
-        if text == "--" || text == "-" {
+        // zsh reads any word that starts with `--` as `--`; bash refuses one longer than that as
+        // an invalid option and changes nothing.
+        if text.starts_with("--") || text == "-" {
             return (options, words.next().is_some());
         }
         let on = match text.chars().next() {
@@ -341,21 +365,24 @@ fn set_options(args: &[Word], dialect: Dialect) -> (Options, bool) {
     (options, false)
 }
 
-/// Whether the options of `set` are fish's `-e`, with its scope letters, which erases the
-/// variables named after them.
+/// Whether the options of `set` are fish's `-e` or `--erase`, with its scope options, which erases
+/// the variables named after them.
 fn erases_fish_variables(args: &[Word]) -> bool {
     let mut erases = false;
     for word in args {
-        let Some(letters) = word.literal().and_then(|text| text.strip_prefix('-')) else {
+        let Some(option) = word.literal().and_then(|text| text.strip_prefix('-')) else {
             break;
         };
-        if letters == "-" {
-            break;
+        match option.strip_prefix('-') {
+            Some("") => break,
+            Some("erase") => erases = true,
+            Some("global" | "local" | "universal" | "function") => {}
+            Some(_) => return false,
+            None if !option.is_empty() && option.chars().all(|letter| "eglUf".contains(letter)) => {
+                erases |= option.contains('e');
+            }
+            None => return false,
         }
-        if letters.is_empty() || !letters.chars().all(|letter| "eglUf".contains(letter)) {
-            return false;
-        }
-        erases |= letters.contains('e');
     }
     erases
 }
@@ -382,7 +409,7 @@ fn setopt(args: &[Word], unset: bool) -> Option<Hazard> {
 }
 
 /// The hazard of zsh's `emulate`: the [`Options`] it leaves on, which `csh` emulation starts with
-/// `nounset`, or what its `-c` code does, after which it restores every option.
+/// `nounset`, or what its `-c` code does in zsh, after which it restores every option.
 fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
     let own_options = args
         .iter()
@@ -410,7 +437,7 @@ fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
             _ => continue,
         };
         if &text[1..] == "c" {
-            return eval(slice::from_ref(words.next()?), scope, nesting);
+            return eval(slice::from_ref(words.next()?), scope, ShellKind::Zsh, nesting);
         }
         options.set_letters(&text[1..], on, Dialect::Zsh, &mut words);
     }
@@ -471,7 +498,7 @@ impl Trigger {
 
 /// The hazard of `trap` setting an action that would itself end or break the session on a
 /// [`Trigger`]: on every command it does so at the next one; on failures, at the next that fails.
-fn trap(args: &[Word], nesting: u8) -> Option<Hazard> {
+fn trap(args: &[Word], shell: ShellKind, nesting: u8) -> Option<Hazard> {
     let operands = match args.first().and_then(Word::literal) {
         Some("--") => &args[1..],
         Some(option) if option.len() > 1 && option.starts_with('-') => return None,
@@ -486,7 +513,7 @@ fn trap(args: &[Word], nesting: u8) -> Option<Hazard> {
     if nesting >= MAX_NESTING {
         return None;
     }
-    let hazard = find(&action.source(), Scope::Current, nesting + 1)?.hazard;
+    let hazard = find(&action.source(), Scope::Current, shell, nesting + 1)?.hazard;
     Some(match trigger {
         Trigger::EveryCommand => hazard,
         Trigger::Failure => Hazard::ExitsOnError,
@@ -495,7 +522,7 @@ fn trap(args: &[Word], nesting: u8) -> Option<Hazard> {
 
 /// The hazard of what `eval` runs: its arguments joined, as written. What an expansion in them
 /// holds is not known, so it stays an expansion.
-fn eval(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
+fn eval(args: &[Word], scope: Scope, shell: ShellKind, nesting: u8) -> Option<Hazard> {
     if nesting >= MAX_NESTING {
         return None;
     }
@@ -504,7 +531,7 @@ fn eval(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
         _ => args,
     };
     let code = args.iter().map(Word::source).collect::<Vec<_>>().join(" ");
-    find(&code, scope, nesting + 1).map(|found| found.hazard)
+    find(&code, scope, shell, nesting + 1).map(|found| found.hazard)
 }
 
 /// Whether the command signals the shell, its parent or every process, by pid or by name.

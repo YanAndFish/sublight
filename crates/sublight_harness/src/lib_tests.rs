@@ -4780,3 +4780,74 @@ fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model()
         "{text}"
     );
 }
+
+/// Bash and zsh turn on errexit for `set -e VAR`, which fish reads as erasing `VAR`. Only the latest
+/// context that names a shell tells which the session runs.
+#[test]
+fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names_fish() {
+    let naming = |shell: Option<&str>| {
+        shell.map(|name| api::InputContext {
+            shell: Some(api::input_context::Shell {
+                name: name.to_owned(),
+                version: String::new(),
+            }),
+            ..Default::default()
+        })
+    };
+    // The shell named by the first request, then by the second, whether the command runs, and
+    // whether the model hears how fish erases a variable when it does not.
+    let cases = [
+        (Some("zsh"), Some("fish"), true, false),
+        (Some("fish"), None, true, false),
+        (Some("fish"), Some("zsh"), false, false),
+        (None, None, false, true),
+    ];
+    for (earlier, latest, runs, hears_erase) in cases {
+        let case = format!("{earlier:?} then {latest:?}");
+        let harness = Harness::new(vec![
+            answer(&["Hello."]),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        store.apply(&harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("hi", naming(earlier)),
+        ))));
+
+        let events = harness.run(with_commands(
+            store.request(query_input("erase VAR", naming(latest))),
+        ));
+
+        assert!(is_done(&events), "{case}");
+        let dispatched: Vec<_> = added_calls(&events)
+            .into_iter()
+            .filter_map(|(_, recorded)| recorded)
+            .collect();
+        if runs {
+            assert_eq!(
+                dispatched,
+                [model_call(
+                    "call_x",
+                    "run_shell_command",
+                    r#"{"command":"set -e VAR"}"#
+                )],
+                "{case}"
+            );
+            assert_eq!(model_calls_made(&harness), 2, "{case}");
+        } else {
+            assert!(dispatched.is_empty(), "{case}");
+            let reason = only_tool_text(&harness);
+            assert!(
+                reason.contains("`set -e VAR` would make the user's shell exit"),
+                "{case}: {reason}"
+            );
+            assert_eq!(
+                reason.contains("`set --erase NAME`"),
+                hears_erase,
+                "{case}: {reason}"
+            );
+        }
+    }
+}

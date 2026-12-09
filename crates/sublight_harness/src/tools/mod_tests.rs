@@ -34,6 +34,8 @@ const GREP: Tool = Tool {
     no_result: not_run,
 };
 
+const ZSH: ShellKind = ShellKind::Zsh;
+
 fn call(name: &str, arguments: &str) -> ModelCall {
     ModelCall {
         id: format!("call_{name}"),
@@ -119,11 +121,12 @@ fn a_batch_asks_the_user_once() {
             .to_string(),
     };
 
-    assert!(check(&offered, &[ask("call_1", "Which?")], None, &FakeSplitter).is_ok());
+    assert!(check(&offered, &[ask("call_1", "Which?")], None, ZSH, &FakeSplitter).is_ok());
     let errors = check(
         &offered,
         &[ask("call_1", "Which?"), ask("call_2", "And which?")],
         Some(FinishReason::ToolCalls),
+        ZSH,
         &FakeSplitter,
     )
     .unwrap_err()
@@ -209,6 +212,7 @@ fn a_tool_the_client_did_not_declare_is_refused_like_an_unknown_one() {
         &[&GREP],
         &calls,
         Some(FinishReason::ToolCalls),
+        ZSH,
         &FakeSplitter,
     )
     .unwrap_err()
@@ -308,7 +312,7 @@ fn calls_that_all_parse_become_their_actions_in_order() {
         call("grep", r#"{"q": "second"}"#),
     ];
 
-    let actions = check(&[&GREP], &calls, None, &FakeSplitter).unwrap();
+    let actions = check(&[&GREP], &calls, None, ZSH, &FakeSplitter).unwrap();
 
     let queries: Vec<_> = actions
         .iter()

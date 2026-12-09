@@ -41,6 +41,7 @@ use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
 use server_data::{ModelCall, ServerData};
+use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
@@ -145,6 +146,7 @@ pub fn run(
             .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
             .map(|call| call.id)
             .collect();
+        let shell = session_shell(&history);
         let ending = loop {
             let http_request =
                 client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
@@ -199,7 +201,7 @@ pub fn run(
                 break Ending::Done(Vec::new());
             }
             let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
-            match tools::check(&offered, &calls, finished.finish_reason, &*env.splitter) {
+            match tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter) {
                 Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
                 Err(rejected) => {
                     if rejected_rounds == MAX_REJECTED_ROUNDS {
@@ -509,6 +511,25 @@ fn prepare(
             hop,
         }),
     )
+}
+
+/// The shell the session runs, as the latest input context that names one says.
+fn session_shell(history: &[api::Message]) -> ShellKind {
+    history
+        .iter()
+        .rev()
+        .filter_map(|message| {
+            if let Some(MessageKind::UserQuery(query)) = &message.message {
+                query.context.as_ref()
+            } else if let Some(MessageKind::ToolCallResult(result)) = &message.message {
+                result.context.as_ref()
+            } else {
+                None
+            }
+        })
+        .filter_map(|context| context.shell.as_ref())
+        .find(|shell| !shell.name.is_empty())
+        .map_or(ShellKind::Unknown, |shell| ShellKind::from_name(&shell.name))
 }
 
 fn log_ignored_context(written: &[api::Message]) {
