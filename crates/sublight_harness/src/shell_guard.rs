@@ -6,7 +6,8 @@
 
 mod lexer;
 
-use std::iter;
+use std::iter::{self, Peekable};
+use std::slice;
 
 use lexer::{Command, Comments, Part, Scope, Word};
 
@@ -86,6 +87,7 @@ fn classify(command: &Command, nesting: u8) -> Option<Hazard> {
         "set" if in_session && set_exits_on_error(args) => Some(Hazard::ExitsOnError),
         "setopt" if in_session && setopt_exits_on_error(args, false) => Some(Hazard::ExitsOnError),
         "unsetopt" if in_session && setopt_exits_on_error(args, true) => Some(Hazard::ExitsOnError),
+        "emulate" => emulate(args, command.scope, nesting),
         "shopt" if in_session && shopt_exits_on_error(args) => Some(Hazard::ExitsOnError),
         "trap" if in_session && trap_exits_on_error(args, nesting) => Some(Hazard::ExitsOnError),
         "suspend" if in_session => Some(Hazard::KillsShell),
@@ -197,63 +199,150 @@ impl OnError {
             _ => {}
         }
     }
+
+    /// Applies a cluster of option letters that followed `-` (`on`) or `+`, taking the name of `o`
+    /// as `dialect` does, from the cluster or from `words`.
+    fn set_letters<'a>(
+        &mut self,
+        letters: &'a str,
+        on: bool,
+        dialect: Dialect,
+        words: &mut Peekable<slice::Iter<'a, Word>>,
+    ) {
+        for (index, letter) in letters.char_indices() {
+            if letter != 'o' {
+                self.set_letter(letter, on);
+                continue;
+            }
+            let glued = &letters[index + 1..];
+            let name = match dialect {
+                Dialect::Zsh if !glued.is_empty() => {
+                    self.set_named(glued, on);
+                    return;
+                }
+                Dialect::Zsh => words.next(),
+                Dialect::Bash => words.next_if(|word| {
+                    !word
+                        .literal()
+                        .is_some_and(|text| text.starts_with(['-', '+']))
+                }),
+            };
+            if let Some(name) = name.and_then(Word::literal) {
+                self.set_named(name, on);
+            }
+        }
+    }
 }
 
-/// Whether `set` turns on an option of [`OnError`]. A `set` with operands is let through:
-/// fish's `set -e NAME` erases a variable, though bash and zsh would turn on errexit for it.
+/// How a shell reads the name of `o` in a cluster of option letters.
+#[derive(Clone, Copy)]
+enum Dialect {
+    /// From the next word, unless it starts with `-` or `+`; the letters after `o` go on.
+    Bash,
+    /// From the rest of the cluster, or the next word when nothing follows `o`.
+    Zsh,
+}
+
+/// Whether `set` turns on an option of [`OnError`] in bash or zsh. Fish's `set -e NAME`, which
+/// erases a variable, is let through, though bash and zsh would turn on errexit for it.
 fn set_exits_on_error(args: &[Word]) -> bool {
+    [Dialect::Bash, Dialect::Zsh].into_iter().any(|dialect| {
+        let (options, operands) = set_options(args, dialect);
+        options.any() && !(operands && erases_fish_variables(args))
+    })
+}
+
+/// What `set` does to the options of [`OnError`] as `dialect` reads it, and whether operands
+/// follow its options.
+fn set_options(args: &[Word], dialect: Dialect) -> (OnError, bool) {
     let mut options = OnError::default();
-    let mut words = args.iter();
+    let mut words = args.iter().peekable();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
-            return false;
+            return (options, true);
         };
         if text == "--" || text == "-" {
-            return words.next().is_none() && options.any();
+            return (options, words.next().is_some());
         }
         let on = match text.chars().next() {
             Some('-') => true,
             Some('+') => false,
-            _ => return false,
+            _ => return (options, true),
         };
-        for letter in text.chars().skip(1) {
-            if letter == 'o' {
-                if let Some(name) = words.next().and_then(Word::literal) {
-                    options.set_named(name, on);
-                }
-            } else {
-                options.set_letter(letter, on);
-            }
-        }
+        options.set_letters(&text[1..], on, dialect, &mut words);
     }
-    options.any()
+    (options, false)
+}
+
+/// Whether the options of `set` are fish's `-e`, with its scope letters, which erases the
+/// variables named after them.
+fn erases_fish_variables(args: &[Word]) -> bool {
+    let mut erases = false;
+    for word in args {
+        let Some(letters) = word.literal().and_then(|text| text.strip_prefix('-')) else {
+            break;
+        };
+        if letters == "-" {
+            break;
+        }
+        if letters.is_empty() || !letters.chars().all(|letter| "eglUf".contains(letter)) {
+            return false;
+        }
+        erases |= letters.contains('e');
+    }
+    erases
 }
 
 /// Whether zsh's `setopt`, or `unsetopt` when `unset` holds, turns on an option of [`OnError`].
 fn setopt_exits_on_error(args: &[Word], unset: bool) -> bool {
     let mut options = OnError::default();
-    let mut words = args.iter();
+    let mut words = args.iter().peekable();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
             continue;
         };
         match text.chars().next() {
             Some(sign @ ('-' | '+')) if text.len() > 1 => {
-                let on = (sign == '-') != unset;
-                for letter in text.chars().skip(1) {
-                    if letter == 'o' {
-                        if let Some(name) = words.next().and_then(Word::literal) {
-                            options.set_named(name, on);
-                        }
-                    } else {
-                        options.set_letter(letter, on);
-                    }
-                }
+                options.set_letters(&text[1..], (sign == '-') != unset, Dialect::Zsh, &mut words);
             }
             _ => options.set_named(text, !unset),
         }
     }
     options.any()
+}
+
+/// The hazard of zsh's `emulate`: the options of [`OnError`] it leaves on, which `csh` emulation
+/// starts with `nounset`, or what its `-c` code does, after which it restores every option.
+fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
+    let own_options = args
+        .iter()
+        .take_while(|word| {
+            word.literal().is_some_and(|text| {
+                text.len() > 1 && text.starts_with('-') && text[1..].chars().all(|c| "lLR".contains(c))
+            })
+        })
+        .count();
+    let mut words = args[own_options..].iter().peekable();
+    let shell = words.next()?.literal()?;
+    let mut options = OnError {
+        nounset: shell.strip_prefix('r').unwrap_or(shell).starts_with('c'),
+        ..OnError::default()
+    };
+    while let Some(word) = words.next() {
+        let Some(text) = word.literal() else {
+            continue;
+        };
+        let on = match text.chars().next() {
+            Some('-') => true,
+            Some('+') => false,
+            _ => continue,
+        };
+        if &text[1..] == "c" {
+            return eval(slice::from_ref(words.next()?), scope, nesting);
+        }
+        options.set_letters(&text[1..], on, Dialect::Zsh, &mut words);
+    }
+    (scope == Scope::Current && options.any()).then_some(Hazard::ExitsOnError)
 }
 
 /// Whether bash's `shopt -s -o` turns on an option of [`OnError`].
