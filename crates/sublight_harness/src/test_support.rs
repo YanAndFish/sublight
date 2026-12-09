@@ -24,7 +24,10 @@ use warp_multi_agent_api as api;
 
 use crate::endpoint::{ResolvedEndpoint, take_selected};
 use crate::server_data::{ModelCall, ServerData};
-use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
+use crate::{
+    Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
+    TransportError,
+};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -295,6 +298,16 @@ impl IdSource for CountingIds {
     }
 }
 
+/// Finds a command in a line that holds a letter or a digit. The client's splitter finds none in
+/// lines made only of separators, redirections and empty substitutions, such as `>{}` or `$(())`.
+pub(crate) struct FakeSplitter;
+
+impl CommandSplitter for FakeSplitter {
+    fn finds_command(&self, command: &str) -> bool {
+        command.chars().any(char::is_alphanumeric)
+    }
+}
+
 pub(crate) struct Harness {
     pub(crate) transport: Arc<FakeTransport>,
     pub(crate) clock: Arc<FakeClock>,
@@ -321,6 +334,7 @@ impl Harness {
             product_name: PRODUCT.to_owned(),
             user_agent: "test-agent/1.0".to_owned(),
             settings_url: self.settings_url.clone(),
+            splitter: Arc::new(FakeSplitter),
         }
     }
 
@@ -648,6 +662,9 @@ pub(crate) fn inits(events: &[api::ResponseEvent]) -> Vec<&StreamInit> {
         .collect()
 }
 
+/// The stream's `StreamFinished`, after checking that it is the last event and that every
+/// transaction opened before it is closed, without nesting: a transaction left open runs on into
+/// the next request, whose rollback then breaks the conversation.
 pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
     let finished: Vec<_> = events
         .iter()
@@ -657,6 +674,16 @@ pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
         })
         .collect();
     assert_eq!(finished.len(), 1, "exactly one StreamFinished");
+    let mut open = false;
+    for kind in transaction_actions(events) {
+        match kind {
+            "begin" => assert!(!open, "a transaction opens while another is open"),
+            "commit" | "rollback" => assert!(open, "a {kind} closes no open transaction"),
+            other => unreachable!("{other}"),
+        }
+        open = kind == "begin";
+    }
+    assert!(!open, "the stream finishes with a transaction open");
     match events.last().and_then(|event| event.r#type.as_ref()) {
         Some(Type::Finished(finished)) => finished,
         other => panic!("the stream ends with StreamFinished, got {other:?}"),
@@ -697,15 +724,28 @@ pub(crate) fn shape(events: &[api::ResponseEvent]) -> Vec<&'static str> {
                 .iter()
                 .map(|action| match &action.action {
                     Some(Action::CreateTask(_)) => "create_task",
+                    Some(Action::AddMessagesToTask(add)) if add.messages.is_empty() => {
+                        "add_nothing"
+                    }
                     Some(Action::AddMessagesToTask(_)) => "add_messages",
                     Some(Action::AppendToMessageContent(_)) => "append",
                     Some(Action::UpdateTaskMessage(_)) => "update_message",
+                    Some(Action::BeginTransaction(_)) => "begin",
+                    Some(Action::CommitTransaction(_)) => "commit",
+                    Some(Action::RollbackTransaction(_)) => "rollback",
                     _ => "other_action",
                 })
                 .collect(),
             Some(Type::Finished(_)) => vec!["finished"],
             None => vec!["empty"],
         })
+        .collect()
+}
+
+pub(crate) fn transaction_actions(events: &[api::ResponseEvent]) -> Vec<&'static str> {
+    shape(events)
+        .into_iter()
+        .filter(|kind| matches!(*kind, "begin" | "commit" | "rollback"))
         .collect()
 }
 
@@ -742,6 +782,13 @@ pub(crate) struct Store {
     pub(crate) tasks: Vec<api::Task>,
 }
 
+/// A task as a transaction found it.
+enum SavedTask {
+    Existing(api::Task),
+    /// A task the transaction created.
+    New(String),
+}
+
 impl Store {
     pub(crate) fn apply(&mut self, events: &[api::ResponseEvent]) {
         let first = init(events);
@@ -757,17 +804,33 @@ impl Store {
         );
         self.token = inits.last().map(|init| init.conversation_id.clone());
         finished(events);
+        let mut transaction = None;
         for action in actions(events) {
             match action {
+                Action::BeginTransaction(_) => transaction = Some(Vec::new()),
+                Action::CommitTransaction(_) => transaction = None,
+                Action::RollbackTransaction(_) => {
+                    for saved in transaction.take().unwrap_or_default() {
+                        match saved {
+                            SavedTask::Existing(task) => {
+                                let id = task.id.clone();
+                                *self.task(&id) = task;
+                            }
+                            SavedTask::New(id) => self.tasks.retain(|task| task.id != id),
+                        }
+                    }
+                }
                 Action::CreateTask(create) => {
                     let task = create.task.clone().expect("CreateTask carries a task");
                     assert!(
                         task.dependencies.is_some() || self.tasks.is_empty(),
                         "a second root CreateTask deletes the root task"
                     );
+                    self.checkpoint(&mut transaction, &task.id);
                     self.tasks.push(task);
                 }
                 Action::AddMessagesToTask(add) => {
+                    self.checkpoint(&mut transaction, &add.task_id);
                     self.task(&add.task_id)
                         .messages
                         .extend(add.messages.clone());
@@ -792,6 +855,25 @@ impl Store {
                 }
                 other => panic!("unexpected action {other:?}"),
             }
+        }
+    }
+
+    /// Saves the task `task_id` to the open transaction, as the client does the first time a
+    /// transaction creates a task or adds messages to it. A rollback restores what was saved;
+    /// appends and replacements save nothing.
+    fn checkpoint(&self, transaction: &mut Option<Vec<SavedTask>>, task_id: &str) {
+        let Some(saved) = transaction else {
+            return;
+        };
+        let already_saved = saved.iter().any(|saved| match saved {
+            SavedTask::Existing(task) => task.id == task_id,
+            SavedTask::New(id) => id == task_id,
+        });
+        if !already_saved {
+            saved.push(match self.tasks.iter().find(|task| task.id == task_id) {
+                Some(task) => SavedTask::Existing(task.clone()),
+                None => SavedTask::New(task_id.to_owned()),
+            });
         }
     }
 

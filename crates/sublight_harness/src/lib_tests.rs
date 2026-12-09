@@ -148,8 +148,10 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "create_task",
             "add_messages",
             "init",
+            "begin",
             "add_messages",
             "append",
+            "commit",
             "finished"
         ]
     );
@@ -2035,10 +2037,12 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "create_task",
                 "add_messages",
                 "init",
+                "begin",
                 "add_messages",
                 "append",
                 "update_message",
                 "add_messages",
+                "commit",
                 "finished"
             ],
             "{field}"
@@ -2071,7 +2075,13 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
 
     assert_eq!(
         shape(&events)[4..],
-        ["add_messages", "update_message", "finished"]
+        [
+            "begin",
+            "add_messages",
+            "update_message",
+            "commit",
+            "finished"
+        ]
     );
 }
 
@@ -2134,7 +2144,12 @@ fn with_read_files(request: api::Request) -> api::Request {
 /// A round that streams "Let me look." and then `calls`, each `(id, name, arguments)` in one
 /// piece, ending with `finish_reason`.
 fn calling(calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
-    let mut payloads = vec![text("Let me look.")];
+    calling_after("Let me look.", calls, finish_reason)
+}
+
+/// A round that streams `before` and then `calls` as [`calling`] does.
+fn calling_after(before: &str, calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
+    let mut payloads = vec![text(before)];
     for (index, (id, name, arguments)) in (0u64..).zip(calls) {
         payloads.push(call_pieces(&[(
             Some(index),
@@ -2507,7 +2522,11 @@ fn calls_that_cannot_run_are_not_dispatched_and_the_model_hears_why() {
             added_calls(&events).is_empty(),
             "{case}: nothing is dispatched"
         );
-        assert_eq!(stored_texts(&events), ["Let me look.", "Sorry."], "{case}");
+        assert_eq!(
+            stored_texts(&events),
+            ["Sorry."],
+            "{case}: the rejected round is withdrawn"
+        );
         let first = chat_messages_sent(&harness, 0);
         let second = chat_messages_sent(&harness, 1);
         assert_eq!(second[..first.len()], first[..], "{case}");
@@ -2564,7 +2583,8 @@ fn a_valid_call_in_a_rejected_batch_is_asked_for_again() {
         &json!({
             "role": "tool",
             "tool_call_id": "call_a",
-            "content": "Not run: another call in this batch was invalid. Send this call again."
+            "content": "Not run: another call in this batch was refused, so no call in it ran. \
+                        Send this call again."
         })
     );
     assert_eq!(replies[1]["tool_call_id"], "call_b");
@@ -2592,14 +2612,14 @@ fn a_round_after_a_rejected_one_dispatches_its_calls() {
         calls[0].1,
         Some(model_call("call_b", "read_files", READ_ARGS))
     );
-    assert_eq!(stored_texts(&events), ["Let me look.", "Again."]);
+    assert_eq!(stored_texts(&events), ["Again."]);
 }
 
-/// A rejected round lives only in the memory of its request: its calls and their errors are not
-/// stored, and its text joins the text of the round that follows. So the next request's input
-/// extends the first model input of the request before it, but not the input of its repair call.
+/// A rejected round lives only in the memory of its request: it is withdrawn from the task, text
+/// included. So the next request's input extends the first model input of the request before it,
+/// but not the input of its repair call.
 #[test]
-fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_rejected_calls() {
+fn the_request_after_a_rejected_round_extends_the_first_input_without_the_rejected_round() {
     let harness = Harness::new(vec![
         calling(&[("call_a", "read_files", "{}")], "tool_calls"),
         read_files_round("call_b", "Again.", READ_ARGS),
@@ -2623,12 +2643,19 @@ fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_reje
         !sent[2].starts_with(&sent[1]),
         "the repair call's input is not repeated"
     );
+    assert!(
+        !sent[2]
+            .iter()
+            .any(|message| message.to_string().contains("Let me look.")),
+        "the rejected round's text is gone: {:#?}",
+        sent[2]
+    );
     assert_eq!(
         sent[2][sent[0].len()..],
         [
             json!({
                 "role": "assistant",
-                "content": "Let me look.\n\nAgain.",
+                "content": "Again.",
                 "tool_calls": [{
                     "id": "call_b",
                     "type": "function",
@@ -2642,16 +2669,32 @@ fn the_request_after_a_rejected_round_extends_the_first_input_and_drops_the_reje
 
 #[test]
 fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
-    let bad = || calling(&[("call_x", "read_files", "{}")], "tool_calls");
-    let harness = Harness::new(vec![bad(), bad(), bad()]);
+    let bad = |before| calling_after(before, &[("call_x", "read_files", "{}")], "tool_calls");
+    let harness = Harness::new(vec![bad("First."), bad("Second."), bad("Third.")]);
 
     let events = harness.run(with_read_files(first_request("read")));
 
     let card = card(&events);
     assert_eq!(card.code, "unusable_tool_calls");
-    assert!(card.message.contains(MODEL), "{}", card.message);
+    assert_eq!(card.title, "The model's tool calls could not be used");
+    assert_eq!(
+        card.message,
+        format!(
+            "{MODEL} kept sending tool calls that could not be used, so nothing was run. Retry, \
+             or pick another model."
+        )
+    );
     assert_eq!(action_names(card), ["retry"]);
     assert!(added_calls(&events).is_empty());
+    assert_eq!(
+        stored_texts(&events),
+        ["Third."],
+        "the round the request gives up after is kept"
+    );
+    assert_eq!(
+        transaction_actions(&events),
+        ["begin", "rollback", "begin", "rollback", "begin", "commit"]
+    );
     assert_eq!(harness.transport.requests().len(), 3);
     let sent: Vec<_> = (0..3)
         .map(|index| chat_messages_sent(&harness, index))
@@ -4210,5 +4253,390 @@ fn a_read_left_without_a_result_reaches_the_model_as_possibly_still_running() {
                         `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0 \
                         before you assume either."
         })]
+    );
+}
+
+/// A `RunShellCommand` result as the client sends it for a command that ended after running as
+/// `command`.
+#[allow(deprecated)]
+fn command_finished(tool_call_id: &str, command: &str, output: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::RunShellCommand(
+                api::RunShellCommandResult {
+                    command: command.to_owned(),
+                    result: Some(api::run_shell_command_result::Result::CommandFinished(
+                        api::ShellCommandFinished {
+                            output: output.to_owned(),
+                            exit_code: 0,
+                            command_id: "blk-1".to_owned(),
+                            start_ts: None,
+                            finish_ts: None,
+                        },
+                    )),
+                    output: String::new(),
+                    exit_code: 0,
+                },
+            ),
+        ),
+    })
+}
+
+/// A round that streams `before` and then runs `command`.
+fn running_command(before: &str, id: &str, command: &str) -> Canned {
+    let arguments = json!({ "command": command }).to_string();
+    calling_after(
+        before,
+        &[(id, "run_shell_command", &arguments)],
+        "tool_calls",
+    )
+}
+
+#[test]
+fn a_withdrawn_round_and_the_round_after_it_stream_in_transactions_of_their_own() {
+    let cases = [
+        (
+            "a refused command",
+            running_command("Leaving.", "call_x", "exit"),
+        ),
+        (
+            "an unusable call",
+            calling_after(
+                "Leaving.",
+                &[("call_x", "run_shell_command", "{}")],
+                "tool_calls",
+            ),
+        ),
+    ];
+    for (case, rejected) in cases {
+        let harness = Harness::new(vec![rejected, running_command("Listing.", "call_y", "ls")]);
+
+        let events = harness.run(with_commands(first_request("look around")));
+
+        assert_eq!(
+            shape(&events),
+            [
+                "init",
+                "create_task",
+                "add_messages",
+                "init",
+                "begin",
+                "add_messages",
+                "rollback",
+                "add_nothing",
+                "begin",
+                "add_messages",
+                "commit",
+                "add_messages",
+                "finished"
+            ],
+            "{case}"
+        );
+        assert_eq!(stored_texts(&events), ["Listing."], "{case}");
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(_, recorded)| recorded)
+            .collect();
+        assert_eq!(
+            calls,
+            [Some(model_call(
+                "call_y",
+                "run_shell_command",
+                r#"{"command":"ls"}"#
+            ))],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn the_model_hears_why_its_command_was_refused_and_the_next_request_holds_neither() {
+    let harness = Harness::new(vec![
+        running_command("Strict mode first.", "call_x", "set -euo pipefail; make"),
+        running_command("Building.", "call_y", "make"),
+        answer(&["Built."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_commands(first_request("build it")));
+    store.apply(&first);
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+
+    send(
+        &harness,
+        &mut store,
+        vec![command_finished(&id, "make", "ok\n")],
+    );
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[1][..sent[0].len()], sent[0][..]);
+    let rejected = &sent[1][sent[0].len()..];
+    assert_eq!(
+        rejected[0],
+        json!({
+            "role": "assistant",
+            "content": "Strict mode first.",
+            "tool_calls": [{
+                "id": "call_x",
+                "type": "function",
+                "function": {
+                    "name": "run_shell_command",
+                    "arguments": r#"{"command":"set -euo pipefail; make"}"#
+                }
+            }]
+        })
+    );
+    assert_eq!(rejected[1]["role"], "tool");
+    assert_eq!(rejected[1]["tool_call_id"], "call_x");
+    let reason = rejected[1]["content"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "Not run: the command was not sent to the terminal, because `set -euo pipefail` would \
+             make the user's shell exit"
+        ),
+        "{reason}"
+    );
+    assert_eq!(rejected.len(), 2);
+
+    assert_eq!(sent[2][..sent[0].len()], sent[0][..]);
+    assert_eq!(sent[2].len(), sent[0].len() + 2, "{:#?}", sent[2]);
+    assert_eq!(sent[2][sent[0].len()]["content"], "Building.");
+    assert!(
+        !sent[2].iter().any(|message| {
+            let message = message.to_string();
+            message.contains("Strict mode") || message.contains("pipefail")
+        }),
+        "the refused round is gone: {:#?}",
+        sent[2]
+    );
+}
+
+#[test]
+fn a_batch_with_a_refused_command_dispatches_none_of_its_calls() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", READ_ARGS),
+                (
+                    "call_b",
+                    "run_shell_command",
+                    r#"{"command": "kill -9 $$"}"#,
+                ),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Sorry."]),
+    ]);
+
+    let events = harness.run(declaring(
+        first_request("look"),
+        &[api::ToolType::ReadFiles, api::ToolType::RunShellCommand],
+    ));
+
+    assert!(added_calls(&events).is_empty());
+    let second = chat_messages_sent(&harness, 1);
+    let replies = tool_messages(&second);
+    assert_eq!(
+        replies[0]["content"],
+        "Not run: another call in this batch was refused, so no call in it ran. Send this call \
+         again."
+    );
+    let reason = replies[1]["content"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "Not run: the command was not sent to the terminal, because `kill -9 $$` would kill"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn after_the_limit_the_card_names_the_refused_command_and_what_it_would_have_done() {
+    let long_exit = format!("exit {}", "9".repeat(150));
+    let cases = [
+        (
+            "exit 1".to_owned(),
+            "refused_command.exits",
+            "would end your shell session",
+            "exit 1".to_owned(),
+        ),
+        (
+            "exec zsh -l".to_owned(),
+            "refused_command.replaces_shell",
+            "would replace your shell, or redirect its input or output",
+            "exec zsh -l".to_owned(),
+        ),
+        (
+            "cd /repo && set -e".to_owned(),
+            "refused_command.exits_on_error",
+            "would make your shell exit, or its prompt fail, when a later command fails",
+            "set -e".to_owned(),
+        ),
+        (
+            "pkill zsh".to_owned(),
+            "refused_command.kills_shell",
+            "would kill or stop your shell",
+            "pkill zsh".to_owned(),
+        ),
+        (
+            long_exit.clone(),
+            "refused_command.exits",
+            "would end your shell session",
+            format!("{}…", &long_exit[..100]),
+        ),
+    ];
+    for (command, code, effect, shown) in cases {
+        let harness = Harness::new(vec![
+            running_command("First.", "c1", &command),
+            running_command("Second.", "c2", &command),
+            running_command("Third.", "c3", &command),
+        ]);
+
+        let events = harness.run(with_commands(first_request("go")));
+
+        let card = card(&events);
+        assert_eq!(card.code, code, "{command}");
+        assert_eq!(card.title, "The model's command was not run");
+        assert_eq!(
+            card.message,
+            format!(
+                "{MODEL} kept sending a command that {effect}, so it was not run: \"{shown}\". \
+                 Retry, or ask for it another way."
+            )
+        );
+        assert_eq!(action_names(card), ["retry"]);
+        assert!(added_calls(&events).is_empty(), "{command}");
+        assert_eq!(stored_texts(&events), ["Third."], "{command}");
+        assert_eq!(harness.transport.requests().len(), 3, "{command}");
+    }
+
+    let harness = Harness::new(vec![
+        running_command("First.", "c1", ">{}"),
+        running_command("Second.", "c2", ">{}"),
+        running_command("Third.", "c3", ">{}"),
+    ]);
+    let events = harness.run(with_commands(first_request("go")));
+    let card = card(&events);
+    assert_eq!(card.code, "refused_command.nothing_to_run");
+    assert_eq!(
+        card.message,
+        format!(
+            "{MODEL} kept sending a command line with no command in it, which would have run \
+             without asking you, so it was not run: \">{{}}\". Retry, or pick another model."
+        )
+    );
+    assert_eq!(action_names(card), ["retry"]);
+    assert_eq!(stored_texts(&events), ["Third."]);
+}
+
+#[test]
+fn a_round_with_a_refused_command_and_an_unusable_call_is_named_for_the_command() {
+    let round = || {
+        calling(
+            &[
+                (
+                    "c1",
+                    "run_shell_command",
+                    r#"{"command": "ls", "depth": 1}"#,
+                ),
+                ("c2", "run_shell_command", r#"{"command": "logout"}"#),
+            ],
+            "tool_calls",
+        )
+    };
+    let harness = Harness::new(vec![round(), round(), round()]);
+
+    let events = harness.run(with_commands(first_request("go")));
+
+    assert_eq!(card(&events).code, "refused_command.exits");
+}
+
+#[test]
+fn rounds_that_stream_only_tool_calls_open_no_transaction() {
+    let only_call = |id, command: &str| {
+        let arguments = json!({ "command": command }).to_string();
+        Canned::sse(&[
+            call_pieces(&[(
+                Some(0),
+                Some(id),
+                Some("run_shell_command"),
+                Some(arguments.as_str()),
+            )]),
+            finish("tool_calls"),
+        ])
+    };
+    let harness = Harness::new(vec![only_call("call_x", "exit"), only_call("call_y", "ls")]);
+
+    let events = harness.run(with_commands(first_request("go")));
+
+    assert_eq!(added_calls(&events).len(), 1);
+    assert_eq!(transaction_actions(&events), Vec::<&str>::new());
+}
+
+#[test]
+fn waiting_for_a_running_command_opens_no_transaction() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 1, "the wait calls no model");
+    assert_eq!(transaction_actions(&hop), Vec::<&str>::new());
+}
+
+#[test]
+fn a_request_refused_before_any_model_call_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
+
+    let refused = collect(refuse(
+        first_request("hi"),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+
+    assert_eq!(transaction_actions(&refused), Vec::<&str>::new());
+}
+
+#[test]
+fn an_unsupported_input_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
+
+    let unsupported = harness.run(request(Vec::new(), "", code_review_input()));
+
+    assert!(card(&unsupported).code.starts_with("unsupported_input"));
+    assert_eq!(transaction_actions(&unsupported), Vec::<&str>::new());
+}
+
+/// The guard looks only at the commands the model asks to run, never at what comes back.
+#[test]
+fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model() {
+    let harness = Harness::new(vec![
+        running_command("Listing.", "call_y", "ls"),
+        answer(&["The shell ended."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_commands(first_request("look")));
+    store.apply(&first);
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_finished(&id, "exit", "")],
+    );
+
+    assert!(is_done(&events));
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(transaction_actions(&events), ["begin", "commit"]);
+    let text = only_tool_text(&harness);
+    assert!(
+        text.starts_with("The user edited the command before it ran. It ran as:\nexit\n"),
+        "{text}"
     );
 }

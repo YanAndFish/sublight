@@ -1,10 +1,12 @@
 //! Builds the response events. Each event carries one action, so an action the client rejects never
 //! takes later actions down with it.
 
+use std::mem;
 use std::sync::Arc;
 
 use api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
+    Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
+    CreateTask, RollbackTransaction, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
 use api::message::tool_call::{ReadShellCommandOutput, Tool};
@@ -238,10 +240,12 @@ pub(crate) fn wait_read(hop: Hop, stamp: &Stamp) -> Action {
 }
 
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a
-/// message, the rest append to it.
+/// message, the rest append to it. A round's messages go out inside a transaction, which opens
+/// with the round's first message, so that a round can be withdrawn whole.
 pub(crate) struct OutputWriter {
     stamp: Stamp,
     open: Option<OpenMessage>,
+    in_transaction: bool,
 }
 
 struct OpenMessage {
@@ -256,7 +260,11 @@ enum OpenKind {
 
 impl OutputWriter {
     pub(crate) fn new(stamp: Stamp) -> Self {
-        Self { stamp, open: None }
+        Self {
+            stamp,
+            open: None,
+            in_transaction: false,
+        }
     }
 
     pub(crate) fn write(&mut self, delta: Delta) -> Vec<Action> {
@@ -276,7 +284,7 @@ impl OutputWriter {
                     id: message.id.clone(),
                     kind: OpenKind::Text,
                 });
-                actions.push(add_messages(&self.stamp.task_id, vec![message]));
+                self.add(message, &mut actions);
                 actions
             }
             Delta::Reasoning(field, reasoning) => {
@@ -304,15 +312,45 @@ impl OutputWriter {
                         started_at: self.stamp.clock.instant(),
                     },
                 });
-                actions.push(add_messages(&self.stamp.task_id, vec![message]));
+                self.add(message, &mut actions);
                 actions
             }
         }
     }
 
+    /// Keeps the round written so far and ends it.
+    pub(crate) fn commit(&mut self) -> Vec<Action> {
+        let mut actions = self.close();
+        if mem::take(&mut self.in_transaction) {
+            actions.push(Action::CommitTransaction(CommitTransaction {}));
+        }
+        actions
+    }
+
+    /// Takes the round written so far out of the task and ends it.
+    pub(crate) fn withdraw(&mut self) -> Vec<Action> {
+        self.open = None;
+        if !mem::take(&mut self.in_transaction) {
+            return Vec::new();
+        }
+        vec![
+            Action::RollbackTransaction(RollbackTransaction {}),
+            // The client redraws nothing on a rollback, so the withdrawn text would stay on screen
+            // until the next round streams. Adding no message redraws it and leaves nothing behind.
+            add_messages(&self.stamp.task_id, Vec::new()),
+        ]
+    }
+
+    fn add(&mut self, message: api::Message, actions: &mut Vec<Action>) {
+        if !mem::replace(&mut self.in_transaction, true) {
+            actions.push(Action::BeginTransaction(BeginTransaction {}));
+        }
+        actions.push(add_messages(&self.stamp.task_id, vec![message]));
+    }
+
     /// Ends the open message, so the next delta adds a message of its own; a reasoning message
     /// gets its duration, which the client shows in place of "Thinking".
-    pub(crate) fn close(&mut self) -> Vec<Action> {
+    fn close(&mut self) -> Vec<Action> {
         let Some(OpenMessage {
             id,
             kind: OpenKind::Reasoning { started_at },

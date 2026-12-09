@@ -6109,3 +6109,337 @@ fn skipping_all_reads_like_the_auto_approve_skip_and_a_cancel_is_a_fixed_error()
         })
     );
 }
+
+/// What the harness sends right after a rollback: an `AddMessagesToTask` that adds nothing. It
+/// takes the withdrawn text off the screen at once and leaves nothing in the task, the snapshot or
+/// the next request.
+#[test]
+fn adding_no_messages_after_a_rollback_redraws_the_block_and_leaves_no_trace() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let (_recorder, events) = record_task_events(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, conversation_id);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(optimistic_root, vec![user_query_input("clean up")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![message("m-uq-1", ROOT, "req-1", user_query("clean up"))],
+                    ),
+                ]),
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-1", ROOT, "req-1", output("WITHDRAWN text"))],
+                )]),
+                actions(vec![append_text(ROOT, "m-out-1", " goes on")]),
+                actions(vec![rollback()]),
+            ],
+        );
+
+        events.lock().unwrap().clear();
+        emit(
+            &mut app,
+            &stream,
+            vec![actions(vec![add(ROOT, Vec::new())])],
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["updated_exchange"], "the block is redrawn");
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(!rendered.contains("WITHDRAWN"), "{rendered}");
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:clean up"]
+        );
+
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                actions(vec![begin()]),
+                actions(vec![add(
+                    ROOT,
+                    vec![message("m-out-2", ROOT, "req-1", output("KEPT text"))],
+                )]),
+                actions(vec![commit()]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, ROOT)),
+            vec!["user_query:clean up", "output:KEPT text"]
+        );
+        with_conversation(&app, conversation_id, |conversation| {
+            assert_eq!(conversation.root_task_exchanges().count(), 1);
+        });
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id)
+        );
+        let restored_rendered = restored_output(&restored, 0);
+        assert!(
+            restored_rendered.contains("KEPT text"),
+            "{restored_rendered}"
+        );
+        assert!(
+            !restored_rendered.contains("WITHDRAWN"),
+            "{restored_rendered}"
+        );
+    });
+}
+
+/// A round whose command would end the user's shell never reaches the client: the harness withdraws
+/// it, tells the model why and calls it again, and only the next round's command waits for the
+/// user. The request starts on an unpinned conversation and still pins it.
+#[test]
+fn a_refused_round_is_withdrawn_and_only_the_next_rounds_command_waits_for_approval() {
+    const COMMAND: &str = "ls /sublight-no-such-directory";
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let refused = serde_json::json!({ "command": "exit" }).to_string();
+        let harmless = serde_json::json!({ "command": COMMAND }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Bodies::default();
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call("WITHDRAWN text", "call_exit", "run_shell_command", &refused),
+                    2 => chat_call("Let me look.", "call_ls", "run_shell_command", &harmless),
+                    _ => chat_answer(&["Fine."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let (_recorder, executed) = record_executed_commands(&mut app, &harness);
+
+        harness_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("look around")],
+        )
+        .await;
+        settle(&mut app, |app| {
+            matches!(
+                conversation_status(app, conversation_id),
+                Some(ConversationStatus::Blocked { .. })
+            )
+        })
+        .await;
+
+        let token = with_conversation(&app, conversation_id, |conversation| {
+            conversation.server_conversation_token().cloned()
+        })
+        .expect("the harness gave the conversation a token");
+        assert!(sublight_harness::is_harness_conversation(token.as_str()));
+        let pending = pending_action_ids(&app, &harness, conversation_id);
+        let [id] = pending.as_slice() else {
+            panic!("expected one pending action, got {pending:?}");
+        };
+        with_conversation(&app, conversation_id, |conversation| {
+            let exchange = conversation.root_task_exchanges().next().expect("exchange");
+            let output = exchange.output_status.output().expect("output").get();
+            let actions: Vec<_> = output.actions().collect();
+            let [action] = actions.as_slice() else {
+                panic!("expected one action, got {actions:?}");
+            };
+            assert_eq!(&action.id, id);
+            assert!(
+                matches!(
+                    &action.action,
+                    AIAgentActionType::RequestCommandOutput { command, .. } if command == COMMAND
+                ),
+                "{:?}",
+                action.action
+            );
+        });
+        assert!(matches!(
+            action_status(&app, &harness, id),
+            Some(AIActionStatus::Blocked)
+        ));
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        let history: Vec<_> = lines(&next_request_task(&app, conversation_id, &root))
+            .into_iter()
+            .map(|line| line.replace(&id.to_string(), "<call>"))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                "user_query:look around",
+                "output:Let me look.",
+                "tool_call:<call>"
+            ]
+        );
+        let rendered = rendered_output(&app, conversation_id, 0);
+        assert!(rendered.contains("Let me look."), "{rendered}");
+        assert!(!rendered.contains("WITHDRAWN"), "{rendered}");
+        Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION).await;
+        let_background_work_settle(&mut app).await;
+        assert!(executed.lock().unwrap().is_empty());
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let reason = last_tool_text(&bodies[1]).expect("the second call hears why");
+            assert!(
+                reason.starts_with(
+                    "Not run: the command was not sent to the terminal, because `exit` would end \
+                     the user's shell session."
+                ),
+                "{reason}"
+            );
+        }
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id)
+        );
+        harness_events(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("go on")],
+        )
+        .await;
+        let terminal_id = harness.terminal_id();
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                history.restore_conversations(terminal_id, vec![restored], ctx);
+            });
+        });
+        harness_events(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![user_query_input("go on")],
+        )
+        .await;
+        let bodies = bodies.lock().unwrap();
+        let [_, _, live, after_restore] = bodies.as_slice() else {
+            panic!("expected four model calls, got {}", bodies.len());
+        };
+        assert_eq!(live["messages"], after_restore["messages"]);
+        assert!(!live.to_string().contains("WITHDRAWN"), "{live:#}");
+    });
+}
+
+/// The client runs a command line in which it finds no command without asking, under the default
+/// profile too. The harness never sends one.
+#[test]
+fn a_command_line_with_nothing_to_run_never_reaches_the_terminal() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let arguments = serde_json::json!({ "command": ">{}" }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let bodies = Bodies::default();
+        let recorded = bodies.clone();
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let mut bodies = recorded.lock().unwrap();
+                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                match bodies.len() {
+                    1 => chat_call(
+                        "Let me clear it.",
+                        "call_empty",
+                        "run_shell_command",
+                        &arguments,
+                    ),
+                    _ => chat_answer(&["Nothing to run."]),
+                }
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let conversation_id = new_conversation(&mut app, &harness);
+        let (_recorder, executed) = record_executed_commands(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "clear the braces file").await;
+        Timer::after(ShellCommandExecutor::MAX_WAIT_DURATION).await;
+        let_background_work_settle(&mut app).await;
+
+        assert!(executed.lock().unwrap().is_empty());
+        assert!(!has_unfinished_actions(&app, &harness, conversation_id));
+        let root = optimistic_root_id(&app, conversation_id).to_string();
+        assert_eq!(
+            lines(&next_request_task(&app, conversation_id, &root)),
+            ["user_query:clear the braces file", "output:Nothing to run."]
+        );
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(
+                last_tool_text(&bodies[1]).as_deref(),
+                Some("Not run: this command line holds no command to run.")
+            );
+        }
+
+        // The same command, sent as a call the way the harness sends calls, goes to the terminal
+        // without asking.
+        register_recording_controller(&mut app);
+        let control = new_conversation(&mut app, &harness);
+        let optimistic_root = optimistic_root_id(&app, control);
+        let (_, stream) = start_request(
+            &mut app,
+            &harness,
+            control,
+            vec![(optimistic_root, vec![user_query_input("clear it")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-1"),
+                actions(vec![
+                    create_root(ROOT),
+                    add(
+                        ROOT,
+                        vec![
+                            message("m-uq-1", ROOT, "req-1", user_query("clear it")),
+                            message(
+                                "m-call-1",
+                                ROOT,
+                                "req-1",
+                                harness_shell_call("call-empty", ">{}"),
+                            ),
+                        ],
+                    ),
+                ]),
+                done(),
+            ],
+        );
+        end_stream(&mut app, &stream);
+        settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
+        assert_eq!(*executed.lock().unwrap(), [">{}"]);
+    });
+}

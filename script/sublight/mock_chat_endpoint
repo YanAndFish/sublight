@@ -97,7 +97,10 @@ SCENARIOS = {
                    "input ends with a result that says its own command was still running (not one "
                    "that says another command keeps the terminal busy), a read_command_output call "
                    "with the id on its 'Command id: ' line and no wait_seconds; when it ends with "
-                   "any other result, a final text quoting the result's first lines",
+                   "any other result, a final text quoting the result's first lines. When the query "
+                   "says insist outside the backticks, that other result is answered with the same "
+                   "command again instead, so a command the harness refuses ends the request with "
+                   "its card (and a command that runs is sent again after each result)",
     "edit-files": "from the user's last query, on the last absolute path outside backticks: with two "
                   "or more pairs of backticks, an edit_files call that replaces the text of the first "
                   "with the text of the second, with search_start_line_number when the query says "
@@ -118,6 +121,7 @@ SEARCH_DEFAULT_PATTERN = "*.md"
 BACKTICKED = re.compile(r"`([^`]+)`")
 RUN_COMMAND_DEFAULT = "echo mock"
 DURATION = re.compile(r"\b(\d+)s\b")
+INSIST = re.compile(r"\binsist\b")
 START_LINE = re.compile(r"\bline (\d+)\b")
 OVERWRITE = re.compile(r"\boverwrite\b")
 ASK_DEFAULT_OPTIONS = ["Go ahead", "Explain first", "Stop here"]
@@ -193,11 +197,14 @@ def search_inputs(text):
 
 
 def command_inputs(text):
-    """The command and the expected duration in seconds (or None) the user's query asks for."""
+    """The command, the expected duration in seconds (or None) and whether to insist on the
+    command, from the user's query."""
     text = ENVIRONMENT_BLOCKS.sub(" ", text)
     spans = BACKTICKED.findall(text)
-    duration = DURATION.search(BACKTICKED.sub(" ", text))
-    return (spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None)
+    outside = BACKTICKED.sub(" ", text)
+    duration = DURATION.search(outside)
+    return ((spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None),
+            bool(INSIST.search(outside)))
 
 
 def edit_inputs(text):
@@ -486,9 +493,9 @@ class Handler(BaseHTTPRequestHandler):
             tool_text = (text_of(last.get("content"))
                          if isinstance(last, dict) and last.get("role") == "tool" else None)
             running = COMMAND_ID.search(tool_text) if tool_text and STILL_RUNNING in tool_text else None
-            if tool_text is None:
-                command, duration = command_inputs(user)
-                tool, reply = "run_shell_command", "Let me run that."
+            command, duration, insist = command_inputs(user)
+            if tool_text is None or (insist and not running):
+                tool, reply = "run_shell_command", "Let me run that." if tool_text is None else "Again."
                 arguments = {"command": command,
                              **({"expected_duration_seconds": duration} if duration is not None else {})}
             elif running:
