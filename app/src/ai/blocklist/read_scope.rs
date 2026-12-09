@@ -48,7 +48,7 @@ impl BlocklistAIPermissions {
             scope,
             ctx,
         );
-        if !is_offline() {
+        if !is_offline() || paths.is_empty() {
             return permission;
         }
         let agent_decides = match permission {
@@ -95,7 +95,7 @@ impl BlocklistAIPermissions {
             );
             needs_approval(&paths, &roots, self.resolved_reads.get(conversation_id))
         } else {
-            !paths.is_empty()
+            true
         };
         match (needs_approval, agent_decides) {
             (false, _) => permission,
