@@ -285,7 +285,7 @@ pub fn hides_profile_row(row: ProfileRow) -> bool {
         }
 }
 
-/// A permission row of the profile editor that can leave the decision to the agent.
+/// A permission whose choices include leaving the decision to the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionRow {
     ApplyCodeDiffs,
@@ -293,9 +293,9 @@ pub enum PermissionRow {
     ExecuteCommands,
 }
 
-/// The description the profile editor shows under `row` for `permission`. Offline, leaving the
-/// decision to the agent means fixed rules decide: the harness marks every command as risky and
-/// not read-only, and the agent never applies a code diff on its own.
+/// The description of `permission` for `row`. Offline, leaving the decision to the agent means
+/// fixed rules decide: the harness marks every command as risky and not read-only, and the agent
+/// never applies a code diff on its own.
 pub fn permission_description(row: PermissionRow, permission: ActionPermission) -> &'static str {
     match permission {
         ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => match row {
@@ -320,9 +320,8 @@ pub fn permission_description(row: PermissionRow, permission: ActionPermission) 
     }
 }
 
-/// Whether the profile editor and the question card offer the ask-questions choice labelled
-/// `label`. Offline a conversation's auto-approve is never on, so asking unless auto-approve is on
-/// would behave as always asking.
+/// Whether the ask-questions choice labelled `label` is offered. Offline a conversation's
+/// auto-approve is never on, so asking unless auto-approve is on would behave as always asking.
 pub fn offers_ask_question_choice(label: &str) -> bool {
     !(is_offline() && label == AskUserQuestionPermission::AskExceptInAutoApprove.label())
 }
@@ -358,9 +357,8 @@ pub fn selected_ask_question_choice(
     }
 }
 
-/// The description the profile editor shows under "Ask questions" for the stored `permission`.
-/// Offline a conversation's auto-approve is never on, so the description of always asking leaves
-/// it out.
+/// The description of the stored ask-questions `permission`. Offline a conversation's
+/// auto-approve is never on, so the description of always asking leaves it out.
 pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'static str {
     match shown_ask_question_permission(permission) {
         AskUserQuestionPermission::AlwaysAsk if is_offline() => {

@@ -283,7 +283,6 @@ fn stored_ask_question(app: &App) -> AskUserQuestionPermission {
     })
 }
 
-/// The ask-questions choice the editor's dropdown shows as selected.
 fn shown_ask_question(
     app: &App,
     editor: &ViewHandle<ExecutionProfileEditorView>,

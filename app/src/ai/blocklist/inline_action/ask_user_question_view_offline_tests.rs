@@ -67,7 +67,6 @@ fn stored_ask_question(app: &App) -> AskUserQuestionPermission {
     })
 }
 
-/// The choice the first-use bar shows as selected.
 fn shown_choice(
     app: &App,
     card: &ViewHandle<AskUserQuestionView>,

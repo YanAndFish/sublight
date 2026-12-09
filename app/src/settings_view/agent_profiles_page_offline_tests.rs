@@ -159,7 +159,6 @@ fn online_the_summary_card_shows_every_row() {
     })
 }
 
-/// Stores asking unless auto-approve is on as the default profile's choice for questions.
 fn ask_unless_auto_approve(app: &mut App) {
     AIExecutionProfilesModel::handle(app).update(app, |profiles, ctx| {
         let profile_id = profiles.default_profile_id();
