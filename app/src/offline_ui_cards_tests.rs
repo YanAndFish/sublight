@@ -25,7 +25,6 @@ use crate::menu::{Menu, MenuItem, MenuItemFields};
 use crate::persistence::model::{AgentConversationData, PersistedAutoexecuteMode};
 use crate::settings::AISettings;
 
-/// A call that reads `path`.
 fn read_call(task_id: &str, path: &str) -> Message {
     Message {
         id: uuid::Uuid::new_v4().to_string(),

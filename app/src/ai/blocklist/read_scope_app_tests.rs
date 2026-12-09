@@ -128,9 +128,8 @@ enum Outcome {
     Asked,
 }
 
-/// Queues `action` and waits until it either waits on the user or has a result. An action that
-/// waits is then cancelled, as the card's Cancel button does; a later action would otherwise queue
-/// behind it.
+/// [`queue_until_decided`], then cancels an action that waits, as the card's Cancel button does: a
+/// later action would otherwise queue behind it.
 async fn outcome(app: &mut App, pane: &Pane, action: AIAgentAction) -> Outcome {
     let action_id = action.id.clone();
     let outcome = queue_until_decided(app, pane, action).await;
