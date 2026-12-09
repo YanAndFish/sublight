@@ -10,7 +10,6 @@ use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::ui_helpers::{render_models_section, render_permissions_section};
 use super::{ExecutionProfileEditorView, ExecutionProfileEditorViewAction};
-use crate::Appearance;
 use crate::ai::blocklist::BlocklistAIPermissions;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::execution_profiles::{ActionPermission, AskUserQuestionPermission};
@@ -19,6 +18,7 @@ use crate::ai::llms::{
     ModelsByFeature,
 };
 use crate::workspace::view::tests::initialize_app;
+use crate::{Appearance, offline_ui};
 
 const HIDDEN_ROWS: &[&str] = &[
     "Full terminal use model",
@@ -326,11 +326,11 @@ fn offline_the_editor_shows_asking_unless_auto_approve_as_always_asking() {
             })
         );
         let text = sections_text(&app, &editor);
-        assert!(text.contains(AlwaysAsk.description()), "{text}");
         assert!(
-            !text.contains(AskExceptInAutoApprove.description()),
+            text.contains(offline_ui::ask_question_description(AlwaysAsk)),
             "{text}"
         );
+        assert!(!text.contains("auto-approve"), "{text}");
         assert_eq!(stored_ask_question(&app), AskExceptInAutoApprove);
 
         assert!(!offers_ask_question(

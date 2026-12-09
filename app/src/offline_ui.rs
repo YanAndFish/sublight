@@ -343,6 +343,21 @@ pub fn shown_ask_question_permission(
     }
 }
 
+/// The description the profile editor shows under "Ask questions" for the stored `permission`.
+/// Offline a conversation's auto-approve is never on, so the description of always asking leaves
+/// it out.
+pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'static str {
+    match shown_ask_question_permission(permission) {
+        AskUserQuestionPermission::AlwaysAsk if is_offline() => {
+            "The agent may ask a question and waits for your answer."
+        }
+        shown @ (AskUserQuestionPermission::Never
+        | AskUserQuestionPermission::AskExceptInAutoApprove
+        | AskUserQuestionPermission::AlwaysAsk
+        | AskUserQuestionPermission::Unknown) => shown.description(),
+    }
+}
+
 /// The description of the profiles section of the profiles settings page, `upstream` online.
 /// Offline only the default profile applies, in every pane, and the harness uses only its base
 /// model.

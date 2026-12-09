@@ -1079,6 +1079,26 @@ fn offline_asking_unless_auto_approve_is_not_offered_and_shows_as_always_asking(
     }
 }
 
+#[test]
+fn the_description_of_always_asking_names_auto_approve_only_online() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never};
+
+    {
+        let _offline = override_offline(true);
+        for stored in [AskExceptInAutoApprove, AlwaysAsk] {
+            assert!(
+                !ask_question_description(stored).contains("auto-approve"),
+                "{stored:?}"
+            );
+        }
+        assert_eq!(ask_question_description(Never), Never.description());
+    }
+    let _online = override_offline(false);
+    for stored in [Never, AskExceptInAutoApprove, AlwaysAsk] {
+        assert_eq!(ask_question_description(stored), stored.description());
+    }
+}
+
 const UPSTREAM_TEXT: &str = "Text the upstream page shows.";
 
 #[test]

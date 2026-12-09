@@ -572,7 +572,7 @@ pub fn render_permissions_section(
         Icon::MessageText,
         "Ask questions",
         &view.ask_user_question_dropdown,
-        offline_ui::shown_ask_question_permission(profile_data.ask_user_question).description(),
+        offline_ui::ask_question_description(profile_data.ask_user_question),
         !ai_settings.is_ask_user_question_permissions_editable(app),
         view.tooltip_mouse_state_handles
             .ask_user_question_tooltip_mouse_state
