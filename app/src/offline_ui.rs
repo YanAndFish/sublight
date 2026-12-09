@@ -1,13 +1,16 @@
 //! UI surfaces that Sublight hides in offline mode because they need a Warp account or server,
 //! or Warp's own agent where the local agent answers instead.
 
+use std::borrow::Cow;
+
 use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
-use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
+use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
@@ -19,11 +22,12 @@ use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
-use crate::settings_view::SettingsSection;
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
-use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
+use crate::settings_view::{SettingsSection, engine_label};
+use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
-use crate::workspace::WorkspaceAction;
+use crate::view_components::DismissibleToast;
+use crate::workspace::{ToastStack, WorkspaceAction};
 
 const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Account,
@@ -284,7 +288,7 @@ pub fn hides_profile_row(row: ProfileRow) -> bool {
         }
 }
 
-/// A permission row of the profile editor that can leave the decision to the agent.
+/// A permission whose choices include leaving the decision to the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionRow {
     ApplyCodeDiffs,
@@ -292,9 +296,9 @@ pub enum PermissionRow {
     ExecuteCommands,
 }
 
-/// The description the profile editor shows under `row` for `permission`. Offline, leaving the
-/// decision to the agent means fixed rules decide: the harness marks every command as risky and
-/// not read-only, and the agent never applies a code diff on its own.
+/// The description of `permission` for `row`. Offline, leaving the decision to the agent means
+/// fixed rules decide: the harness marks every command as risky and not read-only, and the agent
+/// never applies a code diff on its own.
 pub fn permission_description(row: PermissionRow, permission: ActionPermission) -> &'static str {
     match permission {
         ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => match row {
@@ -319,9 +323,8 @@ pub fn permission_description(row: PermissionRow, permission: ActionPermission) 
     }
 }
 
-/// Whether the profile editor and the question card offer the ask-questions choice labelled
-/// `label`. Offline a conversation's auto-approve is never on, so asking unless auto-approve is on
-/// would behave as always asking.
+/// Whether the ask-questions choice labelled `label` is offered. Offline a conversation's
+/// auto-approve is never on, so asking unless auto-approve is on would behave as always asking.
 pub fn offers_ask_question_choice(label: &str) -> bool {
     !(is_offline() && label == AskUserQuestionPermission::AskExceptInAutoApprove.label())
 }
@@ -344,13 +347,25 @@ pub fn shown_ask_question_permission(
     }
 }
 
-/// The description the profile editor shows under "Ask questions" for the stored `permission`.
-/// Offline a conversation's auto-approve is never on, so the description of always asking leaves
-/// it out.
+/// The offered ask-questions choice that stands for the stored `permission`: the shown one, with an
+/// unknown permission standing for asking unless auto-approve is on, whose description it shares.
+pub fn selected_ask_question_choice(
+    permission: AskUserQuestionPermission,
+) -> AskUserQuestionPermission {
+    match shown_ask_question_permission(permission) {
+        AskUserQuestionPermission::Unknown => AskUserQuestionPermission::AskExceptInAutoApprove,
+        shown @ (AskUserQuestionPermission::Never
+        | AskUserQuestionPermission::AskExceptInAutoApprove
+        | AskUserQuestionPermission::AlwaysAsk) => shown,
+    }
+}
+
+/// The description of the stored ask-questions `permission`. Offline a conversation's
+/// auto-approve is never on, so the description of always asking leaves it out.
 pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'static str {
     match shown_ask_question_permission(permission) {
         AskUserQuestionPermission::AlwaysAsk if is_offline() => {
-            "The agent may ask a question and waits for your answer."
+            "The Agent may ask a question and waits for your answer."
         }
         shown @ (AskUserQuestionPermission::Never
         | AskUserQuestionPermission::AskExceptInAutoApprove
@@ -359,15 +374,21 @@ pub fn ask_question_description(permission: AskUserQuestionPermission) -> &'stat
     }
 }
 
-/// The description of the profiles section of the profiles settings page, `upstream` online.
-/// Offline only the default profile applies, in every pane, and the harness uses only its base
-/// model.
-pub fn profiles_section_description(upstream: &'static str) -> &'static str {
+/// The description of the profiles section, `upstream` online. Offline it names the engine that
+/// reads the profile: the harness checks the default profile's permissions and uses its base model,
+/// and the external agent reads neither.
+pub fn profiles_section_description(upstream: &'static str) -> Cow<'static, str> {
     if is_offline() {
-        "The profile sets what the agent may do, when it asks for your approval, and which model \
-         it uses by default."
+        format!(
+            "Under the {} engine, the profile sets what the agent may do, when it asks for your \
+             approval, and which model it uses by default. Under the {} engine, that agent keeps \
+             its own permissions and model.",
+            engine_label(AgentEngine::DirectModel),
+            engine_label(AgentEngine::ExternalAgent),
+        )
+        .into()
     } else {
-        upstream
+        upstream.into()
     }
 }
 
@@ -383,13 +404,24 @@ pub fn base_model_description(upstream: &'static str) -> &'static str {
     }
 }
 
-/// The profiles the profiles settings page lists, out of `all`. Offline only the default profile
-/// is listed: no pane can choose another one, so no other one is ever read.
+/// Whether every pane runs under the default profile, whatever profile the pane holds. Offline no
+/// pane can choose a profile, so one a pane holds from a restored snapshot, or from the pane it was
+/// copied from, would apply without being shown.
+pub fn applies_only_the_default_profile() -> bool {
+    is_offline()
+}
+
+/// The profiles out of `all` that can be viewed and edited: only `default` where
+/// [`applies_only_the_default_profile`].
 pub fn listed_profile_ids(
     all: Vec<ExecutionProfileId>,
     default: ExecutionProfileId,
 ) -> Vec<ExecutionProfileId> {
-    if is_offline() { vec![default] } else { all }
+    if applies_only_the_default_profile() {
+        vec![default]
+    } else {
+        all
+    }
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
@@ -527,15 +559,76 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
-/// Whether the pane `terminal_view_id` offers to attach images and files: the attach buttons and
-/// binding, pasted images and image paths, and dropped image files. Where it does not, a paste or a
-/// drop inserts text. A CLI agent running in the pane receives what is attached through its own
-/// input, whichever engine answers the pane's agent.
+/// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
+/// staged in its input: unless the agent that answers its next prompt takes only text. A CLI agent
+/// running in the pane is the exception, since it is sent what is attached through its own input
+/// whichever engine answers the pane's agent.
 pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool {
     !agent_takes_text_only(Some(terminal_view_id), app)
         || CLIAgentSessionsModel::as_ref(app)
             .session(terminal_view_id)
             .is_some()
+}
+
+/// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
+/// pane stops [offering attachments](offers_attachments), and says so in a toast. Otherwise they
+/// would stay in the input and be dropped from the next prompt without a word.
+pub fn clear_attachments_no_longer_offered<V: View>(
+    terminal_view_id: EntityId,
+    context_model: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    let staged = context_model.clone();
+    ctx.subscribe_to_model(&AISettings::handle(ctx), move |_, _, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    ctx.subscribe_to_model(context_model, move |_, staged, event, ctx| {
+        if matches!(event, BlocklistAIContextEvent::PendingQueryStateUpdated) {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    let staged = context_model.clone();
+    ctx.subscribe_to_model(
+        &CLIAgentSessionsModel::handle(ctx),
+        move |_, _, event, ctx| {
+            if let CLIAgentSessionsModelEvent::Ended {
+                terminal_view_id: ended,
+                ..
+            } = event
+                && *ended == terminal_view_id
+            {
+                clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+            }
+        },
+    );
+}
+
+fn clear_attachments_not_offered<V: View>(
+    terminal_view_id: EntityId,
+    staged: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    if offers_attachments(terminal_view_id, ctx) {
+        return;
+    }
+    let removed = staged.update(ctx, |staged, ctx| staged.take_pending_attachments(ctx));
+    if removed.is_empty() {
+        return;
+    }
+    let window_id = ctx.window_id();
+    ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+        toasts.add_ephemeral_toast(
+            DismissibleToast::error(
+                "Attached images and files were removed — the agent answering here takes only \
+                 text."
+                    .to_owned(),
+            ),
+            window_id,
+            ctx,
+        );
+    });
 }
 
 /// Whether resuming `conversation` is offered after a stop or an error; never without one. The
@@ -658,7 +751,8 @@ pub fn accept_menu_items<A: Action + Clone>(
 
 /// Whether the read and search cards leave out the checkbox that offers to always allow file
 /// access. It writes a legacy setting the read permission check does not consult, so offline,
-/// where the session's workspace decides, it would promise what does not happen.
+/// where the read level, the directory allowlist and the files read earlier decide, it would
+/// promise what does not happen.
 pub fn hides_file_access_speedbump() -> bool {
     is_offline()
 }

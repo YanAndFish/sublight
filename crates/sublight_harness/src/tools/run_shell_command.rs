@@ -35,9 +35,9 @@ Usage:
 - The command runs in the user's own shell session, the one their terminal shows. A `cd`, an \
 exported variable or any other change to the shell stays in effect for later commands and for the \
 user.
-- Do not `cd` somewhere just to run one command there: give absolute paths instead, so that a \
-single command does not move the session. A `cd` is fine when you settle into the directory you \
-will work in.
+- Do not `cd` somewhere just to run one command there: give absolute paths, or the command's own \
+option for the directory (`git -C`, `make -C`), so that a single command does not move the \
+session. A `cd` is fine when you settle into the directory you will work in.
 - The user may be asked to approve the command before it runs, and may edit it first. When the \
 result says the user edited the command, the edited command is what they want: go on from it and \
 do not send your original again.

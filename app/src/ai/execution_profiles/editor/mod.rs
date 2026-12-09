@@ -1165,15 +1165,13 @@ impl ExecutionProfileEditorView {
                 menu.set_disabled(ctx);
             }
 
-            // By name: offline the list leaves out a choice, which shifts the later ones.
-            let active = match offline_ui::shown_ask_question_permission(current_permission) {
-                super::AskUserQuestionPermission::Never => "Never ask",
-                super::AskUserQuestionPermission::AskExceptInAutoApprove
-                | super::AskUserQuestionPermission::Unknown => "Ask unless auto-approve",
-                super::AskUserQuestionPermission::AlwaysAsk => "Always ask",
-            };
-
-            menu.set_selected_by_name(active, ctx);
+            // By choice: offline the list leaves out one, which shifts the later ones.
+            menu.set_selected_by_action(
+                ExecutionProfileEditorViewAction::SetAskUserQuestion {
+                    permission: offline_ui::selected_ask_question_choice(current_permission),
+                },
+                ctx,
+            );
             ctx.notify();
         });
         ctx.notify();

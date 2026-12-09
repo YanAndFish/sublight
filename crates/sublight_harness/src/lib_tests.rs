@@ -4833,25 +4833,43 @@ fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model()
     );
 }
 
-/// Bash and zsh turn on errexit for `set -e VAR`, which fish reads as erasing `VAR`. Only the latest
-/// context that names a shell tells which the session runs.
+/// An input context that names `shell` and nothing else, or no context.
+fn naming(shell: Option<&str>) -> Option<api::InputContext> {
+    shell.map(|name| api::InputContext {
+        shell: Some(api::input_context::Shell {
+            name: name.to_owned(),
+            version: String::new(),
+        }),
+        ..Default::default()
+    })
+}
+
+fn resume_with(context: Option<api::InputContext>) -> api::request::Input {
+    api::request::Input {
+        context,
+        ..resume_input()
+    }
+}
+
+/// The calls of the model's own that the stream sends to the client.
+fn dispatched(events: &[api::ResponseEvent]) -> Vec<ModelCall> {
+    added_calls(events)
+        .into_iter()
+        .filter_map(|(_, recorded)| recorded)
+        .collect()
+}
+
+/// Bash and zsh turn on errexit for `set -e VAR`, which fish reads as erasing `VAR`. Only the
+/// latest context that names a shell tells which the session runs.
 #[test]
 fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names_fish() {
-    let naming = |shell: Option<&str>| {
-        shell.map(|name| api::InputContext {
-            shell: Some(api::input_context::Shell {
-                name: name.to_owned(),
-                version: String::new(),
-            }),
-            ..Default::default()
-        })
-    };
     // The shell named by the first request, then by the second, whether the command runs, and
     // whether the model hears how fish erases a variable when it does not.
     let cases = [
         (Some("zsh"), Some("fish"), true, false),
         (Some("fish"), None, true, false),
         (Some("fish"), Some("zsh"), false, false),
+        (Some("fish"), Some(" "), true, false),
         (None, None, false, true),
     ];
     for (earlier, latest, runs, hears_erase) in cases {
@@ -4873,10 +4891,7 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
         ));
 
         assert!(is_done(&events), "{case}");
-        let dispatched: Vec<_> = added_calls(&events)
-            .into_iter()
-            .filter_map(|(_, recorded)| recorded)
-            .collect();
+        let dispatched = dispatched(&events);
         if runs {
             assert_eq!(
                 dispatched,
@@ -4904,12 +4919,113 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
     }
 }
 
+/// A tool result's context names the shell as a query's does: the user may have switched shells
+/// while the model's earlier command ran.
+#[test]
+fn set_e_with_a_name_is_judged_by_the_shell_a_stored_tool_result_names() {
+    // The shell named by the query, then by the result of the first command, and whether the
+    // command sent after the result of a second, which names none, runs.
+    let cases = [
+        (Some("zsh"), Some("fish"), true),
+        (Some("fish"), Some("zsh"), false),
+        (Some("fish"), None, true),
+    ];
+    for (query, result, runs) in cases {
+        let case = format!("{query:?} then {result:?}");
+        let harness = Harness::new(vec![
+            running_command("Listing.", "call_y", "ls"),
+            running_command("Looking.", "call_z", "pwd"),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        let listing = harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("erase VAR", naming(query)),
+        )));
+        store.apply(&listing);
+        let ls = added_calls(&listing)[0].0.tool_call_id.clone();
+        let looking = harness.run(with_commands(store.request(inputs(
+            vec![command_finished(&ls, "ls", "")],
+            naming(result),
+        ))));
+        store.apply(&looking);
+        let pwd = added_calls(&looking)[0].0.tool_call_id.clone();
+
+        let events = harness.run(with_commands(
+            store.request(inputs(vec![command_finished(&pwd, "pwd", "")], None)),
+        ));
+
+        assert!(is_done(&events), "{case}");
+        assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
+    }
+}
+
+/// A Retry comes from the pane as it is now, which may have changed shell, or finished starting
+/// one, since the request it retries.
+#[test]
+fn a_retry_judges_set_e_with_a_name_by_the_shell_its_own_context_names_first() {
+    // The shell named by the failed request, then by its Retry, and whether the command runs.
+    let cases = [
+        (Some("fish"), Some("zsh"), false),
+        (None, Some("fish"), true),
+        (Some("fish"), None, true),
+        (Some("zsh"), None, false),
+    ];
+    for (failed, retry, runs) in cases {
+        let case = format!("{failed:?} then {retry:?}");
+        let harness = Harness::new(vec![
+            Canned::Error(TransportError::ConnectionRefused),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        let first = harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("erase VAR", naming(failed)),
+        )));
+        assert_eq!(card(&first).code, "connection_refused", "{case}");
+        store.apply(&first);
+
+        let events = harness.run(with_commands(store.request(resume_with(naming(retry)))));
+
+        assert!(is_done(&events), "{case}");
+        assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
+    }
+}
+
+#[test]
+fn a_retry_sends_the_model_input_of_the_request_it_retries_whatever_its_own_context_says() {
+    let harness = Harness::new(vec![
+        Canned::Error(TransportError::ConnectionRefused),
+        answer(&["Recovered."]),
+        answer(&["Recovered."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(first_request("are you there?")));
+    let mut elsewhere = context("/elsewhere", 1_800_000_000);
+    elsewhere.shell = naming(Some("fish")).and_then(|context| context.shell);
+
+    harness.run(store.request(resume_input()));
+    harness.run(store.request(resume_with(Some(elsewhere))));
+
+    let bodies: Vec<_> = harness
+        .transport
+        .requests()
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(bodies[2], bodies[1]);
+    assert_eq!(bodies[1], bodies[0]);
+}
+
 /// The first bytes of a PNG file.
 const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// [`PNG`] in base64, as the client sends an attached image.
 const PNG_BASE64: &str = "iVBORw0KGgo=";
 
-/// `input` with an image attached whose data is `data`.
 fn with_image(mut input: api::request::Input, data: &[u8]) -> api::request::Input {
     input
         .context
@@ -4961,8 +5077,9 @@ fn stored_images<'a>(
         .collect()
 }
 
-#[test]
-fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_query_alone() {
+/// Runs a request whose model reads a file, then the request that brings the read's result with a
+/// query that attaches [`PNG`]. Returns the store after both and the second request's events.
+fn image_with_a_result() -> (Harness, Store, Vec<api::ResponseEvent>) {
     let harness = Harness::new(vec![
         read_files_round("call_x", "Let me look.", READ_ARGS),
         answer(&["A logo."]),
@@ -4972,7 +5089,6 @@ fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_quer
     let first = harness.run(with_read_files(first_request("what is in a.rs?")));
     let id = added_calls(&first)[0].0.tool_call_id.clone();
     store.apply(&first);
-
     let events = harness.run(with_read_files(store.request(with_image(
         inputs(
             vec![
@@ -4987,39 +5103,62 @@ fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_quer
         PNG_BASE64.as_bytes(),
     ))));
     store.apply(&events);
-    let restored = store.restored();
-    harness.run(with_read_files(
-        restored.request(query_input("thanks", None)),
-    ));
+    (harness, store, events)
+}
 
-    assert_eq!(
-        stored_images(written_inputs(&events)),
-        [("result", vec![]), ("query", vec![PNG.to_vec()])]
+#[test]
+fn an_attached_image_follows_the_query_text_in_the_model_input() {
+    let (harness, _, _) = image_with_a_result();
+
+    let sent = chat_messages_sent(&harness, 1);
+    let content = &sent.last().unwrap()["content"];
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("and what is this?")
     );
-    let with_image = chat_messages_sent(&harness, 1);
     assert_eq!(
-        with_image.last().unwrap()["content"][1],
+        content[1],
         json!({
             "type": "image_url",
             "image_url": { "url": format!("data:image/png;base64,{PNG_BASE64}") }
         })
     );
-    assert!(
-        with_image.last().unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .ends_with("and what is this?")
+}
+
+#[test]
+fn the_task_stores_an_attached_image_as_its_bytes_on_the_query_alone() {
+    let (_, _, events) = image_with_a_result();
+
+    assert_eq!(
+        stored_images(written_inputs(&events)),
+        [("result", vec![]), ("query", vec![PNG.to_vec()])]
     );
+}
+
+#[test]
+fn a_restored_conversation_sends_an_attached_image_as_it_was_first_sent() {
+    let (harness, store, _) = image_with_a_result();
+
+    harness.run(with_read_files(
+        store.restored().request(query_input("thanks", None)),
+    ));
+
+    let with_image = chat_messages_sent(&harness, 1);
     let after_restore = chat_messages_sent(&harness, 2);
+    assert_eq!(after_restore[..with_image.len()], with_image[..]);
+}
+
+#[test]
+fn a_query_without_an_image_after_one_with_an_image_goes_out_as_a_string() {
+    let (harness, store, _) = image_with_a_result();
+
+    harness.run(with_read_files(store.request(query_input("thanks", None))));
+
     assert_eq!(
-        after_restore[..with_image.len()],
-        with_image[..],
-        "the next request rebuilds the same input from the stored bytes"
-    );
-    assert_eq!(
-        after_restore.last(),
-        Some(&json!({ "role": "user", "content": "thanks" })),
-        "a message without an image stays a plain string"
+        chat_messages_sent(&harness, 2).last(),
+        Some(&json!({ "role": "user", "content": "thanks" }))
     );
 }
 
@@ -5049,7 +5188,6 @@ fn image_data_that_is_not_base64_text_is_stored_as_it_came() {
     }
 }
 
-/// A request with an attached image to an endpoint at `host`.
 fn image_request(host: &str) -> api::Request {
     with_read_files(request_to(
         provider(
@@ -5107,15 +5245,20 @@ fn an_endpoint_that_refuses_images_is_called_again_with_a_note_in_their_place() 
         "later rounds keep the input without images"
     );
     assert!(image_urls(&sent[2]).is_empty());
-    let lines: Vec<_> = logged_lines()
-        .into_iter()
-        .filter(|line| line.contains("image-refusal.test"))
+    let lines = logged_lines();
+    let fallback: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("again without them"))
         .collect();
     assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("DEBUG") && line.contains("calling again without images")),
+        fallback.iter().any(|line| line.starts_with("WARN")),
         "{lines:#?}"
+    );
+    assert!(
+        fallback
+            .iter()
+            .all(|line| !line.contains("image-refusal.test")),
+        "{fallback:#?}"
     );
     assert!(
         lines.iter().all(|line| !line.contains(MARKER)),
@@ -5151,42 +5294,106 @@ fn a_refused_input_without_images_is_not_sent_again() {
 #[test]
 fn which_failures_send_an_input_with_images_again_without_them() {
     let stream_error = || Canned::sse(&[json!({ "error": { "message": "upstream said no" } })]);
+    let no_image_route = "none of the routes for this model take image input";
     // The responses before an answer, and whether the input then goes again without images.
     let cases = [
-        (vec![Canned::status(400, &error_body("bad image"))], true),
-        (vec![Canned::status(413, "payload too large")], true),
-        (vec![Canned::status(422, "{}")], true),
-        (vec![Canned::status(500, ""); 4], true),
-        (vec![stream_error(); 4], true),
         (
+            "400",
+            vec![Canned::status(400, &error_body("bad image"))],
+            true,
+        ),
+        ("413", vec![Canned::status(413, "payload too large")], true),
+        ("415", vec![Canned::status(415, "")], true),
+        ("422", vec![Canned::status(422, "{}")], true),
+        ("500", vec![Canned::status(500, ""); 4], true),
+        ("501", vec![Canned::status(501, ""); 4], true),
+        (
+            "404 naming image input",
+            vec![Canned::status(404, &error_body(no_image_route))],
+            true,
+        ),
+        (
+            "unstructured 404 naming image input",
+            vec![Canned::status(404, no_image_route)],
+            true,
+        ),
+        (
+            "400 naming the model and image input",
+            vec![Canned::status(
+                400,
+                &error_body("model test-model not found: this build does not support images"),
+            )],
+            true,
+        ),
+        (
+            "422 naming the model and image input",
+            vec![Canned::status(
+                422,
+                &error_body("model does not exist for image_url content"),
+            )],
+            true,
+        ),
+        (
+            "402",
+            vec![Canned::status(402, &error_body("top up"))],
+            false,
+        ),
+        ("405", vec![Canned::status(405, "")], false),
+        ("451", vec![Canned::status(451, "")], false),
+        ("502", vec![Canned::status(502, ""); 4], false),
+        ("503", vec![Canned::status(503, ""); 4], false),
+        ("504", vec![Canned::status(504, ""); 4], false),
+        (
+            "stream error without a status",
+            vec![stream_error(); 4],
+            false,
+        ),
+        (
+            "401",
             vec![Canned::status(401, &error_body("invalid api key"))],
             false,
         ),
-        (vec![Canned::status(403, "forbidden")], false),
+        ("403", vec![Canned::status(403, "forbidden")], false),
         (
+            "404 naming the model",
             vec![Canned::status(
                 404,
                 r#"{"error":{"message":"no such model","code":"model_not_found"}}"#,
             )],
             false,
         ),
-        (vec![Canned::status(404, "<html>Not Found</html>")], false),
         (
+            "404 of a wrong address",
+            vec![Canned::status(404, "<html>Not Found</html>")],
+            false,
+        ),
+        (
+            "context overflow",
             vec![Canned::status(
                 400,
                 r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
             )],
             false,
         ),
-        (vec![Canned::status(429, ""); 4], false),
-        (vec![Canned::status(408, ""); 4], false),
+        ("429", vec![Canned::status(429, ""); 4], false),
+        ("408", vec![Canned::status(408, ""); 4], false),
         (
+            "connection refused",
             vec![Canned::Error(TransportError::ConnectionRefused)],
             false,
         ),
-        (vec![Canned::Error(TransportError::Timeout); 4], false),
-        (vec![Canned::sse(&[finish("content_filter")])], false),
         (
+            "timeout",
+            vec![Canned::Error(TransportError::Timeout); 4],
+            false,
+        ),
+        (
+            "content filter",
+            vec![Canned::sse(&[finish("content_filter")])],
+            false,
+        ),
+        (
+            "error after output",
             vec![Canned::sse(&[
                 text("I see"),
                 json!({ "error": { "message": "upstream said no" } }),
@@ -5194,7 +5401,7 @@ fn which_failures_send_an_input_with_images_again_without_them() {
             false,
         ),
     ];
-    for (index, (failures, falls_back)) in cases.into_iter().enumerate() {
+    for (case, failures, falls_back) in cases {
         let attempts = failures.len();
         let mut canned = failures;
         canned.push(answer(&["Without the image."]));
@@ -5213,7 +5420,177 @@ fn which_failures_send_an_input_with_images_again_without_them() {
         } else {
             vec![1; attempts]
         };
-        assert_eq!(sent, expected, "case {index}");
-        assert_eq!(is_done(&events), falls_back, "case {index}");
+        assert_eq!(sent, expected, "{case}");
+        assert_eq!(is_done(&events), falls_back, "{case}");
     }
+}
+
+#[test]
+fn dropping_the_call_without_images_before_output_leaves_the_conversation_unpinned() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("image_url is not supported")),
+        Canned::Hang,
+    ]);
+    harness.clock.hold_sleeps();
+    let mut request = image_request("127.0.0.1:8123");
+    let endpoint = endpoint::take_selected(&mut request).unwrap();
+
+    let mut stream = Box::pin(run(request, endpoint, harness.env()));
+    let emitted = drain_until_pending(&mut stream);
+
+    assert_eq!(harness.transport.requests().len(), 2);
+    let tokens = conversation_tokens(&emitted);
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(!is_harness_conversation(tokens[0]), "{tokens:?}");
+}
+
+#[test]
+fn a_call_without_images_that_cannot_connect_leaves_the_conversation_unpinned() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("image_url is not supported")),
+        Canned::Error(TransportError::ConnectionRefused),
+    ]);
+
+    let events = harness.run(image_request("127.0.0.1:8123"));
+
+    assert_eq!(card(&events).code, "connection_refused");
+    assert_eq!(harness.transport.requests().len(), 2);
+    let tokens = conversation_tokens(&events);
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(!is_harness_conversation(tokens[0]), "{tokens:?}");
+}
+
+#[test]
+fn a_call_after_one_with_images_was_answered_keeps_the_images_when_it_fails() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{")], "tool_calls"),
+        Canned::status(400, &error_body("bad request")),
+        answer(&["Without the image."]),
+    ]);
+
+    let events = harness.run(image_request("127.0.0.1:8123"));
+
+    assert_eq!(card(&events).code, "rejected");
+    let sent: Vec<_> = harness
+        .transport
+        .bodies()
+        .iter()
+        .map(|body| image_urls(body["messages"].as_array().unwrap()).len())
+        .collect();
+    assert_eq!(sent, [1, 1]);
+}
+
+fn binary_read_result(tool_call_id: &str, path: &str, data: &[u8]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::ReadFiles(
+            api::ReadFilesResult {
+                result: Some(api::read_files_result::Result::AnyFilesSuccess(
+                    api::read_files_result::AnyFilesSuccess {
+                        files: vec![api::AnyFileContent {
+                            content: Some(api::any_file_content::Content::BinaryContent(
+                                api::BinaryFileContent {
+                                    file_path: path.to_owned(),
+                                    data: data.to_vec(),
+                                },
+                            )),
+                        }],
+                        failed_reads: Vec::new(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+#[test]
+fn an_image_read_files_returns_goes_again_as_a_note_when_the_endpoint_refuses_it() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        Canned::status(400, &error_body("image_url is not supported")),
+        answer(&["I cannot see it."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is logo.png?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![binary_read_result(&id, "/repo/logo.png", &PNG)],
+        None,
+    ))));
+
+    assert!(is_done(&events));
+    let refused = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        image_urls(&refused),
+        [format!("data:image/png;base64,{PNG_BASE64}")]
+    );
+    let again = chat_messages_sent(&harness, 2);
+    assert!(image_urls(&again).is_empty());
+    assert_eq!(again.len(), refused.len());
+    let shown = again.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        shown.ends_with(&format!(
+            "File: /repo/logo.png\n\n{}",
+            prompt::IMAGE_NOT_ACCEPTED
+        )),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_images_of_a_request_with_two_queries_go_with_the_last() {
+    let harness = Harness::new(vec![answer(&["ok"])]);
+    let query = |text: &str| {
+        UserInputKind::UserQuery(api::request::input::UserQuery {
+            query: text.to_owned(),
+            ..Default::default()
+        })
+    };
+
+    let events = harness.run(request(
+        vec![],
+        "",
+        with_image(
+            inputs(vec![query("first"), query("second")], None),
+            PNG_BASE64.as_bytes(),
+        ),
+    ));
+
+    let mut store = Store::default();
+    store.apply(&events);
+    assert_eq!(
+        stored_images(&store.root().messages),
+        [("query", vec![]), ("query", vec![PNG.to_vec()])]
+    );
+    assert_eq!(image_urls(&chat_messages_sent(&harness, 0)).len(), 1);
+}
+
+#[test]
+fn a_refused_request_stores_an_attached_image_as_its_bytes_so_a_retry_sends_it_once_encoded() {
+    let harness = Harness::new(vec![answer(&["A logo."])]);
+    let refused = request(
+        vec![],
+        "",
+        with_image(query_input("what is this?", None), PNG_BASE64.as_bytes()),
+    );
+
+    let events = collect(refuse(
+        refused,
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    let mut store = Store::default();
+    store.apply(&events);
+    harness.run(store.request(resume_input()));
+
+    assert_eq!(
+        stored_images(&store.root().messages),
+        [("query", vec![PNG.to_vec()])]
+    );
+    assert_eq!(
+        image_urls(&chat_messages_sent(&harness, 0)),
+        [format!("data:image/png;base64,{PNG_BASE64}")]
+    );
 }

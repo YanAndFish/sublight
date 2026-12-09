@@ -273,6 +273,49 @@ fn a_message_that_only_mentions_a_key_is_not_unauthorized() {
 }
 
 #[test]
+fn a_404_or_a_missing_model_whose_text_names_image_input_is_a_rejected_request() {
+    let no_images = "this model does not support image input";
+    let cases = [
+        (404, error_body(no_images), said(no_images)),
+        (404, no_images.to_owned(), None),
+        (
+            404,
+            error_body("this route does not accept images"),
+            said("this route does not accept images"),
+        ),
+        (
+            400,
+            error_body("model test-model not found for image_url parts"),
+            said("model test-model not found for image_url parts"),
+        ),
+        (
+            422,
+            error_body("the model does not exist with image input"),
+            said("the model does not exist with image input"),
+        ),
+    ];
+    for (status, body, reason) in cases {
+        assert_eq!(
+            classify(status, &body),
+            Failure::Rejected { status, reason },
+            "{status} {body}"
+        );
+    }
+}
+
+#[test]
+fn a_model_whose_name_holds_image_is_still_not_found() {
+    let message = r#"model "gpt-image-9" not found"#;
+
+    assert_eq!(
+        classify(404, &error_body(message)),
+        Failure::ModelNotFound {
+            reason: said(message),
+        }
+    );
+}
+
+#[test]
 fn debug_output_leaves_the_reason_out() {
     let failure = classify(400, r#"{"error":{"message":"detail-only-for-the-card"}}"#);
 

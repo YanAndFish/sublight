@@ -3785,6 +3785,11 @@ impl Input {
                 ctx.notify();
             }
         });
+        crate::offline_ui::clear_attachments_no_longer_offered(
+            terminal_view_id,
+            &ai_context_model,
+            ctx,
+        );
 
         ctx.subscribe_to_model(&AISettings::handle(ctx), |me, _, event, ctx| {
             me.handle_ai_settings_changed_event(event, ctx)
