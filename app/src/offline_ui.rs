@@ -578,9 +578,13 @@ pub fn clear_attachments_no_longer_offered<V: View>(
     context_model: &ModelHandle<BlocklistAIContextModel>,
     ctx: &mut ViewContext<V>,
 ) {
-    let staged = context_model.clone();
+    // Weak: a subscription to a singleton outlives the pane, and the model keeps the pane's terminal
+    // alive.
+    let staged = context_model.downgrade();
     ctx.subscribe_to_model(&AISettings::handle(ctx), move |_, _, event, ctx| {
-        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. })
+            && let Some(staged) = staged.upgrade(ctx)
+        {
             clear_attachments_not_offered(terminal_view_id, &staged, ctx);
         }
     });
@@ -589,7 +593,7 @@ pub fn clear_attachments_no_longer_offered<V: View>(
             clear_attachments_not_offered(terminal_view_id, &staged, ctx);
         }
     });
-    let staged = context_model.clone();
+    let staged = context_model.downgrade();
     ctx.subscribe_to_model(
         &CLIAgentSessionsModel::handle(ctx),
         move |_, _, event, ctx| {
@@ -598,6 +602,7 @@ pub fn clear_attachments_no_longer_offered<V: View>(
                 ..
             } = event
                 && *ended == terminal_view_id
+                && let Some(staged) = staged.upgrade(ctx)
             {
                 clear_attachments_not_offered(terminal_view_id, &staged, ctx);
             }
