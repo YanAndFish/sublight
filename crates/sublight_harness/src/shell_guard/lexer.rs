@@ -352,8 +352,8 @@ impl Lexer {
             // zsh's anonymous function, whose body follows and runs at once.
             (State::Start, Some(end)) => self.pos = end,
             (State::Start, None) => self.list(Scope::Subshell, Closer::Paren),
-            // A function definition; its body follows.
-            (State::Simple(pending), Some(end)) if pending.words.len() == 1 => {
+            // A function definition, of every name before it in zsh; its body follows.
+            (State::Simple(_), Some(end)) => {
                 self.pos = end;
                 *state = State::Start;
             }
@@ -436,7 +436,7 @@ impl Lexer {
         }
     }
 
-    /// Skips the head of `for` or `select` up to where the body's command words start.
+    /// Skips the head of `for`, `select` or `foreach` up to where the body's command words start.
     fn loop_head(&mut self) {
         self.skip_blanks();
         if self.peek(0) == Some('(') && self.peek(1) == Some('(') {
@@ -444,20 +444,18 @@ impl Lexer {
             self.skip_arithmetic();
             return;
         }
-        let token = self.next_token();
-        if !matches!(token, Token::Word(_)) {
-            self.push_back(self.token_start, token);
-            return;
-        }
+        let mut after_newline = false;
         loop {
             let token = self.next_token();
             let start = self.token_start;
             match token {
-                Token::Newline => {}
+                Token::Newline => after_newline = true,
                 Token::Word(word) if word.is_reserved("in") => {
                     self.skip_word_list();
                     return;
                 }
+                // zsh takes several names: `for key value in …`.
+                Token::Word(word) if !after_newline && !matches!(word.reserved(), Some("do" | "{")) => {}
                 // zsh's `for name (words)`.
                 Token::LParen => {
                     self.skip_group();
@@ -480,17 +478,26 @@ impl Lexer {
         }
     }
 
+    /// Skips the names of a `function` definition, of which zsh takes several, and the `()` after
+    /// them.
     fn function_head(&mut self) {
-        let token = self.next_token();
-        if !matches!(token, Token::Word(_)) {
-            self.push_back(self.token_start, token);
-            return;
-        }
-        let open = self.blanks_from(self.pos);
-        if self.chars.get(open) == Some(&'(')
-            && let Some(end) = self.closing_paren_after_blanks(open + 1)
-        {
-            self.pos = end;
+        loop {
+            let token = self.next_token();
+            let start = self.token_start;
+            match token {
+                Token::Word(word) if !word.is_reserved("{") => {}
+                Token::LParen => {
+                    match self.closing_paren_after_blanks(self.pos) {
+                        Some(end) => self.pos = end,
+                        None => self.push_back(start, Token::LParen),
+                    }
+                    return;
+                }
+                other => {
+                    self.push_back(start, other);
+                    return;
+                }
+            }
         }
     }
 
