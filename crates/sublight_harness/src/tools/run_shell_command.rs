@@ -36,6 +36,9 @@ Usage:
 exported variable or any other change to the shell stays in effect for later commands and for the \
 user.
 - The user may be asked to approve the command before it runs, and may edit it first.
+- The terminal runs one command at a time. Send one `run_shell_command` call per response, with \
+commands that belong together in one command line. A second call in the same response does not \
+run when the first is still running after two seconds.
 - Never run a command that waits for input while it runs: password prompts, confirmation prompts, \
 REPLs, editors or any other interactive program. You cannot write to a running command, so it \
 would sit waiting. Pass the flags that make a command non-interactive, such as `--yes`.
@@ -274,13 +277,17 @@ fn spoken(duration: Duration) -> String {
     }
 }
 
-/// A command without a result usually never ran: the user rejected or cancelled it. The client
-/// also drops the result of a command whose wait ended in its first seconds, after it had started
-/// (the user sent a new message, or the app quit), and the history shows no difference.
+/// A command without a result usually never ran: the user rejected or cancelled it, or the client
+/// cancelled it because an earlier command of the same batch was still running after its first two
+/// seconds. The client also drops the result of a command whose wait ended in its first seconds,
+/// after it had started (the user sent a new message, or the app quit), and the history shows no
+/// difference between the three.
 fn no_result(_: &Map<String, Value>) -> String {
     "The call has no result. Most likely the user rejected or cancelled the command and it did \
-     not run. It may also have started and been left running, if the user sent a new message \
-     right after approving it. Do not assume either: before sending it again, check what it would \
+     not run. A command sent in the same response as an earlier one that was still running has \
+     no result either: it did not run, and can be sent again once the earlier one has ended. It \
+     may also have started and been left running, if the user sent a new message right after \
+     approving it. Do not assume any of these: before sending it again, check what it would \
      have changed, or ask the user."
         .to_owned()
 }
