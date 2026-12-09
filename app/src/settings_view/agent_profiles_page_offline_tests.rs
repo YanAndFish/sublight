@@ -24,6 +24,7 @@ fn matches(app: &mut App, page: &ViewHandle<AgentProfilesPageView>, query: &str)
 #[test]
 fn offline_the_page_leaves_out_the_usage_summary() {
     App::test((), |mut app| async move {
+        let _pricing = FeatureFlag::UsageBasedPricing.override_enabled(false);
         let _offline = override_offline(true);
         initialize_app(&mut app);
         let page = add_page(&mut app);
@@ -38,6 +39,7 @@ fn offline_the_page_leaves_out_the_usage_summary() {
 #[test]
 fn online_the_page_shows_the_usage_summary() {
     App::test((), |mut app| async move {
+        let _pricing = FeatureFlag::UsageBasedPricing.override_enabled(false);
         let _online = override_offline(false);
         initialize_app(&mut app);
         let page = add_page(&mut app);
