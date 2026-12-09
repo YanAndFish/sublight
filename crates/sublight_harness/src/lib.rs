@@ -76,7 +76,7 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// `StreamFinished`, and only when every call of the round can run. A round whose calls cannot
 /// run, malformed calls and commands that would end or break the user's shell session among
 /// them, is withdrawn from the task, and the model is told what was wrong and called again, a
-/// bounded number of times; the last such round stays, and a card says why nothing ran.
+/// bounded number of times; after the last such round, a card says why nothing ran.
 ///
 /// A request whose results say a command the model ran is still running is answered with a read
 /// of that command and no model call, while the time the model expected it to take lasts.
@@ -218,7 +218,13 @@ pub fn run(
                 }
             }
         };
-        for action in writer.commit() {
+        // A round that ends in a card ran nothing. Kept, its text would read as the answer above
+        // the card, and the card's Retry would ask the model to continue it.
+        let closing = match ending {
+            Ending::Done(_) | Ending::Failed(_) => writer.commit(),
+            Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
+        };
+        for action in closing {
             yield events::action(action);
         }
         let usage = usage

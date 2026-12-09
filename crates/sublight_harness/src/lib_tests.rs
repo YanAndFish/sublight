@@ -2132,6 +2132,7 @@ fn an_answer_of_only_tool_calls_while_no_tools_are_offered_ends_with_a_card() {
         assert_eq!(harness.transport.requests().len(), 1);
         let usage = &finished(&events).token_usage;
         assert_eq!((usage[0].total_input, usage[0].output), (9, 4));
+        assert_only_the_query_is_stored(&events);
     }
 }
 
@@ -2169,6 +2170,23 @@ fn model_call(id: &str, name: &str, arguments: &str) -> ModelCall {
         name: name.to_owned(),
         arguments: arguments.to_owned(),
     }
+}
+
+/// Checks that the task `events` leave holds the query they wrote back and nothing else.
+fn assert_only_the_query_is_stored(events: &[api::ResponseEvent]) {
+    let mut store = Store::default();
+    store.apply(events);
+    let messages = &store.root().messages;
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [api::Message {
+                message: Some(Kind::UserQuery(_)),
+                ..
+            }]
+        ),
+        "{messages:#?}"
+    );
 }
 
 /// The text of each answer message `events` store, in order.
@@ -2686,14 +2704,15 @@ fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
     );
     assert_eq!(action_names(card), ["retry"]);
     assert!(added_calls(&events).is_empty());
-    assert_eq!(
-        stored_texts(&events),
-        ["Third."],
-        "the round the request gives up after is kept"
-    );
+    assert_only_the_query_is_stored(&events);
     assert_eq!(
         transaction_actions(&events),
-        ["begin", "rollback", "begin", "rollback", "begin", "commit"]
+        ["begin", "rollback", "begin", "rollback", "begin", "rollback"]
+    );
+    let shape = shape(&events);
+    assert_eq!(
+        shape[shape.len() - 3..],
+        ["rollback", "add_nothing", "finished"]
     );
     assert_eq!(harness.transport.requests().len(), 3);
     let sent: Vec<_> = (0..3)
@@ -2705,6 +2724,58 @@ fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
     }
     let usage = &finished(&events).token_usage;
     assert_eq!((usage[0].total_input, usage[0].output), (60, 15));
+}
+
+/// A card's Retry resumes the task the failed request left, which holds none of the rounds that ran
+/// nothing, so the model is asked the question again rather than told to continue a refused answer.
+#[test]
+fn a_retry_after_a_card_asks_the_question_again() {
+    let bad = |before| calling_after(before, &[("call_x", "read_files", "{}")], "tool_calls");
+    let only_calls = Canned::sse(&[
+        reasoning("reasoning", "I should list the files."),
+        text(" \n"),
+        call_pieces(&[(Some(0), Some("call_1"), Some("ls"), Some("{}"))]),
+        finish("tool_calls"),
+    ]);
+    let cases: [(_, _, fn(api::Request) -> api::Request); 2] = [
+        (
+            "rejected rounds",
+            vec![bad("First."), bad("Second."), bad("Third.")],
+            with_read_files,
+        ),
+        ("a call while no tool is offered", vec![only_calls], |request| request),
+    ];
+    for (case, failing, declare) in cases {
+        let model_calls_failed = failing.len();
+        let mut canned = failing;
+        canned.push(answer(&["Here it is."]));
+        let harness = Harness::new(canned);
+        let mut store = Store::default();
+        store.apply(&harness.run(declare(first_request("what is here?"))));
+
+        let retry = harness.run(declare(store.request(resume_input())));
+
+        assert!(is_done(&retry), "{case}");
+        let first = chat_messages_sent(&harness, 0);
+        let resumed = chat_messages_sent(&harness, model_calls_failed);
+        assert_eq!(resumed, first, "{case}");
+        let last = resumed.last().unwrap();
+        assert_eq!(last["role"], "user", "{case}");
+        assert!(
+            last["content"].as_str().unwrap().ends_with("what is here?"),
+            "{case}: {last}"
+        );
+        let resumed = serde_json::to_string(&resumed).unwrap();
+        for absent in [
+            prompt::CUT_OFF_REMINDER,
+            "First.",
+            "Second.",
+            "Third.",
+            "I should list",
+        ] {
+            assert!(!resumed.contains(absent), "{case}: {absent:?} in {resumed}");
+        }
+    }
 }
 
 #[test]
@@ -4508,7 +4579,7 @@ fn after_the_limit_the_card_names_the_refused_command_and_what_it_would_have_don
         );
         assert_eq!(action_names(card), ["retry"]);
         assert!(added_calls(&events).is_empty(), "{command}");
-        assert_eq!(stored_texts(&events), ["Third."], "{command}");
+        assert!(stored_texts(&events).is_empty(), "{command}");
         assert_eq!(harness.transport.requests().len(), 3, "{command}");
     }
 
@@ -4528,7 +4599,7 @@ fn after_the_limit_the_card_names_the_refused_command_and_what_it_would_have_don
         )
     );
     assert_eq!(action_names(card), ["retry"]);
-    assert_eq!(stored_texts(&events), ["Third."]);
+    assert!(stored_texts(&events).is_empty());
 }
 
 #[test]
