@@ -5,11 +5,12 @@ use std::borrow::Cow;
 
 use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
-use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
+use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
@@ -23,8 +24,10 @@ use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::settings_view::{SettingsSection, engine_label};
+use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
-use crate::workspace::WorkspaceAction;
+use crate::view_components::DismissibleToast;
+use crate::workspace::{ToastStack, WorkspaceAction};
 
 const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Account,
@@ -551,9 +554,86 @@ pub fn hides_conversation_fork() -> bool {
 
 /// Whether the agent that answers the next prompt in the pane `terminal_view_id` (or in a new
 /// conversation, for `None`) takes only the prompt's text. The external agent does; the harness
-/// also takes attached blocks and selected text.
+/// also takes attached blocks, selected text, images and files.
 pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContext) -> bool {
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
+}
+
+/// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
+/// staged in its input: unless the agent that answers its next prompt takes only text. A CLI agent
+/// running in the pane is the exception, since it is sent what is attached through its own input
+/// whichever engine answers the pane's agent.
+pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool {
+    !agent_takes_text_only(Some(terminal_view_id), app)
+        || CLIAgentSessionsModel::as_ref(app)
+            .session(terminal_view_id)
+            .is_some()
+}
+
+/// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
+/// pane stops [offering attachments](offers_attachments), and says so in a toast. Otherwise they
+/// would stay in the input and be dropped from the next prompt without a word.
+pub fn clear_attachments_no_longer_offered<V: View>(
+    terminal_view_id: EntityId,
+    context_model: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    // Weak: a subscription to a singleton outlives the pane, and the model keeps the pane's terminal
+    // alive.
+    let staged = context_model.downgrade();
+    ctx.subscribe_to_model(&AISettings::handle(ctx), move |_, _, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. })
+            && let Some(staged) = staged.upgrade(ctx)
+        {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    ctx.subscribe_to_model(context_model, move |_, staged, event, ctx| {
+        if matches!(event, BlocklistAIContextEvent::PendingQueryStateUpdated) {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    let staged = context_model.downgrade();
+    ctx.subscribe_to_model(
+        &CLIAgentSessionsModel::handle(ctx),
+        move |_, _, event, ctx| {
+            if let CLIAgentSessionsModelEvent::Ended {
+                terminal_view_id: ended,
+                ..
+            } = event
+                && *ended == terminal_view_id
+                && let Some(staged) = staged.upgrade(ctx)
+            {
+                clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+            }
+        },
+    );
+}
+
+fn clear_attachments_not_offered<V: View>(
+    terminal_view_id: EntityId,
+    staged: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    if offers_attachments(terminal_view_id, ctx) {
+        return;
+    }
+    let removed = staged.update(ctx, |staged, ctx| staged.take_pending_attachments(ctx));
+    if removed.is_empty() {
+        return;
+    }
+    let window_id = ctx.window_id();
+    ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+        toasts.add_ephemeral_toast(
+            DismissibleToast::error(
+                "Attached images and files were removed — the agent answering here takes only \
+                 text."
+                    .to_owned(),
+            ),
+            window_id,
+            ctx,
+        );
+    });
 }
 
 /// Whether resuming `conversation` is offered after a stop or an error; never without one. The
@@ -565,9 +645,9 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
     })
 }
 
-/// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
-/// and context window usage belong to Warp's agent. The model list shows the models the external
-/// agent offers the pane's conversation, or the model endpoints the harness calls.
+/// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
+/// usage belongs to Warp's agent. The model list shows the models the external agent offers the
+/// pane's conversation, or the model endpoints the harness calls.
 pub fn hides_agent_toolbar_item(
     item: &AgentToolbarItemKind,
     terminal_view_id: EntityId,
@@ -585,7 +665,8 @@ pub fn hides_agent_toolbar_item(
                         .is_empty()
                 }
             }
-            AgentToolbarItemKind::FileAttach | AgentToolbarItemKind::ContextWindowUsage => true,
+            AgentToolbarItemKind::FileAttach => !offers_attachments(terminal_view_id, ctx),
+            AgentToolbarItemKind::ContextWindowUsage => true,
             AgentToolbarItemKind::ContextChip(_)
             | AgentToolbarItemKind::NLDToggle
             | AgentToolbarItemKind::UsageSummary

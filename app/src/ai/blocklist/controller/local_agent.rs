@@ -138,12 +138,10 @@ impl BlocklistAIController {
         ctx: &mut ModelContext<Self>,
     ) -> bool {
         self.end_harness_turns_for_local_agent(conversation_id, ctx);
+        let staged = self.context_model.as_ref(ctx);
         if !additional_attachments.is_empty()
-            || !self
-                .context_model
-                .as_ref(ctx)
-                .pending_context_block_ids()
-                .is_empty()
+            || !staged.pending_context_block_ids().is_empty()
+            || !staged.pending_attachments().is_empty()
         {
             log::warn!("The local agent is sent the prompt's text without its attached context");
         }
