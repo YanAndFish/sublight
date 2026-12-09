@@ -2,8 +2,15 @@ use std::slice;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use api::apply_file_diffs_result;
+use api::apply_file_diffs_result::success::UpdatedFileContent;
 use api::client_action::Action;
+use api::grep_result::success::GrepFileMatch;
+use api::grep_result::success::grep_file_match::GrepLineMatch;
 use api::message::Message as Kind;
+use api::message::tool_call::ApplyFileDiffs;
+use api::message::tool_call::apply_file_diffs::{FileDiff, NewFile};
+use api::message::tool_call::read_shell_command_output::Delay;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
 use api::request::settings::custom_model_providers::CustomEndpointSchema;
@@ -17,6 +24,7 @@ use serde_json::{Value, json};
 use warp_multi_agent_api as api;
 
 use super::*;
+use crate::server_data::ModelCall;
 use crate::test_support::*;
 
 fn first_request(query: &str) -> api::Request {
@@ -140,8 +148,10 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "create_task",
             "add_messages",
             "init",
+            "begin",
             "add_messages",
             "append",
+            "commit",
             "finished"
         ]
     );
@@ -321,7 +331,7 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
     };
     let cases = [
         (
-            "tool_call_result",
+            "empty_tool_call_result",
             inputs(
                 vec![UserInputKind::ToolCallResult(Default::default())],
                 None,
@@ -342,7 +352,7 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
             ),
         ),
         (
-            "tool_call_result",
+            "empty_tool_call_result",
             inputs(
                 vec![
                     user_query,
@@ -2027,10 +2037,12 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "create_task",
                 "add_messages",
                 "init",
+                "begin",
                 "add_messages",
                 "append",
                 "update_message",
                 "add_messages",
+                "commit",
                 "finished"
             ],
             "{field}"
@@ -2063,7 +2075,13 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
 
     assert_eq!(
         shape(&events)[4..],
-        ["add_messages", "update_message", "finished"]
+        [
+            "begin",
+            "add_messages",
+            "update_message",
+            "commit",
+            "finished"
+        ]
     );
 }
 
@@ -2085,4 +2103,2540 @@ fn tool_call_deltas_are_ignored_while_no_tools_are_offered() {
     assert!(is_done(&events));
     assert_eq!(streamed_text(&events), "Let me look.");
     assert_eq!(added_messages(&events).len(), 2);
+}
+
+#[test]
+fn an_answer_of_only_tool_calls_while_no_tools_are_offered_ends_with_a_card() {
+    for opening in [
+        None,
+        Some(reasoning("reasoning", "I should list the files.")),
+    ] {
+        let mut payloads: Vec<Value> = opening.into_iter().collect();
+        payloads.extend([
+            text(" \n"),
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "index": 0, "id": "call_1", "type": "function",
+                  "function": { "name": "ls", "arguments": "{}" } }
+            ] } }] }),
+            finish("tool_calls"),
+            usage(9, 4),
+        ]);
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(first_request("what is here?"));
+
+        let card = card(&events);
+        assert_eq!(card.code, "tool_not_offered");
+        assert!(card.message.contains(MODEL), "{}", card.message);
+        assert_eq!(action_names(card), ["retry"]);
+        assert_eq!(harness.transport.requests().len(), 1);
+        let usage = &finished(&events).token_usage;
+        assert_eq!((usage[0].total_input, usage[0].output), (9, 4));
+    }
+}
+
+const READ_ARGS: &str = r#"{"files": [{"path": "/repo/a.rs", "ranges": ["1-20"]}]}"#;
+
+fn with_read_files(request: api::Request) -> api::Request {
+    declaring(request, &[api::ToolType::ReadFiles])
+}
+
+/// A round that streams "Let me look." and then `calls`, each `(id, name, arguments)` in one
+/// piece, ending with `finish_reason`.
+fn calling(calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
+    calling_after("Let me look.", calls, finish_reason)
+}
+
+/// A round that streams `before` and then `calls` as [`calling`] does.
+fn calling_after(before: &str, calls: &[(&str, &str, &str)], finish_reason: &str) -> Canned {
+    let mut payloads = vec![text(before)];
+    for (index, (id, name, arguments)) in (0u64..).zip(calls) {
+        payloads.push(call_pieces(&[(
+            Some(index),
+            Some(id),
+            Some(name),
+            Some(arguments),
+        )]));
+    }
+    payloads.push(finish(finish_reason));
+    payloads.push(usage(20, 5));
+    Canned::sse(&payloads)
+}
+
+fn model_call(id: &str, name: &str, arguments: &str) -> ModelCall {
+    ModelCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+    }
+}
+
+/// The text of each answer message `events` store, in order.
+fn stored_texts(events: &[api::ResponseEvent]) -> Vec<String> {
+    let mut store = Store::default();
+    store.apply(events);
+    store
+        .root()
+        .messages
+        .iter()
+        .filter_map(|message| match &message.message {
+            Some(Kind::AgentOutput(output)) => Some(output.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_messages(messages: &[Value]) -> Vec<&Value> {
+    messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect()
+}
+
+#[test]
+fn a_streamed_read_files_call_goes_out_last_as_a_read_files_action() {
+    let harness = Harness::new(vec![read_files_round("call_x", "Let me look.", READ_ARGS)]);
+
+    let events = harness.run(with_read_files(first_request("what is in a.rs?")));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Let me look.");
+    let shape = shape(&events);
+    assert_eq!(shape[shape.len() - 2..], ["add_messages", "finished"]);
+    let Some(Action::AddMessagesToTask(add)) = actions(&events).last().copied() else {
+        panic!("the calls are the last action");
+    };
+    assert_eq!(add.messages.len(), 1);
+    let calls = added_calls(&events);
+    let [(call, recorded)] = calls.as_slice() else {
+        panic!("expected one call, got {calls:?}");
+    };
+    assert!(!call.tool_call_id.is_empty());
+    assert_eq!(files_read(call), [("/repo/a.rs".to_owned(), vec![(1, 21)])]);
+    assert_eq!(
+        recorded.as_ref(),
+        Some(&model_call("call_x", "read_files", READ_ARGS)),
+        "the call is recorded as the model sent it"
+    );
+    let usage = &finished(&events).token_usage;
+    assert_eq!((usage[0].total_input, usage[0].output), (20, 5));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["function"]["name"], "read_files");
+    assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+}
+
+#[test]
+fn interleaved_calls_are_dispatched_together_in_call_order() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        call_pieces(&[
+            (
+                Some(0),
+                Some("call_a"),
+                Some("read_files"),
+                Some(r#"{"files": [{"pa"#),
+            ),
+            (
+                Some(1),
+                Some("call_b"),
+                Some("read_files"),
+                Some(r#"{"files""#),
+            ),
+        ]),
+        call_pieces(&[(Some(1), None, None, Some(r#": [{"path": "/b"}]}"#))]),
+        call_pieces(&[(Some(0), None, None, Some(r#"th": "/a"}]}"#))]),
+        finish("tool_calls"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("read a and b")));
+
+    assert!(is_done(&events));
+    let Some(Action::AddMessagesToTask(add)) = actions(&events).last().copied() else {
+        panic!("the calls are the last action");
+    };
+    assert_eq!(add.messages.len(), 2, "both calls go out in one action");
+    let calls = added_calls(&events);
+    let read: Vec<_> = calls.iter().map(|(call, _)| files_read(call)).collect();
+    assert_eq!(
+        read,
+        [
+            [("/a".to_owned(), Vec::new())],
+            [("/b".to_owned(), Vec::new())]
+        ]
+    );
+    assert_eq!(
+        calls[0].1,
+        Some(model_call(
+            "call_a",
+            "read_files",
+            r#"{"files": [{"path": "/a"}]}"#
+        ))
+    );
+    assert_ne!(calls[0].0.tool_call_id, calls[1].0.tool_call_id);
+}
+
+#[test]
+fn calls_streamed_without_an_index_are_put_together_by_id() {
+    let cases = [
+        (
+            "every piece carries the id",
+            vec![
+                call_pieces(&[(None, Some("c1"), Some("read_files"), Some(r#"{"files":"#))]),
+                call_pieces(&[(
+                    None,
+                    Some("c2"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+                call_pieces(&[(None, Some("c1"), None, Some(r#" ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a"), ("c2", "/b")],
+        ),
+        (
+            "only the first piece carries the id",
+            vec![
+                call_pieces(&[(None, Some("c1"), Some("read_files"), Some(r#"{"fil"#))]),
+                call_pieces(&[(None, None, None, Some(r#"es": ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "one index reused for calls with different ids",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    Some("c1"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/a"]}"#),
+                )]),
+                call_pieces(&[(
+                    Some(0),
+                    Some("c2"),
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+            ],
+            vec![("c1", "/a"), ("c2", "/b")],
+        ),
+    ];
+    for (case, mut payloads, expected) in cases {
+        payloads.push(finish("tool_calls"));
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(with_read_files(first_request("read")));
+
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(call, recorded)| (recorded.unwrap().id, files_read(call)[0].0.clone()))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(id, path)| (id.to_owned(), path.to_owned()))
+            .collect();
+        assert_eq!(calls, expected, "{case}");
+    }
+}
+
+#[test]
+fn calls_are_put_together_however_the_server_splits_them() {
+    let cases = [
+        (
+            "the name in pieces",
+            vec![
+                call_pieces(&[(Some(0), Some("c1"), Some("read_"), None)]),
+                call_pieces(&[(Some(0), None, Some("files"), None)]),
+                call_pieces(&[(Some(0), None, None, Some(r#"{"files": ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "the id and name repeated with every piece",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    Some("c1"),
+                    Some("read_files"),
+                    Some(r#"{"files":"#),
+                )]),
+                call_pieces(&[(Some(0), Some("c1"), Some("read_files"), Some(r#" ["/a"]}"#))]),
+            ],
+            vec![("c1", "/a")],
+        ),
+        (
+            "calls without ids under one index",
+            vec![
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/a"]}"#),
+                )]),
+                call_pieces(&[(
+                    Some(0),
+                    None,
+                    Some("read_files"),
+                    Some(r#"{"files": ["/b"]}"#),
+                )]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+        (
+            "calls without ids or indexes",
+            vec![
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/a"]}"#))]),
+                call_pieces(&[(None, None, Some("read_files"), Some(r#"{"files": ["/b"]}"#))]),
+            ],
+            vec![("", "/a"), ("", "/b")],
+        ),
+    ];
+    for (case, mut payloads, expected) in cases {
+        payloads.push(finish("tool_calls"));
+        let harness = Harness::new(vec![Canned::sse(&payloads)]);
+
+        let events = harness.run(with_read_files(first_request("read")));
+
+        assert_eq!(
+            harness.transport.requests().len(),
+            1,
+            "{case}: no repair call"
+        );
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(call, recorded)| (recorded.unwrap(), files_read(call)[0].0.clone()))
+            .collect();
+        assert_eq!(calls.len(), expected.len(), "{case}: {calls:?}");
+        for ((recorded, path), (id, expected_path)) in calls.iter().zip(expected) {
+            assert_eq!(recorded.name, "read_files", "{case}");
+            assert_eq!(path, expected_path, "{case}");
+            if !id.is_empty() {
+                assert_eq!(recorded.id, id, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pieces_that_carry_nothing_start_no_call() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        text("Hello."),
+        json!({ "choices": [{ "delta": { "tool_calls": [{}] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "id": "", "function": { "name": "", "arguments": "" } }
+        ] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [null, 7] } }] }),
+        finish("stop"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("hi")));
+
+    assert!(is_done(&events));
+    assert_eq!(streamed_text(&events), "Hello.");
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(harness.transport.requests().len(), 1, "no repair call");
+}
+
+#[test]
+fn calls_the_server_gave_no_id_get_one_each() {
+    let harness = Harness::new(vec![Canned::sse(&[
+        call_pieces(&[
+            (
+                Some(0),
+                None,
+                Some("read_files"),
+                Some(r#"{"files": ["/a"]}"#),
+            ),
+            (
+                Some(1),
+                None,
+                Some("read_files"),
+                Some(r#"{"files": ["/b"]}"#),
+            ),
+        ]),
+        finish("tool_calls"),
+    ])]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    let ids: Vec<_> = added_calls(&events)
+        .into_iter()
+        .map(|(_, recorded)| recorded.unwrap().id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn a_request_that_declares_no_offered_tool_sends_no_tools() {
+    for declared in [vec![], vec![api::ToolType::WriteToLongRunningShellCommand]] {
+        let harness = Harness::new(vec![answer(&["ok"])]);
+
+        harness.run(declaring(first_request("hi"), &declared));
+
+        let body = &harness.transport.bodies()[0];
+        assert!(body.get("tools").is_none(), "{declared:?}: {body}");
+    }
+}
+
+#[test]
+fn calls_that_cannot_run_are_not_dispatched_and_the_model_hears_why() {
+    let cases = [
+        (
+            "invalid JSON",
+            calling(&[("call_x", "read_files", r#"{"files": ["#)], "tool_calls"),
+            "not valid JSON",
+            "{}",
+            "read_files",
+        ),
+        (
+            "an unknown tool",
+            calling(&[("call_x", "write_files", READ_ARGS)], "tool_calls"),
+            "no tool named `write_files`",
+            READ_ARGS,
+            "write_files",
+        ),
+        (
+            "a missing field",
+            calling(&[("call_x", "read_files", "{}")], "tool_calls"),
+            "`files` is missing",
+            "{}",
+            "read_files",
+        ),
+        (
+            "an answer cut off at the output limit",
+            calling(&[("call_x", "read_files", READ_ARGS)], "length"),
+            "output token limit",
+            READ_ARGS,
+            "read_files",
+        ),
+    ];
+    for (case, round, error, echoed, name) in cases {
+        let harness = Harness::new(vec![round, answer(&["Sorry."])]);
+
+        let events = harness.run(with_read_files(first_request("read a.rs")));
+
+        assert!(is_done(&events), "{case}");
+        assert!(
+            added_calls(&events).is_empty(),
+            "{case}: nothing is dispatched"
+        );
+        assert_eq!(
+            stored_texts(&events),
+            ["Sorry."],
+            "{case}: the rejected round is withdrawn"
+        );
+        let first = chat_messages_sent(&harness, 0);
+        let second = chat_messages_sent(&harness, 1);
+        assert_eq!(second[..first.len()], first[..], "{case}");
+        assert_eq!(
+            second[first.len()],
+            json!({
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [{
+                    "id": "call_x",
+                    "type": "function",
+                    "function": { "name": name, "arguments": echoed }
+                }]
+            }),
+            "{case}"
+        );
+        assert_eq!(second.len(), first.len() + 2, "{case}");
+        let reply = &second[first.len() + 1];
+        assert_eq!(reply["role"], "tool", "{case}");
+        assert_eq!(reply["tool_call_id"], "call_x", "{case}");
+        assert!(
+            reply["content"].as_str().unwrap().contains(error),
+            "{case}: {reply}"
+        );
+        let usage = &finished(&events).token_usage;
+        assert_eq!(
+            (usage[0].total_input, usage[0].output),
+            (31, 12),
+            "{case}: usage is summed over both model calls"
+        );
+    }
+}
+
+#[test]
+fn a_valid_call_in_a_rejected_batch_is_asked_for_again() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", READ_ARGS),
+                ("call_b", "read_files", "{}"),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Sorry."]),
+    ]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    assert!(added_calls(&events).is_empty());
+    let second = chat_messages_sent(&harness, 1);
+    let replies = tool_messages(&second);
+    assert_eq!(
+        replies[0],
+        &json!({
+            "role": "tool",
+            "tool_call_id": "call_a",
+            "content": "Not run: another call in this batch was refused, so no call in it ran. \
+                        Send this call again."
+        })
+    );
+    assert_eq!(replies[1]["tool_call_id"], "call_b");
+    assert!(
+        replies[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("`files` is missing")
+    );
+}
+
+#[test]
+fn a_round_after_a_rejected_one_dispatches_its_calls() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{}")], "tool_calls"),
+        read_files_round("call_b", "Again.", READ_ARGS),
+    ]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    assert!(is_done(&events));
+    let calls = added_calls(&events);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        Some(model_call("call_b", "read_files", READ_ARGS))
+    );
+    assert_eq!(stored_texts(&events), ["Again."]);
+}
+
+/// A rejected round lives only in the memory of its request: it is withdrawn from the task, text
+/// included. So the next request's input extends the first model input of the request before it,
+/// but not the input of its repair call.
+#[test]
+fn the_request_after_a_rejected_round_extends_the_first_input_without_the_rejected_round() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{}")], "tool_calls"),
+        read_files_round("call_b", "Again.", READ_ARGS),
+        answer(&["It holds alpha."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    ))));
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[2][..sent[0].len()], sent[0][..]);
+    assert!(
+        !sent[2].starts_with(&sent[1]),
+        "the repair call's input is not repeated"
+    );
+    assert!(
+        !sent[2]
+            .iter()
+            .any(|message| message.to_string().contains("Let me look.")),
+        "the rejected round's text is gone: {:#?}",
+        sent[2]
+    );
+    assert_eq!(
+        sent[2][sent[0].len()..],
+        [
+            json!({
+                "role": "assistant",
+                "content": "Again.",
+                "tool_calls": [{
+                    "id": "call_b",
+                    "type": "function",
+                    "function": { "name": "read_files", "arguments": READ_ARGS }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /repo/a.rs\n1|alpha" }),
+        ]
+    );
+}
+
+#[test]
+fn after_two_more_rejected_rounds_the_request_ends_with_a_card() {
+    let bad = |before| calling_after(before, &[("call_x", "read_files", "{}")], "tool_calls");
+    let harness = Harness::new(vec![bad("First."), bad("Second."), bad("Third.")]);
+
+    let events = harness.run(with_read_files(first_request("read")));
+
+    let card = card(&events);
+    assert_eq!(card.code, "unusable_tool_calls");
+    assert_eq!(card.title, "The model's tool calls could not be used");
+    assert_eq!(
+        card.message,
+        format!(
+            "{MODEL} kept sending tool calls that could not be used, so nothing was run. Retry, \
+             or pick another model."
+        )
+    );
+    assert_eq!(action_names(card), ["retry"]);
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(
+        stored_texts(&events),
+        ["Third."],
+        "the round the request gives up after is kept"
+    );
+    assert_eq!(
+        transaction_actions(&events),
+        ["begin", "rollback", "begin", "rollback", "begin", "commit"]
+    );
+    assert_eq!(harness.transport.requests().len(), 3);
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_eq!(pair[1][..pair[0].len()], pair[0][..]);
+        assert_eq!(pair[1].len(), pair[0].len() + 2);
+    }
+    let usage = &finished(&events).token_usage;
+    assert_eq!((usage[0].total_input, usage[0].output), (60, 15));
+}
+
+#[test]
+fn cancels_go_back_first_then_the_results_then_the_query() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", r#"{"files": ["/a"]}"#),
+                ("call_b", "read_files", r#"{"files": ["/b"]}"#),
+                ("call_c", "read_files", r#"{"files": ["/c"]}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Done."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("read three files")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    store.apply(&first);
+    let sent_context = context("/repo", 200);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![
+            read_files_result(&ids[0], &[("/a", "alpha\n")]),
+            read_files_result(&ids[1], &[("/b", "beta\n")]),
+            UserInputKind::UserQuery(api::request::input::UserQuery {
+                query: "and the third?".to_owned(),
+                ..Default::default()
+            }),
+        ],
+        Some(sent_context.clone()),
+    ))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(result)) => (
+                result.tool_call_id.clone(),
+                match &result.result {
+                    Some(api::message::tool_call_result::Result::ReadFiles(_)) => "read_files",
+                    Some(api::message::tool_call_result::Result::Cancel(())) => "cancel",
+                    other => panic!("unexpected result {other:?}"),
+                },
+                result.context.clone(),
+            ),
+            Some(Kind::UserQuery(query)) => (query.query.clone(), "query", query.context.clone()),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            (ids[2].clone(), "cancel", None),
+            (ids[0].clone(), "read_files", Some(sent_context.clone())),
+            (ids[1].clone(), "read_files", Some(sent_context.clone())),
+            ("and the third?".to_owned(), "query", Some(sent_context)),
+        ]
+    );
+
+    let sent = chat_messages_sent(&harness, 1);
+    let tail = &sent[sent.len() - 5..];
+    assert_eq!(
+        tail[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["call_a", "call_b", "call_c"]
+    );
+    assert_eq!(
+        tail[1..4],
+        [
+            json!({ "role": "tool", "tool_call_id": "call_a", "content": "File: /a\n1|alpha" }),
+            json!({ "role": "tool", "tool_call_id": "call_b", "content": "File: /b\n1|beta" }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_c",
+                "content": "The call was cancelled and did not run."
+            }),
+        ]
+    );
+    assert_eq!(tail[4]["role"], "user");
+    assert!(
+        tail[4]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("and the third?")
+    );
+}
+
+/// The messages the opening `AddMessagesToTask` writes back, in order.
+fn written_inputs(events: &[api::ResponseEvent]) -> Vec<&api::Message> {
+    let Some(Action::AddMessagesToTask(add)) = actions(events).first().copied() else {
+        panic!("the inputs are written back first");
+    };
+    add.messages.iter().collect()
+}
+
+#[test]
+fn results_alone_go_back_after_the_cancels_so_the_last_input_is_a_result() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", r#"{"files": ["/a"]}"#),
+                ("call_b", "read_files", r#"{"files": ["/b"]}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Done."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("read both")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&ids[0], &[("/a", "alpha\n")])],
+        None,
+    ))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+                ..
+            })) => format!("cancel {tool_call_id}"),
+            Some(Kind::ToolCallResult(result)) => format!("result {}", result.tool_call_id),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [format!("cancel {}", ids[1]), format!("result {}", ids[0])]
+    );
+}
+
+#[test]
+fn a_call_stored_without_the_models_own_call_is_neither_cancelled_nor_sent() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["Hello."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("read"))));
+    for message in &mut store.tasks[0].messages {
+        if let Some(Kind::ToolCall(_)) = message.message {
+            message.server_message_data.clear();
+        }
+    }
+
+    let events = harness.run(with_read_files(store.request(query_input("hi", None))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| matches!(message.message, Some(Kind::UserQuery(_))))
+        .collect();
+    assert_eq!(written, [true], "only the query is written back");
+    let sent = chat_messages_sent(&harness, 1);
+    assert!(
+        sent.iter()
+            .all(|message| message.get("tool_calls").is_none() && message["role"] != "tool"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_resume_cancels_the_calls_left_without_a_result() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        answer(&["Never mind."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("read"))));
+
+    let events = harness.run(with_read_files(store.request(resume_input())));
+
+    assert!(matches!(
+        &added_messages(&events)[0].message,
+        Some(Kind::ToolCallResult(api::message::ToolCallResult {
+            result: Some(api::message::tool_call_result::Result::Cancel(())),
+            ..
+        }))
+    ));
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        sent.last(),
+        Some(&json!({
+            "role": "tool",
+            "tool_call_id": "call_x",
+            "content": "The call was cancelled and did not run."
+        }))
+    );
+}
+
+#[test]
+fn a_tool_round_rebuilds_the_same_input_after_a_restore_and_later_inputs_extend_it() {
+    let canned = || {
+        vec![
+            read_files_round("call_x", "Let me look.", READ_ARGS),
+            answer(&["It holds alpha."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+    store.apply(&harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(with_read_files(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[2..].to_vec());
+    after_restore.run(with_read_files(
+        restored.request(query_input("thanks", None)),
+    ));
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[1][..sent[0].len()], sent[0][..]);
+    assert_eq!(sent[2][..sent[1].len()], sent[1][..]);
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[2],
+        "a restored conversation rebuilds the same input"
+    );
+    assert_eq!(
+        sent[1][sent[0].len()..],
+        [
+            json!({
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [{
+                    "id": "call_x",
+                    "type": "function",
+                    "function": { "name": "read_files", "arguments": READ_ARGS }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_x", "content": "File: /repo/a.rs\n1|alpha" }),
+        ]
+    );
+    assert_eq!(tool_messages(&sent[2]).len(), 1, "one result per call");
+}
+
+#[test]
+fn reasoning_goes_back_on_the_tool_call_message_and_not_on_plain_answers() {
+    let harness = Harness::new(vec![
+        Canned::sse(&[
+            reasoning("reasoning", "I should read it."),
+            text("Let me look."),
+            call_pieces(&[(Some(0), Some("call_x"), Some("read_files"), Some(READ_ARGS))]),
+            finish("tool_calls"),
+        ]),
+        Canned::sse(&[
+            reasoning("reasoning", "That settles it."),
+            text("It holds alpha."),
+            finish("stop"),
+        ]),
+        answer(&["Bye."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is in a.rs?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+    store.apply(&harness.run(with_read_files(store.request(inputs(
+        vec![read_files_result(&id, &[("/repo/a.rs", "alpha\n")])],
+        None,
+    )))));
+    harness.run(with_read_files(store.request(query_input("bye", None))));
+
+    for index in [1, 2] {
+        let sent = chat_messages_sent(&harness, index);
+        let with_calls = sent
+            .iter()
+            .find(|message| message.get("tool_calls").is_some())
+            .unwrap();
+        assert_eq!(
+            with_calls["reasoning"], "I should read it.",
+            "request {index}"
+        );
+    }
+    let third = chat_messages_sent(&harness, 2);
+    let answer = third
+        .iter()
+        .find(|message| message["content"] == "It holds alpha.")
+        .unwrap();
+    assert_eq!(
+        answer,
+        &json!({ "role": "assistant", "content": "It holds alpha." }),
+        "a plain answer sends no reasoning back"
+    );
+}
+
+/// A `Grep` result as the client sends it, with each `(path, line numbers)` in its order.
+fn grep_result(tool_call_id: &str, files: &[(&str, &[u32])]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::Grep(
+            api::GrepResult {
+                result: Some(api::grep_result::Result::Success(
+                    api::grep_result::Success {
+                        matched_files: files
+                            .iter()
+                            .map(|(path, lines)| GrepFileMatch {
+                                file_path: (*path).to_owned(),
+                                matched_lines: lines
+                                    .iter()
+                                    .map(|line_number| GrepLineMatch {
+                                        line_number: *line_number,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+/// A `FileGlobV2` result as the client sends it.
+fn file_glob_result(tool_call_id: &str, paths: &[&str]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::FileGlobV2(
+            api::FileGlobV2Result {
+                result: Some(api::file_glob_v2_result::Result::Success(
+                    api::file_glob_v2_result::Success {
+                        matched_files: paths
+                            .iter()
+                            .map(|path| api::file_glob_v2_result::success::FileGlobMatch {
+                                file_path: (*path).to_owned(),
+                            })
+                            .collect(),
+                        warnings: String::new(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+#[test]
+fn search_rounds_dispatch_their_actions_and_their_results_reach_the_model() {
+    const GREP_ARGS: &str = r#"{"queries": ["fn main"]}"#;
+    const GLOB_ARGS: &str = r#"{"patterns": ["*.rs", "*.toml"], "search_dir": "/repo"}"#;
+    let with_search =
+        |request| declaring(request, &[api::ToolType::Grep, api::ToolType::FileGlobV2]);
+    let harness = Harness::new(vec![
+        calling(&[("call_g", "grep", GREP_ARGS)], "tool_calls"),
+        calling(&[("call_f", "file_glob", GLOB_ARGS)], "tool_calls"),
+        answer(&["It is in src/main.rs."]),
+    ]);
+    let mut store = Store::default();
+
+    let first = harness.run(with_search(first_request("where is main?")));
+    let grep_id = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::Grep(grep)) => {
+                assert_eq!(grep.queries, ["fn main"]);
+                assert_eq!(grep.path, ".", "the working directory");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a Grep action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&first);
+    let second = harness.run(with_search(store.request(inputs(
+        vec![grep_result(
+            &grep_id,
+            &[("/repo/src/main.rs", &[9, 1]), ("/repo/build.rs", &[4])],
+        )],
+        None,
+    ))));
+    let glob_id = match added_calls(&second).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::FileGlobV2(glob)) => {
+                assert_eq!(glob.patterns, ["*.rs", "*.toml"]);
+                assert_eq!(glob.search_dir, "/repo");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a FileGlobV2 action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    store.apply(&second);
+    harness.run(with_search(store.request(inputs(
+        vec![file_glob_result(
+            &glob_id,
+            &["/repo/src/main.rs", "/repo/Cargo.toml"],
+        )],
+        None,
+    ))));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    let offered: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["grep", "file_glob"]);
+    let sent = chat_messages_sent(&harness, 2);
+    assert_eq!(
+        tool_messages(&sent),
+        [
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_g",
+                "content": "/repo/build.rs: 4\n/repo/src/main.rs: 1, 9"
+            }),
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_f",
+                "content": "/repo/Cargo.toml\n/repo/src/main.rs\n\nOutside a git repository this \
+                            list may also hold directories whose names match the second or a \
+                            later pattern."
+            }),
+        ]
+    );
+    assert_extends(&chat_messages_sent(&harness, 1), &sent);
+}
+
+fn with_file_changes(request: api::Request) -> api::Request {
+    declaring(request, &[api::ToolType::ApplyFileDiffs])
+}
+
+/// An `ApplyFileDiffs` result as the client sends it for a change it saved, with `content` the
+/// part of `path` it reports.
+fn file_saved(
+    tool_call_id: &str,
+    path: &str,
+    content: &str,
+    range: Option<(u32, u32)>,
+) -> UserInputKind {
+    let success = apply_file_diffs_result::Success {
+        updated_files_v2: vec![UpdatedFileContent {
+            file: Some(api::FileContent {
+                file_path: path.to_owned(),
+                content: content.to_owned(),
+                line_range: range.map(|(start, end)| api::FileContentLineRange { start, end }),
+            }),
+            was_edited_by_user: false,
+        }],
+        ..Default::default()
+    };
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ApplyFileDiffs(
+                api::ApplyFileDiffsResult {
+                    result: Some(apply_file_diffs_result::Result::Success(success)),
+                },
+            ),
+        ),
+    })
+}
+
+/// The one `ApplyFileDiffs` call `events` add, and its protocol id.
+fn file_change(events: &[api::ResponseEvent]) -> (String, ApplyFileDiffs) {
+    match added_calls(events).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::ApplyFileDiffs(apply)) => {
+                (call.tool_call_id.clone(), apply.clone())
+            }
+            other => panic!("expected an ApplyFileDiffs action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_edit_and_a_new_file_go_out_as_file_diffs_and_their_results_reach_the_model() {
+    const EDIT_ARGS: &str = r#"{"title": "Greet", "diffs": [{"file_path": "/repo/a.rs", "search": "    hi();\n", "replace": "    hello();\n", "search_start_line_number": 2}]}"#;
+    const CREATE_ARGS: &str = r##"{"file_path": "/repo/b.md", "contents": "# B\n"}"##;
+    let canned = || {
+        vec![
+            calling(&[("call_e", "edit_files", EDIT_ARGS)], "tool_calls"),
+            calling(&[("call_c", "create_file", CREATE_ARGS)], "tool_calls"),
+            answer(&["Done."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+
+    let first = harness.run(with_file_changes(first_request("greet, then add b.md")));
+    let (edit_id, edit) = file_change(&first);
+    assert_eq!(edit.summary, "Greet");
+    assert_eq!(
+        edit.diffs,
+        [FileDiff {
+            file_path: "/repo/a.rs".to_owned(),
+            search: "2|    hi();".to_owned(),
+            replace: "    hello();\n".to_owned(),
+        }]
+    );
+    store.apply(&first);
+    let second = harness.run(with_file_changes(store.request(inputs(
+        vec![file_saved(
+            &edit_id,
+            "/repo/a.rs",
+            "fn a() {\n    hello();\n}",
+            Some((1, 13)),
+        )],
+        None,
+    ))));
+    let (create_id, create) = file_change(&second);
+    assert_eq!(
+        create.new_files,
+        [NewFile {
+            file_path: "/repo/b.md".to_owned(),
+            content: "# B\n".to_owned(),
+            allow_overwrite: false,
+        }]
+    );
+    store.apply(&second);
+    store.apply(&harness.run(with_file_changes(store.request(inputs(
+        vec![file_saved(&create_id, "/repo/b.md", "# B\n", None)],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(with_file_changes(
+        store.request(query_input("thanks", None)),
+    )));
+    let after_restore = Harness::new(canned()[3..].to_vec());
+    after_restore.run(with_file_changes(
+        restored.request(query_input("thanks", None)),
+    ));
+
+    let offered: Vec<_> = harness.transport.bodies()[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(offered, ["edit_files", "create_file"]);
+    let sent: Vec<_> = (0..4)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    assert_eq!(
+        tool_messages(&sent[2]),
+        [
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_e",
+                "content": "The edit was applied.\n\nFile: /repo/a.rs\n1|fn a() {\n2|    hello();\n3|}"
+            }),
+            &json!({
+                "role": "tool",
+                "tool_call_id": "call_c",
+                "content": "The file was written.\n\nFile: /repo/b.md\n1|# B"
+            }),
+        ]
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[3],
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+/// An `AskUserQuestion` result as the client sends it: the answers in the order it showed the
+/// questions, multi-select ones first. Each answer is the question's id, the options chosen and
+/// what the user typed.
+fn questions_answered(tool_call_id: &str, answers: &[(&str, &[&str], &str)]) -> UserInputKind {
+    use api::ask_user_question_result::answer_item::{Answer, MultipleChoiceAnswer};
+    let answers = answers
+        .iter()
+        .map(
+            |(id, chosen, own)| api::ask_user_question_result::AnswerItem {
+                question_id: (*id).to_owned(),
+                answer: Some(Answer::MultipleChoice(MultipleChoiceAnswer {
+                    selected_options: chosen.iter().map(|option| (*option).to_owned()).collect(),
+                    other_text: (*own).to_owned(),
+                })),
+            },
+        )
+        .collect();
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::AskUserQuestion(
+                api::AskUserQuestionResult {
+                    result: Some(api::ask_user_question_result::Result::Success(
+                        api::ask_user_question_result::Success { answers },
+                    )),
+                },
+            ),
+        ),
+    })
+}
+
+#[test]
+fn a_question_round_asks_the_user_and_the_answers_reach_the_model_in_the_order_asked() {
+    const ASK_ARGS: &str = r#"{"questions": [{"question": "Which database?", "options": ["PostgreSQL", "SQLite"], "recommended_option_index": 1}, {"question": "Which features?", "options": ["Search", "Export"], "multi_select": true}]}"#;
+    let canned = || {
+        vec![
+            calling(&[("call_q", "ask_user_question", ASK_ARGS)], "tool_calls"),
+            answer(&["SQLite with search, then."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let asking = |request| declaring(request, &[api::ToolType::AskUserQuestion]);
+    let harness = Harness::new(canned());
+    let mut store = Store::default();
+
+    let first = harness.run(asking(first_request("set up the service")));
+    let (ask_id, questions) = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::AskUserQuestion(ask)) => {
+                (call.tool_call_id.clone(), ask.questions.clone())
+            }
+            other => panic!("expected an AskUserQuestion action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    let ids: Vec<_> = questions
+        .iter()
+        .map(|question| question.question_id.as_str())
+        .collect();
+    assert_eq!(ids, ["q1", "q2"]);
+    store.apply(&first);
+    store.apply(&harness.run(asking(store.request(inputs(
+        vec![questions_answered(
+            &ask_id,
+            &[("q2", &["Search"], "audit log"), ("q1", &["SQLite"], "")],
+        )],
+        None,
+    )))));
+    let restored = store.restored();
+    store.apply(&harness.run(asking(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[2..].to_vec());
+    after_restore.run(asking(restored.request(query_input("thanks", None))));
+
+    let offered: Vec<_> = harness.transport.bodies()[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(offered, ["ask_user_question"]);
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    assert_eq!(
+        tool_messages(&sent[1]),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_q",
+            "content": "The user's answers:\n\n1. Which database?\nChose: \"SQLite\"\n\n2. Which \
+                        features?\nChose: \"Search\"\nTheir own answer: \"audit log\""
+        })]
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[2],
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+fn with_commands(request: api::Request) -> api::Request {
+    declaring(
+        request,
+        &[
+            api::ToolType::RunShellCommand,
+            api::ToolType::ReadShellCommandOutput,
+        ],
+    )
+}
+
+/// A `RunShellCommand` result as the client sends it for a command still running as `command_id`.
+#[allow(deprecated)]
+fn command_snapshot(tool_call_id: &str, command: &str, command_id: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::RunShellCommand(
+                api::RunShellCommandResult {
+                    command: command.to_owned(),
+                    result: Some(
+                        api::run_shell_command_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "listening on 3000\n<|cursor|>".to_owned(),
+                                cursor: "<|cursor|>".to_owned(),
+                                command_id: command_id.to_owned(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                    output: String::new(),
+                    exit_code: 0,
+                },
+            ),
+        ),
+    })
+}
+
+/// A `ReadShellCommandOutput` result as the client sends it for a command still running, as it
+/// does when a read that waits for the command to end times out.
+fn read_snapshot(tool_call_id: &str, command_id: &str, output: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "npm run dev".to_owned(),
+                    result: Some(
+                        api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: output.to_owned(),
+                                cursor: "<|cursor|>".to_owned(),
+                                command_id: command_id.to_owned(),
+                                is_preempted: true,
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    })
+}
+
+/// A `ReadShellCommandOutput` result as the client sends it for a command that ended.
+fn read_finished(
+    tool_call_id: &str,
+    command_id: &str,
+    output: &str,
+    exit_code: i32,
+) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "npm run dev".to_owned(),
+                    result: Some(
+                        api::read_shell_command_output_result::Result::CommandFinished(
+                            api::ShellCommandFinished {
+                                output: output.to_owned(),
+                                exit_code,
+                                command_id: command_id.to_owned(),
+                                start_ts: None,
+                                finish_ts: None,
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    })
+}
+
+const RUN_ARGS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 300}"#;
+
+fn running(arguments: &str) -> Canned {
+    calling(&[("call_c", "run_shell_command", arguments)], "tool_calls")
+}
+
+/// A conversation whose first request ran the model's `run_shell_command` call, and the call's
+/// protocol id.
+fn command_started(harness: &Harness) -> (Store, String) {
+    let first = harness.run(with_commands(first_request("start the server")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    let mut store = Store::default();
+    store.apply(&first);
+    (store, id)
+}
+
+fn send(
+    harness: &Harness,
+    store: &mut Store,
+    items: Vec<UserInputKind>,
+) -> Vec<api::ResponseEvent> {
+    let events = harness.run(with_commands(store.request(inputs(items, None))));
+    store.apply(&events);
+    events
+}
+
+/// The one read a stream adds that the model did not send: its protocol id, the command it reads,
+/// and how long it waits.
+fn wait_read(events: &[api::ResponseEvent]) -> (String, String, Delay) {
+    let calls = added_calls(events);
+    let [(call, model_call)] = calls.as_slice() else {
+        panic!("expected one read, got {calls:?}");
+    };
+    assert_eq!(
+        *model_call, None,
+        "the harness sends the read, not the model"
+    );
+    let Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)) = &call.tool else {
+        panic!(
+            "expected a ReadShellCommandOutput call, got {:?}",
+            call.tool
+        );
+    };
+    (
+        call.tool_call_id.clone(),
+        read.command_id.clone(),
+        read.delay.expect("the read says how long to wait"),
+    )
+}
+
+fn model_calls_made(harness: &Harness) -> usize {
+    harness.transport.requests().len()
+}
+
+/// The text of the one `tool` message of the last model input.
+fn only_tool_text(harness: &Harness) -> String {
+    let sent = chat_messages_sent(harness, model_calls_made(harness) - 1);
+    let results = tool_messages(&sent);
+    let [result] = results.as_slice() else {
+        panic!("expected one tool message, got {results:?}");
+    };
+    result["content"].as_str().unwrap().to_owned()
+}
+
+const WAIT_CANCELLED: &str = "The command started, and this call waited for it to end, but the \
+                              wait was cancelled before it returned a result, for example because \
+                              the user sent a new message or the app restarted. The command \
+                              `blk-1` may still be running, or it may have ended. Check with \
+                              `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0 \
+                              before you assume either.";
+
+#[test]
+fn a_snapshot_of_a_command_the_model_ran_is_answered_with_a_read_of_it_and_no_model_call() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+
+    assert_eq!(
+        model_calls_made(&harness),
+        1,
+        "only the first request called the model"
+    );
+    assert_eq!(
+        shape(&events),
+        ["init", "add_messages", "add_messages", "finished"]
+    );
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(result)) => result.tool_call_id.clone(),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(written, [run_id], "the snapshot is written back first");
+    let (_, command_id, delay) = wait_read(&events);
+    assert_eq!(command_id, "blk-1");
+    assert_eq!(delay, Delay::OnCompletion(()));
+    let read = added_messages(&events).pop().unwrap();
+    assert_eq!(read.request_id, init(&events).request_id);
+    assert_eq!(read.task_id, store.root().id);
+    assert!(is_done(&events));
+    assert!(finished(&events).token_usage.is_empty());
+}
+
+#[test]
+fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
+    let canned = || {
+        vec![
+            running(RUN_ARGS),
+            answer(&["The server stopped."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let first = harness.run(with_commands(first_request("start the server")));
+    let run_id = match added_calls(&first).as_slice() {
+        [(call, _)] => match &call.tool {
+            Some(api::message::tool_call::Tool::RunShellCommand(run)) => {
+                assert_eq!(run.command, "npm run dev");
+                assert!(run.is_risky && !run.is_read_only, "{run:?}");
+                call.tool_call_id.clone()
+            }
+            other => panic!("expected a RunShellCommand action, got {other:?}"),
+        },
+        other => panic!("expected one call, got {other:?}"),
+    };
+    let mut store = Store::default();
+    store.apply(&first);
+
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(
+            &run_id,
+            "npm run dev -- --port 4000",
+            "blk-1",
+        )],
+    );
+    let (first_read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&first_read, "blk-1", "still listening")],
+    );
+    let (second_read, command_id, delay) = wait_read(&hop);
+    assert_ne!(second_read, first_read);
+    assert_eq!(
+        (command_id.as_str(), delay),
+        ("blk-1", Delay::OnCompletion(()))
+    );
+    harness.clock.advance(secs(30));
+    send(
+        &harness,
+        &mut store,
+        vec![read_finished(
+            &second_read,
+            "blk-1",
+            "listening on 4000\nbye\n",
+            0,
+        )],
+    );
+    let restored = store.restored();
+    store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[2..].to_vec());
+    after_restore.run(with_commands(restored.request(query_input("thanks", None))));
+
+    let tools = &harness.transport.bodies()[0]["tools"];
+    let offered: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["run_shell_command", "read_command_output"]);
+    assert_eq!(model_calls_made(&harness), 3, "no model call while waiting");
+    let sent = chat_messages_sent(&harness, 1);
+    let calls: Vec<_> = sent
+        .iter()
+        .filter_map(|message| message.get("tool_calls"))
+        .flat_map(|calls| calls.as_array().unwrap())
+        .map(|call| call["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        ["run_shell_command"],
+        "the reads are no calls of their own"
+    );
+    assert_eq!(
+        tool_messages(&sent),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_c",
+            "content": "The user edited the command before it ran. It ran as:\n\
+                        npm run dev -- --port 4000\n\n\
+                        Exit code: 0\nOutput:\nlistening on 4000\nbye"
+        })]
+    );
+    assert_extends(&chat_messages_sent(&harness, 0), &sent);
+    let last = chat_messages_sent(&harness, 2);
+    assert_extends(&sent, &last);
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        last,
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+#[test]
+fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+    // The command sat on its confirmation card for a while before it ran.
+    harness.clock.advance(secs(1_000));
+
+    let mut events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let mut delays = Vec::new();
+    while model_calls_made(&harness) == 1 {
+        assert!(delays.len() < 10, "the wait never ends: {delays:?}");
+        let (read, _, delay) = wait_read(&events);
+        let waits = match &delay {
+            Delay::OnCompletion(()) => 120,
+            Delay::Duration(duration) => duration.seconds as u64,
+        };
+        delays.push(delay);
+        harness.clock.advance(secs(waits));
+        events = send(
+            &harness,
+            &mut store,
+            vec![read_snapshot(&read, "blk-1", "still listening")],
+        );
+    }
+
+    assert_eq!(
+        delays,
+        [
+            Delay::OnCompletion(()),
+            Delay::OnCompletion(()),
+            Delay::Duration(prost_types::Duration {
+                seconds: 60,
+                nanos: 0
+            }),
+        ],
+        "five minutes from the first snapshot, the last read cut to what is left"
+    );
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "This call waited about 5 minutes for the command to end.\n\
+             The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nstill listening\n\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_command_that_gives_no_duration_is_waited_for_ten_minutes() {
+    let harness = Harness::new(vec![
+        running(r#"{"command": "npm run dev"}"#),
+        answer(&["It is still running."]),
+    ]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let mut events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let mut reads = 0;
+    while model_calls_made(&harness) == 1 {
+        assert!(reads < 10, "the wait never ends");
+        let (read, _, delay) = wait_read(&events);
+        assert_eq!(delay, Delay::OnCompletion(()));
+        reads += 1;
+        harness.clock.advance(secs(120));
+        events = send(
+            &harness,
+            &mut store,
+            vec![read_snapshot(&read, "blk-1", "still listening")],
+        );
+    }
+
+    assert_eq!(reads, 5);
+}
+
+#[test]
+fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(10));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "This call waited 10 seconds for the command to end.\n\
+             The command was still running when this result was taken.\nCommand id: blk-1\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_without_a_waited_time() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.set_back_wall_clock(secs(60));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nstill listening\n\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_without_a_command_id_goes_to_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness)
+            .starts_with("The command was still running when this result was taken.\n"),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_after_an_earlier_result_of_the_same_read_in_one_request_ends_the_wait() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It stopped."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            read_finished(&read, "blk-1", "bye\n", 0),
+            read_snapshot(&read, "blk-1", "still listening"),
+        ],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert_eq!(only_tool_text(&harness), "Exit code: 0\nOutput:\nbye");
+}
+
+#[test]
+fn a_refused_request_with_a_snapshot_sends_no_read_and_the_next_model_call_sees_the_snapshot() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is up."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let refused = collect(refuse(
+        with_commands(store.request(inputs(
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+            None,
+        ))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    store.apply(&refused);
+    harness.run(with_commands(store.request(query_input("is it up?", None))));
+
+    assert_eq!(shape(&refused), ["init", "add_messages", "finished"]);
+    assert!(added_calls(&refused).is_empty());
+    assert_eq!(card(&refused).code, "no_endpoint");
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_snapshot_that_comes_with_a_query_goes_to_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is up."])]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            command_snapshot(&run_id, "npm run dev", "blk-1"),
+            UserInputKind::UserQuery(api::request::input::UserQuery {
+                query: "is it up?".to_owned(),
+                ..Default::default()
+            }),
+        ],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    let sent = chat_messages_sent(&harness, 1);
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n"
+        ),
+        "{sent:?}"
+    );
+    assert!(
+        sent.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("is it up?")
+    );
+}
+
+#[test]
+fn a_snapshot_of_a_read_the_model_sent_goes_to_the_model() {
+    let harness = Harness::new(vec![
+        calling(
+            &[(
+                "call_r",
+                "read_command_output",
+                r#"{"command_id": "blk-1", "wait_seconds": 30}"#,
+            )],
+            "tool_calls",
+        ),
+        answer(&["It is still running."]),
+    ]);
+    let first = harness.run(with_commands(first_request("is it done?")));
+    let read_id = added_calls(&first)[0].0.tool_call_id.clone();
+    let mut store = Store::default();
+    store.apply(&first);
+    harness.clock.advance(secs(30));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read_id, "blk-1", "still listening")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nstill listening\n\n"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_read_the_client_declares_no_tool_for_is_never_sent() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let only_commands = |request| declaring(request, &[api::ToolType::RunShellCommand]);
+    let first = harness.run(only_commands(first_request("start the server")));
+    let run_id = added_calls(&first)[0].0.tool_call_id.clone();
+    let mut store = Store::default();
+    store.apply(&first);
+
+    let events = harness.run(only_commands(store.request(inputs(
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+        None,
+    ))));
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+}
+
+#[test]
+fn a_wait_cut_short_by_a_new_message_is_cancelled_and_reads_as_cancelled_ever_after() {
+    let canned = || {
+        vec![
+            running(RUN_ARGS),
+            answer(&["I will check on it."]),
+            answer(&["Still checking."]),
+            answer(&["You are welcome."]),
+        ]
+    };
+    let harness = Harness::new(canned());
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+
+    let events = harness.run(with_commands(
+        store.request(query_input("never mind", None)),
+    ));
+    store.apply(&events);
+    // Should a result of the read still come after its cancel, the model goes on reading the cancel.
+    harness.clock.advance(secs(120));
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+    );
+    let restored = store.restored();
+    store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
+    let after_restore = Harness::new(canned()[3..].to_vec());
+    after_restore.run(with_commands(restored.request(query_input("thanks", None))));
+
+    let written: Vec<_> = written_inputs(&events)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+                ..
+            })) => format!("cancel {tool_call_id}"),
+            Some(Kind::UserQuery(query)) => format!("query {}", query.query),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [format!("cancel {read}"), "query never mind".to_owned()]
+    );
+    assert_eq!(
+        model_calls_made(&harness),
+        4,
+        "a late read result waits no more"
+    );
+    let sent: Vec<_> = (1..4)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(
+        tool_messages(&sent[0]),
+        [&json!({ "role": "tool", "tool_call_id": "call_c", "content": WAIT_CANCELLED })]
+    );
+    assert_extends(&sent[0], &sent[1]);
+    assert_extends(&sent[1], &sent[2]);
+    assert_eq!(tool_messages(&sent[2]).len(), 1);
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        sent[2],
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+#[test]
+fn a_resume_during_a_wait_cancels_the_read_and_calls_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["Let me check."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+
+    let events = harness.run(with_commands(store.request(resume_input())));
+
+    assert!(matches!(
+        &added_messages(&events)[0].message,
+        Some(Kind::ToolCallResult(api::message::ToolCallResult {
+            tool_call_id,
+            result: Some(api::message::tool_call_result::Result::Cancel(())),
+            ..
+        })) if *tool_call_id == read
+    ));
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(only_tool_text(&harness), WAIT_CANCELLED);
+}
+
+#[test]
+fn a_command_interrupted_while_waited_for_reaches_the_model_with_exit_code_130() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["You stopped it."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(5));
+
+    send(
+        &harness,
+        &mut store,
+        vec![read_finished(
+            &read,
+            "blk-1",
+            "listening on 3000\n^C\n",
+            130,
+        )],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(
+        only_tool_text(&harness).starts_with(
+            "Exit code: 130\nThe user most likely interrupted this command. Do not run it again on \
+             your own"
+        ),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn the_other_results_of_the_batch_go_back_at_once_and_reach_the_model_after_the_wait() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_f", "read_files", READ_ARGS),
+                ("call_c", "run_shell_command", RUN_ARGS),
+                ("call_d", "run_shell_command", r#"{"command": "ls"}"#),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Both done."]),
+    ]);
+    let with_tools = |request| {
+        declaring(
+            request,
+            &[
+                api::ToolType::ReadFiles,
+                api::ToolType::RunShellCommand,
+                api::ToolType::ReadShellCommandOutput,
+            ],
+        )
+    };
+    let first = harness.run(with_tools(first_request("read and run")));
+    let ids: Vec<_> = added_calls(&first)
+        .iter()
+        .map(|(call, _)| call.tool_call_id.clone())
+        .collect();
+    let mut store = Store::default();
+    store.apply(&first);
+
+    // A command that comes back still running cancels the commands after it, which get no result.
+    let hop = harness.run(with_tools(store.request(inputs(
+        vec![
+            read_files_result(&ids[0], &[("/repo/a.rs", "alpha\n")]),
+            command_snapshot(&ids[1], "npm run dev", "blk-1"),
+        ],
+        None,
+    ))));
+    store.apply(&hop);
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(40));
+    store.apply(&harness.run(with_tools(store.request(inputs(
+        vec![read_finished(&read, "blk-1", "bye\n", 0)],
+        None,
+    )))));
+
+    let written: Vec<_> = written_inputs(&hop)
+        .into_iter()
+        .map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+                ..
+            })) => format!("cancel {tool_call_id}"),
+            Some(Kind::ToolCallResult(result)) => format!("result {}", result.tool_call_id),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            format!("cancel {}", ids[2]),
+            format!("result {}", ids[0]),
+            format!("result {}", ids[1]),
+        ]
+    );
+    assert_eq!(model_calls_made(&harness), 2);
+    let sent = chat_messages_sent(&harness, 1);
+    let results: Vec<_> = tool_messages(&sent)
+        .into_iter()
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap(),
+                message["content"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        results[..2],
+        [
+            ("call_f", "File: /repo/a.rs\n1|alpha"),
+            ("call_c", "Exit code: 0\nOutput:\nbye"),
+        ]
+    );
+    assert_eq!(results[2].0, "call_d");
+    assert!(
+        results[2].1.starts_with("The call has no result."),
+        "{}",
+        results[2].1
+    );
+}
+
+#[test]
+fn a_read_left_without_a_result_reaches_the_model_as_possibly_still_running() {
+    const READ_ARGS: &str = r#"{"command_id": "blk-1", "wait_seconds": 30}"#;
+    let harness = Harness::new(vec![
+        calling(
+            &[("call_r", "read_command_output", READ_ARGS)],
+            "tool_calls",
+        ),
+        answer(&["Let me check."]),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_commands(first_request("is it done?"))));
+
+    harness.run(with_commands(
+        store.request(query_input("never mind", None)),
+    ));
+
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        tool_messages(&sent),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_r",
+            "content": "The read of command `blk-1` was cancelled before it returned a result, \
+                        for example because the user sent a new message or the app restarted. \
+                        The command may still be running, or it may have ended. Check with \
+                        `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0 \
+                        before you assume either."
+        })]
+    );
+}
+
+/// A `RunShellCommand` result as the client sends it for a command that ended after running as
+/// `command`.
+#[allow(deprecated)]
+fn command_finished(tool_call_id: &str, command: &str, output: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::RunShellCommand(
+                api::RunShellCommandResult {
+                    command: command.to_owned(),
+                    result: Some(api::run_shell_command_result::Result::CommandFinished(
+                        api::ShellCommandFinished {
+                            output: output.to_owned(),
+                            exit_code: 0,
+                            command_id: "blk-1".to_owned(),
+                            start_ts: None,
+                            finish_ts: None,
+                        },
+                    )),
+                    output: String::new(),
+                    exit_code: 0,
+                },
+            ),
+        ),
+    })
+}
+
+/// A round that streams `before` and then runs `command`.
+fn running_command(before: &str, id: &str, command: &str) -> Canned {
+    let arguments = json!({ "command": command }).to_string();
+    calling_after(
+        before,
+        &[(id, "run_shell_command", &arguments)],
+        "tool_calls",
+    )
+}
+
+#[test]
+fn a_withdrawn_round_and_the_round_after_it_stream_in_transactions_of_their_own() {
+    let cases = [
+        (
+            "a refused command",
+            running_command("Leaving.", "call_x", "exit"),
+        ),
+        (
+            "an unusable call",
+            calling_after(
+                "Leaving.",
+                &[("call_x", "run_shell_command", "{}")],
+                "tool_calls",
+            ),
+        ),
+    ];
+    for (case, rejected) in cases {
+        let harness = Harness::new(vec![rejected, running_command("Listing.", "call_y", "ls")]);
+
+        let events = harness.run(with_commands(first_request("look around")));
+
+        assert_eq!(
+            shape(&events),
+            [
+                "init",
+                "create_task",
+                "add_messages",
+                "init",
+                "begin",
+                "add_messages",
+                "rollback",
+                "add_nothing",
+                "begin",
+                "add_messages",
+                "commit",
+                "add_messages",
+                "finished"
+            ],
+            "{case}"
+        );
+        assert_eq!(stored_texts(&events), ["Listing."], "{case}");
+        let calls: Vec<_> = added_calls(&events)
+            .into_iter()
+            .map(|(_, recorded)| recorded)
+            .collect();
+        assert_eq!(
+            calls,
+            [Some(model_call(
+                "call_y",
+                "run_shell_command",
+                r#"{"command":"ls"}"#
+            ))],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn the_model_hears_why_its_command_was_refused_and_the_next_request_holds_neither() {
+    let harness = Harness::new(vec![
+        running_command("Strict mode first.", "call_x", "set -euo pipefail; make"),
+        running_command("Building.", "call_y", "make"),
+        answer(&["Built."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_commands(first_request("build it")));
+    store.apply(&first);
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+
+    send(
+        &harness,
+        &mut store,
+        vec![command_finished(&id, "make", "ok\n")],
+    );
+
+    let sent: Vec<_> = (0..3)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    assert_eq!(sent[1][..sent[0].len()], sent[0][..]);
+    let rejected = &sent[1][sent[0].len()..];
+    assert_eq!(
+        rejected[0],
+        json!({
+            "role": "assistant",
+            "content": "Strict mode first.",
+            "tool_calls": [{
+                "id": "call_x",
+                "type": "function",
+                "function": {
+                    "name": "run_shell_command",
+                    "arguments": r#"{"command":"set -euo pipefail; make"}"#
+                }
+            }]
+        })
+    );
+    assert_eq!(rejected[1]["role"], "tool");
+    assert_eq!(rejected[1]["tool_call_id"], "call_x");
+    let reason = rejected[1]["content"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "Not run: the command was not sent to the terminal, because `set -euo pipefail` would \
+             make the user's shell exit"
+        ),
+        "{reason}"
+    );
+    assert_eq!(rejected.len(), 2);
+
+    assert_eq!(sent[2][..sent[0].len()], sent[0][..]);
+    assert_eq!(sent[2].len(), sent[0].len() + 2, "{:#?}", sent[2]);
+    assert_eq!(sent[2][sent[0].len()]["content"], "Building.");
+    assert!(
+        !sent[2].iter().any(|message| {
+            let message = message.to_string();
+            message.contains("Strict mode") || message.contains("pipefail")
+        }),
+        "the refused round is gone: {:#?}",
+        sent[2]
+    );
+}
+
+#[test]
+fn a_batch_with_a_refused_command_dispatches_none_of_its_calls() {
+    let harness = Harness::new(vec![
+        calling(
+            &[
+                ("call_a", "read_files", READ_ARGS),
+                (
+                    "call_b",
+                    "run_shell_command",
+                    r#"{"command": "kill -9 $$"}"#,
+                ),
+            ],
+            "tool_calls",
+        ),
+        answer(&["Sorry."]),
+    ]);
+
+    let events = harness.run(declaring(
+        first_request("look"),
+        &[api::ToolType::ReadFiles, api::ToolType::RunShellCommand],
+    ));
+
+    assert!(added_calls(&events).is_empty());
+    let second = chat_messages_sent(&harness, 1);
+    let replies = tool_messages(&second);
+    assert_eq!(
+        replies[0]["content"],
+        "Not run: another call in this batch was refused, so no call in it ran. Send this call \
+         again."
+    );
+    let reason = replies[1]["content"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "Not run: the command was not sent to the terminal, because `kill -9 $$` would kill"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn after_the_limit_the_card_names_the_refused_command_and_what_it_would_have_done() {
+    let long_exit = format!("exit {}", "9".repeat(150));
+    let cases = [
+        (
+            "exit 1".to_owned(),
+            "refused_command.exits",
+            "would end your shell session",
+            "exit 1".to_owned(),
+        ),
+        (
+            "exec zsh -l".to_owned(),
+            "refused_command.replaces_shell",
+            "would replace your shell, or redirect its input or output",
+            "exec zsh -l".to_owned(),
+        ),
+        (
+            "cd /repo && set -e".to_owned(),
+            "refused_command.exits_on_error",
+            "would make your shell exit, or its prompt fail, when a later command fails",
+            "set -e".to_owned(),
+        ),
+        (
+            "pkill zsh".to_owned(),
+            "refused_command.kills_shell",
+            "would kill or stop your shell",
+            "pkill zsh".to_owned(),
+        ),
+        (
+            long_exit.clone(),
+            "refused_command.exits",
+            "would end your shell session",
+            format!("{}…", &long_exit[..100]),
+        ),
+    ];
+    for (command, code, effect, shown) in cases {
+        let harness = Harness::new(vec![
+            running_command("First.", "c1", &command),
+            running_command("Second.", "c2", &command),
+            running_command("Third.", "c3", &command),
+        ]);
+
+        let events = harness.run(with_commands(first_request("go")));
+
+        let card = card(&events);
+        assert_eq!(card.code, code, "{command}");
+        assert_eq!(card.title, "The model's command was not run");
+        assert_eq!(
+            card.message,
+            format!(
+                "{MODEL} kept sending a command that {effect}, so it was not run: \"{shown}\". \
+                 Retry, or ask for it another way."
+            )
+        );
+        assert_eq!(action_names(card), ["retry"]);
+        assert!(added_calls(&events).is_empty(), "{command}");
+        assert_eq!(stored_texts(&events), ["Third."], "{command}");
+        assert_eq!(harness.transport.requests().len(), 3, "{command}");
+    }
+
+    let harness = Harness::new(vec![
+        running_command("First.", "c1", ">{}"),
+        running_command("Second.", "c2", ">{}"),
+        running_command("Third.", "c3", ">{}"),
+    ]);
+    let events = harness.run(with_commands(first_request("go")));
+    let card = card(&events);
+    assert_eq!(card.code, "refused_command.nothing_to_run");
+    assert_eq!(
+        card.message,
+        format!(
+            "{MODEL} kept sending a command line with no command in it, which would have run \
+             without asking you, so it was not run: \">{{}}\". Retry, or pick another model."
+        )
+    );
+    assert_eq!(action_names(card), ["retry"]);
+    assert_eq!(stored_texts(&events), ["Third."]);
+}
+
+#[test]
+fn a_round_with_a_refused_command_and_an_unusable_call_is_named_for_the_command() {
+    let round = || {
+        calling(
+            &[
+                (
+                    "c1",
+                    "run_shell_command",
+                    r#"{"command": "ls", "depth": 1}"#,
+                ),
+                ("c2", "run_shell_command", r#"{"command": "logout"}"#),
+            ],
+            "tool_calls",
+        )
+    };
+    let harness = Harness::new(vec![round(), round(), round()]);
+
+    let events = harness.run(with_commands(first_request("go")));
+
+    assert_eq!(card(&events).code, "refused_command.exits");
+}
+
+#[test]
+fn rounds_that_stream_only_tool_calls_open_no_transaction() {
+    let only_call = |id, command: &str| {
+        let arguments = json!({ "command": command }).to_string();
+        Canned::sse(&[
+            call_pieces(&[(
+                Some(0),
+                Some(id),
+                Some("run_shell_command"),
+                Some(arguments.as_str()),
+            )]),
+            finish("tool_calls"),
+        ])
+    };
+    let harness = Harness::new(vec![only_call("call_x", "exit"), only_call("call_y", "ls")]);
+
+    let events = harness.run(with_commands(first_request("go")));
+
+    assert_eq!(added_calls(&events).len(), 1);
+    assert_eq!(transaction_actions(&events), Vec::<&str>::new());
+}
+
+#[test]
+fn waiting_for_a_running_command_opens_no_transaction() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+
+    assert_eq!(model_calls_made(&harness), 1, "the wait calls no model");
+    assert_eq!(transaction_actions(&hop), Vec::<&str>::new());
+}
+
+#[test]
+fn a_request_refused_before_any_model_call_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
+
+    let refused = collect(refuse(
+        first_request("hi"),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+
+    assert_eq!(transaction_actions(&refused), Vec::<&str>::new());
+}
+
+#[test]
+fn an_unsupported_input_opens_no_transaction() {
+    let harness = Harness::new(Vec::new());
+
+    let unsupported = harness.run(request(Vec::new(), "", code_review_input()));
+
+    assert!(card(&unsupported).code.starts_with("unsupported_input"));
+    assert_eq!(transaction_actions(&unsupported), Vec::<&str>::new());
+}
+
+/// The guard looks only at the commands the model asks to run, never at what comes back.
+#[test]
+fn a_result_of_a_command_the_user_changed_into_a_refused_one_reaches_the_model() {
+    let harness = Harness::new(vec![
+        running_command("Listing.", "call_y", "ls"),
+        answer(&["The shell ended."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_commands(first_request("look")));
+    store.apply(&first);
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![command_finished(&id, "exit", "")],
+    );
+
+    assert!(is_done(&events));
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(transaction_actions(&events), ["begin", "commit"]);
+    let text = only_tool_text(&harness);
+    assert!(
+        text.starts_with("The user edited the command before it ran. It ran as:\nexit\n"),
+        "{text}"
+    );
 }

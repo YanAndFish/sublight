@@ -9228,10 +9228,6 @@ impl Workspace {
         profile_id: ExecutionProfileId,
         ctx: &mut ViewContext<Self>,
     ) {
-        // The local agent that answers offline reads neither profile models nor permissions.
-        if is_offline() {
-            return;
-        }
         let manager = ExecutionProfileEditorManager::handle(ctx);
 
         if let Some(locator) = manager.as_ref(ctx).find_pane(ctx.window_id(), &profile_id) {

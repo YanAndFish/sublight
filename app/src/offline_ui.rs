@@ -5,10 +5,14 @@ use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
 
+use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::llms::LLMPreferences;
-use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane, engine_setting};
+use crate::ai::native_harness::engine::{
+    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
+};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
@@ -26,7 +30,6 @@ const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Teams,
     SettingsSection::WarpDrive,
     SettingsSection::WarpAgent,
-    SettingsSection::AgentProfiles,
     SettingsSection::Knowledge,
     SettingsSection::CodeIndexing,
     SettingsSection::CloudEnvironments,
@@ -234,6 +237,65 @@ pub fn visible_settings_section(section: SettingsSection) -> SettingsSection {
     }
 }
 
+/// The settings page that "Manage AI Autonomy permissions" links open. Offline the agent page is
+/// not shown, and the profiles page holds the permissions the agent's tools are checked against.
+pub fn autonomy_settings_section() -> SettingsSection {
+    if is_offline() {
+        SettingsSection::AgentProfiles
+    } else {
+        SettingsSection::WarpAgent
+    }
+}
+
+/// Whether the profiles settings page leaves out the AI credit usage summary, which the server
+/// reports.
+pub fn hides_ai_usage_summary() -> bool {
+    is_offline()
+}
+
+/// A row of the execution profile editor and of its summary card on the profiles page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRow {
+    FullTerminalUseModel,
+    ContextWindow,
+    InteractWithRunningCommands,
+    RunOrchestratedAgents,
+    /// The permission and its allow and deny lists.
+    CallMcpServers,
+    WebTools,
+    PlanAutoSync,
+}
+
+/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
+/// these settings, and the external agent reads its own configuration.
+pub fn hides_profile_row(row: ProfileRow) -> bool {
+    is_offline()
+        && match row {
+            ProfileRow::FullTerminalUseModel
+            | ProfileRow::ContextWindow
+            | ProfileRow::InteractWithRunningCommands
+            | ProfileRow::RunOrchestratedAgents
+            | ProfileRow::CallMcpServers
+            | ProfileRow::WebTools
+            | ProfileRow::PlanAutoSync => true,
+        }
+}
+
+/// The description the profile editor shows under "Read files" for `permission`. Offline, leaving
+/// the decision to the agent means the session's workspace rule decides.
+pub fn read_files_description(permission: ActionPermission) -> &'static str {
+    match permission {
+        ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => {
+            "Reads inside the session's workspace (its Git repository, or else its working \
+             directory) run without approval; reads anywhere else ask first."
+        }
+        ActionPermission::AgentDecides
+        | ActionPermission::Unknown
+        | ActionPermission::AlwaysAllow
+        | ActionPermission::AlwaysAsk => permission.description(),
+    }
+}
+
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the
 /// in-process agent speaks only Chat Completions, so another protocol is listed only to keep it on
 /// an endpoint that already uses it.
@@ -369,6 +431,15 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
+/// Whether resuming `conversation` is offered after a stop or an error; never without one. The
+/// harness resumes from the conversation's stored history; the external agent would be sent its
+/// last unanswered prompt again, or nothing.
+pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) -> bool {
+    conversation.is_some_and(|conversation| {
+        !(is_offline() && engine_for_conversation(conversation, app) == AgentEngine::ExternalAgent)
+    })
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Attachments
 /// and context window usage belong to Warp's agent. The model list shows the models the external
 /// agent offers the pane's conversation, or the model endpoints the harness calls.
@@ -409,6 +480,12 @@ pub fn observe_agent_toolbar_items<V: View>(ctx: &mut ViewContext<V>) {
     let options = LocalAgentOptions::store(ctx);
     ctx.subscribe_to_model(&options, |_, _, _, ctx| ctx.notify());
     ctx.subscribe_to_model(&LLMPreferences::handle(ctx), |_, _, _, ctx| ctx.notify());
+    observe_engine_setting(ctx);
+}
+
+/// Re-renders the view whenever the engine setting changes, on which [`agent_takes_text_only`]
+/// and [`offers_resume`] depend.
+pub fn observe_engine_setting<V: View>(ctx: &mut ViewContext<V>) {
     ctx.subscribe_to_model(&AISettings::handle(ctx), |_, _, event, ctx| {
         if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
             ctx.notify();
@@ -452,6 +529,32 @@ pub fn retain_visible_ai_context_categories(
     }
 }
 
+/// Whether a conversation's auto-approve may be turned on. Offline, the controls that turn it off
+/// are hidden along with the fast-forward button, so once on it could not be turned off.
+pub fn allows_enabling_auto_approve() -> bool {
+    !is_offline()
+}
+
+/// The menu of an approval card's Accept button: `accept`, and `accept_and_auto_approve` where
+/// [`allows_enabling_auto_approve`].
+pub fn accept_menu_items<A: Action + Clone>(
+    accept: MenuItem<A>,
+    accept_and_auto_approve: MenuItem<A>,
+) -> Vec<MenuItem<A>> {
+    if allows_enabling_auto_approve() {
+        vec![accept, accept_and_auto_approve]
+    } else {
+        vec![accept]
+    }
+}
+
+/// Whether the read and search cards leave out the checkbox that offers to always allow file
+/// access. It writes a legacy setting the read permission check does not consult, so offline,
+/// where the session's workspace decides, it would promise what does not happen.
+pub fn hides_file_access_speedbump() -> bool {
+    is_offline()
+}
+
 /// Filter for editable bindings; see [`warpui::AppContext::set_editable_binding_filter`].
 pub fn is_binding_allowed(name: &str) -> bool {
     !(is_offline() && HIDDEN_BINDINGS.contains(&name))
@@ -460,3 +563,15 @@ pub fn is_binding_allowed(name: &str) -> bool {
 #[cfg(test)]
 #[path = "offline_ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "offline_ui_cards_tests.rs"]
+mod cards_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_profiles_tests.rs"]
+mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_test_util.rs"]
+pub(crate) mod test_util;

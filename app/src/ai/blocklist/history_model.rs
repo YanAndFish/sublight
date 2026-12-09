@@ -43,6 +43,7 @@ use crate::ai::ambient_agents::AmbientAgentTask;
 use crate::ai::artifacts::Artifact;
 use crate::ai::document::ai_document_model::AIDocumentModel;
 use crate::input_suggestions::HistoryOrder;
+use crate::offline_ui::allows_enabling_auto_approve;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{AgentConversation, AgentConversationData};
 #[cfg(feature = "local_fs")]
@@ -1437,7 +1438,7 @@ impl BlocklistAIHistoryModel {
     ) -> AIConversationId {
         let mut new_conversation =
             AIConversation::new(is_viewing_shared_session, is_cli_agent_transcript);
-        if is_autoexecute_override {
+        if is_autoexecute_override && allows_enabling_auto_approve() {
             new_conversation.toggle_autoexecute_override();
         }
         let new_conversation_id = new_conversation.id();
@@ -2719,6 +2720,9 @@ impl BlocklistAIHistoryModel {
         let Some(conversation) = self.conversations_by_id.get_mut(conversation_id) else {
             return;
         };
+        if !conversation.autoexecute_any_action() && !allows_enabling_auto_approve() {
+            return;
+        }
 
         conversation.toggle_autoexecute_override();
         conversation.write_updated_conversation_state(ctx);

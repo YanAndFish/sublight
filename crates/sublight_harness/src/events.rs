@@ -1,12 +1,15 @@
 //! Builds the response events. Each event carries one action, so an action the client rejects never
 //! takes later actions down with it.
 
+use std::mem;
 use std::sync::Arc;
 
 use api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
+    Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
+    CreateTask, RollbackTransaction, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
+use api::message::tool_call::{ReadShellCommandOutput, Tool};
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };
@@ -19,7 +22,9 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
+use crate::server_data::{ModelCall, ServerData};
 use crate::turn::NewInput;
+use crate::wait::Hop;
 use crate::{Clock, IdSource};
 
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
@@ -153,32 +158,94 @@ impl Stamp {
 /// The messages that record the new inputs, each sharing the request's input context.
 pub(crate) fn written_back(
     items: Vec<NewInput>,
-    context: Option<Box<api::InputContext>>,
+    context: Option<&api::InputContext>,
     stamp: &Stamp,
 ) -> Vec<api::Message> {
     items
         .into_iter()
         .map(|item| match item {
-            NewInput::UserQuery(query) => stamp.message(Kind::UserQuery(api::message::UserQuery {
-                query: query.query,
-                context: context.as_deref().cloned(),
-                referenced_attachments: query.referenced_attachments,
-                mode: query.mode,
-                intended_agent: query.intended_agent,
-                origin: query.origin,
-                author: query.author,
-                source_message: query.source_message,
+            NewInput::UserQuery(query) => {
+                let query = *query;
+                stamp.message(Kind::UserQuery(api::message::UserQuery {
+                    query: query.query,
+                    context: context.cloned(),
+                    referenced_attachments: query.referenced_attachments,
+                    mode: query.mode,
+                    intended_agent: query.intended_agent,
+                    origin: query.origin,
+                    author: query.author,
+                    source_message: query.source_message,
+                }))
+            }
+            NewInput::ToolCallResult {
+                tool_call_id,
+                result,
+            } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                context: context.cloned(),
+                result: Some(*result),
             })),
         })
         .collect()
 }
 
+pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {
+    tool_call_ids
+        .into_iter()
+        .map(|tool_call_id| {
+            stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id,
+                context: None,
+                result: Some(api::message::tool_call_result::Result::Cancel(())),
+            }))
+        })
+        .collect()
+}
+
+/// Adds the calls to run, in order, each recording the call as the model sent it.
+pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action {
+    let messages = calls
+        .into_iter()
+        .map(|(model_call, tool)| {
+            let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
+                tool_call_id: stamp.ids.new_id(),
+                tool: Some(tool),
+            }));
+            message.server_message_data = ServerData {
+                model_call: Some(model_call),
+                ..Default::default()
+            }
+            .encode();
+            message
+        })
+        .collect();
+    add_messages(&stamp.task_id, messages)
+}
+
+/// Adds the read that goes on waiting for a command, marked as the harness's own.
+pub(crate) fn wait_read(hop: Hop, stamp: &Stamp) -> Action {
+    let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: stamp.ids.new_id(),
+        tool: Some(Tool::ReadShellCommandOutput(ReadShellCommandOutput {
+            command_id: hop.command_id,
+            delay: Some(hop.delay),
+        })),
+    }));
+    message.server_message_data = ServerData {
+        wait: Some(hop.wait),
+        ..Default::default()
+    }
+    .encode();
+    add_messages(&stamp.task_id, vec![message])
+}
+
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a
-/// message, the rest append to it.
+/// message, the rest append to it. A round's messages go out inside a transaction, which opens
+/// with the round's first message, so that a round can be withdrawn whole.
 pub(crate) struct OutputWriter {
     stamp: Stamp,
     open: Option<OpenMessage>,
-    wrote_output: bool,
+    in_transaction: bool,
 }
 
 struct OpenMessage {
@@ -196,16 +263,11 @@ impl OutputWriter {
         Self {
             stamp,
             open: None,
-            wrote_output: false,
+            in_transaction: false,
         }
     }
 
-    pub(crate) fn wrote_output(&self) -> bool {
-        self.wrote_output
-    }
-
     pub(crate) fn write(&mut self, delta: Delta) -> Vec<Action> {
-        self.wrote_output = true;
         match delta {
             Delta::Text(text) => {
                 let kind = Kind::AgentOutput(api::message::AgentOutput { text });
@@ -222,7 +284,7 @@ impl OutputWriter {
                     id: message.id.clone(),
                     kind: OpenKind::Text,
                 });
-                actions.push(add_messages(&self.stamp.task_id, vec![message]));
+                self.add(message, &mut actions);
                 actions
             }
             Delta::Reasoning(field, reasoning) => {
@@ -239,23 +301,56 @@ impl OutputWriter {
                 }
                 let mut actions = self.close();
                 let mut message = self.stamp.message(kind);
-                message.server_message_data =
-                    serde_json::json!({ "reasoning_field": field.as_str() }).to_string();
+                message.server_message_data = ServerData {
+                    reasoning_field: Some(field.as_str().to_owned()),
+                    ..Default::default()
+                }
+                .encode();
                 self.open = Some(OpenMessage {
                     id: message.id.clone(),
                     kind: OpenKind::Reasoning {
                         started_at: self.stamp.clock.instant(),
                     },
                 });
-                actions.push(add_messages(&self.stamp.task_id, vec![message]));
+                self.add(message, &mut actions);
                 actions
             }
         }
     }
 
-    /// Ends the open message; a reasoning message gets its duration, which the client shows in
-    /// place of "Thinking".
-    pub(crate) fn close(&mut self) -> Vec<Action> {
+    /// Keeps the round written so far and ends it.
+    pub(crate) fn commit(&mut self) -> Vec<Action> {
+        let mut actions = self.close();
+        if mem::take(&mut self.in_transaction) {
+            actions.push(Action::CommitTransaction(CommitTransaction {}));
+        }
+        actions
+    }
+
+    /// Takes the round written so far out of the task and ends it.
+    pub(crate) fn withdraw(&mut self) -> Vec<Action> {
+        self.open = None;
+        if !mem::take(&mut self.in_transaction) {
+            return Vec::new();
+        }
+        vec![
+            Action::RollbackTransaction(RollbackTransaction {}),
+            // The client redraws nothing on a rollback, so the withdrawn text would stay on screen
+            // until the next round streams. Adding no message redraws it and leaves nothing behind.
+            add_messages(&self.stamp.task_id, Vec::new()),
+        ]
+    }
+
+    fn add(&mut self, message: api::Message, actions: &mut Vec<Action>) {
+        if !mem::replace(&mut self.in_transaction, true) {
+            actions.push(Action::BeginTransaction(BeginTransaction {}));
+        }
+        actions.push(add_messages(&self.stamp.task_id, vec![message]));
+    }
+
+    /// Ends the open message, so the next delta adds a message of its own; a reasoning message
+    /// gets its duration, which the client shows in place of "Thinking".
+    fn close(&mut self) -> Vec<Action> {
         let Some(OpenMessage {
             id,
             kind: OpenKind::Reasoning { started_at },

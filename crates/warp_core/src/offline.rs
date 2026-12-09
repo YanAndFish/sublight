@@ -106,13 +106,18 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::ManagedMcpCredentialRefresh,
     // Downloads its remote helper binary from Warp's servers.
     FeatureFlag::SshRemoteServer,
-    // Parts of Warp's own agent that the local agent does not have: its tips, resuming and
-    // rewinding its checkpoints, auto-approving its commands, and editor selections as context.
+    // Parts of Warp's own agent that the local agent does not have: its tips, rewinding its
+    // checkpoints, and auto-approving its commands or bringing that back with a restored
+    // conversation.
     FeatureFlag::AgentTips,
-    FeatureFlag::AIResumeButton,
     FeatureFlag::RevertToCheckpoints,
     FeatureFlag::FastForwardAutoexecuteButton,
-    FeatureFlag::SelectionAsContext,
+    FeatureFlag::RememberFastForwardState,
+    // Adding execution profiles: no pane can choose one offline, so only the default one is read.
+    FeatureFlag::MultiProfile,
+    // Computer use on this machine: neither engine is handed the tool, so its profile rows would
+    // configure nothing.
+    FeatureFlag::LocalComputerUse,
     // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.

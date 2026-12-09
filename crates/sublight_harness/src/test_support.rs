@@ -23,7 +23,11 @@ use serde_json::Value;
 use warp_multi_agent_api as api;
 
 use crate::endpoint::{ResolvedEndpoint, take_selected};
-use crate::{Clock, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport, TransportError};
+use crate::server_data::{ModelCall, ServerData};
+use crate::{
+    Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
+    TransportError,
+};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -243,6 +247,10 @@ impl FakeClock {
         self.wall_clock_stopped.store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn set_back_wall_clock(&self, duration: Duration) {
+        *self.now.lock().unwrap() -= duration;
+    }
+
     /// Leaves later sleeps pending instead of advancing immediately, so callers can inspect or drop
     /// a stream while it is waiting.
     pub(crate) fn hold_sleeps(&self) {
@@ -290,6 +298,16 @@ impl IdSource for CountingIds {
     }
 }
 
+/// Finds a command in a line that holds a letter or a digit. The client's splitter finds none in
+/// lines made only of separators, redirections and empty substitutions, such as `>{}` or `$(())`.
+pub(crate) struct FakeSplitter;
+
+impl CommandSplitter for FakeSplitter {
+    fn finds_command(&self, command: &str) -> bool {
+        command.chars().any(char::is_alphanumeric)
+    }
+}
+
 pub(crate) struct Harness {
     pub(crate) transport: Arc<FakeTransport>,
     pub(crate) clock: Arc<FakeClock>,
@@ -316,6 +334,7 @@ impl Harness {
             product_name: PRODUCT.to_owned(),
             user_agent: "test-agent/1.0".to_owned(),
             settings_url: self.settings_url.clone(),
+            splitter: Arc::new(FakeSplitter),
         }
     }
 
@@ -363,6 +382,130 @@ pub(crate) fn usage(input: u64, output: u64) -> Value {
         "choices": [],
         "usage": { "prompt_tokens": input, "completion_tokens": output }
     })
+}
+
+/// One piece of a streamed tool call: `(index, id, name, arguments)`, where a `None` leaves the
+/// member out.
+pub(crate) type CallPiece<'a> = (
+    Option<u64>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+/// The files a `ReadFiles` call asks for, each with its protocol ranges as `(start, end)`.
+pub(crate) type FilesRead = Vec<(String, Vec<(u32, u32)>)>;
+
+/// A chunk carrying pieces of tool calls.
+pub(crate) fn call_pieces(pieces: &[CallPiece]) -> Value {
+    let deltas: Vec<Value> = pieces
+        .iter()
+        .map(|(index, id, name, arguments)| {
+            let mut delta = serde_json::json!({ "type": "function", "function": {} });
+            if let Some(index) = index {
+                delta["index"] = (*index).into();
+            }
+            if let Some(id) = id {
+                delta["id"] = (*id).into();
+            }
+            if let Some(name) = name {
+                delta["function"]["name"] = (*name).into();
+            }
+            if let Some(arguments) = arguments {
+                delta["function"]["arguments"] = (*arguments).into();
+            }
+            delta
+        })
+        .collect();
+    serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": deltas } }] })
+}
+
+/// A complete round that calls `read_files` once with `arguments`, sent in two pieces after the
+/// text `before`.
+pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canned {
+    let (head, tail) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
+    Canned::sse(&[
+        text(before),
+        call_pieces(&[(Some(0), Some(id), Some("read_files"), Some(""))]),
+        call_pieces(&[(Some(0), None, None, Some(head))]),
+        call_pieces(&[(Some(0), None, None, Some(tail))]),
+        finish("tool_calls"),
+        usage(20, 5),
+    ])
+}
+
+/// `request` with the client declaring `tools`.
+pub(crate) fn declaring(mut request: api::Request, tools: &[api::ToolType]) -> api::Request {
+    request.settings.get_or_insert_default().supported_tools =
+        tools.iter().map(|tool| *tool as i32).collect();
+    request
+}
+
+/// The calls added by `AddMessagesToTask`, in order, with the model's own call each records.
+pub(crate) fn added_calls(
+    events: &[api::ResponseEvent],
+) -> Vec<(&api::message::ToolCall, Option<ModelCall>)> {
+    added_messages(events)
+        .into_iter()
+        .filter_map(|message| match &message.message {
+            Some(api::message::Message::ToolCall(call)) => Some((
+                call,
+                ServerData::read(&message.server_message_data).model_call,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn files_read(call: &api::message::ToolCall) -> FilesRead {
+    let Some(api::message::tool_call::Tool::ReadFiles(read)) = &call.tool else {
+        panic!("expected a ReadFiles call, got {:?}", call.tool);
+    };
+    read.files
+        .iter()
+        .map(|file| {
+            (
+                file.name.clone(),
+                file.line_ranges
+                    .iter()
+                    .map(|range| (range.start, range.end))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// A `ReadFiles` result as the client sends it: each `(path, content)` read whole.
+pub(crate) fn read_files_result(
+    tool_call_id: &str,
+    files: &[(&str, &str)],
+) -> api::request::input::user_inputs::user_input::Input {
+    api::request::input::user_inputs::user_input::Input::ToolCallResult(
+        api::request::input::ToolCallResult {
+            tool_call_id: tool_call_id.to_owned(),
+            result: Some(api::request::input::tool_call_result::Result::ReadFiles(
+                api::ReadFilesResult {
+                    result: Some(api::read_files_result::Result::AnyFilesSuccess(
+                        api::read_files_result::AnyFilesSuccess {
+                            files: files
+                                .iter()
+                                .map(|(path, content)| api::AnyFileContent {
+                                    content: Some(api::any_file_content::Content::TextContent(
+                                        api::FileContent {
+                                            file_path: (*path).to_owned(),
+                                            content: (*content).to_owned(),
+                                            line_range: None,
+                                        },
+                                    )),
+                                })
+                                .collect(),
+                            failed_reads: Vec::new(),
+                        },
+                    )),
+                },
+            )),
+        },
+    )
 }
 
 /// A complete, successful answer streaming `parts` as text.
@@ -519,6 +662,9 @@ pub(crate) fn inits(events: &[api::ResponseEvent]) -> Vec<&StreamInit> {
         .collect()
 }
 
+/// The stream's `StreamFinished`, after checking that it is the last event and that every
+/// transaction opened before it is closed, without nesting: a transaction left open runs on into
+/// the next request, whose rollback then breaks the conversation.
 pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
     let finished: Vec<_> = events
         .iter()
@@ -528,6 +674,16 @@ pub(crate) fn finished(events: &[api::ResponseEvent]) -> &StreamFinished {
         })
         .collect();
     assert_eq!(finished.len(), 1, "exactly one StreamFinished");
+    let mut open = false;
+    for kind in transaction_actions(events) {
+        match kind {
+            "begin" => assert!(!open, "a transaction opens while another is open"),
+            "commit" | "rollback" => assert!(open, "a {kind} closes no open transaction"),
+            other => unreachable!("{other}"),
+        }
+        open = kind == "begin";
+    }
+    assert!(!open, "the stream finishes with a transaction open");
     match events.last().and_then(|event| event.r#type.as_ref()) {
         Some(Type::Finished(finished)) => finished,
         other => panic!("the stream ends with StreamFinished, got {other:?}"),
@@ -568,15 +724,28 @@ pub(crate) fn shape(events: &[api::ResponseEvent]) -> Vec<&'static str> {
                 .iter()
                 .map(|action| match &action.action {
                     Some(Action::CreateTask(_)) => "create_task",
+                    Some(Action::AddMessagesToTask(add)) if add.messages.is_empty() => {
+                        "add_nothing"
+                    }
                     Some(Action::AddMessagesToTask(_)) => "add_messages",
                     Some(Action::AppendToMessageContent(_)) => "append",
                     Some(Action::UpdateTaskMessage(_)) => "update_message",
+                    Some(Action::BeginTransaction(_)) => "begin",
+                    Some(Action::CommitTransaction(_)) => "commit",
+                    Some(Action::RollbackTransaction(_)) => "rollback",
                     _ => "other_action",
                 })
                 .collect(),
             Some(Type::Finished(_)) => vec!["finished"],
             None => vec!["empty"],
         })
+        .collect()
+}
+
+pub(crate) fn transaction_actions(events: &[api::ResponseEvent]) -> Vec<&'static str> {
+    shape(events)
+        .into_iter()
+        .filter(|kind| matches!(*kind, "begin" | "commit" | "rollback"))
         .collect()
 }
 
@@ -613,6 +782,13 @@ pub(crate) struct Store {
     pub(crate) tasks: Vec<api::Task>,
 }
 
+/// A task as a transaction found it.
+enum SavedTask {
+    Existing(api::Task),
+    /// A task the transaction created.
+    New(String),
+}
+
 impl Store {
     pub(crate) fn apply(&mut self, events: &[api::ResponseEvent]) {
         let first = init(events);
@@ -628,17 +804,33 @@ impl Store {
         );
         self.token = inits.last().map(|init| init.conversation_id.clone());
         finished(events);
+        let mut transaction = None;
         for action in actions(events) {
             match action {
+                Action::BeginTransaction(_) => transaction = Some(Vec::new()),
+                Action::CommitTransaction(_) => transaction = None,
+                Action::RollbackTransaction(_) => {
+                    for saved in transaction.take().unwrap_or_default() {
+                        match saved {
+                            SavedTask::Existing(task) => {
+                                let id = task.id.clone();
+                                *self.task(&id) = task;
+                            }
+                            SavedTask::New(id) => self.tasks.retain(|task| task.id != id),
+                        }
+                    }
+                }
                 Action::CreateTask(create) => {
                     let task = create.task.clone().expect("CreateTask carries a task");
                     assert!(
                         task.dependencies.is_some() || self.tasks.is_empty(),
                         "a second root CreateTask deletes the root task"
                     );
+                    self.checkpoint(&mut transaction, &task.id);
                     self.tasks.push(task);
                 }
                 Action::AddMessagesToTask(add) => {
+                    self.checkpoint(&mut transaction, &add.task_id);
                     self.task(&add.task_id)
                         .messages
                         .extend(add.messages.clone());
@@ -663,6 +855,25 @@ impl Store {
                 }
                 other => panic!("unexpected action {other:?}"),
             }
+        }
+    }
+
+    /// Saves the task `task_id` to the open transaction, as the client does the first time a
+    /// transaction creates a task or adds messages to it. A rollback restores what was saved;
+    /// appends and replacements save nothing.
+    fn checkpoint(&self, transaction: &mut Option<Vec<SavedTask>>, task_id: &str) {
+        let Some(saved) = transaction else {
+            return;
+        };
+        let already_saved = saved.iter().any(|saved| match saved {
+            SavedTask::Existing(task) => task.id == task_id,
+            SavedTask::New(id) => id == task_id,
+        });
+        if !already_saved {
+            saved.push(match self.tasks.iter().find(|task| task.id == task_id) {
+                Some(task) => SavedTask::Existing(task.clone()),
+                None => SavedTask::New(task_id.to_owned()),
+            });
         }
     }
 

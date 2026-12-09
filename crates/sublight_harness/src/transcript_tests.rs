@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 
 use api::message::Message as Kind;
+use api::message::tool_call_result::Result as Outcome;
 use prost::Message as _;
+use serde_json::json;
 use warp_multi_agent_api as api;
 
-use super::chat_messages;
-use crate::chat_completions::wire::ChatMessage;
-use crate::prompt;
+use super::{chat_messages, rejected_round};
+use crate::chat_completions::wire::{ChatMessage, Reasoning, ReasoningField, ToolCall};
+use crate::server_data::{ModelCall, ServerData};
+use crate::{prompt, tools};
 
 fn message(request_id: &str, kind: Kind) -> api::Message {
     api::Message {
@@ -37,7 +40,97 @@ fn user(content: &str) -> ChatMessage {
 }
 
 fn assistant(content: &str) -> ChatMessage {
+    ChatMessage::assistant(content.to_owned())
+}
+
+/// A call the harness stored: `protocol_id` is the client's id, `model_id` the model's.
+fn call(request_id: &str, protocol_id: &str, model_id: &str, path: &str) -> api::Message {
+    let mut message = message(
+        request_id,
+        Kind::ToolCall(api::message::ToolCall {
+            tool_call_id: protocol_id.to_owned(),
+            tool: Some(api::message::tool_call::Tool::ReadFiles(
+                api::message::tool_call::ReadFiles {
+                    files: vec![api::message::tool_call::read_files::File {
+                        name: path.to_owned(),
+                        line_ranges: Vec::new(),
+                    }],
+                },
+            )),
+        }),
+    );
+    message.server_message_data = ServerData {
+        model_call: Some(ModelCall {
+            id: model_id.to_owned(),
+            name: "read_files".to_owned(),
+            arguments: arguments(path),
+        }),
+        ..Default::default()
+    }
+    .encode();
+    message
+}
+
+fn arguments(path: &str) -> String {
+    format!(r#"{{"files": [{{"path": "{path}"}}]}}"#)
+}
+
+fn result(request_id: &str, protocol_id: &str, outcome: Outcome) -> api::Message {
+    message(
+        request_id,
+        Kind::ToolCallResult(api::message::ToolCallResult {
+            tool_call_id: protocol_id.to_owned(),
+            context: None,
+            result: Some(outcome),
+        }),
+    )
+}
+
+fn file_read(path: &str, content: &str) -> Outcome {
+    Outcome::ReadFiles(api::ReadFilesResult {
+        result: Some(api::read_files_result::Result::TextFilesSuccess(
+            api::read_files_result::TextFilesSuccess {
+                files: vec![api::FileContent {
+                    file_path: path.to_owned(),
+                    content: content.to_owned(),
+                    line_range: None,
+                }],
+                failed_reads: Vec::new(),
+            },
+        )),
+    })
+}
+
+fn reasoning(request_id: &str, field: &str, text: &str) -> api::Message {
+    let mut message = message(
+        request_id,
+        Kind::AgentReasoning(api::message::AgentReasoning {
+            reasoning: text.to_owned(),
+            finished_duration: None,
+        }),
+    );
+    message.server_message_data = json!({ "reasoning_field": field }).to_string();
+    message
+}
+
+fn with_calls(content: &str, calls: &[(&str, &str)]) -> ChatMessage {
     ChatMessage::Assistant {
+        content: content.to_owned(),
+        reasoning: None,
+        tool_calls: calls
+            .iter()
+            .map(|(model_id, path)| ToolCall {
+                id: (*model_id).to_owned(),
+                name: "read_files".to_owned(),
+                arguments: arguments(path),
+            })
+            .collect(),
+    }
+}
+
+fn tool(model_id: &str, content: &str) -> ChatMessage {
+    ChatMessage::Tool {
+        tool_call_id: model_id.to_owned(),
         content: content.to_owned(),
     }
 }
@@ -59,8 +152,8 @@ fn adjacent_messages_of_one_role_become_one() {
                 finished_duration: None,
             }),
         ),
-        message("r1", output("Hello")),
-        message("r1", output(", world")),
+        message("r1", output("Hello.")),
+        message("r1", output("Here it is.")),
         message("r2", output("A resumed answer")),
         message("r2", output("")),
         message("r3", query("second")),
@@ -72,7 +165,7 @@ fn adjacent_messages_of_one_role_become_one() {
         [
             system(),
             user("first"),
-            assistant("Hello, world\n\nA resumed answer"),
+            assistant("Hello.\n\nHere it is.\n\nA resumed answer"),
             user("second\n\nthird, after a failed turn"),
         ]
     );
@@ -191,5 +284,246 @@ fn a_restored_history_rebuilds_the_same_input() {
     assert_eq!(
         chat_messages("system".to_owned(), &history),
         chat_messages("system".to_owned(), &restored)
+    );
+}
+
+#[test]
+fn each_call_gets_one_tool_message_after_its_round_in_call_order() {
+    let history = [
+        message("r1", query("read both")),
+        message("r1", output("Let me look.")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        call("r1", "p-b", "call_b", "/repo/b.rs"),
+        result("r2", "p-b", file_read("/repo/b.rs", "fn b() {}\n")),
+        result("r2", "p-a", file_read("/repo/a.rs", "fn a() {}\n")),
+        message("r2", output("Both read.")),
+        message("r3", query("thanks")),
+    ];
+
+    assert_eq!(
+        chat_messages("system".to_owned(), &history),
+        [
+            system(),
+            user("read both"),
+            with_calls(
+                "Let me look.",
+                &[("call_a", "/repo/a.rs"), ("call_b", "/repo/b.rs")]
+            ),
+            tool("call_a", "File: /repo/a.rs\n1|fn a() {}"),
+            tool("call_b", "File: /repo/b.rs\n1|fn b() {}"),
+            assistant("Both read."),
+            user("thanks"),
+        ]
+    );
+}
+
+#[test]
+fn a_call_without_a_result_reads_as_cancelled_and_a_stray_result_is_left_out() {
+    let history = [
+        message("r1", query("read it")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        result("r2", "p-unknown", file_read("/repo/z.rs", "zzz")),
+        message("r2", query("never mind")),
+    ];
+
+    assert_eq!(
+        chat_messages("system".to_owned(), &history),
+        [
+            system(),
+            user("read it"),
+            with_calls("", &[("call_a", "/repo/a.rs")]),
+            tool("call_a", tools::CANCELLED),
+            user("never mind"),
+        ]
+    );
+}
+
+#[test]
+fn a_call_with_two_results_reads_the_first() {
+    let history = [
+        message("r1", query("read it")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        result("r2", "p-a", Outcome::Cancel(())),
+        message("r2", query("go on")),
+        result("r3", "p-a", file_read("/repo/a.rs", "late")),
+    ];
+
+    let messages = chat_messages("system".to_owned(), &history);
+
+    assert_eq!(messages[3], tool("call_a", tools::CANCELLED));
+    assert_eq!(messages.len(), 5, "{messages:?}");
+}
+
+#[test]
+fn consecutive_rounds_keep_their_calls_apart() {
+    let history = [
+        message("r1", query("read a, then b")),
+        call("r1", "p-a", "call_1", "/repo/a.rs"),
+        result("r2", "p-a", file_read("/repo/a.rs", "a")),
+        call("r2", "p-b", "call_1", "/repo/b.rs"),
+        result("r3", "p-b", file_read("/repo/b.rs", "b")),
+    ];
+
+    assert_eq!(
+        chat_messages("system".to_owned(), &history),
+        [
+            system(),
+            user("read a, then b"),
+            with_calls("", &[("call_1", "/repo/a.rs")]),
+            tool("call_1", "File: /repo/a.rs\n1|a"),
+            with_calls("", &[("call_1", "/repo/b.rs")]),
+            tool("call_1", "File: /repo/b.rs\n1|b"),
+        ],
+        "an input that ends with results asks for no continuation"
+    );
+}
+
+#[test]
+fn text_of_a_cut_off_answer_joins_the_calls_of_its_retry() {
+    let history = [
+        message("r1", query("read it")),
+        message("r1", output("I will")),
+        message("r2", output("read it now.")),
+        call("r2", "p-a", "call_a", "/repo/a.rs"),
+    ];
+
+    let messages = chat_messages("system".to_owned(), &history);
+
+    assert_eq!(
+        messages[2],
+        with_calls("I will\n\nread it now.", &[("call_a", "/repo/a.rs")])
+    );
+}
+
+#[test]
+fn reasoning_goes_back_with_calls_under_its_field_and_not_with_plain_answers() {
+    let history = [
+        message("r1", query("read it")),
+        reasoning("r1", "reasoning", "I need the file."),
+        message("r1", output("Reading.")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        result("r2", "p-a", file_read("/repo/a.rs", "a")),
+        reasoning("r2", "reasoning", "That answers it."),
+        message("r2", output("It holds a.")),
+        message("r3", query("thanks")),
+    ];
+
+    let messages = chat_messages("system".to_owned(), &history);
+
+    assert_eq!(
+        messages[2],
+        ChatMessage::Assistant {
+            content: "Reading.".to_owned(),
+            reasoning: Some(Reasoning {
+                field: ReasoningField::Reasoning,
+                text: "I need the file.".to_owned(),
+            }),
+            tool_calls: vec![ToolCall {
+                id: "call_a".to_owned(),
+                name: "read_files".to_owned(),
+                arguments: arguments("/repo/a.rs"),
+            }],
+        }
+    );
+    let sent = serde_json::to_value(&messages).unwrap();
+    assert_eq!(sent[2]["reasoning"], "I need the file.");
+    assert_eq!(
+        sent[4],
+        json!({ "role": "assistant", "content": "It holds a." }),
+        "a plain answer carries no reasoning"
+    );
+    assert_eq!(sent[3]["role"], "tool");
+    assert_eq!(sent[3]["tool_call_id"], "call_a");
+}
+
+#[test]
+fn a_rejected_round_echoes_the_calls_and_answers_each_with_its_error() {
+    let calls = [
+        ModelCall {
+            id: "call_a".to_owned(),
+            name: "read_files".to_owned(),
+            arguments: r#"{"files": [{"path": "/a"#.to_owned(),
+        },
+        ModelCall {
+            id: "call_b".to_owned(),
+            name: "read_files".to_owned(),
+            arguments: arguments("/b"),
+        },
+    ];
+
+    let messages = rejected_round(
+        "Let me look.".to_owned(),
+        None,
+        &calls,
+        vec!["bad json".to_owned(), "not run".to_owned()],
+    );
+
+    let sent = serde_json::to_value(&messages).unwrap();
+    assert_eq!(
+        sent,
+        json!([
+            {
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [
+                    { "id": "call_a", "type": "function",
+                      "function": { "name": "read_files", "arguments": "{}" } },
+                    { "id": "call_b", "type": "function",
+                      "function": { "name": "read_files", "arguments": arguments("/b") } },
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call_a", "content": "bad json" },
+            { "role": "tool", "tool_call_id": "call_b", "content": "not run" },
+        ])
+    );
+}
+
+#[test]
+fn a_rejected_call_with_a_name_strict_endpoints_refuse_goes_back_under_a_placeholder() {
+    let long = "a".repeat(65);
+    let names = [
+        ("", "invalid_tool_name"),
+        ("functions.read_files", "invalid_tool_name"),
+        ("multi_tool_use.parallel", "invalid_tool_name"),
+        (long.as_str(), "invalid_tool_name"),
+        ("write-files_2", "write-files_2"),
+    ];
+    let calls: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| ModelCall {
+            id: format!("call_{index}"),
+            name: (*name).to_owned(),
+            arguments: "{}".to_owned(),
+        })
+        .collect();
+    let errors = vec!["no such tool".to_owned(); calls.len()];
+
+    let messages = rejected_round(String::new(), None, &calls, errors);
+
+    let ChatMessage::Assistant { tool_calls, .. } = &messages[0] else {
+        panic!("the round opens with its assistant message, got {messages:?}");
+    };
+    let sent: Vec<_> = tool_calls.iter().map(|call| call.name.as_str()).collect();
+    let expected: Vec<_> = names.iter().map(|(_, sent)| *sent).collect();
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn an_assistant_message_with_calls_and_no_text_sends_null_content() {
+    let history = [
+        message("r1", query("read it")),
+        call("r1", "p-a", "call_a", "/repo/a.rs"),
+        result("r2", "p-a", file_read("/repo/a.rs", "a")),
+    ];
+
+    let sent = serde_json::to_value(chat_messages("system".to_owned(), &history)).unwrap();
+
+    assert_eq!(sent[2]["content"], serde_json::Value::Null);
+    assert_eq!(sent[2]["tool_calls"][0]["id"], "call_a");
+    assert_eq!(
+        serde_json::to_value(assistant("")).unwrap()["content"],
+        "",
+        "an assistant message without calls keeps its text"
     );
 }

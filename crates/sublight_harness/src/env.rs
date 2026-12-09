@@ -17,6 +17,14 @@ pub struct HarnessEnv {
     /// Opened by the "Open settings" action on error cards; without it the cards offer no such
     /// action.
     pub settings_url: Option<String>,
+    pub splitter: Arc<dyn CommandSplitter>,
+}
+
+/// How the client splits a command line into the commands it checks before running it.
+pub trait CommandSplitter: Send + Sync {
+    /// Whether the client finds any command in `command`. The client runs a line in which it finds
+    /// none without asking the user, whatever the permissions say.
+    fn finds_command(&self, command: &str) -> bool;
 }
 
 #[async_trait]

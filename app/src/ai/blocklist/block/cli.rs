@@ -76,6 +76,7 @@ use crate::code::editor::view::{CodeEditorEvent, CodeEditorRenderOptions, CodeEd
 use crate::code::editor_management::CodeSource;
 use crate::editor::InteractionState;
 use crate::menu::{Event as MenuEvent, Menu, MenuItemFields, MenuVariant};
+use crate::offline_ui::accept_menu_items;
 use crate::server::telemetry::TelemetryEvent;
 use crate::settings::AISettings;
 use crate::settings_view::SettingsSection;
@@ -300,7 +301,7 @@ impl CLISubagentView {
         });
         allow_menu.update(ctx, |menu, ctx| {
             menu.set_items(
-                vec![
+                accept_menu_items(
                     MenuItemFields::new("Accept".to_string())
                         .with_key_shortcut_label(Some(ACCEPT_KEYSTROKE.displayed()))
                         .with_on_select_action(CLISubagentAction::ExecuteBlockedAction)
@@ -309,7 +310,7 @@ impl CLISubagentView {
                         .with_key_shortcut_label(Some(AUTO_APPROVE_KEYSTROKE.displayed()))
                         .with_on_select_action(CLISubagentAction::ExecuteAndAutoApprove)
                         .into_item(),
-                ],
+                ),
                 ctx,
             );
         });

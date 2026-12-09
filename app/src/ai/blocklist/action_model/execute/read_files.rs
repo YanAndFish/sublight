@@ -59,7 +59,8 @@ impl ReadFilesExecutor {
         let shell = self.active_session.as_ref(ctx).shell_launch_data(ctx);
 
         BlocklistAIPermissions::as_ref(ctx)
-            .can_read_files_with_conversation(
+            .can_read_files_in_session(
+                &self.active_session,
                 &conversation_id,
                 locations
                     .iter()
@@ -96,11 +97,12 @@ impl ReadFilesExecutor {
             return ActionExecution::InvalidAction;
         };
 
-        BlocklistAIPermissions::handle(ctx).update(ctx, |model, _ctx| {
+        BlocklistAIPermissions::handle(ctx).update(ctx, |model, ctx| {
             model.add_temporary_file_read_permissions(
                 conversation_id,
                 locations.iter().map(|file| Path::new(&file.name)),
             );
+            model.record_reads_in_session(&self.active_session, conversation_id, locations, ctx);
         });
 
         let current_working_directory = self

@@ -1,10 +1,12 @@
 //! The error cards a stream can end with. All user-facing copy lives here. Besides quoting the
-//! endpoint through an [`EndpointReason`], a card names the model and the endpoint host at most:
-//! never the key, the address or a product name.
+//! endpoint through an [`EndpointReason`], a card names the model, the endpoint host and a command
+//! the model sent at most: never the key, the address or a product name.
 
 use crate::chat_completions::error::Failure;
 use crate::endpoint::{ResolveError, UnsupportedProtocol};
 use crate::reason::EndpointReason;
+use crate::shell_guard::{Found, Hazard};
+use crate::tools::{Cause, Refusal};
 
 pub(crate) struct Card {
     /// A stable identifier for logs and telemetry; clients do not branch on it.
@@ -287,6 +289,79 @@ pub(crate) fn for_resolve_error(error: &ResolveError, settings_url: Option<&Stri
         ),
     }
     .settings(settings_url)
+    .retry()
+}
+
+/// The card for a request that gave up after the model kept sending rounds whose calls could not
+/// run, the last of them for `cause`.
+pub(crate) fn rejected_rounds(cause: &Cause, context: &CardContext) -> Card {
+    let model = &context.model;
+    let refusal = match cause {
+        Cause::UnusableCalls => {
+            return Card::new(
+                cause.kind(),
+                "The model's tool calls could not be used",
+                format!(
+                    "{model} kept sending tool calls that could not be used, so nothing was run. \
+                     Retry, or pick another model."
+                ),
+            )
+            .retry();
+        }
+        Cause::Refused(refusal) => refusal,
+    };
+    let message = match refusal {
+        Refusal::Hazard(Found { hazard, culprit }) => {
+            let effect = match hazard {
+                Hazard::Exits => "end your shell session",
+                Hazard::ReplacesShell => "replace your shell, or redirect its input or output",
+                Hazard::ExitsOnError => {
+                    "make your shell exit, or its prompt fail, when a later command fails"
+                }
+                Hazard::KillsShell => "kill or stop your shell",
+            };
+            format!(
+                "{model} kept sending a command that would {effect}, so it was not run: \"{}\". \
+                 Retry, or ask for it another way.",
+                shown(culprit)
+            )
+        }
+        Refusal::NothingToRun { command } => format!(
+            "{model} kept sending a command line with no command in it, which would have run \
+             without asking you, so it was not run: \"{}\". Retry, or pick another model.",
+            shown(command)
+        ),
+    };
+    Card::new(
+        format!("refused_command.{}", refusal.kind()),
+        "The model's command was not run",
+        message,
+    )
+    .retry()
+}
+
+/// The most characters of a command a card shows.
+const MAX_SHOWN_CHARS: usize = 100;
+
+/// `command` on one line, cut at [`MAX_SHOWN_CHARS`].
+fn shown(command: &str) -> String {
+    let line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
+}
+
+pub(crate) fn tool_not_offered(context: &CardContext) -> Card {
+    Card::new(
+        "tool_not_offered",
+        "The model tried to use a tool",
+        format!(
+            "{} tried to use a tool that is not available in this pane, so nothing was run. \
+             Retry, or ask for something that needs no tools here.",
+            context.model
+        ),
+    )
     .retry()
 }
 
