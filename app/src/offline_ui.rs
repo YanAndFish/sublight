@@ -3,11 +3,12 @@
 
 use ai::api_keys::CustomEndpointSchema;
 use warp_core::offline::is_offline;
-use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewContext};
+use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
+use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
@@ -21,9 +22,10 @@ use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::SettingsSection;
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
-use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
+use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
-use crate::workspace::WorkspaceAction;
+use crate::view_components::DismissibleToast;
+use crate::workspace::{ToastStack, WorkspaceAction};
 
 const HIDDEN_SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Account,
@@ -536,6 +538,67 @@ pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool 
         || CLIAgentSessionsModel::as_ref(app)
             .session(terminal_view_id)
             .is_some()
+}
+
+/// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
+/// pane stops [offering attachments](offers_attachments), and says so in a toast. Otherwise they
+/// would stay in the input and be dropped from the next prompt without a word.
+pub fn clear_attachments_no_longer_offered<V: View>(
+    terminal_view_id: EntityId,
+    context_model: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    let staged = context_model.clone();
+    ctx.subscribe_to_model(&AISettings::handle(ctx), move |_, _, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    ctx.subscribe_to_model(context_model, move |_, staged, event, ctx| {
+        if matches!(event, BlocklistAIContextEvent::PendingQueryStateUpdated) {
+            clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+        }
+    });
+    let staged = context_model.clone();
+    ctx.subscribe_to_model(
+        &CLIAgentSessionsModel::handle(ctx),
+        move |_, _, event, ctx| {
+            if let CLIAgentSessionsModelEvent::Ended {
+                terminal_view_id: ended,
+                ..
+            } = event
+                && *ended == terminal_view_id
+            {
+                clear_attachments_not_offered(terminal_view_id, &staged, ctx);
+            }
+        },
+    );
+}
+
+fn clear_attachments_not_offered<V: View>(
+    terminal_view_id: EntityId,
+    staged: &ModelHandle<BlocklistAIContextModel>,
+    ctx: &mut ViewContext<V>,
+) {
+    if offers_attachments(terminal_view_id, ctx) {
+        return;
+    }
+    let removed = staged.update(ctx, |staged, ctx| staged.take_pending_attachments(ctx));
+    if removed.is_empty() {
+        return;
+    }
+    let window_id = ctx.window_id();
+    ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+        toasts.add_ephemeral_toast(
+            DismissibleToast::error(
+                "Attached images and files were removed — the agent answering here takes only \
+                 text."
+                    .to_owned(),
+            ),
+            window_id,
+            ctx,
+        );
+    });
 }
 
 /// Whether resuming `conversation` is offered after a stop or an error; never without one. The
