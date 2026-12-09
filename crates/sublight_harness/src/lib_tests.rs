@@ -5026,7 +5026,6 @@ const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// [`PNG`] in base64, as the client sends an attached image.
 const PNG_BASE64: &str = "iVBORw0KGgo=";
 
-/// `input` with an image attached whose data is `data`.
 fn with_image(mut input: api::request::Input, data: &[u8]) -> api::request::Input {
     input
         .context
@@ -5078,8 +5077,9 @@ fn stored_images<'a>(
         .collect()
 }
 
-#[test]
-fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_query_alone() {
+/// Runs a request whose model reads a file, then the request that brings the read's result with a
+/// query that attaches [`PNG`]. Returns the store after both and the second request's events.
+fn image_with_a_result() -> (Harness, Store, Vec<api::ResponseEvent>) {
     let harness = Harness::new(vec![
         read_files_round("call_x", "Let me look.", READ_ARGS),
         answer(&["A logo."]),
@@ -5089,7 +5089,6 @@ fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_quer
     let first = harness.run(with_read_files(first_request("what is in a.rs?")));
     let id = added_calls(&first)[0].0.tool_call_id.clone();
     store.apply(&first);
-
     let events = harness.run(with_read_files(store.request(with_image(
         inputs(
             vec![
@@ -5104,39 +5103,62 @@ fn an_attached_image_reaches_the_model_and_the_task_stores_its_bytes_on_the_quer
         PNG_BASE64.as_bytes(),
     ))));
     store.apply(&events);
-    let restored = store.restored();
-    harness.run(with_read_files(
-        restored.request(query_input("thanks", None)),
-    ));
+    (harness, store, events)
+}
 
-    assert_eq!(
-        stored_images(written_inputs(&events)),
-        [("result", vec![]), ("query", vec![PNG.to_vec()])]
+#[test]
+fn an_attached_image_follows_the_query_text_in_the_model_input() {
+    let (harness, _, _) = image_with_a_result();
+
+    let sent = chat_messages_sent(&harness, 1);
+    let content = &sent.last().unwrap()["content"];
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("and what is this?")
     );
-    let with_image = chat_messages_sent(&harness, 1);
     assert_eq!(
-        with_image.last().unwrap()["content"][1],
+        content[1],
         json!({
             "type": "image_url",
             "image_url": { "url": format!("data:image/png;base64,{PNG_BASE64}") }
         })
     );
-    assert!(
-        with_image.last().unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .ends_with("and what is this?")
+}
+
+#[test]
+fn the_task_stores_an_attached_image_as_its_bytes_on_the_query_alone() {
+    let (_, _, events) = image_with_a_result();
+
+    assert_eq!(
+        stored_images(written_inputs(&events)),
+        [("result", vec![]), ("query", vec![PNG.to_vec()])]
     );
+}
+
+#[test]
+fn a_restored_conversation_sends_an_attached_image_as_it_was_first_sent() {
+    let (harness, store, _) = image_with_a_result();
+
+    harness.run(with_read_files(
+        store.restored().request(query_input("thanks", None)),
+    ));
+
+    let with_image = chat_messages_sent(&harness, 1);
     let after_restore = chat_messages_sent(&harness, 2);
+    assert_eq!(after_restore[..with_image.len()], with_image[..]);
+}
+
+#[test]
+fn a_query_without_an_image_after_one_with_an_image_goes_out_as_a_string() {
+    let (harness, store, _) = image_with_a_result();
+
+    harness.run(with_read_files(store.request(query_input("thanks", None))));
+
     assert_eq!(
-        after_restore[..with_image.len()],
-        with_image[..],
-        "the next request rebuilds the same input from the stored bytes"
-    );
-    assert_eq!(
-        after_restore.last(),
-        Some(&json!({ "role": "user", "content": "thanks" })),
-        "a message without an image stays a plain string"
+        chat_messages_sent(&harness, 2).last(),
+        Some(&json!({ "role": "user", "content": "thanks" }))
     );
 }
 
@@ -5166,7 +5188,6 @@ fn image_data_that_is_not_base64_text_is_stored_as_it_came() {
     }
 }
 
-/// A request with an attached image to an endpoint at `host`.
 fn image_request(host: &str) -> api::Request {
     with_read_files(request_to(
         provider(
@@ -5447,7 +5468,6 @@ fn a_call_after_one_with_images_was_answered_keeps_the_images_when_it_fails() {
     assert_eq!(sent, [1, 1]);
 }
 
-/// A `ReadFiles` result as the client sends it for a file of binary `data` at `path`.
 fn binary_read_result(tool_call_id: &str, path: &str, data: &[u8]) -> UserInputKind {
     UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
         tool_call_id: tool_call_id.to_owned(),
@@ -5530,4 +5550,32 @@ fn the_images_of_a_request_with_two_queries_go_with_the_last() {
         [("query", vec![]), ("query", vec![PNG.to_vec()])]
     );
     assert_eq!(image_urls(&chat_messages_sent(&harness, 0)).len(), 1);
+}
+
+#[test]
+fn a_refused_request_stores_an_attached_image_as_its_bytes_so_a_retry_sends_it_once_encoded() {
+    let harness = Harness::new(vec![answer(&["A logo."])]);
+    let refused = request(
+        vec![],
+        "",
+        with_image(query_input("what is this?", None), PNG_BASE64.as_bytes()),
+    );
+
+    let events = collect(refuse(
+        refused,
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    let mut store = Store::default();
+    store.apply(&events);
+    harness.run(store.request(resume_input()));
+
+    assert_eq!(
+        stored_images(&store.root().messages),
+        [("query", vec![PNG.to_vec()])]
+    );
+    assert_eq!(
+        image_urls(&chat_messages_sent(&harness, 0)),
+        [format!("data:image/png;base64,{PNG_BASE64}")]
+    );
 }

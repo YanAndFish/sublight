@@ -227,7 +227,6 @@ fn file_attachment(path: &str) -> api::Attachment {
     }
 }
 
-/// An image stored with `bytes` as its data.
 fn png_image(bytes: &[u8]) -> api::input_context::Image {
     api::input_context::Image {
         data: bytes.to_vec(),
@@ -313,7 +312,6 @@ fn image(data: &[u8], mime_type: &str) -> api::input_context::Image {
     }
 }
 
-/// The URL of each image part `query` sends.
 fn image_urls(query: &api::message::UserQuery) -> Vec<String> {
     sent(query)
         .as_array()

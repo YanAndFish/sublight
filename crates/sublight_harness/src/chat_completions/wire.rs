@@ -123,7 +123,6 @@ impl UserContent {
         self.parts.push(Part::Image(image));
     }
 
-    /// Adds the parts of `other` at the end.
     pub(crate) fn append(&mut self, other: Self) {
         for part in other.parts {
             match part {
