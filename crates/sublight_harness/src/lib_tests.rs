@@ -5224,15 +5224,20 @@ fn an_endpoint_that_refuses_images_is_called_again_with_a_note_in_their_place() 
         "later rounds keep the input without images"
     );
     assert!(image_urls(&sent[2]).is_empty());
-    let lines: Vec<_> = logged_lines()
-        .into_iter()
-        .filter(|line| line.contains("image-refusal.test"))
+    let lines = logged_lines();
+    let fallback: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("again without them"))
         .collect();
     assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("DEBUG") && line.contains("calling again without images")),
+        fallback.iter().any(|line| line.starts_with("WARN")),
         "{lines:#?}"
+    );
+    assert!(
+        fallback
+            .iter()
+            .all(|line| !line.contains("image-refusal.test")),
+        "{fallback:#?}"
     );
     assert!(
         lines.iter().all(|line| !line.contains(MARKER)),
@@ -5333,4 +5338,116 @@ fn which_failures_send_an_input_with_images_again_without_them() {
         assert_eq!(sent, expected, "case {index}");
         assert_eq!(is_done(&events), falls_back, "case {index}");
     }
+}
+
+#[test]
+fn dropping_the_call_without_images_before_output_leaves_the_conversation_unpinned() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("image_url is not supported")),
+        Canned::Hang,
+    ]);
+    harness.clock.hold_sleeps();
+    let mut request = image_request("127.0.0.1:8123");
+    let endpoint = endpoint::take_selected(&mut request).unwrap();
+
+    let mut stream = Box::pin(run(request, endpoint, harness.env()));
+    let emitted = drain_until_pending(&mut stream);
+
+    assert_eq!(harness.transport.requests().len(), 2);
+    let tokens = conversation_tokens(&emitted);
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(!is_harness_conversation(tokens[0]), "{tokens:?}");
+}
+
+#[test]
+fn a_call_without_images_that_cannot_connect_leaves_the_conversation_unpinned() {
+    let harness = Harness::new(vec![
+        Canned::status(400, &error_body("image_url is not supported")),
+        Canned::Error(TransportError::ConnectionRefused),
+    ]);
+
+    let events = harness.run(image_request("127.0.0.1:8123"));
+
+    assert_eq!(card(&events).code, "connection_refused");
+    assert_eq!(harness.transport.requests().len(), 2);
+    let tokens = conversation_tokens(&events);
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(!is_harness_conversation(tokens[0]), "{tokens:?}");
+}
+
+#[test]
+fn a_call_after_one_with_images_was_answered_keeps_the_images_when_it_fails() {
+    let harness = Harness::new(vec![
+        calling(&[("call_a", "read_files", "{")], "tool_calls"),
+        Canned::status(400, &error_body("bad request")),
+        answer(&["Without the image."]),
+    ]);
+
+    let events = harness.run(image_request("127.0.0.1:8123"));
+
+    assert_eq!(card(&events).code, "rejected");
+    let sent: Vec<_> = harness
+        .transport
+        .bodies()
+        .iter()
+        .map(|body| image_urls(body["messages"].as_array().unwrap()).len())
+        .collect();
+    assert_eq!(sent, [1, 1]);
+}
+
+/// A `ReadFiles` result as the client sends it for a file of binary `data` at `path`.
+fn binary_read_result(tool_call_id: &str, path: &str, data: &[u8]) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(api::request::input::tool_call_result::Result::ReadFiles(
+            api::ReadFilesResult {
+                result: Some(api::read_files_result::Result::AnyFilesSuccess(
+                    api::read_files_result::AnyFilesSuccess {
+                        files: vec![api::AnyFileContent {
+                            content: Some(api::any_file_content::Content::BinaryContent(
+                                api::BinaryFileContent {
+                                    file_path: path.to_owned(),
+                                    data: data.to_vec(),
+                                },
+                            )),
+                        }],
+                        failed_reads: Vec::new(),
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+#[test]
+fn an_image_read_files_returns_goes_again_as_a_note_when_the_endpoint_refuses_it() {
+    let harness = Harness::new(vec![
+        read_files_round("call_x", "Let me look.", READ_ARGS),
+        Canned::status(400, &error_body("image_url is not supported")),
+        answer(&["I cannot see it."]),
+    ]);
+    let mut store = Store::default();
+    let first = harness.run(with_read_files(first_request("what is logo.png?")));
+    let id = added_calls(&first)[0].0.tool_call_id.clone();
+    store.apply(&first);
+
+    let events = harness.run(with_read_files(store.request(inputs(
+        vec![binary_read_result(&id, "/repo/logo.png", &PNG)],
+        None,
+    ))));
+
+    assert!(is_done(&events));
+    let refused = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        image_urls(&refused),
+        [format!("data:image/png;base64,{PNG_BASE64}")]
+    );
+    let again = chat_messages_sent(&harness, 2);
+    assert!(image_urls(&again).is_empty());
+    assert_eq!(again.len(), refused.len());
+    let shown = again.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        shown.ends_with(&format!("File: /repo/logo.png\n\n{}", prompt::IMAGE_NOT_ACCEPTED)),
+        "{shown}"
+    );
 }
