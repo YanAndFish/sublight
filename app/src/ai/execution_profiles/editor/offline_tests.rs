@@ -1,4 +1,5 @@
-//! The profile editor offline leaves out the rows the local agent never reads.
+//! The profile editor offline leaves out the rows the local agent never reads and describes the
+//! rest as the harness applies them.
 
 use std::collections::HashMap;
 
@@ -11,8 +12,8 @@ use super::ui_helpers::{render_models_section, render_permissions_section};
 use super::{ExecutionProfileEditorView, ExecutionProfileEditorViewAction};
 use crate::Appearance;
 use crate::ai::blocklist::BlocklistAIPermissions;
-use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
+use crate::ai::execution_profiles::{ActionPermission, AskUserQuestionPermission};
 use crate::ai::llms::{
     AvailableLLMs, LLMContextWindow, LLMInfo, LLMPreferences, LLMProvider, LLMUsageMetadata,
     ModelsByFeature,
@@ -176,5 +177,196 @@ fn online_agent_decides_for_reads_keeps_its_description() {
         set_read_files(&mut app, &editor, ActionPermission::AgentDecides);
 
         assert!(!sections_text(&app, &editor).contains("session's workspace"));
+    })
+}
+
+fn apply(
+    app: &mut App,
+    editor: &ViewHandle<ExecutionProfileEditorView>,
+    action: ExecutionProfileEditorViewAction,
+) {
+    editor.update(app, |editor, ctx| editor.handle_action(&action, ctx));
+}
+
+fn leave_commands_and_diffs_to_the_agent(
+    app: &mut App,
+    editor: &ViewHandle<ExecutionProfileEditorView>,
+) {
+    let permission = ActionPermission::AgentDecides;
+    apply(
+        app,
+        editor,
+        ExecutionProfileEditorViewAction::SetExecuteCommands { permission },
+    );
+    apply(
+        app,
+        editor,
+        ExecutionProfileEditorViewAction::SetApplyCodeDiffs { permission },
+    );
+}
+
+#[test]
+fn offline_agent_decides_for_commands_and_diffs_describes_the_rule() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let editor = add_editor(&mut app);
+        leave_commands_and_diffs_to_the_agent(&mut app, &editor);
+
+        let text = sections_text(&app, &editor);
+        assert!(text.contains("matches the command allowlist"), "{text}");
+        assert!(text.contains("waits for your review"), "{text}");
+        assert!(
+            !text.contains(ActionPermission::AgentDecides.description()),
+            "{text}"
+        );
+    })
+}
+
+#[test]
+fn online_agent_decides_for_commands_and_diffs_keeps_its_description() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let editor = add_editor(&mut app);
+        leave_commands_and_diffs_to_the_agent(&mut app, &editor);
+
+        let text = sections_text(&app, &editor);
+        assert!(
+            text.contains(ActionPermission::AgentDecides.description()),
+            "{text}"
+        );
+        assert!(!text.contains("matches the command allowlist"), "{text}");
+        assert!(!text.contains("waits for your review"), "{text}");
+    })
+}
+
+#[test]
+fn offline_the_base_model_is_described_as_taking_every_request() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let editor = add_editor(&mut app);
+
+        let text = sections_text(&app, &editor);
+        assert!(text.contains("sends every request to this model"), "{text}");
+        assert!(!text.contains("invokes other models"), "{text}");
+    })
+}
+
+#[test]
+fn online_the_base_model_keeps_its_description() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let editor = add_editor(&mut app);
+
+        let text = sections_text(&app, &editor);
+        assert!(text.contains("invokes other models"), "{text}");
+        assert!(
+            !text.contains("sends every request to this model"),
+            "{text}"
+        );
+    })
+}
+
+/// Stores `permission` as the default profile's, as a settings file holding it does.
+fn store_ask_question(app: &mut App, permission: AskUserQuestionPermission) {
+    AIExecutionProfilesModel::handle(app).update(app, |profiles, ctx| {
+        let profile_id = profiles.default_profile_id();
+        profiles.set_ask_user_question(&profile_id, permission, ctx);
+    });
+}
+
+fn stored_ask_question(app: &App) -> AskUserQuestionPermission {
+    app.read(|ctx| {
+        AIExecutionProfilesModel::as_ref(ctx)
+            .default_profile(ctx)
+            .data()
+            .ask_user_question
+    })
+}
+
+/// The ask-questions choice the editor's dropdown shows as selected.
+fn shown_ask_question(
+    app: &App,
+    editor: &ViewHandle<ExecutionProfileEditorView>,
+) -> Option<ExecutionProfileEditorViewAction> {
+    editor.read(app, |editor, ctx| {
+        editor
+            .ask_user_question_dropdown
+            .as_ref(ctx)
+            .selected_action()
+    })
+}
+
+/// Whether the editor's ask-questions dropdown has a choice for `permission`. Selects it if so.
+fn offers_ask_question(
+    app: &mut App,
+    editor: &ViewHandle<ExecutionProfileEditorView>,
+    permission: AskUserQuestionPermission,
+) -> bool {
+    let choice = ExecutionProfileEditorViewAction::SetAskUserQuestion { permission };
+    let dropdown = editor.read(app, |editor, _| editor.ask_user_question_dropdown.clone());
+    dropdown.update(app, |dropdown, ctx| {
+        dropdown.set_selected_by_action(choice.clone(), ctx);
+    });
+    dropdown.read(app, |dropdown, _| dropdown.selected_action()) == Some(choice)
+}
+
+#[test]
+fn offline_the_editor_shows_asking_unless_auto_approve_as_always_asking() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never};
+
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let editor = add_editor(&mut app);
+        store_ask_question(&mut app, AskExceptInAutoApprove);
+
+        assert_eq!(
+            shown_ask_question(&app, &editor),
+            Some(ExecutionProfileEditorViewAction::SetAskUserQuestion {
+                permission: AlwaysAsk
+            })
+        );
+        let text = sections_text(&app, &editor);
+        assert!(text.contains(AlwaysAsk.description()), "{text}");
+        assert!(
+            !text.contains(AskExceptInAutoApprove.description()),
+            "{text}"
+        );
+        assert_eq!(stored_ask_question(&app), AskExceptInAutoApprove);
+
+        assert!(!offers_ask_question(
+            &mut app,
+            &editor,
+            AskExceptInAutoApprove
+        ));
+        assert!(offers_ask_question(&mut app, &editor, Never));
+        assert!(offers_ask_question(&mut app, &editor, AlwaysAsk));
+    })
+}
+
+#[test]
+fn online_the_editor_offers_and_shows_asking_unless_auto_approve() {
+    use AskUserQuestionPermission::AskExceptInAutoApprove;
+
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        let editor = add_editor(&mut app);
+        store_ask_question(&mut app, AskExceptInAutoApprove);
+
+        assert_eq!(
+            shown_ask_question(&app, &editor),
+            Some(ExecutionProfileEditorViewAction::SetAskUserQuestion {
+                permission: AskExceptInAutoApprove
+            })
+        );
+        let text = sections_text(&app, &editor);
+        assert!(
+            text.contains(AskExceptInAutoApprove.description()),
+            "{text}"
+        );
+        assert!(offers_ask_question(
+            &mut app,
+            &editor,
+            AskExceptInAutoApprove
+        ));
     })
 }

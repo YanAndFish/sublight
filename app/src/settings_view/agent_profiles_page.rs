@@ -1428,6 +1428,8 @@ impl AgentProfilesPageView {
     fn create_profile_views(ctx: &mut ViewContext<Self>) -> Vec<ViewHandle<ExecutionProfileView>> {
         let profiles_model = AIExecutionProfilesModel::as_ref(ctx);
         let profile_ids = profiles_model.get_all_profile_ids();
+        let profile_ids =
+            offline_ui::listed_profile_ids(profile_ids, profiles_model.default_profile_id());
 
         profile_ids
             .iter()
@@ -2354,7 +2356,9 @@ impl AgentsWidget {
             .with_child(
                 Container::new(
                     render_ai_setting_description(
-                        "Profiles let you define how your Agent operates — from the actions it can take and when it needs approval, to the models it uses for tasks like coding and planning. You can also scope them to individual projects.",
+                        offline_ui::profiles_section_description(
+                            "Profiles let you define how your Agent operates — from the actions it can take and when it needs approval, to the models it uses for tasks like coding and planning. You can also scope them to individual projects.",
+                        ),
                         is_any_ai_enabled,
                         app,
                     )
@@ -2963,9 +2967,9 @@ impl AgentsWidget {
         render_dropdown_item(
             appearance,
             "Base model",
-            Some(
+            Some(offline_ui::base_model_description(
                 "This model serves as the primary engine behind the Agent. It powers most interactions and invokes other models for tasks like planning or code generation when necessary. The Agent may automatically switch to alternate models based on model availability or for auxiliary tasks such as conversation summarization.",
-            ),
+            )),
             Some(show_in_prompt_checkbox),
             LocalOnlyIconState::Hidden,
             (!ai_settings.is_any_ai_enabled(app))

@@ -51,7 +51,7 @@ use crate::workspace::WorkspaceAction;
 use crate::workspaces::user_workspaces::{
     ResolvedTeamScope, TeamContext, TeamScope, UserWorkspacesEvent,
 };
-use crate::{Appearance, TemplatableMCPServerManager, UserWorkspaces};
+use crate::{Appearance, TemplatableMCPServerManager, UserWorkspaces, offline_ui};
 
 const MODEL_MENU_WIDTH: f32 = 250.;
 
@@ -476,7 +476,10 @@ impl ExecutionProfileEditorView {
                             permission: super::AskUserQuestionPermission::AlwaysAsk,
                         },
                     ),
-                ],
+                ]
+                .into_iter()
+                .filter(|item| offline_ui::offers_ask_question_choice(&item.display_text))
+                .collect(),
                 ctx,
             );
             dropdown
@@ -1162,14 +1165,15 @@ impl ExecutionProfileEditorView {
                 menu.set_disabled(ctx);
             }
 
-            let active = match current_permission {
-                super::AskUserQuestionPermission::Never => 0,
+            // By name: offline the list leaves out a choice, which shifts the later ones.
+            let active = match offline_ui::shown_ask_question_permission(current_permission) {
+                super::AskUserQuestionPermission::Never => "Never ask",
                 super::AskUserQuestionPermission::AskExceptInAutoApprove
-                | super::AskUserQuestionPermission::Unknown => 1,
-                super::AskUserQuestionPermission::AlwaysAsk => 2,
+                | super::AskUserQuestionPermission::Unknown => "Ask unless auto-approve",
+                super::AskUserQuestionPermission::AlwaysAsk => "Always ask",
             };
 
-            menu.set_selected_by_index(active, ctx);
+            menu.set_selected_by_name(active, ctx);
             ctx.notify();
         });
         ctx.notify();

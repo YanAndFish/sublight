@@ -18,7 +18,7 @@ use crate::ai::execution_profiles::{
     long_context_pricing_warning_title,
 };
 use crate::editor::EditorView;
-use crate::offline_ui::{self, ProfileRow};
+use crate::offline_ui::{self, PermissionRow, ProfileRow};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
 use crate::view_components::{
@@ -268,11 +268,11 @@ pub fn render_models_section(
         .with_child(render_filterable_dropdown_row(
             appearance,
             "Base model",
-            concat!(
+            offline_ui::base_model_description(concat!(
                 "This model serves as the primary engine behind the agent. It powers most interactions and invokes other models for tasks like planning or code generation when necessary. ",
                 warp_core::product_name!(),
                 " may automatically switch to alternate models based on model availability or for auxiliary tasks such as conversation summarization."
-            ),
+            )),
             &view.base_model_dropdown,
         ));
 
@@ -466,7 +466,10 @@ pub fn render_permissions_section(
             Icon::Code2,
             "Apply code diffs",
             &view.apply_code_diffs_dropdown,
-            profile_data.apply_code_diffs.description(),
+            offline_ui::permission_description(
+                PermissionRow::ApplyCodeDiffs,
+                profile_data.apply_code_diffs,
+            ),
             !ai_settings.is_code_diffs_permissions_editable(&scope, app),
             view.tooltip_mouse_state_handles
                 .apply_code_diffs_tooltip_mouse_state
@@ -477,7 +480,7 @@ pub fn render_permissions_section(
             Icon::Notebook,
             "Read files",
             &view.read_files_dropdown,
-            offline_ui::read_files_description(profile_data.read_files),
+            offline_ui::permission_description(PermissionRow::ReadFiles, profile_data.read_files),
             !ai_settings.is_read_files_permissions_editable(&scope, app),
             view.tooltip_mouse_state_handles
                 .read_files_tooltip_mouse_state
@@ -501,7 +504,10 @@ pub fn render_permissions_section(
         Icon::Terminal,
         "Execute commands",
         &view.execute_commands_dropdown,
-        profile_data.execute_commands.description(),
+        offline_ui::permission_description(
+            PermissionRow::ExecuteCommands,
+            profile_data.execute_commands,
+        ),
         !ai_settings.is_execute_commands_permissions_editable(&scope, app),
         view.tooltip_mouse_state_handles
             .execute_commands_tooltip_mouse_state
@@ -566,7 +572,7 @@ pub fn render_permissions_section(
         Icon::MessageText,
         "Ask questions",
         &view.ask_user_question_dropdown,
-        profile_data.ask_user_question.description(),
+        offline_ui::shown_ask_question_permission(profile_data.ask_user_question).description(),
         !ai_settings.is_ask_user_question_permissions_editable(app),
         view.tooltip_mouse_state_handles
             .ask_user_question_tooltip_mouse_state

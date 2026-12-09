@@ -28,7 +28,6 @@ use warpui::{
     View, ViewContext, ViewHandle,
 };
 
-use crate::Appearance;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::icons::yellow_stop_icon;
 use crate::ai::agent::task::TaskId;
@@ -64,6 +63,7 @@ use crate::view_components::action_button::{
 };
 use crate::view_components::compactible_action_button::CompactibleActionButton;
 use crate::view_components::dropdown::{Dropdown, DropdownItem};
+use crate::{Appearance, offline_ui};
 
 const ASK_USER_QUESTION_ACTIVE: &str = "AskUserQuestionActive";
 
@@ -326,6 +326,7 @@ impl AskUserQuestionView {
             dropdown.set_items(
                 permissions
                     .into_iter()
+                    .filter(|p| offline_ui::offers_ask_question_choice(p.label()))
                     .map(|p| {
                         DropdownItem::new(p.label(), AskUserQuestionViewAction::SetPermission(p))
                     })
@@ -351,7 +352,10 @@ impl AskUserQuestionView {
             .data()
             .ask_user_question;
         dropdown.update(ctx, |dropdown, ctx| {
-            dropdown.set_selected_by_name(permission.label(), ctx);
+            dropdown.set_selected_by_name(
+                offline_ui::shown_ask_question_permission(permission).label(),
+                ctx,
+            );
         });
     }
 
@@ -1465,3 +1469,7 @@ impl Element for MeasureOnly {
 #[cfg(test)]
 #[path = "ask_user_question_view_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ask_user_question_view_offline_tests.rs"]
+mod offline_tests;

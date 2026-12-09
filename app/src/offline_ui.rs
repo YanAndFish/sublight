@@ -8,7 +8,9 @@ use warpui::{Action, AppContext, EntityId, SingletonEntity as _, View, ViewConte
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
-use crate::ai::execution_profiles::ActionPermission;
+use crate::ai::execution_profiles::{
+    ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
+};
 use crate::ai::llms::LLMPreferences;
 use crate::ai::native_harness::engine::{
     AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
@@ -281,20 +283,97 @@ pub fn hides_profile_row(row: ProfileRow) -> bool {
         }
 }
 
-/// The description the profile editor shows under "Read files" for `permission`. Offline, leaving
-/// the decision to the agent means the session's workspace and the directory allowlist decide.
-pub fn read_files_description(permission: ActionPermission) -> &'static str {
+/// A permission row of the profile editor that can leave the decision to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionRow {
+    ApplyCodeDiffs,
+    ReadFiles,
+    ExecuteCommands,
+}
+
+/// The description the profile editor shows under `row` for `permission`. Offline, leaving the
+/// decision to the agent means fixed rules decide: the harness marks every command as risky and
+/// not read-only, and the agent never applies a code diff on its own.
+pub fn permission_description(row: PermissionRow, permission: ActionPermission) -> &'static str {
     match permission {
-        ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => {
-            "Reads inside the session's workspace (its Git repository, or else its working \
-             directory) or the directory allowlist run without approval; reads anywhere else ask \
-             first."
-        }
+        ActionPermission::AgentDecides | ActionPermission::Unknown if is_offline() => match row {
+            PermissionRow::ApplyCodeDiffs => {
+                "Every code diff waits for your review before it is applied."
+            }
+            PermissionRow::ReadFiles => {
+                "Reads inside the session's workspace (its Git repository, or else its working \
+                 directory) or the directory allowlist run without approval; reads anywhere else \
+                 ask first."
+            }
+            PermissionRow::ExecuteCommands => {
+                "A command runs without approval only if every part of it matches the command \
+                 allowlist, no part matches the command denylist, and it has no redirection. Any \
+                 other command asks first."
+            }
+        },
         ActionPermission::AgentDecides
         | ActionPermission::Unknown
         | ActionPermission::AlwaysAllow
         | ActionPermission::AlwaysAsk => permission.description(),
     }
+}
+
+/// Whether the profile editor and the question card offer the ask-questions choice labelled
+/// `label`. Offline a conversation's auto-approve is never on, so asking unless auto-approve is on
+/// would behave as always asking.
+pub fn offers_ask_question_choice(label: &str) -> bool {
+    !(is_offline() && label == AskUserQuestionPermission::AskExceptInAutoApprove.label())
+}
+
+/// The ask-questions choice shown for the stored `permission`. Offline, asking unless auto-approve
+/// is on shows as always asking, which it behaves as; the stored value is left as it is.
+pub fn shown_ask_question_permission(
+    permission: AskUserQuestionPermission,
+) -> AskUserQuestionPermission {
+    match permission {
+        AskUserQuestionPermission::AskExceptInAutoApprove | AskUserQuestionPermission::Unknown
+            if is_offline() =>
+        {
+            AskUserQuestionPermission::AlwaysAsk
+        }
+        AskUserQuestionPermission::Never
+        | AskUserQuestionPermission::AskExceptInAutoApprove
+        | AskUserQuestionPermission::AlwaysAsk
+        | AskUserQuestionPermission::Unknown => permission,
+    }
+}
+
+/// The description of the profiles section of the profiles settings page, `upstream` online.
+/// Offline only the default profile applies, in every pane, and the harness uses only its base
+/// model.
+pub fn profiles_section_description(upstream: &'static str) -> &'static str {
+    if is_offline() {
+        "The profile sets what the agent may do, when it asks for your approval, and which model \
+         it uses by default."
+    } else {
+        upstream
+    }
+}
+
+/// The description of a profile's base model, `upstream` online. Offline the harness neither
+/// hands tasks to other models nor switches models on its own; a pane's model menu overrides the
+/// profile's model for that pane.
+pub fn base_model_description(upstream: &'static str) -> &'static str {
+    if is_offline() {
+        "The agent sends every request to this model, unless you pick another one from a pane's \
+         model menu."
+    } else {
+        upstream
+    }
+}
+
+/// The profiles the profiles settings page lists, out of `all`. Offline only the default profile
+/// is listed: no pane can choose another one, so no other one is ever read.
+pub fn listed_profile_ids(
+    all: Vec<ExecutionProfileId>,
+    default: ExecutionProfileId,
+) -> Vec<ExecutionProfileId> {
+    if is_offline() { vec![default] } else { all }
 }
 
 /// The protocols the endpoint form offers for an endpoint that uses `current`. Offline the

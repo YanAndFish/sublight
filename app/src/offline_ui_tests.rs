@@ -977,3 +977,157 @@ fn the_endpoint_form_offers_chat_completions_offline_and_keeps_another_protocol(
         [OpenaiChatCompletions, AnthropicMessages]
     );
 }
+
+const ACTION_PERMISSIONS: [ActionPermission; 4] = [
+    ActionPermission::AgentDecides,
+    ActionPermission::AlwaysAllow,
+    ActionPermission::AlwaysAsk,
+    ActionPermission::Unknown,
+];
+
+const PERMISSION_ROWS: [PermissionRow; 3] = [
+    PermissionRow::ApplyCodeDiffs,
+    PermissionRow::ReadFiles,
+    PermissionRow::ExecuteCommands,
+];
+
+#[test]
+fn online_every_permission_row_keeps_the_upstream_description() {
+    let _online = override_offline(false);
+    for row in PERMISSION_ROWS {
+        for permission in ACTION_PERMISSIONS {
+            assert_eq!(
+                permission_description(row, permission),
+                permission.description(),
+                "{row:?}, {permission:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offline_agent_decides_describes_the_rule_each_row_applies() {
+    let _offline = override_offline(true);
+    let decides = |row| permission_description(row, ActionPermission::AgentDecides);
+
+    let commands = decides(PermissionRow::ExecuteCommands);
+    for fact in [
+        "every part",
+        "command allowlist",
+        "command denylist",
+        "redirection",
+        "asks first",
+    ] {
+        assert!(commands.contains(fact), "{fact:?} is missing: {commands}");
+    }
+    assert!(decides(PermissionRow::ApplyCodeDiffs).contains("waits for your review"));
+    assert!(decides(PermissionRow::ReadFiles).contains("session's workspace"));
+
+    for row in PERMISSION_ROWS {
+        assert_ne!(decides(row), ActionPermission::AgentDecides.description());
+        assert_eq!(
+            permission_description(row, ActionPermission::Unknown),
+            decides(row),
+            "{row:?}: an unknown permission is checked as the agent deciding"
+        );
+        for permission in [ActionPermission::AlwaysAllow, ActionPermission::AlwaysAsk] {
+            assert_eq!(
+                permission_description(row, permission),
+                permission.description(),
+                "{row:?}, {permission:?}"
+            );
+        }
+    }
+}
+
+const ASK_QUESTION_PERMISSIONS: [AskUserQuestionPermission; 4] = [
+    AskUserQuestionPermission::Never,
+    AskUserQuestionPermission::AskExceptInAutoApprove,
+    AskUserQuestionPermission::AlwaysAsk,
+    AskUserQuestionPermission::Unknown,
+];
+
+#[test]
+fn online_every_ask_question_choice_is_offered_and_shown_as_stored() {
+    let _online = override_offline(false);
+    for permission in ASK_QUESTION_PERMISSIONS {
+        assert!(
+            offers_ask_question_choice(permission.label()),
+            "{permission:?}"
+        );
+        assert_eq!(shown_ask_question_permission(permission), permission);
+    }
+}
+
+#[test]
+fn offline_asking_unless_auto_approve_is_not_offered_and_shows_as_always_asking() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never, Unknown};
+
+    let _offline = override_offline(true);
+    assert!(!offers_ask_question_choice(AskExceptInAutoApprove.label()));
+    assert!(offers_ask_question_choice(Never.label()));
+    assert!(offers_ask_question_choice(AlwaysAsk.label()));
+
+    for (stored, shown) in [
+        (Never, Never),
+        (AskExceptInAutoApprove, AlwaysAsk),
+        (AlwaysAsk, AlwaysAsk),
+        (Unknown, AlwaysAsk),
+    ] {
+        assert_eq!(shown_ask_question_permission(stored), shown, "{stored:?}");
+        assert!(offers_ask_question_choice(shown.label()), "{shown:?}");
+    }
+}
+
+const UPSTREAM_TEXT: &str = "Text the upstream page shows.";
+
+#[test]
+fn online_the_profile_and_base_model_descriptions_stay_upstream() {
+    let _online = override_offline(false);
+    assert_eq!(profiles_section_description(UPSTREAM_TEXT), UPSTREAM_TEXT);
+    assert_eq!(base_model_description(UPSTREAM_TEXT), UPSTREAM_TEXT);
+}
+
+#[test]
+fn offline_the_profile_and_base_model_descriptions_say_what_the_harness_does() {
+    let _offline = override_offline(true);
+    let profiles = profiles_section_description(UPSTREAM_TEXT);
+    let base_model = base_model_description(UPSTREAM_TEXT);
+
+    assert!(
+        profiles.contains("when it asks for your approval"),
+        "{profiles}"
+    );
+    assert!(base_model.contains("every request"), "{base_model}");
+    for (text, claim) in [
+        (profiles, "planning"),
+        (profiles, "project"),
+        (base_model, "planning"),
+        (base_model, "automatically"),
+    ] {
+        assert!(
+            !text.contains(claim),
+            "{claim:?} is claimed offline: {text}"
+        );
+    }
+}
+
+#[test]
+fn offline_the_profiles_page_lists_only_the_default_profile() {
+    let default = ExecutionProfileId::default_profile();
+    let other = ExecutionProfileId::new();
+    let all = || vec![default.clone(), other.clone()];
+    {
+        let _online = override_offline(false);
+        assert_eq!(listed_profile_ids(all(), default.clone()), all());
+    }
+    let _offline = override_offline(true);
+    assert_eq!(
+        listed_profile_ids(all(), default.clone()),
+        std::slice::from_ref(&default)
+    );
+    assert_eq!(
+        listed_profile_ids(vec![other.clone(), default.clone()], default.clone()),
+        [default]
+    );
+}
