@@ -183,6 +183,14 @@ pub fn run(
                 Ok(finished) => finished,
                 Err(failure) => break Ending::Failed(failure),
             };
+            if let Some(used) = finished.usage {
+                log::debug!(
+                    "A model call to {} used {} prompt and {} completion tokens",
+                    endpoint.model(),
+                    used.input,
+                    used.output
+                );
+            }
             usage = match (usage, finished.usage) {
                 (Some(total), Some(more)) => Some(total + more),
                 (total, more) => total.or(more),
