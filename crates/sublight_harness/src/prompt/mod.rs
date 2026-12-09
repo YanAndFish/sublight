@@ -8,7 +8,7 @@ use api::attachment::Value as AttachmentValue;
 use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
-use crate::chat_completions::wire::{Image, ImageKind, UserContent};
+use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserContent};
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 
@@ -179,31 +179,44 @@ pub(crate) fn query_message(query: &api::message::UserQuery) -> UserContent {
     }
     push_files(&mut message, query);
     let mut images = Vec::new();
-    let mut left_out = 0;
+    let mut unsupported = 0;
+    let mut empty = 0;
     for image in query.context.iter().flat_map(|context| &context.images) {
+        if image.data.is_empty() {
+            empty += 1;
+            continue;
+        }
         // The client names the type by the file's extension but encodes the image by its contents.
         let kind =
             ImageKind::sniff(&image.data).or_else(|| ImageKind::from_mime_type(&image.mime_type));
-        match kind.filter(|_| !image.data.is_empty()) {
+        match kind {
             Some(kind) => images.push(Image::new(kind, &image.data)),
-            None => left_out += 1,
+            None => unsupported += 1,
         }
     }
-    match left_out {
-        0 => {}
-        1 => message.push_str("\n\n[An attached image of an unsupported type was left out.]"),
-        count => {
-            let _ = write!(
-                message,
-                "\n\n[{count} attached images of an unsupported type were left out.]"
-            );
-        }
+    push_left_out(&mut message, unsupported, "of an unsupported type");
+    push_left_out(&mut message, empty, "that could not be shown");
+    if query.query.is_empty() && message.starts_with(PART_SEPARATOR) {
+        message.drain(..PART_SEPARATOR.len());
     }
     let mut content = UserContent::from(message);
     for image in images {
         content.push_image(image);
     }
     content
+}
+
+/// Notes that the model input leaves out `count` attached images, which `which` describes.
+fn push_left_out(message: &mut String, count: usize, which: &str) {
+    match count {
+        0 => {}
+        1 => {
+            let _ = write!(message, "\n\n[An attached image {which} was left out.]");
+        }
+        count => {
+            let _ = write!(message, "\n\n[{count} attached images {which} were left out.]");
+        }
+    }
 }
 
 /// Adds the paths of the files the query references, sorted by reference. The client sends a path

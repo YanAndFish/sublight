@@ -5503,3 +5503,31 @@ fn an_image_read_files_returns_goes_again_as_a_note_when_the_endpoint_refuses_it
         "{shown}"
     );
 }
+
+#[test]
+fn the_images_of_a_request_with_two_queries_go_with_the_last() {
+    let harness = Harness::new(vec![answer(&["ok"])]);
+    let query = |text: &str| {
+        UserInputKind::UserQuery(api::request::input::UserQuery {
+            query: text.to_owned(),
+            ..Default::default()
+        })
+    };
+
+    let events = harness.run(request(
+        vec![],
+        "",
+        with_image(
+            inputs(vec![query("first"), query("second")], None),
+            PNG_BASE64.as_bytes(),
+        ),
+    ));
+
+    let mut store = Store::default();
+    store.apply(&events);
+    assert_eq!(
+        stored_images(&store.root().messages),
+        [("query", vec![]), ("query", vec![PNG.to_vec()])]
+    );
+    assert_eq!(image_urls(&chat_messages_sent(&harness, 0)).len(), 1);
+}

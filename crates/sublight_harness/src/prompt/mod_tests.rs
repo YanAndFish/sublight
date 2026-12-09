@@ -363,28 +363,17 @@ fn an_image_whose_bytes_hold_no_known_type_is_sent_as_the_type_it_is_named_in_an
 }
 
 #[test]
-fn an_image_of_an_unsupported_type_or_without_data_is_left_out_with_a_note() {
-    let query = |images| api::message::UserQuery {
-        query: "look".to_owned(),
-        context: Some(api::InputContext {
-            images,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let unsupported = || api::input_context::Image {
-        data: b"tiff".to_vec(),
-        mime_type: "image/tiff".to_owned(),
-    };
+fn an_image_of_an_unsupported_type_is_left_out_with_a_note() {
+    let unsupported = || image(b"tiff", "image/tiff");
 
     assert_eq!(
-        sent(&query(vec![unsupported()])),
+        sent(&query_with(vec![unsupported()])),
         "look\n\n[An attached image of an unsupported type was left out.]"
     );
     assert_eq!(
-        sent(&query(vec![
+        sent(&query_with(vec![
             unsupported(),
-            png_image(b""),
+            unsupported(),
             png_image(b"ok")
         ])),
         json!([
@@ -394,5 +383,40 @@ fn an_image_of_an_unsupported_type_or_without_data_is_left_out_with_a_note() {
             },
             { "type": "image_url", "image_url": { "url": "data:image/png;base64,b2s=" } },
         ])
+    );
+}
+
+#[test]
+fn an_image_without_data_is_left_out_as_one_that_could_not_be_shown() {
+    assert_eq!(
+        sent(&query_with(vec![png_image(b"")])),
+        "look\n\n[An attached image that could not be shown was left out.]"
+    );
+    assert_eq!(
+        sent(&query_with(vec![png_image(b""), image(b"", "image/tiff")])),
+        "look\n\n[2 attached images that could not be shown were left out.]"
+    );
+}
+
+#[test]
+fn a_query_without_text_sends_what_it_attaches_alone() {
+    let mut with_image = query_with(vec![png_image(b"ok")]);
+    with_image.query.clear();
+    let with_file = api::message::UserQuery {
+        referenced_attachments: HashMap::from([(
+            "notes.md".to_owned(),
+            file_attachment("/repo/notes.md"),
+        )]),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        sent(&with_image),
+        json!([{ "type": "image_url", "image_url": { "url": "data:image/png;base64,b2s=" } }])
+    );
+    assert_eq!(
+        sent(&with_file),
+        "<attached_files>\nI attached these files. Read them with `read_files` when you need \
+         their contents.\n/repo/notes.md\n</attached_files>"
     );
 }

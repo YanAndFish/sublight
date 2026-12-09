@@ -1,5 +1,6 @@
 //! `read_files`: reads whole files or line ranges through the client's `ReadFiles` action.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use api::any_file_content::Content;
@@ -258,6 +259,9 @@ pub(super) enum LineKind {
     Numbered(u32),
     /// What the result says about the file besides its lines.
     Note,
+    /// What the result says about an image, which a message after the results shows even when the
+    /// result is cut before it.
+    ImageNote,
 }
 
 /// The lines of a result, read by read.
@@ -332,12 +336,15 @@ fn render_files<'a>(
             Segment::Binary(file) => {
                 let path = file.file_path.as_str();
                 output.start(path);
-                let shown = match ImageKind::sniff(&file.data) {
-                    Some(_) => "The image is shown in the message after the results.",
-                    None => "The contents are not shown.",
+                let (kind, shown) = match ImageKind::sniff(&file.data) {
+                    Some(_) => (
+                        LineKind::ImageNote,
+                        "The image is shown in the message after the results.",
+                    ),
+                    None => (LineKind::Note, "The contents are not shown."),
                 };
                 output.push(
-                    LineKind::Note,
+                    kind,
                     format!(
                         "{}, {} bytes. {shown}",
                         binary_kind(path, &file.data),
@@ -451,16 +458,24 @@ fn cut_note(rest: &[Line]) -> String {
             }
             Some(next.part)
         }
-        LineKind::Header | LineKind::Note => {
+        LineKind::Header | LineKind::Note | LineKind::ImageNote => {
             note.push('.');
             None
         }
     };
+    let images: HashSet<usize> = rest
+        .iter()
+        .filter(|line| line.kind == LineKind::ImageNote)
+        .map(|line| line.part)
+        .collect();
     let mut not_shown: Vec<(usize, &str, Option<u32>)> = Vec::new();
-    for line in rest.iter().filter(|line| Some(line.part) != cut_part) {
+    for line in rest
+        .iter()
+        .filter(|line| Some(line.part) != cut_part && !images.contains(&line.part))
+    {
         let number = match line.kind {
             LineKind::Numbered(number) => Some(number),
-            LineKind::Header | LineKind::Note => None,
+            LineKind::Header | LineKind::Note | LineKind::ImageNote => None,
         };
         match not_shown.last_mut() {
             Some((part, _, first)) if *part == line.part => *first = first.or(number),

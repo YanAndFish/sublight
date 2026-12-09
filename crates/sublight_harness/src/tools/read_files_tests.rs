@@ -423,6 +423,26 @@ fn a_long_result_is_cut_at_a_line_and_says_where_it_stopped() {
 }
 
 #[test]
+fn a_cut_result_does_not_name_an_image_it_shows_after_the_results_as_not_shown() {
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let text = rendered(
+        vec![
+            text_file("/repo/big.txt", &long_lines(), None),
+            binary_file("/repo/logo.png", &png),
+            text_file("/repo/next.txt", "next", None),
+        ],
+        &[],
+    );
+
+    let (_, note) = text.rsplit_once("\n\n").unwrap();
+    assert_eq!(
+        note,
+        "[Cut short at 50000 bytes: /repo/big.txt stops before line 482. Read on with a line range \
+         that starts at line 482. Not shown: /repo/next.txt.]"
+    );
+}
+
+#[test]
 fn a_whole_file_read_the_client_cut_short_is_cut_again_where_the_result_is_full() {
     let content = vec!["x".repeat(99); 10_000].join("\n");
     let text = rendered(
