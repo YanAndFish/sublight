@@ -17,7 +17,7 @@ struct Row {
     probe: Probe,
 }
 
-/// How [`the_real_shells_agree_with_the_table`] treats a row.
+/// What the real shells are expected to do with a row's command.
 #[derive(Clone, Copy, Debug)]
 enum Probe {
     Run,
