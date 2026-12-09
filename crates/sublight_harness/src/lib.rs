@@ -82,10 +82,15 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// A request whose results say a command the model ran is still running is answered with a read
 /// of that command and no model call, while the time the model expected it to take lasts.
 ///
+/// When the endpoint refuses a model input that holds images before any output, as one that takes
+/// no images does, and no earlier model call of the request was answered, the model is called once
+/// more with a note in place of each image, and the request's later model calls keep that input.
+///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
-/// when a model call finishes after a response from the endpoint. Transient responses later
-/// replaced by an unreachable retry, or cancelled before any output, leave the conversation
-/// unpinned.
+/// when a model call finishes after a response from the endpoint and no call without images
+/// follows it. Transient responses later replaced by an unreachable retry, a refusal followed by a
+/// call without images that cannot reach the endpoint, and anything cancelled before any output
+/// leave the conversation unpinned.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
@@ -146,6 +151,9 @@ pub fn run(
         let mut writer = OutputWriter::new(stamp.clone());
         let mut usage: Option<Usage> = None;
         let mut rejected_rounds = 0;
+        // Once a model call of this request was answered, the endpoint took the images; a later
+        // failure is about something else.
+        let mut input_accepted = false;
         let mut taken_ids: HashSet<String> = history
             .iter()
             .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
@@ -161,10 +169,12 @@ pub fn run(
                 card_context.host.clone(),
             ));
             let mut round = RoundOutput::default();
+            let mut streamed = false;
             let mut end = None;
             while let Some(event) = call.next().await {
                 match event {
                     CallEvent::Delta(delta) => {
+                        streamed = true;
                         if let Some(request_id) = pending_pin.take() {
                             let token =
                                 format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
@@ -179,6 +189,19 @@ pub fn run(
                 }
             }
             let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
+            if let Err(failure) = &outcome
+                && !streamed
+                && !input_accepted
+                && failure.may_refuse_input()
+                && let Some(without_images) = transcript::without_images(&messages)
+            {
+                log::warn!(
+                    "The model endpoint refused an input that holds images ({failure:?}); calling \
+                     it again without them"
+                );
+                messages = without_images;
+                continue;
+            }
             if responded && let Some(request_id) = pending_pin.take() {
                 let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
                 yield events::stream_init(token, request_id);
@@ -187,6 +210,7 @@ pub fn run(
                 Ok(finished) => finished,
                 Err(failure) => break Ending::Failed(failure),
             };
+            input_accepted = true;
             if let Some(used) = finished.usage {
                 log::debug!(
                     "A model call to {} used {} prompt and {} completion tokens",
