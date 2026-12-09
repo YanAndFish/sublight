@@ -97,16 +97,22 @@ fn classify(command: &Command, nesting: u8) -> Option<Hazard> {
 /// The words from the command word on, past assignments and precommand modifiers. None for a
 /// `command -v` lookup, which runs nothing.
 fn command_words(words: &[Word]) -> Option<&[Word]> {
-    let mut rest = words;
-    while let Some((first, tail)) = rest.split_first()
-        && is_assignment(first)
+    let mut rest = skip_assignments(words);
+    // zsh's `nocorrect` may stand between assignments.
+    if let Some((first, tail)) = rest.split_first()
+        && first.literal() == Some("nocorrect")
     {
-        rest = tail;
+        rest = skip_assignments(tail);
     }
     loop {
         let (first, tail) = rest.split_first()?;
         match first.literal() {
-            Some("builtin" | "noglob" | "nocorrect" | "-") => rest = tail,
+            Some("noglob" | "-") => rest = tail,
+            // bash's `builtin` takes `--`; zsh's does not.
+            Some("builtin") => match tail.split_first() {
+                Some((dashes, after)) if dashes.literal() == Some("--") => rest = after,
+                _ => rest = tail,
+            },
             Some("command") => {
                 rest = tail;
                 while let Some((option, tail)) = rest.split_first()
@@ -126,6 +132,14 @@ fn command_words(words: &[Word]) -> Option<&[Word]> {
             _ => return Some(rest),
         }
     }
+}
+
+fn skip_assignments(words: &[Word]) -> &[Word] {
+    let start = words
+        .iter()
+        .position(|word| !is_assignment(word))
+        .unwrap_or(words.len());
+    &words[start..]
 }
 
 fn is_assignment(word: &Word) -> bool {

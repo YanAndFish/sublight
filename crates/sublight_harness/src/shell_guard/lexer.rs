@@ -176,7 +176,7 @@ impl Reserved {
     fn of(word: &Word) -> Option<Self> {
         Some(match word.reserved()? {
             "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "{"
-            | "}" | "!" | "always" | "esac" | "end" => Self::Transparent,
+            | "}" | "!" | "always" | "esac" | "end" | "coproc" => Self::Transparent,
             "time" => Self::Time,
             "case" => Self::Case,
             "for" | "select" | "foreach" => Self::Loop,
