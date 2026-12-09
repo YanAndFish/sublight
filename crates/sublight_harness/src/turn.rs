@@ -33,7 +33,11 @@ pub(crate) enum TurnInput {
         context: Option<Box<api::InputContext>>,
     },
     /// Call the model on the history as it stands.
-    Resume,
+    Resume {
+        /// Read only for the shell the session runs now. Neither written back nor shown to the
+        /// model, so a retry sends the model input of the request it retries.
+        context: Option<Box<api::InputContext>>,
+    },
     /// Anything the harness cannot answer; the name identifies the kind in logs and card codes.
     Unsupported(&'static str),
 }
@@ -104,7 +108,11 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
     };
     let user_inputs = match input_type {
         InputType::UserInputs(user_inputs) => user_inputs,
-        InputType::ResumeConversation(_) => return TurnInput::Resume,
+        InputType::ResumeConversation(_) => {
+            return TurnInput::Resume {
+                context: context.map(Box::new),
+            };
+        }
         InputType::QueryWithCannedResponse(_) => {
             return TurnInput::Unsupported("query_with_canned_response");
         }

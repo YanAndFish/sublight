@@ -65,7 +65,7 @@ fn model_with_configurable_context_window() -> LLMInfo {
     }
 }
 
-fn add_editor(app: &mut App) -> ViewHandle<ExecutionProfileEditorView> {
+fn initialize_app_with_a_model(app: &mut App) {
     initialize_app(app);
     LLMPreferences::handle(app).update(app, |preferences, ctx| {
         let model = model_with_configurable_context_window();
@@ -78,6 +78,10 @@ fn add_editor(app: &mut App) -> ViewHandle<ExecutionProfileEditorView> {
             ctx,
         );
     });
+}
+
+/// Opens the editor on the default profile.
+fn open_editor(app: &mut App) -> ViewHandle<ExecutionProfileEditorView> {
     let profile_id = app.read(|ctx| {
         AIExecutionProfilesModel::as_ref(ctx)
             .default_profile(ctx)
@@ -88,6 +92,11 @@ fn add_editor(app: &mut App) -> ViewHandle<ExecutionProfileEditorView> {
         ExecutionProfileEditorView::new(profile_id, ctx)
     })
     .1
+}
+
+fn add_editor(app: &mut App) -> ViewHandle<ExecutionProfileEditorView> {
+    initialize_app_with_a_model(app);
+    open_editor(app)
 }
 
 /// The text of the editor's models and permissions sections.
@@ -283,7 +292,6 @@ fn stored_ask_question(app: &App) -> AskUserQuestionPermission {
     })
 }
 
-/// The ask-questions choice the editor's dropdown shows as selected.
 fn shown_ask_question(
     app: &App,
     editor: &ViewHandle<ExecutionProfileEditorView>,
@@ -296,7 +304,8 @@ fn shown_ask_question(
     })
 }
 
-/// Whether the editor's ask-questions dropdown has a choice for `permission`. Selects it if so.
+/// Whether the editor's ask-questions dropdown has a choice for `permission`. The dropdown tells
+/// only by selecting it, so the selection is put back afterwards.
 fn offers_ask_question(
     app: &mut App,
     editor: &ViewHandle<ExecutionProfileEditorView>,
@@ -305,9 +314,15 @@ fn offers_ask_question(
     let choice = ExecutionProfileEditorViewAction::SetAskUserQuestion { permission };
     let dropdown = editor.read(app, |editor, _| editor.ask_user_question_dropdown.clone());
     dropdown.update(app, |dropdown, ctx| {
+        let shown = dropdown.selected_action();
         dropdown.set_selected_by_action(choice.clone(), ctx);
-    });
-    dropdown.read(app, |dropdown, _| dropdown.selected_action()) == Some(choice)
+        let offered = dropdown.selected_action() == Some(choice);
+        match shown {
+            Some(shown) => dropdown.set_selected_by_action(shown, ctx),
+            None => dropdown.set_selected_to_none(ctx),
+        }
+        offered
+    })
 }
 
 #[test]
@@ -368,5 +383,44 @@ fn online_the_editor_offers_and_shows_asking_unless_auto_approve() {
             &editor,
             AskExceptInAutoApprove
         ));
+    })
+}
+
+#[test]
+fn offline_the_editor_opened_on_asking_unless_auto_approve_shows_always_asking() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove};
+
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_with_a_model(&mut app);
+        store_ask_question(&mut app, AskExceptInAutoApprove);
+        let editor = open_editor(&mut app);
+
+        assert_eq!(
+            shown_ask_question(&app, &editor),
+            Some(ExecutionProfileEditorViewAction::SetAskUserQuestion {
+                permission: AlwaysAsk
+            })
+        );
+        assert_eq!(stored_ask_question(&app), AskExceptInAutoApprove);
+    })
+}
+
+#[test]
+fn online_the_editor_opened_on_asking_unless_auto_approve_shows_it() {
+    use AskUserQuestionPermission::AskExceptInAutoApprove;
+
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_app_with_a_model(&mut app);
+        store_ask_question(&mut app, AskExceptInAutoApprove);
+        let editor = open_editor(&mut app);
+
+        assert_eq!(
+            shown_ask_question(&app, &editor),
+            Some(ExecutionProfileEditorViewAction::SetAskUserQuestion {
+                permission: AskExceptInAutoApprove
+            })
+        );
     })
 }

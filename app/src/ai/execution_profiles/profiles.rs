@@ -39,7 +39,7 @@ use crate::settings::{
     AISettings, AISettingsChangedEvent, AgentModeCommandExecutionPredicate, ExecutionProfiles,
 };
 use crate::workspaces::user_workspaces::UserWorkspaces;
-use crate::{CloudModel, LaunchMode, TelemetryEvent, send_telemetry_from_ctx};
+use crate::{CloudModel, LaunchMode, TelemetryEvent, offline_ui, send_telemetry_from_ctx};
 
 #[derive(Clone, Debug)]
 pub struct AIExecutionProfileInfo {
@@ -1008,6 +1008,7 @@ impl AIExecutionProfilesModel {
         ctx: &AppContext,
     ) -> AIExecutionProfileInfo {
         terminal_view_id
+            .filter(|_| !offline_ui::applies_only_the_default_profile())
             .and_then(|id| self.active_profiles_per_session.get(&id))
             .and_then(|profile_id| self.get_profile_by_id(profile_id, ctx))
             .unwrap_or_else(|| self.default_profile(ctx))

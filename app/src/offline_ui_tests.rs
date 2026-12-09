@@ -1105,6 +1105,42 @@ fn offline_asking_unless_auto_approve_is_not_offered_and_shows_as_always_asking(
 }
 
 #[test]
+fn the_selected_ask_question_choice_is_an_offered_one() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never, Unknown};
+
+    for (offline, expected) in [
+        (
+            false,
+            [
+                (Never, Never),
+                (AskExceptInAutoApprove, AskExceptInAutoApprove),
+                (AlwaysAsk, AlwaysAsk),
+                (Unknown, AskExceptInAutoApprove),
+            ],
+        ),
+        (
+            true,
+            [
+                (Never, Never),
+                (AskExceptInAutoApprove, AlwaysAsk),
+                (AlwaysAsk, AlwaysAsk),
+                (Unknown, AlwaysAsk),
+            ],
+        ),
+    ] {
+        let _mode = override_offline(offline);
+        for (stored, selected) in expected {
+            assert_eq!(
+                selected_ask_question_choice(stored),
+                selected,
+                "offline: {offline}, {stored:?}"
+            );
+            assert!(offers_ask_question_choice(selected.label()), "{selected:?}");
+        }
+    }
+}
+
+#[test]
 fn the_description_of_always_asking_names_auto_approve_only_online() {
     use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never};
 
@@ -1137,12 +1173,17 @@ fn online_the_profile_and_base_model_descriptions_stay_upstream() {
 fn offline_the_profile_and_base_model_descriptions_say_what_the_harness_does() {
     let _offline = override_offline(true);
     let profiles = profiles_section_description(UPSTREAM_TEXT);
+    let profiles: &str = &profiles;
     let base_model = base_model_description(UPSTREAM_TEXT);
 
-    assert!(
-        profiles.contains("when it asks for your approval"),
-        "{profiles}"
-    );
+    for fact in [
+        "when it asks for your approval",
+        engine_label(AgentEngine::DirectModel),
+        engine_label(AgentEngine::ExternalAgent),
+        "keeps its own permissions and model",
+    ] {
+        assert!(profiles.contains(fact), "{fact:?} is missing: {profiles}");
+    }
     assert!(base_model.contains("every request"), "{base_model}");
     for (text, claim) in [
         (profiles, "planning"),
@@ -1175,6 +1216,36 @@ fn offline_the_profiles_page_lists_only_the_default_profile() {
         listed_profile_ids(vec![other.clone(), default.clone()], default.clone()),
         [default]
     );
+}
+
+#[test]
+fn the_read_files_description_tells_where_reads_run_without_approval_offline() {
+    use ActionPermission::{AgentDecides, AlwaysAllow, AlwaysAsk, Unknown};
+    {
+        let _online = override_offline(false);
+        for permission in [AgentDecides, Unknown, AlwaysAllow, AlwaysAsk] {
+            assert_eq!(
+                read_files_description(permission),
+                permission.description(),
+                "{permission:?}"
+            );
+        }
+    }
+    let _offline = override_offline(true);
+    for permission in [AgentDecides, Unknown] {
+        let description = read_files_description(permission);
+        assert!(
+            description.contains("workspace") && description.contains("directory allowlist"),
+            "{permission:?}: {description}"
+        );
+    }
+    for permission in [AlwaysAllow, AlwaysAsk] {
+        assert_eq!(
+            read_files_description(permission),
+            permission.description(),
+            "{permission:?}"
+        );
+    }
 }
 
 /// What a pane's attachment entry points offer.

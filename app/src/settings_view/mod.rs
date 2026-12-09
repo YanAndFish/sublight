@@ -129,7 +129,7 @@ mod warp_drive_page;
 mod warpify_page;
 
 pub(crate) use admin_actions::AdminActions;
-pub(crate) use agent_models_page::agent_engine_context_flag;
+pub(crate) use agent_models_page::{agent_engine_context_flag, engine_label};
 #[cfg(feature = "tui")]
 pub(crate) use billing_and_usage::billing_cycle_usage_common::{format_cost_cents, format_credits};
 pub use billing_and_usage_page::create_discount_badge;

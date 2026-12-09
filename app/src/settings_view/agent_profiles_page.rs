@@ -2967,9 +2967,9 @@ impl AgentsWidget {
         render_dropdown_item(
             appearance,
             "Base model",
-            Some(offline_ui::base_model_description(
+            Some(
                 "This model serves as the primary engine behind the Agent. It powers most interactions and invokes other models for tasks like planning or code generation when necessary. The Agent may automatically switch to alternate models based on model availability or for auxiliary tasks such as conversation summarization.",
-            )),
+            ),
             Some(show_in_prompt_checkbox),
             LocalOnlyIconState::Hidden,
             (!ai_settings.is_any_ai_enabled(app))
