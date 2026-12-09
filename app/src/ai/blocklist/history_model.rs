@@ -1438,7 +1438,7 @@ impl BlocklistAIHistoryModel {
     ) -> AIConversationId {
         let mut new_conversation =
             AIConversation::new(is_viewing_shared_session, is_cli_agent_transcript);
-        if is_autoexecute_override {
+        if is_autoexecute_override && allows_enabling_auto_approve() {
             new_conversation.toggle_autoexecute_override();
         }
         let new_conversation_id = new_conversation.id();

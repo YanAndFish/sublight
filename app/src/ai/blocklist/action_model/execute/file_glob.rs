@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use crate::ai::agent::{
     FileGlobV2Result,
 };
 use crate::ai::blocklist::BlocklistAIPermissions;
+use crate::ai::blocklist::permissions::read_scope::file_glob_paths;
 use crate::ai::paths::{host_native_absolute_path, join_paths, shell_native_absolute_path};
 use crate::terminal::ShellLaunchData;
 use crate::terminal::model::session::active_session::ActiveSession;
@@ -61,9 +61,10 @@ impl FileGlobExecutor {
             action:
                 AIAgentAction {
                     action:
-                        AIAgentActionType::FileGlob { path, .. }
+                        AIAgentActionType::FileGlob { path, patterns }
                         | AIAgentActionType::FileGlobV2 {
-                            search_dir: path, ..
+                            search_dir: path,
+                            patterns,
                         },
                     ..
                 },
@@ -89,7 +90,7 @@ impl FileGlobExecutor {
             .can_read_files_in_session(
                 &self.active_session,
                 &conversation_id,
-                vec![PathBuf::from(absolute_path)],
+                file_glob_paths(&absolute_path, patterns, shell.as_ref()),
                 Some(self.terminal_view_id),
                 scope,
                 ctx,

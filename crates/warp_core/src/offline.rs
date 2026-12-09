@@ -107,10 +107,12 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     // Downloads its remote helper binary from Warp's servers.
     FeatureFlag::SshRemoteServer,
     // Parts of Warp's own agent that the local agent does not have: its tips, rewinding its
-    // checkpoints and auto-approving its commands.
+    // checkpoints, and auto-approving its commands or bringing that back with a restored
+    // conversation.
     FeatureFlag::AgentTips,
     FeatureFlag::RevertToCheckpoints,
     FeatureFlag::FastForwardAutoexecuteButton,
+    FeatureFlag::RememberFastForwardState,
     // Adding execution profiles: no pane can choose one offline, so only the default one is read.
     FeatureFlag::MultiProfile,
     // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.

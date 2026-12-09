@@ -1,6 +1,7 @@
 //! Whether a read or search the agent asks for runs or waits on the user, through the real
 //! executors of a logged-out pane with the default execution profile.
 
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use repo_metadata::repositories::DetectedRepositories;
@@ -20,6 +21,7 @@ use crate::ai::blocklist::hooks::test_utils::{
 use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::auth::AuthStateProvider;
+use crate::terminal::model::session::{BootstrapSessionType, SessionId, SessionInfo};
 
 struct Pane {
     harness: HookTestApp,
@@ -104,6 +106,20 @@ fn file_glob(id: &str, search_dir: Option<&Path>) -> AIAgentAction {
     )
 }
 
+/// A file glob of `patterns` in the working directory.
+fn glob(id: &str, patterns: &[&str]) -> AIAgentAction {
+    action(
+        id,
+        AIAgentActionType::FileGlobV2 {
+            patterns: patterns
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+            search_dir: None,
+        },
+    )
+}
+
 #[derive(Debug, PartialEq)]
 enum Outcome {
     /// It ran without a card and has a result.
@@ -112,9 +128,8 @@ enum Outcome {
     Asked,
 }
 
-/// Queues `action` and waits until it either waits on the user or has a result. An action that
-/// waits is then cancelled, as the card's Cancel button does; a later action would otherwise queue
-/// behind it.
+/// [`queue_until_decided`], then cancels an action that waits, as the card's Cancel button does: a
+/// later action would otherwise queue behind it.
 async fn outcome(app: &mut App, pane: &Pane, action: AIAgentAction) -> Outcome {
     let action_id = action.id.clone();
     let outcome = queue_until_decided(app, pane, action).await;
@@ -286,6 +301,38 @@ fn offline_a_search_of_root_waits_even_in_a_directory_outside_home() {
     });
 }
 
+/// The search joins each pattern to its directory, so a pattern decides what it lists as much as
+/// the directory does.
+#[test]
+fn offline_a_search_whose_pattern_leads_out_of_the_working_directory_waits() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_parent_dir, parent) = directory_with_file("above.txt");
+        let project = parent.join("project");
+        std::fs::create_dir(&project).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+        let absolute = parent.join("above.txt").display().to_string();
+
+        assert_eq!(
+            outcome(&mut app, &pane, glob("file_names", &["*.txt"])).await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("parent", &[".."])).await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("into_parent", &["*.txt", "../*.txt"])).await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, glob("absolute", &[&absolute])).await,
+            Outcome::Asked
+        );
+    });
+}
+
 #[test]
 fn offline_a_session_in_the_home_directory_asks_for_every_read() {
     App::test((), |mut app| async move {
@@ -359,6 +406,140 @@ fn offline_a_file_approved_once_is_not_asked_again() {
                 read("sibling", &[&other.join("sibling.txt")])
             )
             .await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// A link whose target does not exist yet may point anywhere once the target appears.
+#[test]
+fn offline_a_dangling_link_asks_and_still_asks_once_its_target_appears() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_other_dir, other) = directory_with_file("unrelated.txt");
+        let target = other.join("future_key");
+        let link = project.join("dangling");
+        symlink(&target, &link).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            queue_until_decided(&mut app, &pane, read("first", &[&link])).await,
+            Outcome::Asked
+        );
+        approve(&mut app, &pane, "first").await;
+        std::fs::write(&target, "secret\n").unwrap();
+
+        assert_eq!(
+            outcome(&mut app, &pane, read("again", &[&link])).await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// An earlier read covers what the path led to then, not what it leads to now.
+#[test]
+fn offline_a_directory_read_once_and_then_replaced_by_a_link_asks_for_what_the_link_reaches() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let data = project.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let (_other_dir, other) = directory_with_file("secret.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            outcome(&mut app, &pane, read("data", &[&data])).await,
+            Outcome::Ran
+        );
+        std::fs::remove_dir(&data).unwrap();
+        symlink(&other, &data).unwrap();
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("through_link", &[&data.join("secret.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_for_a_link_out_of_a_directory_approved_earlier() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_approved_dir, approved) = directory_with_file("listed.txt");
+        let (_secret_dir, secret) = directory_with_file("secret.txt");
+        symlink(&secret, approved.join("link_out")).unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+
+        assert_eq!(
+            queue_until_decided(&mut app, &pane, read("directory", &[&approved])).await,
+            Outcome::Asked
+        );
+        approve(&mut app, &pane, "directory").await;
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("listed", &[&approved.join("listed.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("through_link", &[&approved.join("link_out/secret.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+    });
+}
+
+/// Its paths name files on another machine, so neither the working directory nor an earlier
+/// approval can be placed on this one.
+#[test]
+fn offline_a_remote_session_asks_for_every_read() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let session_id = SessionId::from(7);
+        pane.harness.sessions.update(&mut app, |sessions, _| {
+            sessions.register_session_for_test(
+                SessionInfo::new_for_test()
+                    .with_id(session_id)
+                    .with_session_type(BootstrapSessionType::WarpifiedRemote),
+            );
+        });
+        pane.harness.dispatcher.update(&mut app, |dispatcher, _| {
+            dispatcher.set_active_session_id(session_id);
+        });
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        set_working_directory(&mut app, &pane.harness, &project);
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("inside", &[&project.join("notes.txt")])
+            )
+            .await,
+            Outcome::Asked
+        );
+        assert_eq!(
+            outcome(&mut app, &pane, grep("grep_inside", &project)).await,
             Outcome::Asked
         );
     });

@@ -137,6 +137,8 @@ pub struct BlocklistAIPermissions {
     ///
     /// TODO: remove this once AM doesn't re-request access to the same file in a given convo.
     temporary_file_permissions: HashMap<AIConversationId, HashSet<PathBuf>>,
+    /// Sublight: where the paths read in each conversation resolved when they were read, offline.
+    resolved_reads: HashMap<AIConversationId, HashSet<PathBuf>>,
 }
 
 impl BlocklistAIPermissions {
@@ -169,6 +171,7 @@ impl BlocklistAIPermissions {
 
         Self {
             temporary_file_permissions: Default::default(),
+            resolved_reads: Default::default(),
         }
     }
 
@@ -1273,7 +1276,7 @@ pub(crate) fn is_agent_mode_autonomy_allowed<S: TeamScope + ?Sized>(
 }
 
 #[path = "read_scope.rs"]
-mod read_scope;
+pub(super) mod read_scope;
 
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
