@@ -4951,10 +4951,9 @@ fn set_e_with_a_name_is_judged_by_the_shell_a_stored_tool_result_names() {
         store.apply(&looking);
         let pwd = added_calls(&looking)[0].0.tool_call_id.clone();
 
-        let events = harness.run(with_commands(store.request(inputs(
-            vec![command_finished(&pwd, "pwd", "")],
-            None,
-        ))));
+        let events = harness.run(with_commands(
+            store.request(inputs(vec![command_finished(&pwd, "pwd", "")], None)),
+        ));
 
         assert!(is_done(&events), "{case}");
         assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
