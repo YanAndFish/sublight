@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::test_support::FakeSplitter;
+use crate::test_support::{CountingIds, FakeSplitter};
 
 fn grep_parameters() -> Value {
     json!({ "type": "object" })
@@ -33,6 +33,8 @@ const GREP: Tool = Tool {
     render: grep_render,
     no_result: not_run,
 };
+
+const ZSH: ShellKind = ShellKind::Zsh;
 
 fn call(name: &str, arguments: &str) -> ModelCall {
     ModelCall {
@@ -119,11 +121,21 @@ fn a_batch_asks_the_user_once() {
             .to_string(),
     };
 
-    assert!(check(&offered, &[ask("call_1", "Which?")], None, &FakeSplitter).is_ok());
+    assert!(
+        check(
+            &offered,
+            &[ask("call_1", "Which?")],
+            None,
+            ZSH,
+            &FakeSplitter
+        )
+        .is_ok()
+    );
     let errors = check(
         &offered,
         &[ask("call_1", "Which?"), ask("call_2", "And which?")],
         Some(FinishReason::ToolCalls),
+        ZSH,
         &FakeSplitter,
     )
     .unwrap_err()
@@ -209,6 +221,7 @@ fn a_tool_the_client_did_not_declare_is_refused_like_an_unknown_one() {
         &[&GREP],
         &calls,
         Some(FinishReason::ToolCalls),
+        ZSH,
         &FakeSplitter,
     )
     .unwrap_err()
@@ -233,15 +246,70 @@ fn empty_arguments_are_kept_as_an_empty_object() {
         name: "grep".to_owned(),
         arguments: arguments.to_owned(),
     };
-    let ids = crate::test_support::CountingIds::default();
+    let ids = CountingIds::default();
 
     let calls = model_calls(
         vec![streamed(""), streamed(" \n"), streamed(r#"{"q": 1}"#)],
+        &mut HashSet::new(),
         &ids,
     );
 
     let arguments: Vec<_> = calls.iter().map(|call| call.arguments.as_str()).collect();
     assert_eq!(arguments, ["{}", "{}", r#"{"q": 1}"#]);
+}
+
+#[test]
+fn an_id_that_is_empty_or_already_given_to_a_call_is_replaced() {
+    let streamed = |id: &str| StreamedCall {
+        index: None,
+        id: id.to_owned(),
+        name: "grep".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let ids = CountingIds::default();
+    let mut taken = HashSet::from(["call_0".to_owned()]);
+
+    let calls = model_calls(
+        vec![
+            streamed("call_0"),
+            streamed("call_1"),
+            streamed("call_1"),
+            streamed(""),
+            streamed("call_2"),
+        ],
+        &mut taken,
+        &ids,
+    );
+
+    let given: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(given, ["id-1", "call_1", "id-2", "id-3", "call_2"]);
+    let mut taken: Vec<_> = taken.into_iter().collect();
+    taken.sort();
+    assert_eq!(
+        taken,
+        ["call_0", "call_1", "call_2", "id-1", "id-2", "id-3"]
+    );
+}
+
+#[test]
+fn a_replacement_id_skips_the_ids_the_model_already_gave_its_calls() {
+    let streamed = |id: &str| StreamedCall {
+        index: None,
+        id: id.to_owned(),
+        name: "grep".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let ids = CountingIds::default();
+    let mut taken = HashSet::from(["id-2".to_owned()]);
+
+    let calls = model_calls(
+        vec![streamed("id-1"), streamed(""), streamed("id-1")],
+        &mut taken,
+        &ids,
+    );
+
+    let given: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(given, ["id-1", "id-3", "id-4"]);
 }
 
 #[test]
@@ -277,7 +345,7 @@ fn calls_that_all_parse_become_their_actions_in_order() {
         call("grep", r#"{"q": "second"}"#),
     ];
 
-    let actions = check(&[&GREP], &calls, None, &FakeSplitter).unwrap();
+    let actions = check(&[&GREP], &calls, None, ZSH, &FakeSplitter).unwrap();
 
     let queries: Vec<_> = actions
         .iter()

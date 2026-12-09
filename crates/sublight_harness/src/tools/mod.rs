@@ -25,6 +25,7 @@ use warp_multi_agent_api as api;
 use crate::chat_completions::client::StreamedCall;
 use crate::chat_completions::wire::{FinishReason, ToolDefinition};
 use crate::server_data::ModelCall;
+use crate::shell_guard::ShellKind;
 use crate::{CommandSplitter, IdSource};
 
 /// What the model reads for a call that has no result: the client sends none for a call the user
@@ -91,20 +92,25 @@ pub(crate) fn definitions(offered: &[&Tool]) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// The streamed calls, each with an id no other call in the batch has. Empty arguments become
-/// `{}`: some servers send them for a call without any, and strict ones refuse them in a later
-/// request.
-pub(crate) fn model_calls(streamed: Vec<StreamedCall>, ids: &dyn IdSource) -> Vec<ModelCall> {
-    let mut seen = HashSet::new();
+/// The streamed calls, each with an id no other call of the conversation has: an empty id, or one
+/// in `taken`, is replaced by the next id from `ids` that is not in `taken` either. Some servers
+/// number calls from `call_0` in every response, and strict ones refuse a request that repeats an
+/// id. `taken` holds the ids already given to calls and gains those of `streamed`. Empty arguments
+/// become `{}`: some servers send them for a call without any, and strict ones refuse them in a
+/// later request.
+pub(crate) fn model_calls(
+    streamed: Vec<StreamedCall>,
+    taken: &mut HashSet<String>,
+    ids: &dyn IdSource,
+) -> Vec<ModelCall> {
     streamed
         .into_iter()
         .map(|call| {
-            let id = if call.id.is_empty() || seen.contains(&call.id) {
-                ids.new_id()
-            } else {
-                call.id
-            };
-            seen.insert(id.clone());
+            let mut id = call.id;
+            while id.is_empty() || taken.contains(&id) {
+                id = ids.new_id();
+            }
+            taken.insert(id.clone());
             let arguments = if call.arguments.trim().is_empty() {
                 "{}".to_owned()
             } else {
@@ -156,17 +162,27 @@ enum Problem {
 
 /// The actions for `calls`, in order, when every call can run; otherwise what the model reads
 /// for each call and why the round cannot run. A command is refused when it would end or break
-/// the user's shell session, or when `splitter` finds no command in it.
+/// the user's shell session, a session of `shell`, or when `splitter` finds no command in it.
 pub(crate) fn check(
     offered: &[&Tool],
     calls: &[ModelCall],
     finish_reason: Option<FinishReason>,
+    shell: ShellKind,
     splitter: &dyn CommandSplitter,
 ) -> Result<Vec<Action>, Rejected> {
     let mut called_once = HashSet::new();
     let checked: Vec<_> = calls
         .iter()
-        .map(|call| check_one(offered, call, finish_reason, splitter, &mut called_once))
+        .map(|call| {
+            check_one(
+                offered,
+                call,
+                finish_reason,
+                shell,
+                splitter,
+                &mut called_once,
+            )
+        })
         .collect();
     if checked.iter().all(Result::is_ok) {
         return Ok(checked.into_iter().flatten().collect());
@@ -183,7 +199,7 @@ pub(crate) fn check(
         .map(|checked| match checked {
             Ok(_) => NOT_RUN_WITH_THE_BATCH.to_owned(),
             Err(Problem::Unusable(text)) => text,
-            Err(Problem::Refused(refusal)) => command_guard::text(&refusal),
+            Err(Problem::Refused(refusal)) => command_guard::text(&refusal, shell),
         })
         .collect();
     Err(Rejected { texts, cause })
@@ -195,6 +211,7 @@ fn check_one(
     offered: &[&Tool],
     call: &ModelCall,
     finish_reason: Option<FinishReason>,
+    shell: ShellKind,
     splitter: &dyn CommandSplitter,
     called_once: &mut HashSet<&'static str>,
 ) -> Result<Action, Problem> {
@@ -224,7 +241,7 @@ fn check_one(
         ))
     })?;
     if let Action::RunShellCommand(run) = &action
-        && let Some(refusal) = command_guard::refusal(&run.command, splitter)
+        && let Some(refusal) = command_guard::refusal(&run.command, shell, splitter)
     {
         return Err(Problem::Refused(refusal));
     }

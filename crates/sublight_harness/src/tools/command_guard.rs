@@ -2,7 +2,7 @@
 //! session, and those the client would run without asking because it finds no command in them.
 
 use crate::CommandSplitter;
-use crate::shell_guard::{self, Found, Hazard};
+use crate::shell_guard::{self, Found, Hazard, ShellKind};
 
 /// Why a command the model asked to run is not sent to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +29,12 @@ impl Refusal {
     }
 }
 
-pub(crate) fn refusal(command: &str, splitter: &dyn CommandSplitter) -> Option<Refusal> {
-    if let Some(found) = shell_guard::hazard(command) {
+pub(crate) fn refusal(
+    command: &str,
+    shell: ShellKind,
+    splitter: &dyn CommandSplitter,
+) -> Option<Refusal> {
+    if let Some(found) = shell_guard::hazard(command, shell) {
         return Some(Refusal::Hazard(found));
     }
     (!splitter.finds_command(command)).then(|| Refusal::NothingToRun {
@@ -38,8 +42,8 @@ pub(crate) fn refusal(command: &str, splitter: &dyn CommandSplitter) -> Option<R
     })
 }
 
-/// What the model reads in place of the result of a refused command.
-pub(crate) fn text(refusal: &Refusal) -> String {
+/// What the model reads in place of the result of a command refused in a session of `shell`.
+pub(crate) fn text(refusal: &Refusal, shell: ShellKind) -> String {
     let (hazard, culprit) = match refusal {
         Refusal::Hazard(Found { hazard, culprit }) => (hazard, culprit),
         Refusal::NothingToRun { .. } => {
@@ -67,10 +71,19 @@ pub(crate) fn text(refusal: &Refusal) -> String {
             "Signal only the processes you mean, such as by their process ids.",
         ),
     };
+    // Fish's `set -e NAME` erases a variable, but it is refused unless the session is known to run
+    // fish, and `set -e` without a name is refused in every session. `set --erase NAME` passes in
+    // every session.
+    let erase_in_fish = match shell {
+        ShellKind::Fish | ShellKind::Unknown if *hazard == Hazard::ExitsOnError => {
+            " In fish, erase a variable with `set --erase NAME`."
+        }
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish | ShellKind::Unknown => "",
+    };
     format!(
         "Not run: the command was not sent to the terminal, because `{culprit}` {effect}. Commands \
          run in the user's own interactive shell session, which has to stay open and usable for \
-         the user. {instead}"
+         the user. {instead}{erase_in_fish}"
     )
 }
 

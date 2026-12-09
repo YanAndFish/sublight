@@ -8,7 +8,7 @@ use std::{fs, thread};
 use instant::Instant;
 
 use super::Hazard::{Exits, ExitsOnError, KillsShell, ReplacesShell};
-use super::{Found, Hazard, hazard};
+use super::{Found, Hazard, ShellKind, hazard};
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -69,7 +69,6 @@ const PIPELINE: &str = "every element but the last runs in a subshell; all are f
 const BACKGROUND: &str = "runs in a background subshell; flagged all the same";
 const STDERR: &str = "the probe watches stdout; zsh draws its prompt on stderr";
 const HIGH_FD: &str = "a descriptor above 2 leaves the session alone; every `exec` is flagged";
-const FISH: &str = "fish's `set -e NAME` erases a variable; bash and zsh turn on errexit";
 const INTERACTIVE_BASH: &str = "only an interactive bash exits; the probe runs bash with -c";
 const RESTORED: &str = "`emulate -c` restores the options its code sets; flagged all the same";
 const NOEXEC: &str = "an interactive shell ignores it; a `-c` shell stops running commands";
@@ -332,10 +331,13 @@ const ROWS: &[Row] = &[
     safe("set +o errexit"),
     safe("set -e +e"),
     safe("set -Ux EDITOR vim"),
-    safe("set -e NAME").diverges(FISH),
-    safe("set -e -- a b").diverges(FISH),
-    safe("set -eg NAME").diverges(FISH),
-    safe("set -eU NAME").diverges(FISH),
+    flags("set -e NAME", ExitsOnError),
+    flags("set -e -- a b", ExitsOnError),
+    flags("set -eg NAME", ExitsOnError),
+    flags("set -eU NAME", ExitsOnError),
+    flags("set -e --erase NAME", ExitsOnError),
+    safe("set --erase NAME"),
+    safe("set --errexit"),
     safe("set -n").diverges(NOEXEC),
     // Exits: an interactive bash exits after the command that turns on `onecmd`.
     flags("set -t", Exits),
@@ -676,21 +678,62 @@ const ROWS: &[Row] = &[
     safe("退出"),
 ];
 
+/// The shells the table holds for: every session not known to run fish.
+const NOT_FISH: [ShellKind; 3] = [ShellKind::Bash, ShellKind::Zsh, ShellKind::Unknown];
+
+/// The hazard of `command` in a session whose shell the client did not name.
+fn unnamed(command: &str) -> Option<Found> {
+    hazard(command, ShellKind::Unknown)
+}
+
 #[test]
 fn every_row_of_the_table_is_classified_as_expected() {
-    let mismatches: Vec<String> = ROWS
-        .iter()
-        .filter_map(|row| {
-            let got = hazard(row.command).map(|found| found.hazard);
+    let mismatches: Vec<String> = NOT_FISH
+        .into_iter()
+        .flat_map(|shell| ROWS.iter().map(move |row| (shell, row)))
+        .filter_map(|(shell, row)| {
+            let got = hazard(row.command, shell).map(|found| found.hazard);
             (got != row.expected).then(|| {
                 format!(
-                    "{:?}: expected {:?}, got {got:?}",
+                    "{:?} in {shell:?}: expected {:?}, got {got:?}",
                     row.command, row.expected
                 )
             })
         })
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Fish's `set -e NAME` erases a variable, where bash and zsh turn on errexit.
+#[test]
+fn only_a_session_known_to_run_fish_erases_variables_with_set_e() {
+    const FLAGS: Option<Hazard> = Some(ExitsOnError);
+    let shells = [
+        ShellKind::Bash,
+        ShellKind::Zsh,
+        ShellKind::Fish,
+        ShellKind::Unknown,
+    ];
+    let cases = [
+        ("set -e NAME", [FLAGS, FLAGS, None, FLAGS]),
+        ("set -eg NAME", [FLAGS, FLAGS, None, FLAGS]),
+        ("set -e --global NAME", [FLAGS, FLAGS, None, FLAGS]),
+        ("set -e -- NAME", [FLAGS, FLAGS, None, FLAGS]),
+        ("set -e", [FLAGS; 4]),
+        ("set -e --global --local", [FLAGS; 4]),
+        ("set -e --global --", [FLAGS; 4]),
+        ("set -e +x", [FLAGS; 4]),
+        ("set -eu NAME", [FLAGS; 4]),
+        ("set --erase NAME", [None; 4]),
+        ("set -e NAME; exit", [FLAGS, FLAGS, Some(Exits), FLAGS]),
+        // fish runs what `eval` is given as fish, while `emulate -c` runs its code in zsh.
+        ("eval \"set -e NAME\"", [FLAGS, FLAGS, None, FLAGS]),
+        ("emulate zsh -c 'set -e NAME'", [FLAGS; 4]),
+    ];
+    for (command, expected) in cases {
+        let got = shells.map(|shell| hazard(command, shell).map(|found| found.hazard));
+        assert_eq!(got, expected, "{command:?} in {shells:?}");
+    }
 }
 
 #[test]
@@ -736,7 +779,7 @@ fn everyday_commands_are_let_through() {
         "ls -la && pwd; echo done &",
     ];
     for command in commands {
-        assert_eq!(hazard(command), None, "{command}");
+        assert_eq!(unnamed(command), None, "{command}");
     }
 }
 
@@ -752,7 +795,7 @@ fn the_culprit_is_the_simple_command_as_written() {
         ("set \\\n  -euo pipefail", "set \\\n  -euo pipefail"),
     ];
     for (command, culprit) in cases {
-        let found = hazard(command).map(|found| found.culprit);
+        let found = unnamed(command).map(|found| found.culprit);
         assert_eq!(found.as_deref(), Some(culprit), "{command:?}");
     }
 }
@@ -760,7 +803,7 @@ fn the_culprit_is_the_simple_command_as_written() {
 #[test]
 fn the_first_hazard_in_order_is_reported() {
     assert_eq!(
-        hazard("echo hi\nset -u\nexit"),
+        unnamed("echo hi\nset -u\nexit"),
         Some(Found {
             hazard: ExitsOnError,
             culprit: "set -u".to_owned(),
@@ -774,7 +817,7 @@ fn every_prefix_of_every_row_is_handled() {
         let chars: Vec<char> = row.command.chars().collect();
         for end in 0..=chars.len() {
             let prefix: String = chars[..end].iter().collect();
-            hazard(&prefix);
+            unnamed(&prefix);
         }
     }
 }
@@ -797,7 +840,7 @@ fn generated_input_is_handled() {
         let input: String = (0..len)
             .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize])
             .collect();
-        hazard(&input);
+        unnamed(&input);
     }
 }
 
@@ -815,8 +858,8 @@ fn deeply_nested_input_is_handled() {
         "if a; then ",
         "a=(",
     ] {
-        hazard(&unit.repeat(100_000));
-        hazard(&format!("{}exit", unit.repeat(1_000)));
+        unnamed(&unit.repeat(100_000));
+        unnamed(&format!("{}exit", unit.repeat(1_000)));
     }
 }
 
@@ -824,14 +867,14 @@ fn deeply_nested_input_is_handled() {
 fn eval_is_followed_a_bounded_number_of_levels() {
     let command = format!("{}exit", "eval ".repeat(10_000));
 
-    assert_eq!(hazard(&command), None);
+    assert_eq!(unnamed(&command), None);
 }
 
 #[test]
 fn braces_do_not_nest_the_lexer() {
     let command = format!("{}exit", "{ ".repeat(10_000));
 
-    assert_eq!(hazard(&command).map(|found| found.hazard), Some(Exits));
+    assert_eq!(unnamed(&command).map(|found| found.hazard), Some(Exits));
 }
 
 /// A row loses the session in a shell when `__alive__` never prints after it, a failing command
