@@ -168,20 +168,35 @@ fn is_local(session: &ActiveSession, ctx: &AppContext) -> bool {
     }
 }
 
-/// The resolved directories read without asking: the workspace (see [`workspace`]), and each entry
-/// of `allowlist` that can be placed (see [`placed`]). An entry that is a link counts as where it
-/// leads.
+/// The resolved directories read without asking: the workspace (see [`workspace`]), and where the
+/// entries of `allowlist` lead (see [`allowlisted`]).
 fn roots(
     working_directory: Option<&Path>,
     git_root: Option<&Path>,
     home: Option<&Path>,
     allowlist: &[PathBuf],
 ) -> Vec<PathBuf> {
+    let home = home.and_then(resolve);
     working_directory
-        .and_then(|dir| workspace(dir, git_root, home?))
+        .and_then(|dir| workspace(dir, git_root, home.as_deref()?))
         .into_iter()
-        .chain(allowlist.iter().filter_map(|entry| placed(entry)))
+        .chain(
+            allowlist
+                .iter()
+                .filter_map(|entry| allowlisted(entry, home.as_deref())),
+        )
         .collect()
+}
+
+/// The existing directory that allowlist `entry` leads to once placed (see [`placed`]), so an entry
+/// that is a link counts as where it leads. An entry is looked up at each read, and a link in it
+/// may have been pointed elsewhere since the user listed it: an entry that leads to the resolved
+/// `home` directory or one of its ancestors counts only when it names that place as written, and
+/// without a home directory every entry must.
+fn allowlisted(entry: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let place = placed(entry).filter(|place| place.is_dir())?;
+    let covers_home = home.is_none_or(|home| home.starts_with(&place));
+    (!covers_home || place == entry).then_some(place)
 }
 
 /// Whether reading `paths` needs the user's approval. A path is read without asking when it lies
@@ -216,11 +231,10 @@ fn placed(path: &Path) -> Option<PathBuf> {
 }
 
 /// The resolved directory the agent may read without asking: the git root that contains the
-/// working directory, else the working directory, skipping a candidate that is the home directory
-/// or one of its ancestors. A dotfiles repository rooted at the home directory thus does not open
-/// the whole home directory, and a session in the home directory asks for every read.
+/// working directory, else the working directory, skipping a candidate that is the resolved `home`
+/// directory or one of its ancestors. A dotfiles repository rooted at the home directory thus does
+/// not open the whole home directory, and a session in the home directory asks for every read.
 fn workspace(working_directory: &Path, git_root: Option<&Path>, home: &Path) -> Option<PathBuf> {
-    let home = resolve(home)?;
     git_root
         .into_iter()
         .chain([working_directory])

@@ -712,6 +712,103 @@ fn offline_an_allowlist_entry_that_is_a_link_counts_as_where_it_leads() {
     });
 }
 
+/// A listed link may have been pointed at the file system root or the home directory since the user
+/// listed it.
+async fn assert_an_allowlisted_link_to_root_or_home_opens_nothing(
+    app: &mut App,
+    level: ActionPermission,
+) {
+    let _offline = override_offline(true);
+    let pane = logged_out_pane(app);
+    let home = dirs::home_dir().expect("a home directory");
+    let (_project_dir, project) = directory_with_file("notes.txt");
+    let (_secret_dir, secret) = directory_with_file("secret.txt");
+    let (_links_dir, links) = directory_with_file("unrelated.txt");
+    let to_root = links.join("to_root");
+    let to_home = links.join("to_home");
+    symlink("/", &to_root).unwrap();
+    symlink(&home, &to_home).unwrap();
+    set_working_directory(app, &pane.harness, &project);
+    set_read_files(app, &pane, level);
+    add_to_allowlist(app, &pane, &to_root);
+    add_to_allowlist(app, &pane, &to_home);
+
+    let secret = secret.join("secret.txt");
+    let in_home = "sublight-read-scope-test-does-not-exist.txt";
+    let reads = [
+        ("by_name", secret.clone()),
+        (
+            "through_root",
+            to_root.join(secret.strip_prefix("/").expect("an absolute path")),
+        ),
+        ("home_by_name", home.join(in_home)),
+        ("through_home", to_home.join(in_home)),
+    ];
+    for (id, path) in reads {
+        assert_eq!(
+            outcome(app, &pane, read(id, &[&path])).await,
+            Outcome::Asked,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn offline_agent_decides_asks_through_an_allowlisted_link_to_root_or_home() {
+    App::test((), |mut app| async move {
+        assert_an_allowlisted_link_to_root_or_home_opens_nothing(
+            &mut app,
+            ActionPermission::AgentDecides,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn offline_always_ask_asks_through_an_allowlisted_link_to_root_or_home() {
+    App::test((), |mut app| async move {
+        assert_an_allowlisted_link_to_root_or_home_opens_nothing(
+            &mut app,
+            ActionPermission::AlwaysAsk,
+        )
+        .await;
+    });
+}
+
+/// Each read names its own file, since a file read once is not asked again whatever the allowlist.
+#[test]
+fn offline_an_allowlist_entry_that_names_the_file_system_root_opens_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let (_project_dir, project) = directory_with_file("notes.txt");
+        let (_other_dir, other) = directory_with_file("agent_decides.txt");
+        std::fs::write(other.join("always_ask.txt"), "").unwrap();
+        set_working_directory(&mut app, &pane.harness, &project);
+        add_to_allowlist(&mut app, &pane, Path::new("/"));
+
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("agent_decides", &[&other.join("agent_decides.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+        set_read_files(&mut app, &pane, ActionPermission::AlwaysAsk);
+        assert_eq!(
+            outcome(
+                &mut app,
+                &pane,
+                read("always_ask", &[&other.join("always_ask.txt")])
+            )
+            .await,
+            Outcome::Ran
+        );
+    });
+}
+
 /// The session has no working directory, so the read keeps the path as written.
 #[test]
 fn offline_always_ask_asks_for_a_path_that_leaves_its_allowlist_through_dot_dot() {
