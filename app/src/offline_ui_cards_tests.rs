@@ -3,6 +3,7 @@
 
 use std::time::SystemTime;
 
+use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warp_multi_agent_api::Message;
 use warp_multi_agent_api::message::tool_call::{ReadFiles, Tool, read_files};
@@ -10,7 +11,7 @@ use warp_multi_agent_api::message::{Message as MessageKind, ToolCall};
 use warpui::{App, SingletonEntity as _, TypedActionView as _};
 
 use super::accept_menu_items;
-use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent::conversation::{AIConversation, AIConversationId};
 use crate::ai::blocklist::hooks::test_utils::{
     ControllerHarness, controller_harness, create_task_with_messages, done_event,
     let_background_work_settle, root_task_id, settle, shell_tool_call_message, stream_init_event,
@@ -18,6 +19,7 @@ use crate::ai::blocklist::hooks::test_utils::{
 use crate::ai::blocklist::inline_action::requested_command::RequestedCommandViewAction;
 use crate::ai::blocklist::{BlocklistAIHistoryModel, RecordingController};
 use crate::menu::{MenuItem, MenuItemFields};
+use crate::persistence::model::{AgentConversationData, PersistedAutoexecuteMode};
 use crate::settings::AISettings;
 
 /// A call that reads `path`.
@@ -156,15 +158,22 @@ fn toggle_auto_approve(
     });
 }
 
+fn start_conversation(
+    app: &mut App,
+    harness: &ControllerHarness,
+    is_autoexecute_override: bool,
+) -> AIConversationId {
+    let terminal_id = harness.terminal_id();
+    BlocklistAIHistoryModel::handle(&*app).update(app, |history, ctx| {
+        history.start_new_conversation(terminal_id, is_autoexecute_override, false, false, ctx)
+    })
+}
+
 #[test]
 fn offline_auto_approve_can_be_turned_off_but_not_on() {
     App::test((), |mut app| async move {
         let harness = controller_harness(&mut app);
-        let terminal_id = harness.terminal_id();
-        let conversation_id = BlocklistAIHistoryModel::handle(&app)
-            .update(&mut app, |history, ctx| {
-                history.start_new_conversation(terminal_id, false, false, false, ctx)
-            });
+        let conversation_id = start_conversation(&mut app, &harness, false);
         {
             let _online = override_offline(false);
             toggle_auto_approve(&mut app, &harness, conversation_id);
@@ -180,6 +189,66 @@ fn offline_auto_approve_can_be_turned_off_but_not_on() {
             "it does not turn on"
         );
     });
+}
+
+#[test]
+fn offline_a_new_conversation_asked_to_auto_approve_starts_without_it() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let online = {
+            let _online = override_offline(false);
+            start_conversation(&mut app, &harness, true)
+        };
+        assert!(auto_approve_is_on(&app, online));
+
+        let _offline = override_offline(true);
+        let offline = start_conversation(&mut app, &harness, true);
+        assert!(!auto_approve_is_on(&app, offline));
+    });
+}
+
+/// Turns `flag` on for the whole process until dropped, as a build that ships it does. A
+/// per-thread override would win over offline mode, which forces the flag off.
+struct ShippedFlag(FeatureFlag);
+
+impl ShippedFlag {
+    fn on(flag: FeatureFlag) -> Self {
+        flag.set_enabled(true);
+        Self(flag)
+    }
+}
+
+impl Drop for ShippedFlag {
+    fn drop(&mut self) {
+        self.0.set_enabled(false);
+    }
+}
+
+/// Whether a conversation stored with auto-approve on comes back with it on.
+fn restores_with_auto_approve() -> bool {
+    let stored = AgentConversationData {
+        autoexecute_override: Some(PersistedAutoexecuteMode::RunToCompletion),
+        ..Default::default()
+    };
+    AIConversation::new_restored_synthesizing_on_empty(
+        AIConversationId::new(),
+        Vec::new(),
+        Some(stored),
+    )
+    .expect("the conversation restores")
+    .autoexecute_any_action()
+}
+
+#[test]
+fn offline_a_restored_conversation_comes_back_without_auto_approve() {
+    let _remembered = ShippedFlag::on(FeatureFlag::RememberFastForwardState);
+    {
+        let _online = override_offline(false);
+        assert!(restores_with_auto_approve());
+    }
+
+    let _offline = override_offline(true);
+    assert!(!restores_with_auto_approve());
 }
 
 /// Streams a turn that asks to run `ls`, waits for its card, and chooses the Accept menu's
