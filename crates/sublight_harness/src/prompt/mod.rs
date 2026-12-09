@@ -214,7 +214,10 @@ fn push_left_out(message: &mut String, count: usize, which: &str) {
             let _ = write!(message, "\n\n[An attached image {which} was left out.]");
         }
         count => {
-            let _ = write!(message, "\n\n[{count} attached images {which} were left out.]");
+            let _ = write!(
+                message,
+                "\n\n[{count} attached images {which} were left out.]"
+            );
         }
     }
 }

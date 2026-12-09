@@ -5297,7 +5297,11 @@ fn which_failures_send_an_input_with_images_again_without_them() {
     let no_image_route = "none of the routes for this model take image input";
     // The responses before an answer, and whether the input then goes again without images.
     let cases = [
-        ("400", vec![Canned::status(400, &error_body("bad image"))], true),
+        (
+            "400",
+            vec![Canned::status(400, &error_body("bad image"))],
+            true,
+        ),
         ("413", vec![Canned::status(413, "payload too large")], true),
         ("415", vec![Canned::status(415, "")], true),
         ("422", vec![Canned::status(422, "{}")], true),
@@ -5329,13 +5333,21 @@ fn which_failures_send_an_input_with_images_again_without_them() {
             )],
             true,
         ),
-        ("402", vec![Canned::status(402, &error_body("top up"))], false),
+        (
+            "402",
+            vec![Canned::status(402, &error_body("top up"))],
+            false,
+        ),
         ("405", vec![Canned::status(405, "")], false),
         ("451", vec![Canned::status(451, "")], false),
         ("502", vec![Canned::status(502, ""); 4], false),
         ("503", vec![Canned::status(503, ""); 4], false),
         ("504", vec![Canned::status(504, ""); 4], false),
-        ("stream error without a status", vec![stream_error(); 4], false),
+        (
+            "stream error without a status",
+            vec![stream_error(); 4],
+            false,
+        ),
         (
             "401",
             vec![Canned::status(401, &error_body("invalid api key"))],
@@ -5519,7 +5531,10 @@ fn an_image_read_files_returns_goes_again_as_a_note_when_the_endpoint_refuses_it
     assert_eq!(again.len(), refused.len());
     let shown = again.last().unwrap()["content"].as_str().unwrap();
     assert!(
-        shown.ends_with(&format!("File: /repo/logo.png\n\n{}", prompt::IMAGE_NOT_ACCEPTED)),
+        shown.ends_with(&format!(
+            "File: /repo/logo.png\n\n{}",
+            prompt::IMAGE_NOT_ACCEPTED
+        )),
         "{shown}"
     );
 }

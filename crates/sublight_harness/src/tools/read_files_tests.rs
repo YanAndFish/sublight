@@ -360,9 +360,18 @@ fn jpeg_gif_and_webp_files_are_shown_as_images() {
     assert_eq!(
         shown_images(files.clone()),
         [
-            ("/repo/a.jpg".to_owned(), "data:image/jpeg;base64,/9j/4A==".to_owned()),
-            ("/repo/b.gif".to_owned(), "data:image/gif;base64,R0lGODdh".to_owned()),
-            ("/repo/c.gif".to_owned(), "data:image/gif;base64,R0lGODlh".to_owned()),
+            (
+                "/repo/a.jpg".to_owned(),
+                "data:image/jpeg;base64,/9j/4A==".to_owned()
+            ),
+            (
+                "/repo/b.gif".to_owned(),
+                "data:image/gif;base64,R0lGODdh".to_owned()
+            ),
+            (
+                "/repo/c.gif".to_owned(),
+                "data:image/gif;base64,R0lGODlh".to_owned()
+            ),
             (
                 "/repo/d.webp".to_owned(),
                 "data:image/webp;base64,UklGRhAAAABXRUJQVlA4IA==".to_owned()
