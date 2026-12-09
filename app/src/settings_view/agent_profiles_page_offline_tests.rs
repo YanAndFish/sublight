@@ -64,6 +64,28 @@ fn offline_the_page_is_not_found_by_the_mcp_rows_it_leaves_out() {
     }
 }
 
+#[test]
+fn offline_the_page_is_not_found_by_the_planning_row_it_leaves_out() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app(&mut app);
+        let page = add_page(&mut app);
+
+        assert!(!matches(&mut app, &page, "planning"));
+    })
+}
+
+#[test]
+fn online_the_page_is_found_by_its_planning_row() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_app(&mut app);
+        let page = add_page(&mut app);
+
+        assert!(matches(&mut app, &page, "planning"));
+    })
+}
+
 const HIDDEN_CARD_ROWS: &[&str] = &[
     "Full terminal use:",
     "Interact with running commands:",

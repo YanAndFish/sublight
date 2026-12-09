@@ -2270,6 +2270,8 @@ impl SettingsWidget for AgentsWidget {
     fn search_terms(&self) -> &str {
         if should_show_mcp_servers() && !hides_profile_row(ProfileRow::CallMcpServers) {
             "ai a.i. agent autonomy profiles allowlist denylist autoexecute permissions models llms planning mcp server"
+        } else if hides_profile_row(ProfileRow::PlanAutoSync) {
+            "ai a.i. agent autonomy profiles allowlist denylist autoexecute permissions models llms"
         } else {
             "ai a.i. agent autonomy profiles allowlist denylist autoexecute permissions models llms planning"
         }
