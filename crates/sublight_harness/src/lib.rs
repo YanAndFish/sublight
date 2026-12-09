@@ -546,10 +546,9 @@ fn session_shell(context: Option<&api::InputContext>, history: &[api::Message]) 
         .into_iter()
         .chain(earlier)
         .filter_map(|context| context.shell.as_ref())
-        .find(|shell| !shell.name.is_empty())
-        .map_or(ShellKind::Unknown, |shell| {
-            ShellKind::from_name(&shell.name)
-        })
+        .map(|shell| shell.name.trim())
+        .find(|name| !name.is_empty())
+        .map_or(ShellKind::Unknown, ShellKind::from_name)
 }
 
 fn log_ignored_context(written: &[api::Message]) {

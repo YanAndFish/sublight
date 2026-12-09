@@ -4867,6 +4867,7 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
         (Some("zsh"), Some("fish"), true, false),
         (Some("fish"), None, true, false),
         (Some("fish"), Some("zsh"), false, false),
+        (Some("fish"), Some(" "), true, false),
         (None, None, false, true),
     ];
     for (earlier, latest, runs, hears_erase) in cases {
@@ -4913,6 +4914,50 @@ fn set_e_with_a_name_runs_only_where_the_latest_context_that_names_a_shell_names
                 "{case}: {reason}"
             );
         }
+    }
+}
+
+/// A tool result's context names the shell as a query's does: the user may have switched shells
+/// while the model's earlier command ran.
+#[test]
+fn set_e_with_a_name_is_judged_by_the_shell_a_stored_tool_result_names() {
+    // The shell named by the query, then by the result of the first command, and whether the
+    // command sent after the result of a second, which names none, runs.
+    let cases = [
+        (Some("zsh"), Some("fish"), true),
+        (Some("fish"), Some("zsh"), false),
+        (Some("fish"), None, true),
+    ];
+    for (query, result, runs) in cases {
+        let case = format!("{query:?} then {result:?}");
+        let harness = Harness::new(vec![
+            running_command("Listing.", "call_y", "ls"),
+            running_command("Looking.", "call_z", "pwd"),
+            running_command("Erasing.", "call_x", "set -e VAR"),
+            answer(&["Not erased."]),
+        ]);
+        let mut store = Store::default();
+        let listing = harness.run(with_commands(request(
+            vec![],
+            "",
+            query_input("erase VAR", naming(query)),
+        )));
+        store.apply(&listing);
+        let ls = added_calls(&listing)[0].0.tool_call_id.clone();
+        let looking = harness.run(with_commands(store.request(inputs(
+            vec![command_finished(&ls, "ls", "")],
+            naming(result),
+        ))));
+        store.apply(&looking);
+        let pwd = added_calls(&looking)[0].0.tool_call_id.clone();
+
+        let events = harness.run(with_commands(store.request(inputs(
+            vec![command_finished(&pwd, "pwd", "")],
+            None,
+        ))));
+
+        assert!(is_done(&events), "{case}");
+        assert_eq!(!dispatched(&events).is_empty(), runs, "{case}");
     }
 }
 
