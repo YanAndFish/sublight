@@ -11809,7 +11809,9 @@ impl Input {
         let content = ctx.clipboard().read();
 
         // If AI is disabled, attachment isn't possible
-        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) || is_offline() {
+        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
+            || !crate::offline_ui::offers_attachments(self.terminal_view_id, ctx)
+        {
             self.insert_clipboard_text_content(ctx, content);
             return;
         }
@@ -11877,6 +11879,9 @@ impl Input {
 
     /// Check if we can attach on filepaths paste or drag-drop
     fn can_attach_on_filepaths_paste_or_dragdrop(&self, ctx: &mut ViewContext<Self>) -> bool {
+        if !crate::offline_ui::offers_attachments(self.terminal_view_id, ctx) {
+            return false;
+        }
         // Shared session viewers cannot attach images unless in cloud mode
         // with the CloudModeImageContext feature enabled.
         let is_viewer = self.model.lock().shared_session_status().is_viewer();
@@ -17133,7 +17138,8 @@ impl View for Input {
             model_lock.shared_session_status(),
             self.ambient_agent_view_model(),
             app,
-        ) {
+        ) && crate::offline_ui::offers_attachments(self.terminal_view_id, app)
+        {
             ctx.set.insert(CAN_ATTACH_FILE_KEY);
         }
 

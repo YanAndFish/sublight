@@ -8419,6 +8419,9 @@ impl TerminalView {
     }
 
     fn can_attach_file(&self, app: &AppContext) -> bool {
+        if !crate::offline_ui::offers_attachments(self.view_id, app) {
+            return false;
+        }
         self.is_in_agent_or_cli_attach_context(app) && {
             let status = self.model.lock().shared_session_status().clone();
             file_attach_allowed_for_shared_session(
@@ -29691,7 +29694,8 @@ impl View for TerminalView {
             model_lock.shared_session_status(),
             self.ambient_agent_view_model.as_ref(),
             app,
-        ) {
+        ) && crate::offline_ui::offers_attachments(self.view_id, app)
+        {
             context.set.insert(init::CAN_ATTACH_FILE_KEY);
         }
 

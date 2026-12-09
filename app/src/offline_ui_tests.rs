@@ -1,7 +1,11 @@
+use std::path::Path;
+
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use base64::Engine as _;
 use settings::Setting as _;
 use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warpui::clipboard::{ClipboardContent, ImageData};
 use warpui::{App, ViewHandle};
 
 use super::test_util::move_to_an_undrawn_window;
@@ -13,15 +17,20 @@ use crate::ai::agent::conversation::{
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
-use crate::ai::blocklist::agent_view::{AgentMessageBar, AgentViewEntryOrigin};
+use crate::ai::blocklist::agent_view::{AgentInputFooter, AgentMessageBar, AgentViewEntryOrigin};
+use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle};
 use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
 use crate::ai::native_harness::engine::override_engine_setting;
 use crate::menu::MenuItemFields;
 use crate::settings::import::model::ImportedConfigModel;
-use crate::terminal::TerminalView;
+use crate::terminal::cli_agent_sessions::{
+    CLIAgentInputState, CLIAgentSession, CLIAgentSessionContext, CLIAgentSessionStatus,
+};
+use crate::terminal::universal_developer_input::UniversalDeveloperInputButtonBar;
 use crate::terminal::view::AskAISource;
-use crate::terminal::view::init::CAN_RESUME_CONVERSATION_KEY;
+use crate::terminal::view::init::{CAN_ATTACH_FILE_KEY, CAN_RESUME_CONVERSATION_KEY};
+use crate::terminal::{CLIAgent, TerminalView};
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A token the harness gives the conversations it answers.
@@ -451,6 +460,7 @@ struct Gates {
     blocks_in_at_menu: bool,
     model_chip: bool,
     external_model_menu: bool,
+    attach_button: bool,
 }
 
 fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
@@ -476,6 +486,11 @@ fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
                 ctx,
             ),
             external_model_menu: model_menu(surface, ctx).is_some(),
+            attach_button: !hides_agent_toolbar_item(
+                &AgentToolbarItemKind::FileAttach,
+                surface,
+                ctx,
+            ),
         }
     })
 }
@@ -495,6 +510,7 @@ const HARNESS: Gates = Gates {
     blocks_in_at_menu: true,
     model_chip: true,
     external_model_menu: false,
+    attach_button: true,
 };
 
 /// The gates of a pane whose next prompt the harness answers, with no endpoint configured.
@@ -511,6 +527,7 @@ const EXTERNAL_AGENT: Gates = Gates {
     blocks_in_at_menu: false,
     model_chip: true,
     external_model_menu: true,
+    attach_button: false,
 };
 
 /// The gates of a pane whose next prompt the external agent answers, with no models to offer: its
@@ -819,6 +836,7 @@ fn online_no_gate_depends_on_the_engine() {
             assert!(gates.ask_in_block_menu);
             assert!(gates.blocks_in_at_menu);
             assert!(gates.model_chip);
+            assert!(gates.attach_button);
         }
     });
 }
@@ -1150,4 +1168,277 @@ fn offline_the_profiles_page_lists_only_the_default_profile() {
         listed_profile_ids(vec![other.clone(), default.clone()], default.clone()),
         [default]
     );
+}
+
+/// What a pane's attachment entry points offer.
+#[derive(Debug, PartialEq)]
+struct AttachmentEntryPoints {
+    /// The gate, which the developer input's attach button follows.
+    offered: bool,
+    /// The agent toolbar's attach button.
+    attach_button: bool,
+    /// The context key the attach binding needs, in the terminal and in its input.
+    binding_in_terminal: bool,
+    binding_in_input: bool,
+}
+
+const ATTACHMENTS_OFFERED: AttachmentEntryPoints = AttachmentEntryPoints {
+    offered: true,
+    attach_button: true,
+    binding_in_terminal: true,
+    binding_in_input: true,
+};
+
+const ATTACHMENTS_REFUSED: AttachmentEntryPoints = AttachmentEntryPoints {
+    offered: false,
+    attach_button: false,
+    binding_in_terminal: false,
+    binding_in_input: false,
+};
+
+fn attachment_entry_points(app: &App, pane: &ViewHandle<TerminalView>) -> AttachmentEntryPoints {
+    let surface = pane.id();
+    let input = pane.read(app, |view, _| view.input().clone());
+    AttachmentEntryPoints {
+        offered: app.read(|ctx| offers_attachments(surface, ctx)),
+        attach_button: !app
+            .read(|ctx| hides_agent_toolbar_item(&AgentToolbarItemKind::FileAttach, surface, ctx)),
+        binding_in_terminal: pane.read(app, |view, ctx| {
+            view.keymap_context(ctx).set.contains(CAN_ATTACH_FILE_KEY)
+        }),
+        binding_in_input: input.read(app, |input, ctx| {
+            input.keymap_context(ctx).set.contains(CAN_ATTACH_FILE_KEY)
+        }),
+    }
+}
+
+#[test]
+fn offline_the_attachment_entry_points_follow_the_engine() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let pane = add_window_with_terminal(&mut app, None);
+        for (engine, expected) in [
+            (AgentEngine::DirectModel, ATTACHMENTS_OFFERED),
+            (AgentEngine::ExternalAgent, ATTACHMENTS_REFUSED),
+            (AgentEngine::DirectModel, ATTACHMENTS_OFFERED),
+        ] {
+            set_engine(&mut app, engine);
+            assert_eq!(attachment_entry_points(&app, &pane), expected, "{engine:?}");
+        }
+    });
+}
+
+#[test]
+fn online_the_attachment_entry_points_do_not_depend_on_the_engine() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let pane = add_window_with_terminal(&mut app, None);
+        for engine in [AgentEngine::DirectModel, AgentEngine::ExternalAgent] {
+            set_engine(&mut app, engine);
+            assert_eq!(
+                attachment_entry_points(&app, &pane),
+                ATTACHMENTS_OFFERED,
+                "{engine:?}"
+            );
+        }
+    });
+}
+
+/// The attach button and binding of a pane that runs a CLI agent hand the picked file's path to
+/// that agent's input.
+#[test]
+fn a_cli_agent_in_the_pane_keeps_the_attachment_entry_points_under_the_external_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = external_agent_pane(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        assert_eq!(attachment_entry_points(&app, &pane), ATTACHMENTS_REFUSED);
+
+        let session = CLIAgentSession {
+            agent: CLIAgent::Claude,
+            status: CLIAgentSessionStatus::InProgress,
+            session_context: CLIAgentSessionContext::default(),
+            input_state: CLIAgentInputState::Closed,
+            should_auto_toggle_input: false,
+            listener: None,
+            plugin_version: None,
+            remote_host: None,
+            draft_text: None,
+            custom_command_prefix: None,
+            received_rich_notification: false,
+        };
+        let surface = pane.id();
+        CLIAgentSessionsModel::handle(&app).update(&mut app, |sessions, ctx| {
+            sessions.set_session(surface, session, ctx);
+        });
+
+        assert_eq!(attachment_entry_points(&app, &pane), ATTACHMENTS_OFFERED);
+    });
+}
+
+/// A one-pixel PNG in base64.
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn png_bytes() -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(PNG_BASE64)
+        .expect("the PNG is base64")
+}
+
+/// Writes a one-pixel PNG into `dir` and returns its path.
+fn png_file(dir: &Path) -> String {
+    let path = dir.join("dot.png");
+    std::fs::write(&path, png_bytes()).expect("the PNG is written");
+    path.to_str().expect("a UTF-8 path").to_owned()
+}
+
+fn paste(app: &mut App, pane: &ViewHandle<TerminalView>, content: ClipboardContent) {
+    app.update(|ctx| ctx.clipboard().write(content));
+    let editor = pane.read(app, |view, ctx| view.input().as_ref(ctx).editor().clone());
+    editor.update(app, |editor, ctx| editor.paste(ctx));
+}
+
+/// Pastes `path` into the pane's input the way a file copied in a file manager is pasted.
+fn paste_path(app: &mut App, pane: &ViewHandle<TerminalView>, path: &str) {
+    paste(
+        app,
+        pane,
+        ClipboardContent {
+            plain_text: path.to_owned(),
+            paths: Some(vec![path.to_owned()]),
+            html: None,
+            images: None,
+        },
+    );
+}
+
+/// Pastes a one-pixel PNG into the pane's input the way a copied screenshot is pasted.
+fn paste_image_data(app: &mut App, pane: &ViewHandle<TerminalView>) {
+    paste(
+        app,
+        pane,
+        ClipboardContent {
+            plain_text: String::new(),
+            paths: None,
+            html: None,
+            images: Some(vec![ImageData {
+                data: png_bytes(),
+                mime_type: "image/png".to_owned(),
+                filename: None,
+            }]),
+        },
+    );
+}
+
+/// Drops the image file at `path` on the pane, returning how many images the drop attached; the
+/// drop handlers insert the paths of the others as text.
+fn drop_image_path(app: &mut App, pane: &ViewHandle<TerminalView>, path: &str) -> usize {
+    let input = pane.read(app, |view, _| view.input().clone());
+    input.update(app, |input, ctx| {
+        input.handle_pasted_or_dragdropped_image_filepaths(vec![path.to_owned()], ctx)
+    })
+}
+
+fn input_text(app: &App, pane: &ViewHandle<TerminalView>) -> String {
+    pane.read(app, |view, ctx| view.input().as_ref(ctx).buffer_text(ctx))
+}
+
+fn pending_image_count(app: &App, pane: &ViewHandle<TerminalView>) -> usize {
+    pane.read(app, |view, ctx| {
+        view.ai_context_model().as_ref(ctx).pending_images().len()
+    })
+}
+
+/// Everything else a drop or a paste needs to attach an image holds in both panes: the agent view,
+/// image context, a model that takes images and, for the drop, an empty input. Only the engine
+/// tells them apart.
+#[test]
+fn dropped_and_pasted_images_are_attached_under_the_harness_and_left_as_text_otherwise() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _images = FeatureFlag::ImageAsContext.override_enabled(true);
+        initialize_app_for_terminal_view(&mut app);
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "Local endpoint".to_owned(),
+                    url: "http://localhost:11434/v1".to_owned(),
+                    api_key: String::new(),
+                    models: vec![(
+                        "local-model".to_owned(),
+                        None,
+                        Some("00000000-0000-4000-8000-0000000010ca".to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint is saved");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = png_file(dir.path());
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        let external = add_window_with_terminal(&mut app, None);
+        assert_eq!(drop_image_path(&mut app, &external, &path), 0);
+        paste_path(&mut app, &external, &path);
+        assert_eq!(
+            input_text(&app, &external),
+            path,
+            "the paste inserts the path"
+        );
+        paste_image_data(&mut app, &external);
+        assert_eq!(input_text(&app, &external), path, "the image adds no text");
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let harness = add_window_with_terminal(&mut app, None);
+        assert_eq!(drop_image_path(&mut app, &harness, &path), 1);
+        settle(&mut app, |app| pending_image_count(app, &harness) == 1).await;
+        paste_path(&mut app, &harness, &path);
+        assert_eq!(input_text(&app, &harness), "", "the paste inserts no text");
+        settle(&mut app, |app| pending_image_count(app, &harness) == 2).await;
+        paste_image_data(&mut app, &harness);
+        settle(&mut app, |app| pending_image_count(app, &harness) == 3).await;
+
+        let_background_work_settle(&mut app).await;
+        assert_eq!(pending_image_count(&app, &external), 0);
+    });
+}
+
+/// The agent toolbar and the developer input show the attach buttons [`offers_attachments`]
+/// decides on, so they redraw as soon as the engine setting changes.
+#[test]
+fn the_views_with_attach_buttons_redraw_when_the_engine_setting_changes() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = add_window_with_terminal(&mut app, None);
+        let pane_window = app.read(|ctx| pane.window_id(ctx));
+        let footers = app
+            .views_of_type::<AgentInputFooter>(pane_window)
+            .expect("the pane's window is open");
+        let button_bars = app
+            .views_of_type::<UniversalDeveloperInputButtonBar>(pane_window)
+            .expect("the pane's window is open");
+        assert_eq!(footers.len(), 1, "the pane has one agent toolbar");
+        assert_eq!(button_bars.len(), 1, "the pane has one developer input");
+        let windows = [footers[0].id(), button_bars[0].id()]
+            .map(|view| move_to_an_undrawn_window(&mut app, view, pane_window));
+        assert!(
+            windows
+                .iter()
+                .all(|window| !app.has_window_invalidations(*window))
+        );
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+
+        for window in windows {
+            assert!(app.has_window_invalidations(window));
+        }
+    });
 }
