@@ -289,7 +289,10 @@ pub fn read_files_description(permission: ActionPermission) -> &'static str {
             "Reads inside the session's workspace (its Git repository, or else its working \
              directory) run without approval; reads anywhere else ask first."
         }
-        permission => permission.description(),
+        ActionPermission::AgentDecides
+        | ActionPermission::Unknown
+        | ActionPermission::AlwaysAllow
+        | ActionPermission::AlwaysAsk => permission.description(),
     }
 }
 
