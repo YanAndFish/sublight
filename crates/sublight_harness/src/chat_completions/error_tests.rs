@@ -279,6 +279,11 @@ fn a_404_or_a_missing_model_whose_text_names_image_input_is_a_rejected_request()
         (404, error_body(no_images), said(no_images)),
         (404, no_images.to_owned(), None),
         (
+            404,
+            error_body("this route does not accept images"),
+            said("this route does not accept images"),
+        ),
+        (
             400,
             error_body("model test-model not found for image_url parts"),
             said("model test-model not found for image_url parts"),

@@ -87,10 +87,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// more with a note in place of each image, and the request's later model calls keep that input.
 ///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
-/// when a model call that no call without images replaces finishes after a response from the
-/// endpoint. Transient responses later replaced by an unreachable retry, a refusal of images
-/// followed by a call without images that cannot reach the endpoint, and anything cancelled before
-/// any output leave the conversation unpinned.
+/// when a model call finishes after a response from the endpoint and no call without images
+/// follows it. Transient responses later replaced by an unreachable retry, a refusal followed by a
+/// call without images that cannot reach the endpoint, and anything cancelled before any output
+/// leave the conversation unpinned.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.

@@ -70,10 +70,9 @@ impl Failure {
 
     /// Whether the endpoint may have refused the images the model input holds, as one that takes
     /// none does: a request rejected as malformed (400), too large (413), of a media type it does
-    /// not take (415) or unprocessable (422), a rejected 404, which names image input, or a server
-    /// error that is internal (500) or names a feature it lacks (501). Gateway, overload, billing
-    /// and rate limit failures, and errors inside the stream without a status, are about something
-    /// else.
+    /// not take (415) or unprocessable (422), a 404 that names image input, or a server error that
+    /// is internal (500) or names a feature it lacks (501). Gateway, overload, billing and rate
+    /// limit failures, and errors inside the stream without a status, are about something else.
     pub(crate) fn may_refuse_input(&self) -> bool {
         match self {
             Self::Rejected { status, .. } => matches!(status, 400 | 404 | 413 | 415 | 422),
@@ -274,18 +273,8 @@ fn says_model_not_found(error: &WireError) -> bool {
 }
 
 /// Phrases of a message that says the model input may not hold images. A model's name, which may
-/// hold "image" or "multimodal", must not match.
-const IMAGE_INPUT_PHRASES: &[&str] = &[
-    "image input",
-    "image_input",
-    "image_url",
-    "image url",
-    "image content",
-    "support image",
-    "accept image",
-    "not a multimodal",
-    "not multimodal",
-];
+/// hold "image", must not match.
+const IMAGE_INPUT_PHRASES: &[&str] = &["image input", "image_url", "support image", "accept image"];
 
 fn says_image_input(error: &WireError) -> bool {
     mentions_any(error, IMAGE_INPUT_PHRASES)
