@@ -694,6 +694,53 @@ fn every_row_of_the_table_is_classified_as_expected() {
 }
 
 #[test]
+fn everyday_commands_are_let_through() {
+    let commands = [
+        "git --no-pager log --format='%H %s' -n 5 | head",
+        "git stash drop stash@{0}",
+        "git commit -m \"fix: close the } brace\"",
+        "for f in *.rs; do echo \"$f\"; done",
+        "if [[ -f Cargo.toml ]]; then cat Cargo.toml; fi",
+        "while read -r line; do echo \"$line\"; done < notes.txt",
+        "case \"$1\" in a) echo a ;; *) echo other ;; esac",
+        "awk '{print $1}' notes.txt",
+        "awk -F: '{ if ($3 > 500) print $1 }' /etc/passwd",
+        "sed -e 's/}/{/' -e 's/exit/quit/' notes.txt",
+        "find . -name '*.log' -exec rm {} \\;",
+        "ls | xargs -I{} echo {}",
+        "jq '.[] | {name, exit: .code}' out.json",
+        "echo {a,b}.txt ${HOME} ${arr[@]} $((2 ** 10))",
+        "x=$((1 + 2)); echo \"$x\"",
+        "(cd crates && cargo build)",
+        "{ echo a; echo b; } > out.txt",
+        "cat <<EOF > notes.txt\nbuilt $(date)\nrun exit to leave\nEOF",
+        "cat <<'EOF'\nset -e\nexit 1\nEOF",
+        "python3 -c 'import sys; print({1: 2}); sys.exit(0)'",
+        "node -e \"process.exit(1)\"",
+        "bash -c 'set -euo pipefail; make'",
+        "( set -e; make && make test )",
+        "make -j\"$(nproc)\" || echo \"make failed with $?\"",
+        "docker run --rm -e FOO=1 alpine sh -c 'exit 3'",
+        "env FOO=1 BAR=2 cargo test -- --nocapture",
+        "time cargo build 2>&1 | tail -n 20",
+        "kill 12345",
+        "kill -TERM \"$(cat server.pid)\"",
+        "pkill -f \"node server.js\"",
+        "killall node",
+        "trap 'rm -f \"$tmp\"' EXIT",
+        "grep -rn \"set -e\" script/",
+        "echo \"exit\" && printf '%s\\n' logout",
+        "ssh host 'exit 1'",
+        "test -d build && rm -rf build",
+        "curl -fsSL https://example.com/a.json | jq .",
+        "ls -la && pwd; echo done &",
+    ];
+    for command in commands {
+        assert_eq!(hazard(command), None, "{command}");
+    }
+}
+
+#[test]
 fn the_culprit_is_the_simple_command_as_written() {
     let cases = [
         ("set -e\ncd foo\nmake", "set -e"),
