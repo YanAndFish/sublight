@@ -1225,7 +1225,7 @@ fn the_read_files_description_tells_where_reads_run_without_approval_offline() {
         let _online = override_offline(false);
         for permission in [AgentDecides, Unknown, AlwaysAllow, AlwaysAsk] {
             assert_eq!(
-                read_files_description(permission),
+                permission_description(PermissionRow::ReadFiles, permission),
                 permission.description(),
                 "{permission:?}"
             );
@@ -1233,7 +1233,7 @@ fn the_read_files_description_tells_where_reads_run_without_approval_offline() {
     }
     let _offline = override_offline(true);
     for permission in [AgentDecides, Unknown] {
-        let description = read_files_description(permission);
+        let description = permission_description(PermissionRow::ReadFiles, permission);
         assert!(
             description.contains("workspace") && description.contains("directory allowlist"),
             "{permission:?}: {description}"
@@ -1241,7 +1241,7 @@ fn the_read_files_description_tells_where_reads_run_without_approval_offline() {
     }
     for permission in [AlwaysAllow, AlwaysAsk] {
         assert_eq!(
-            read_files_description(permission),
+            permission_description(PermissionRow::ReadFiles, permission),
             permission.description(),
             "{permission:?}"
         );
