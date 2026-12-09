@@ -1696,6 +1696,52 @@ fn dropped_and_pasted_images_are_attached_under_the_harness_and_left_as_text_oth
     });
 }
 
+/// The conversation the pane shows decides, against the setting in both directions.
+#[test]
+fn offline_the_attachment_entry_points_follow_the_engine_of_the_conversation_the_pane_shows() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _images = FeatureFlag::ImageAsContext.override_enabled(true);
+        app_taking_images(&mut app);
+        app.add_singleton_model(ImportedConfigModel::new);
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = png_file(dir.path());
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let external = add_window_with_terminal(&mut app, None);
+        PaneConversation::AnsweredByTheExternalAgent.show_in(&mut app, &external);
+        assert_eq!(
+            attachment_entry_points(&app, &external),
+            ATTACHMENTS_REFUSED
+        );
+        assert_eq!(drop_image_path(&mut app, &external, &path), 0);
+        paste_path(&mut app, &external, &path);
+        assert_eq!(
+            input_text(&app, &external),
+            path,
+            "the paste inserts the path"
+        );
+        paste_image_data(&mut app, &external);
+        assert_eq!(input_text(&app, &external), path, "the image adds no text");
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        let harness = add_window_with_terminal(&mut app, None);
+        PaneConversation::AnsweredByTheHarness.show_in(&mut app, &harness);
+        assert_eq!(attachment_entry_points(&app, &harness), ATTACHMENTS_OFFERED);
+        assert_eq!(drop_image_path(&mut app, &harness, &path), 1);
+        settle(&mut app, |app| pending_image_count(app, &harness) == 1).await;
+        paste_path(&mut app, &harness, &path);
+        assert_eq!(input_text(&app, &harness), "", "the paste inserts no text");
+        settle(&mut app, |app| pending_image_count(app, &harness) == 2).await;
+        paste_image_data(&mut app, &harness);
+        settle(&mut app, |app| pending_image_count(app, &harness) == 3).await;
+
+        let_background_work_settle(&mut app).await;
+        assert_eq!(staged_attachment_count(&app, &external), 0);
+    });
+}
+
 /// The agent toolbar and the developer input show the attach buttons [`offers_attachments`]
 /// decides on, so they redraw as soon as the engine setting changes.
 #[test]
