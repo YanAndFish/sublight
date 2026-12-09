@@ -671,8 +671,7 @@ fn pane_after_an_error(app: &mut App, answered: PaneConversation) -> ViewHandle<
     pane
 }
 
-/// Whether the pane's resume keybinding is live. The agent view's message bar and the stopped
-/// block's button ask the same question of [`offers_resume`].
+/// Whether the pane's resume keybinding is live.
 fn resume_binding_is_live(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
     pane.read(app, |view, ctx| {
         view.keymap_context(ctx)
