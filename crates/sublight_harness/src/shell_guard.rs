@@ -1,8 +1,7 @@
 //! Recognizes commands that would end or break the interactive shell session they are sent to.
 //!
 //! The session's shell may be bash, zsh or fish, so a command is flagged when bash or zsh would
-//! lose the session. The one exception keeps fish's `set -e NAME` usable; see
-//! [`set_exits_on_error`].
+//! lose the session. The one exception keeps fish's `set -e NAME` usable; see [`set`].
 
 mod lexer;
 
@@ -10,12 +9,12 @@ use std::iter::{self, Peekable};
 use std::slice;
 
 use lexer::{Command, Comments, Part, Scope, Word};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 
 /// Why a command must not be sent to the user's interactive shell session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hazard {
-    /// Ends the shell: `exit`, `logout`, zsh's `bye`.
+    /// Ends the shell: `exit`, `logout`, zsh's `bye`, bash's `set -t`.
     Exits,
     /// Replaces the shell, or redirects its own streams, with `exec`.
     ReplacesShell,
@@ -90,11 +89,11 @@ fn classify(command: &Command, nesting: u8) -> Option<Hazard> {
     match name.literal()? {
         "exit" | "logout" | "bye" if in_session => Some(Hazard::Exits),
         "exec" if in_session => Some(Hazard::ReplacesShell),
-        "set" if in_session && set_exits_on_error(args) => Some(Hazard::ExitsOnError),
-        "setopt" if in_session && setopt_exits_on_error(args, false) => Some(Hazard::ExitsOnError),
-        "unsetopt" if in_session && setopt_exits_on_error(args, true) => Some(Hazard::ExitsOnError),
+        "set" if in_session => set(args),
+        "setopt" if in_session => setopt(args, false),
+        "unsetopt" if in_session => setopt(args, true),
         "emulate" => emulate(args, command.scope, nesting),
-        "shopt" if in_session && shopt_exits_on_error(args) => Some(Hazard::ExitsOnError),
+        "shopt" if in_session => shopt(args),
         "trap" if in_session => trap(args, nesting),
         "suspend" if in_session => Some(Hazard::KillsShell),
         "eval" => eval(args, command.scope, nesting),
@@ -168,41 +167,65 @@ fn is_name(text: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-/// The shell options that make an interactive shell exit, or its hooks fail, on a later error.
+/// The shell options that end an interactive session, at once or at a later error.
 #[derive(Default)]
-struct OnError {
+struct Options {
     errexit: bool,
     nounset: bool,
     /// zsh's `ERR_RETURN`: a function, a prompt hook included, returns at its first failure.
     errreturn: bool,
+    /// bash's `onecmd`: an interactive shell exits after the command that sets it.
+    onecmd: bool,
 }
 
-impl OnError {
-    fn any(&self) -> bool {
-        self.errexit || self.nounset || self.errreturn
+impl Options {
+    fn hazard(&self) -> Option<Hazard> {
+        if self.onecmd {
+            Some(Hazard::Exits)
+        } else if self.errexit || self.nounset || self.errreturn {
+            Some(Hazard::ExitsOnError)
+        } else {
+            None
+        }
     }
 
-    fn set_letter(&mut self, letter: char, on: bool) {
-        match letter {
-            'e' => self.errexit = on,
-            'u' => self.nounset = on,
+    fn set_letter(&mut self, letter: char, on: bool, dialect: Dialect) {
+        match (letter, dialect) {
+            ('e', _) => self.errexit = on,
+            ('u', _) => self.nounset = on,
+            ('t', Dialect::Bash) => self.onecmd = on,
             _ => {}
         }
     }
 
     /// Sets an option by name as zsh reads it: case and underscores ignored, a leading `no`
     /// inverting it. Bash's names are among these spellings.
-    fn set_named(&mut self, name: &str, on: bool) {
+    fn set_named(&mut self, name: &str, on: bool, dialect: Dialect) {
         let name = name.replace('_', "").to_ascii_lowercase();
         let (name, on) = match name.strip_prefix("no") {
             Some(base @ ("errexit" | "errreturn" | "unset")) => (base, !on),
             _ => (name.as_str(), on),
         };
-        match name {
-            "errexit" => self.errexit = on,
-            "errreturn" => self.errreturn = on,
-            "unset" => self.nounset = !on,
+        match (name, dialect) {
+            ("errexit", _) => self.errexit = on,
+            ("errreturn", _) => self.errreturn = on,
+            ("unset", _) => self.nounset = !on,
+            ("onecmd", Dialect::Bash) => self.onecmd = on,
             _ => {}
+        }
+    }
+
+    /// Sets every option whose name matches `pattern`, as zsh's `setopt -m` compares them: a glob
+    /// against the names in lower case without underscores.
+    fn set_matching(&mut self, pattern: &str, on: bool) {
+        let pattern = pattern.replace('_', "").to_ascii_lowercase();
+        let Ok(regex) = Regex::new(&format!("^(?:{})$", glob_to_regex(&pattern))) else {
+            return;
+        };
+        for name in ["errexit", "errreturn", "unset"] {
+            if regex.is_match(name) {
+                self.set_named(name, on, Dialect::Zsh);
+            }
         }
     }
 
@@ -217,13 +240,13 @@ impl OnError {
     ) {
         for (index, letter) in letters.char_indices() {
             if letter != 'o' {
-                self.set_letter(letter, on);
+                self.set_letter(letter, on, dialect);
                 continue;
             }
             let glued = &letters[index + 1..];
             let name = match dialect {
                 Dialect::Zsh if !glued.is_empty() => {
-                    self.set_named(glued, on);
+                    self.set_named(glued, on, dialect);
                     return;
                 }
                 Dialect::Zsh => words.next(),
@@ -234,34 +257,72 @@ impl OnError {
                 }),
             };
             if let Some(name) = name.and_then(Word::literal) {
-                self.set_named(name, on);
+                self.set_named(name, on, dialect);
             }
         }
     }
 }
 
-/// How a shell reads the name of `o` in a cluster of option letters.
-#[derive(Clone, Copy)]
+/// A zsh glob of `*`, `?` and `[…]` as a regular expression.
+fn glob_to_regex(glob: &str) -> String {
+    let mut regex = String::new();
+    let mut chars = glob.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => regex.push_str(".*"),
+            '?' => regex.push('.'),
+            '[' => {
+                regex.push('[');
+                if chars.next_if(|&c| c == '!' || c == '^').is_some() {
+                    regex.push('^');
+                }
+                for c in chars.by_ref() {
+                    match c {
+                        ']' => break,
+                        '\\' | '[' | '^' => {
+                            regex.push('\\');
+                            regex.push(c);
+                        }
+                        c => regex.push(c),
+                    }
+                }
+                regex.push(']');
+            }
+            c => regex.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    regex
+}
+
+/// How a shell reads its option letters and names.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialect {
-    /// From the next word, unless it starts with `-` or `+`; the letters after `o` go on.
+    /// Takes the name of `o` from the next word, unless it starts with `-` or `+`, and goes on
+    /// with the letters after `o`.
     Bash,
-    /// From the rest of the cluster, or the next word when nothing follows `o`.
+    /// Takes the name of `o` from the rest of the cluster, or the next word when nothing follows
+    /// `o`.
     Zsh,
 }
 
-/// Whether `set` turns on an option of [`OnError`] in bash or zsh. Fish's `set -e NAME`, which
-/// erases a variable, is let through, though bash and zsh would turn on errexit for it.
-fn set_exits_on_error(args: &[Word]) -> bool {
-    [Dialect::Bash, Dialect::Zsh].into_iter().any(|dialect| {
-        let (options, operands) = set_options(args, dialect);
-        options.any() && !(operands && erases_fish_variables(args))
-    })
+/// The hazard of `set` in bash or zsh. Fish's `set -e NAME`, which erases a variable, is let
+/// through, though bash and zsh would turn on errexit for it.
+fn set(args: &[Word]) -> Option<Hazard> {
+    [Dialect::Bash, Dialect::Zsh]
+        .into_iter()
+        .find_map(|dialect| {
+            let (options, operands) = set_options(args, dialect);
+            if operands && erases_fish_variables(args) {
+                return None;
+            }
+            options.hazard()
+        })
 }
 
-/// What `set` does to the options of [`OnError`] as `dialect` reads it, and whether operands
-/// follow its options.
-fn set_options(args: &[Word], dialect: Dialect) -> (OnError, bool) {
-    let mut options = OnError::default();
+/// What `set` does to the [`Options`] as `dialect` reads it, and whether operands follow its
+/// options.
+fn set_options(args: &[Word], dialect: Dialect) -> (Options, bool) {
+    let mut options = Options::default();
     let mut words = args.iter().peekable();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
@@ -299,9 +360,10 @@ fn erases_fish_variables(args: &[Word]) -> bool {
     erases
 }
 
-/// Whether zsh's `setopt`, or `unsetopt` when `unset` holds, turns on an option of [`OnError`].
-fn setopt_exits_on_error(args: &[Word], unset: bool) -> bool {
-    let mut options = OnError::default();
+/// The hazard of zsh's `setopt`, or of `unsetopt` when `unset` holds.
+fn setopt(args: &[Word], unset: bool) -> Option<Hazard> {
+    let mut options = Options::default();
+    let mut patterns = false;
     let mut words = args.iter().peekable();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
@@ -309,16 +371,18 @@ fn setopt_exits_on_error(args: &[Word], unset: bool) -> bool {
         };
         match text.chars().next() {
             Some(sign @ ('-' | '+')) if text.len() > 1 => {
+                patterns |= text.contains('m');
                 options.set_letters(&text[1..], (sign == '-') != unset, Dialect::Zsh, &mut words);
             }
-            _ => options.set_named(text, !unset),
+            _ if patterns => options.set_matching(text, !unset),
+            _ => options.set_named(text, !unset, Dialect::Zsh),
         }
     }
-    options.any()
+    options.hazard()
 }
 
-/// The hazard of zsh's `emulate`: the options of [`OnError`] it leaves on, which `csh` emulation
-/// starts with `nounset`, or what its `-c` code does, after which it restores every option.
+/// The hazard of zsh's `emulate`: the [`Options`] it leaves on, which `csh` emulation starts with
+/// `nounset`, or what its `-c` code does, after which it restores every option.
 fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
     let own_options = args
         .iter()
@@ -330,9 +394,9 @@ fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
         .count();
     let mut words = args[own_options..].iter().peekable();
     let shell = words.next()?.literal()?;
-    let mut options = OnError {
+    let mut options = Options {
         nounset: shell.strip_prefix('r').unwrap_or(shell).starts_with('c'),
-        ..OnError::default()
+        ..Options::default()
     };
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
@@ -348,14 +412,18 @@ fn emulate(args: &[Word], scope: Scope, nesting: u8) -> Option<Hazard> {
         }
         options.set_letters(&text[1..], on, Dialect::Zsh, &mut words);
     }
-    (scope == Scope::Current && options.any()).then_some(Hazard::ExitsOnError)
+    if scope == Scope::Current {
+        options.hazard()
+    } else {
+        None
+    }
 }
 
-/// Whether bash's `shopt -s -o` turns on an option of [`OnError`].
-fn shopt_exits_on_error(args: &[Word]) -> bool {
+/// The hazard of bash's `shopt -s -o`.
+fn shopt(args: &[Word]) -> Option<Hazard> {
     let mut set = false;
     let mut set_options = false;
-    let mut options = OnError::default();
+    let mut options = Options::default();
     for text in args.iter().filter_map(Word::literal) {
         match text.strip_prefix('-') {
             Some(letters) if !letters.is_empty() => {
@@ -368,10 +436,14 @@ fn shopt_exits_on_error(args: &[Word]) -> bool {
                     }
                 }
             }
-            _ => options.set_named(text, true),
+            _ => options.set_named(text, true, Dialect::Bash),
         }
     }
-    set && set_options && options.any()
+    if set && set_options {
+        options.hazard()
+    } else {
+        None
+    }
 }
 
 /// When a trap's action runs with nothing more from the user than the next command.

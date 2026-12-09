@@ -70,6 +70,7 @@ const BACKGROUND: &str = "runs in a background subshell; flagged all the same";
 const STDERR: &str = "the probe watches stdout; zsh draws its prompt on stderr";
 const HIGH_FD: &str = "a descriptor above 2 leaves the session alone; every `exec` is flagged";
 const FISH: &str = "fish's `set -e NAME` erases a variable; bash and zsh turn on errexit";
+const INTERACTIVE_BASH: &str = "only an interactive bash exits; the probe runs bash with -c";
 const RESTORED: &str = "`emulate -c` restores the options its code sets; flagged all the same";
 const NOEXEC: &str = "an interactive shell ignores it; a `-c` shell stops running commands";
 const RETURN: &str = "an interactive shell stays; a `-c` shell exits on a top-level return";
@@ -297,8 +298,6 @@ const ROWS: &[Row] = &[
     flags("set -o ERR_EXIT", ExitsOnError),
     flags("set -o errreturn", ExitsOnError),
     flags("set -e --", ExitsOnError),
-    flags("set -oerrexit", ExitsOnError),
-    flags("set -xoerrexit", ExitsOnError),
     flags("set +ounset", ExitsOnError),
     flags("set -oe pipefail", ExitsOnError),
     flags("set -eo", ExitsOnError),
@@ -338,6 +337,14 @@ const ROWS: &[Row] = &[
     safe("set -eg NAME").diverges(FISH),
     safe("set -eU NAME").diverges(FISH),
     safe("set -n").diverges(NOEXEC),
+    // Exits: an interactive bash exits after the command that turns on `onecmd`.
+    flags("set -t", Exits),
+    flags("set -o onecmd", Exits),
+    flags("set -oerrexit", Exits),
+    flags("set -xoerrexit", Exits),
+    flags("set -xt", Exits),
+    flags("shopt -so onecmd", Exits).skip(INTERACTIVE_BASH),
+    safe("set +t"),
     safe("echo set -e"),
     safe("grep -rn \"set -e\" ."),
     // ExitsOnError: zsh's setopt and unsetopt.
@@ -369,6 +376,14 @@ const ROWS: &[Row] = &[
     safe("setopt no_nomatch"),
     safe("setopt -o noerrexit"),
     safe("unsetopt -oerrexit"),
+    flags("setopt -m 'err*'", ExitsOnError),
+    flags("setopt -m 'ERR_E*'", ExitsOnError),
+    flags("unsetopt -m 'unse?'", ExitsOnError),
+    flags("unsetopt -m '[u]nset'", ExitsOnError),
+    safe("setopt -m 'hist*'"),
+    safe("setopt -m 'unse?'"),
+    safe("setopt -t"),
+    safe("setopt onecmd"),
     // ExitsOnError: zsh's emulate sets options like set, and csh emulation turns on nounset.
     flags("emulate zsh -o errexit", ExitsOnError),
     flags("emulate zsh -oerrexit", ExitsOnError),
