@@ -175,6 +175,7 @@ use crate::code_review::telemetry_event::CodeReviewPaneEntrypoint;
 use crate::editor::InteractionState;
 use crate::notebooks::editor::model::FileLinkResolutionContext;
 use crate::notebooks::editor::view::{EditorViewEvent, RichTextEditorView};
+use crate::offline_ui::hides_file_access_speedbump;
 use crate::server::ids::SyncId;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::telemetry::{
@@ -2928,6 +2929,7 @@ impl AIBlock {
                 action.is_get_specific_files() || action.is_grep() || action.is_file_glob();
             if is_file_access {
                 if autonomy_allowed
+                    && !hides_file_access_speedbump()
                     && *AISettings::as_ref(ctx).should_show_agent_mode_autoread_files_speedbump
                 {
                     // Try to show the speedbump for autoread files setting

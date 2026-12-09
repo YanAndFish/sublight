@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -21,6 +22,7 @@ use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::diff_validation::{
     AIRequestedCodeDiff, DiffType, ParsedDiff, SearchAndReplace, parse_line_numbers,
 };
+use ai::project_context::model::ProjectContextModel;
 use ai::skills::SkillPathOrigin;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
@@ -2439,6 +2441,12 @@ fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
         })
         .expect("a local endpoint without a key is saved");
         select_model(&mut app, &harness, LOCAL_MODEL_ID);
+        move_pane_to(
+            &mut app,
+            &harness,
+            file.path().parent().expect("the file has a directory"),
+        )
+        .await;
         let mut persistence = PersistenceLog::install(&mut app);
         let conversation_id = new_conversation(&mut app, &harness);
 
@@ -2597,6 +2605,36 @@ fn give_pane_a_local_bash_session(app: &mut App, harness: &ControllerHarness) {
     });
 }
 
+/// Moves the pane's session to `dir`, the way a shell's prompt would report it. Offline, the
+/// default profile reads and searches without approval only inside the working directory. It waits
+/// for the pane's own first prompt, which reports no working directory and would otherwise
+/// overwrite this one. A request from a session with a working directory looks up the project's
+/// rules, which only the app registers.
+async fn move_pane_to(app: &mut App, harness: &ControllerHarness, dir: &Path) {
+    settle(app, |app| {
+        harness
+            .terminal
+            .read(app, |view, _| view.active_block_session_id().is_some())
+    })
+    .await;
+    if !app.read(|ctx| ctx.has_singleton_model::<ProjectContextModel>()) {
+        app.add_singleton_model(|_| ProjectContextModel::default());
+    }
+    let dispatcher = harness
+        .terminal
+        .read(app, |view, _| view.model_event_dispatcher().clone());
+    dispatcher.update(app, |_, ctx| {
+        ctx.emit(TerminalModelEvent::BlockMetadataReceived(
+            BlockMetadataReceivedEvent {
+                block_metadata: BlockMetadata::new(None, Some(dir.display().to_string())),
+                block_index: BlockIndex::zero(),
+                is_after_in_band_command: false,
+                is_done_bootstrapping: true,
+            },
+        ));
+    });
+}
+
 /// A new directory under the system's temporary directory, by its real path: the search commands
 /// report real paths, and `/var` is a link on macOS.
 fn real_temp_dir() -> (tempfile::TempDir, String) {
@@ -2610,17 +2648,19 @@ fn real_temp_dir() -> (tempfile::TempDir, String) {
 }
 
 /// The harness's `grep` and `file_glob` calls become the client's real `Grep` and `FileGlobV2`
-/// actions, run without approval in the default profile, and their results reach the model as
-/// tool messages. The search runs in a git repository, where the client uses `git grep`: outside
-/// one a local search spawns the app's own binary, which in a test is the test binary. The file
-/// glob runs outside a repository, where the client uses `find`, and a second pattern matches a
-/// directory.
+/// actions, run without approval in the default profile inside the session's working directory,
+/// and their results reach the model as tool messages. The search runs in a git repository, where
+/// the client uses `git grep`: outside one a local search spawns the app's own binary, which in a
+/// test is the test binary. The file glob runs outside a repository, where the client uses `find`,
+/// and a second pattern matches a directory.
 #[test]
 fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model() {
     App::test((), |mut app| async move {
         // The controller sends the follow-ups with the results from a background thread.
         let _offline = override_offline_on_all_threads(true);
-        let (_repo_dir, repo) = real_temp_dir();
+        let (_workspace_dir, workspace) = real_temp_dir();
+        let repo = format!("{workspace}/repo");
+        std::fs::create_dir(&repo).unwrap();
         std::fs::write(format!("{repo}/notes.txt"), "hay\nneedle here\nhay\n").unwrap();
         std::fs::write(format!("{repo}/other.txt"), "hay\n").unwrap();
         let init = command::blocking::Command::new("git")
@@ -2628,7 +2668,8 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
             .status()
             .expect("git runs");
         assert!(init.success());
-        let (_plain_dir, plain) = real_temp_dir();
+        let plain = format!("{workspace}/plain");
+        std::fs::create_dir(&plain).unwrap();
         std::fs::create_dir(format!("{plain}/data_dir")).unwrap();
         std::fs::write(format!("{plain}/data_dir/inner.txt"), "").unwrap();
         std::fs::write(format!("{plain}/a.txt"), "").unwrap();
@@ -2656,6 +2697,7 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
             .create();
         let harness = logged_out_pane(&mut app);
         give_pane_a_local_bash_session(&mut app, &harness);
+        move_pane_to(&mut app, &harness, Path::new(&workspace)).await;
         app.update(|ctx| {
             custom_endpoints::add(
                 CustomEndpointParams {

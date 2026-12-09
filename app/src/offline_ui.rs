@@ -452,6 +452,32 @@ pub fn retain_visible_ai_context_categories(
     }
 }
 
+/// Whether a conversation's auto-approve may be turned on. Offline, the controls that turn it off
+/// are hidden along with the fast-forward button, so once on it could not be turned off.
+pub fn allows_enabling_auto_approve() -> bool {
+    !is_offline()
+}
+
+/// The menu of an approval card's Accept button: `accept`, and `accept_and_auto_approve` where
+/// [`allows_enabling_auto_approve`].
+pub fn accept_menu_items<A: Action + Clone>(
+    accept: MenuItem<A>,
+    accept_and_auto_approve: MenuItem<A>,
+) -> Vec<MenuItem<A>> {
+    if allows_enabling_auto_approve() {
+        vec![accept, accept_and_auto_approve]
+    } else {
+        vec![accept]
+    }
+}
+
+/// Whether the read and search cards leave out the checkbox that offers to always allow file
+/// access. It writes a legacy setting the read permission check does not consult, so offline,
+/// where the session's workspace decides, it would promise what does not happen.
+pub fn hides_file_access_speedbump() -> bool {
+    is_offline()
+}
+
 /// Filter for editable bindings; see [`warpui::AppContext::set_editable_binding_filter`].
 pub fn is_binding_allowed(name: &str) -> bool {
     !(is_offline() && HIDDEN_BINDINGS.contains(&name))
@@ -460,3 +486,7 @@ pub fn is_binding_allowed(name: &str) -> bool {
 #[cfg(test)]
 #[path = "offline_ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "offline_ui_cards_tests.rs"]
+mod cards_tests;

@@ -143,6 +143,37 @@ fn a_pattern_with_a_directory_in_it_is_refused_with_the_way_to_write_it() {
     }
 }
 
+/// The client joins each pattern to the search directory without normalizing it, and `git ls-files`
+/// reads `DIR/..` as the parent directory. A backslash separates directories where the client's
+/// paths are Windows paths.
+#[test]
+fn a_pattern_that_names_the_parent_directory_is_refused_with_the_way_to_search_there() {
+    for pattern in ["..", "..\\.ssh", "src\\..\\..\\secret"] {
+        let error = parsed(json!({ "patterns": ["*.md", pattern] })).expect_err(pattern);
+        assert_eq!(
+            error,
+            format!(
+                "`patterns[1]` is {pattern:?}, which names the parent directory. Patterns match \
+                 file names below `search_dir` only: to search a parent directory, put its \
+                 absolute path in `search_dir`"
+            )
+        );
+    }
+}
+
+/// None of these leads out of the search directory: `git ls-files` and `find` never list a `..`
+/// entry, and the client passes a pattern after `--` or as the value of `-name`, never as an option.
+#[test]
+fn a_pattern_that_only_looks_like_a_way_out_goes_out_unchanged() {
+    for pattern in [".", ".*", "..*", "...", "a..b", "-*.rs", "-delete"] {
+        assert_eq!(
+            parsed(json!({ "patterns": [pattern] })),
+            Ok((vec![pattern.to_owned()], String::new())),
+            "{pattern}"
+        );
+    }
+}
+
 #[test]
 fn a_pattern_with_a_line_break_is_refused_with_the_way_to_give_several() {
     assert_eq!(
