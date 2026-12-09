@@ -39,6 +39,8 @@ pub(super) struct Command {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Word {
     pub(super) parts: Vec<Part>,
+    /// Whether any of it was quoted or escaped, which keeps it from being a reserved word.
+    quoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +62,13 @@ impl Word {
         }
     }
 
-    fn is(&self, text: &str) -> bool {
-        self.literal() == Some(text)
+    /// The word's text, if it can be a reserved word or operator of the shell's grammar.
+    fn reserved(&self) -> Option<&str> {
+        if self.quoted { None } else { self.literal() }
+    }
+
+    fn is_reserved(&self, text: &str) -> bool {
+        self.reserved() == Some(text)
     }
 
     fn push_char(&mut self, c: char) {
@@ -176,7 +183,7 @@ enum Reserved {
 
 impl Reserved {
     fn of(word: &Word) -> Option<Self> {
-        Some(match word.literal()? {
+        Some(match word.reserved()? {
             "if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "{"
             | "}" | "!" | "always" | "esac" => Self::Transparent,
             "time" => Self::Time,
@@ -264,7 +271,7 @@ impl Lexer {
                     }
                 }
                 Token::Word(word) => match &mut state {
-                    State::Start if closer == Closer::CaseItem && word.is("esac") => {
+                    State::Start if closer == Closer::CaseItem && word.is_reserved("esac") => {
                         self.push_back(start, Token::Word(word));
                         break;
                     }
@@ -371,7 +378,7 @@ impl Lexer {
     fn skip_word_if(&mut self, text: &str) {
         let token = self.next_token();
         let start = self.token_start;
-        if !matches!(&token, Token::Word(word) if word.is(text)) {
+        if !matches!(&token, Token::Word(word) if word.is_reserved(text)) {
             self.push_back(start, token);
         }
     }
@@ -381,14 +388,14 @@ impl Lexer {
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("in") => break,
+                Token::Word(word) if word.is_reserved("in") => break,
                 _ => {}
             }
         }
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("esac") => return,
+                Token::Word(word) if word.is_reserved("esac") => return,
                 Token::Newline | Token::Separator | Token::CaseEnd => continue,
                 Token::RParen => {}
                 Token::LParen | Token::Word(_) | Token::Redirect(_) => {
@@ -430,7 +437,7 @@ impl Lexer {
             let start = self.token_start;
             match token {
                 Token::Newline => {}
-                Token::Word(word) if word.is("in") => {
+                Token::Word(word) if word.is_reserved("in") => {
                     self.skip_word_list();
                     return;
                 }
@@ -474,7 +481,7 @@ impl Lexer {
         loop {
             match self.next_token() {
                 Token::Eof => return,
-                Token::Word(word) if word.is("]]") => return,
+                Token::Word(word) if word.is_reserved("]]") => return,
                 _ => {}
             }
         }
@@ -757,6 +764,7 @@ impl Lexer {
                         Some(escaped) => {
                             self.pos += 1;
                             word.push_char(escaped);
+                            word.quoted = true;
                         }
                         None => {}
                     }
@@ -765,10 +773,12 @@ impl Lexer {
                     self.pos += 1;
                     let text = self.single_quoted();
                     word.push_str(&text);
+                    word.quoted = true;
                 }
                 '"' => {
                     self.pos += 1;
                     self.double_quoted(&mut word);
+                    word.quoted = true;
                 }
                 '`' => {
                     self.pos += 1;
@@ -855,6 +865,7 @@ impl Lexer {
             }
             Some('\'') if !quoted => {
                 self.pos += 1;
+                word.quoted = true;
                 match self.ansi_c() {
                     Some(text) => word.push_str(&text),
                     None => word.parts.push(Part::Other),
@@ -863,6 +874,7 @@ impl Lexer {
             // A locale-translated string.
             Some('"') if !quoted => {
                 self.pos += 1;
+                word.quoted = true;
                 self.double_quoted(word);
             }
             Some(c) if c == '_' || c.is_ascii_alphabetic() => {

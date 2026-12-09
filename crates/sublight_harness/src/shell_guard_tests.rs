@@ -152,6 +152,18 @@ const ROWS: &[Row] = &[
     safe("test exit = exit"),
     safe("[ exit = exit ]"),
     safe("return").diverges(RETURN),
+    // Exits: a quoted or escaped word is never a reserved word.
+    flags("\"case\" || exit", Exits),
+    flags("'case' || exit", Exits),
+    flags("\"[[\" || exit", Exits),
+    flags("'[[' || exit", Exits),
+    flags("\"[[\" -n a \"]]\" || exit", Exits),
+    safe("[[ x == ']]' && exit == exit ]]"),
+    safe("'if' exit"),
+    safe("'time' exit"),
+    safe("time '-p' exit"),
+    safe("\\{ exit"),
+    safe("\"{\" exit"),
     // Exits: eval runs its literal arguments.
     flags("eval exit", Exits),
     flags("eval 'exit 1'", Exits),
