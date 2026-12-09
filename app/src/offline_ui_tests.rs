@@ -1080,6 +1080,42 @@ fn offline_asking_unless_auto_approve_is_not_offered_and_shows_as_always_asking(
 }
 
 #[test]
+fn the_selected_ask_question_choice_is_an_offered_one() {
+    use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never, Unknown};
+
+    for (offline, expected) in [
+        (
+            false,
+            [
+                (Never, Never),
+                (AskExceptInAutoApprove, AskExceptInAutoApprove),
+                (AlwaysAsk, AlwaysAsk),
+                (Unknown, AskExceptInAutoApprove),
+            ],
+        ),
+        (
+            true,
+            [
+                (Never, Never),
+                (AskExceptInAutoApprove, AlwaysAsk),
+                (AlwaysAsk, AlwaysAsk),
+                (Unknown, AlwaysAsk),
+            ],
+        ),
+    ] {
+        let _mode = override_offline(offline);
+        for (stored, selected) in expected {
+            assert_eq!(
+                selected_ask_question_choice(stored),
+                selected,
+                "offline: {offline}, {stored:?}"
+            );
+            assert!(offers_ask_question_choice(selected.label()), "{selected:?}");
+        }
+    }
+}
+
+#[test]
 fn the_description_of_always_asking_names_auto_approve_only_online() {
     use AskUserQuestionPermission::{AlwaysAsk, AskExceptInAutoApprove, Never};
 

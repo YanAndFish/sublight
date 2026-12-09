@@ -343,6 +343,19 @@ pub fn shown_ask_question_permission(
     }
 }
 
+/// The offered ask-questions choice that stands for the stored `permission`: the shown one, with an
+/// unknown permission standing for asking unless auto-approve is on, whose description it shares.
+pub fn selected_ask_question_choice(
+    permission: AskUserQuestionPermission,
+) -> AskUserQuestionPermission {
+    match shown_ask_question_permission(permission) {
+        AskUserQuestionPermission::Unknown => AskUserQuestionPermission::AskExceptInAutoApprove,
+        shown @ (AskUserQuestionPermission::Never
+        | AskUserQuestionPermission::AskExceptInAutoApprove
+        | AskUserQuestionPermission::AlwaysAsk) => shown,
+    }
+}
+
 /// The description the profile editor shows under "Ask questions" for the stored `permission`.
 /// Offline a conversation's auto-approve is never on, so the description of always asking leaves
 /// it out.
