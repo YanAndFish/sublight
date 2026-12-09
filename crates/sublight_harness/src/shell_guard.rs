@@ -330,51 +330,54 @@ enum Dialect {
 /// The hazard of `set` in bash or zsh. In a fish session, fish's `set -e NAME`, which erases a
 /// variable, is let through, though bash and zsh would turn on errexit for it.
 fn set(args: &[Word], shell: ShellKind) -> Option<Hazard> {
+    if shell == ShellKind::Fish && erases_fish_variables(args) {
+        return None;
+    }
     [Dialect::Bash, Dialect::Zsh]
         .into_iter()
-        .find_map(|dialect| {
-            let (options, operands) = set_options(args, dialect);
-            if shell == ShellKind::Fish && operands && erases_fish_variables(args) {
-                return None;
-            }
-            options.hazard()
-        })
+        .find_map(|dialect| set_options(args, dialect).hazard())
 }
 
-/// What `set` does to the [`Options`] as `dialect` reads it, and whether operands follow its
-/// options.
-fn set_options(args: &[Word], dialect: Dialect) -> (Options, bool) {
+/// What `set` does to the [`Options`] as `dialect` reads it.
+fn set_options(args: &[Word], dialect: Dialect) -> Options {
     let mut options = Options::default();
     let mut words = args.iter().peekable();
     while let Some(word) = words.next() {
         let Some(text) = word.literal() else {
-            return (options, true);
+            return options;
         };
         // zsh reads any word that starts with `--` as `--`; bash refuses one longer than that as
         // an invalid option and changes nothing.
         if text.starts_with("--") || text == "-" {
-            return (options, words.next().is_some());
+            return options;
         }
         let on = match text.chars().next() {
             Some('-') => true,
             Some('+') => false,
-            _ => return (options, true),
+            _ => return options,
         };
         options.set_letters(&text[1..], on, dialect, &mut words);
     }
-    (options, false)
+    options
 }
 
-/// Whether the options of `set` are fish's `-e` or `--erase`, with its scope options, which erases
-/// the variables named after them.
+/// Whether `set` is fish's `-e` or `--erase`, with its scope options, followed by the names of the
+/// variables it erases.
 fn erases_fish_variables(args: &[Word]) -> bool {
     let mut erases = false;
-    for word in args {
-        let Some(option) = word.literal().and_then(|text| text.strip_prefix('-')) else {
-            break;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let Some(text) = word.literal() else {
+            return erases;
+        };
+        let option = match text.strip_prefix('-') {
+            Some(option) => option,
+            // An option of bash and zsh, not the name of a variable to erase.
+            None if text.starts_with('+') => return false,
+            None => return erases,
         };
         match option.strip_prefix('-') {
-            Some("") => break,
+            Some("") => return erases && words.next().is_some(),
             Some("erase") => erases = true,
             Some("global" | "local" | "universal" | "function") => {}
             Some(_) => return false,
@@ -384,7 +387,7 @@ fn erases_fish_variables(args: &[Word]) -> bool {
             None => return false,
         }
     }
-    erases
+    false
 }
 
 /// The hazard of zsh's `setopt`, or of `unsetopt` when `unset` holds.
