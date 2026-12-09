@@ -19,10 +19,10 @@ use crate::ai::agent::conversation::{
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::agent_view::{AgentInputFooter, AgentMessageBar, AgentViewEntryOrigin};
+use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle};
 use crate::ai::blocklist::{
     BlocklistAIHistoryModel, InputConfig, InputType, PendingAttachment, PendingFile,
 };
-use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle};
 use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
 use crate::ai::native_harness::engine::override_engine_setting;
@@ -1361,7 +1361,10 @@ fn pending_image_count(app: &App, pane: &ViewHandle<TerminalView>) -> usize {
 
 fn staged_attachment_count(app: &App, pane: &ViewHandle<TerminalView>) -> usize {
     pane.read(app, |view, ctx| {
-        view.ai_context_model().as_ref(ctx).pending_attachments().len()
+        view.ai_context_model()
+            .as_ref(ctx)
+            .pending_attachments()
+            .len()
     })
 }
 
