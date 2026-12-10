@@ -40,7 +40,8 @@ use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::ModelCall;
+use server_data::{ModelCall, ServerData};
+use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
@@ -76,15 +77,20 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// `StreamFinished`, and only when every call of the round can run. A round whose calls cannot
 /// run, malformed calls and commands that would end or break the user's shell session among
 /// them, is withdrawn from the task, and the model is told what was wrong and called again, a
-/// bounded number of times; the last such round stays, and a card says why nothing ran.
+/// bounded number of times; after the last such round, a card says why nothing ran.
 ///
 /// A request whose results say a command the model ran is still running is answered with a read
 /// of that command and no model call, while the time the model expected it to take lasts.
 ///
+/// When the endpoint refuses a model input that holds images before any output, as one that takes
+/// no images does, and no earlier model call of the request was answered, the model is called once
+/// more with a note in place of each image, and the request's later model calls keep that input.
+///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
-/// when a model call finishes after a response from the endpoint. Transient responses later
-/// replaced by an unreachable retry, or cancelled before any output, leave the conversation
-/// unpinned.
+/// when a model call finishes after a response from the endpoint and no call without images
+/// follows it. Transient responses later replaced by an unreachable retry, a refusal followed by a
+/// call without images that cannot reach the endpoint, and anything cancelled before any output
+/// leave the conversation unpinned.
 ///
 /// Returns immediately and does no I/O until polled. Dropping the stream drops the HTTP body.
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
@@ -107,7 +113,12 @@ pub fn run(
         for event in opening {
             yield event;
         }
-        let Opened { stamp, history, hop } = match opened {
+        let Opened {
+            stamp,
+            history,
+            hop,
+            shell,
+        } = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
                 yield events::finished(Finish::Card(refusal.card()), Vec::new());
@@ -140,6 +151,14 @@ pub fn run(
         let mut writer = OutputWriter::new(stamp.clone());
         let mut usage: Option<Usage> = None;
         let mut rejected_rounds = 0;
+        // Once a model call of this request was answered, the endpoint took the images; a later
+        // failure is about something else.
+        let mut input_accepted = false;
+        let mut taken_ids: HashSet<String> = history
+            .iter()
+            .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
+            .map(|call| call.id)
+            .collect();
         let ending = loop {
             let http_request =
                 client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
@@ -150,10 +169,12 @@ pub fn run(
                 card_context.host.clone(),
             ));
             let mut round = RoundOutput::default();
+            let mut streamed = false;
             let mut end = None;
             while let Some(event) = call.next().await {
                 match event {
                     CallEvent::Delta(delta) => {
+                        streamed = true;
                         if let Some(request_id) = pending_pin.take() {
                             let token =
                                 format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
@@ -168,6 +189,19 @@ pub fn run(
                 }
             }
             let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
+            if let Err(failure) = &outcome
+                && !streamed
+                && !input_accepted
+                && failure.may_refuse_input()
+                && let Some(without_images) = transcript::without_images(&messages)
+            {
+                log::warn!(
+                    "The model endpoint refused an input that holds images ({failure:?}); calling \
+                     it again without them"
+                );
+                messages = without_images;
+                continue;
+            }
             if responded && let Some(request_id) = pending_pin.take() {
                 let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
                 yield events::stream_init(token, request_id);
@@ -176,6 +210,15 @@ pub fn run(
                 Ok(finished) => finished,
                 Err(failure) => break Ending::Failed(failure),
             };
+            input_accepted = true;
+            if let Some(used) = finished.usage {
+                log::info!(
+                    "A model call to {} used {} prompt and {} completion tokens",
+                    endpoint.model(),
+                    used.input,
+                    used.output
+                );
+            }
             usage = match (usage, finished.usage) {
                 (Some(total), Some(more)) => Some(total + more),
                 (total, more) => total.or(more),
@@ -193,8 +236,8 @@ pub fn run(
                 }
                 break Ending::Done(Vec::new());
             }
-            let calls = tools::model_calls(finished.calls, &*env.ids);
-            match tools::check(&offered, &calls, finished.finish_reason, &*env.splitter) {
+            let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
+            match tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter) {
                 Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
                 Err(rejected) => {
                     if rejected_rounds == MAX_REJECTED_ROUNDS {
@@ -218,7 +261,14 @@ pub fn run(
                 }
             }
         };
-        for action in writer.commit() {
+        // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept, its
+        // text would read as the answer above the card, and the card's Retry would ask the model
+        // to continue it. What a failed round streamed stays for its card's Retry to continue.
+        let closing = match ending {
+            Ending::Done(_) | Ending::Failed(_) => writer.commit(),
+            Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
+        };
+        for action in closing {
             yield events::action(action);
         }
         let usage = usage
@@ -400,6 +450,7 @@ struct Opened {
     history: Vec<api::Message>,
     /// The read to send in place of a model call, while a command is waited for.
     hop: Option<Hop>,
+    shell: ShellKind,
 }
 
 /// Builds the opening events for `turn` and either the context for the model call or a refusal.
@@ -446,7 +497,7 @@ fn prepare(
         clock: env.clock.clone(),
     };
     let mut hop = None;
-    match input {
+    let context = match input {
         TurnInput::New { items, context } => {
             let (results, queries): (Vec<_>, Vec<_>) = items
                 .into_iter()
@@ -470,8 +521,9 @@ fn prepare(
             log_ignored_context(&written);
             hop = wait::next_hop(&history[..start], &written, env.clock.now());
             actions.push(events::add_messages(&stamp.task_id, written));
+            context
         }
-        TurnInput::Resume => {
+        TurnInput::Resume { context } => {
             let has_query = history
                 .iter()
                 .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
@@ -484,20 +536,44 @@ fn prepare(
                 actions.push(events::add_messages(&stamp.task_id, cancels.clone()));
                 history.extend(cancels);
             }
+            context
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
-    }
+    };
+    let shell = session_shell(context.as_deref(), &history);
     (
         actions,
         Ok(Opened {
             stamp,
             history,
             hop,
+            shell,
         }),
     )
+}
+
+/// The shell the session runs: the one the request's `context` names, or else the one named by the
+/// latest input context in `history` that names a shell.
+fn session_shell(context: Option<&api::InputContext>, history: &[api::Message]) -> ShellKind {
+    let earlier = history.iter().rev().filter_map(|message| {
+        if let Some(MessageKind::UserQuery(query)) = &message.message {
+            query.context.as_ref()
+        } else if let Some(MessageKind::ToolCallResult(result)) = &message.message {
+            result.context.as_ref()
+        } else {
+            None
+        }
+    });
+    context
+        .into_iter()
+        .chain(earlier)
+        .filter_map(|context| context.shell.as_ref())
+        .map(|shell| shell.name.trim())
+        .find(|name| !name.is_empty())
+        .map_or(ShellKind::Unknown, ShellKind::from_name)
 }
 
 fn log_ignored_context(written: &[api::Message]) {

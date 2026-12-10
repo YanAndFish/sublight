@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::{iter, slice};
 
 use tempfile::TempDir;
 
-use super::{needs_approval, placed};
+use super::{needs_approval, placed, roots};
 use crate::ai::paths::host_native_absolute_path;
 
 /// A home directory holding a project and a credentials directory, next to a directory outside
@@ -64,16 +66,18 @@ impl Tree {
     }
 }
 
-/// One call of [`needs_approval`]. The home directory is the tree's unless the case says
-/// otherwise.
+/// One call of [`needs_approval`] with the [`roots`] of a session. The home directory is the
+/// tree's unless the case says otherwise.
 struct Case {
     name: &'static str,
     paths: Vec<PathBuf>,
     working_directory: Option<PathBuf>,
     git_root: Option<PathBuf>,
     home: Option<PathBuf>,
-    /// Where the paths approved earlier in the conversation resolved when they were read.
-    approved: Vec<PathBuf>,
+    /// The directory allowlist as stored.
+    allowlist: Vec<PathBuf>,
+    /// Where the paths read earlier in the conversation resolved when they were read.
+    approved: HashSet<PathBuf>,
     asks: bool,
 }
 
@@ -85,9 +89,15 @@ impl Case {
             working_directory: Some(tree.path("home/project")),
             git_root: None,
             home: Some(tree.path("home")),
-            approved: Vec::new(),
+            allowlist: Vec::new(),
+            approved: HashSet::new(),
             asks,
         }
+    }
+
+    fn with_allowlist(mut self, allowlist: Vec<PathBuf>) -> Self {
+        self.allowlist = allowlist;
+        self
     }
 
     fn in_directory(mut self, working_directory: Option<PathBuf>) -> Self {
@@ -105,7 +115,7 @@ impl Case {
         self
     }
 
-    /// Approves `paths` as a read of them does, where they resolve now.
+    /// Marks `paths` as read earlier, where they resolve now.
     fn with_approved(mut self, paths: Vec<PathBuf>) -> Self {
         self.approved = paths.iter().filter_map(|path| placed(path)).collect();
         self
@@ -117,13 +127,13 @@ fn mismatches(cases: Vec<Case>) -> Vec<String> {
     cases
         .into_iter()
         .filter_map(|case| {
-            let asks = needs_approval(
-                &case.paths,
+            let roots = roots(
                 case.working_directory.as_deref(),
                 case.git_root.as_deref(),
                 case.home.as_deref(),
-                &case.approved,
+                &case.allowlist,
             );
+            let asks = needs_approval(&case.paths, &roots, Some(&case.approved));
             (asks != case.asks).then(|| format!("{}: asks = {asks}", case.name))
         })
         .collect()
@@ -365,46 +375,46 @@ fn the_git_root_widens_the_workspace_unless_it_is_the_home_directory_or_above() 
 }
 
 #[test]
-fn paths_approved_in_the_conversation_are_not_asked_again() {
+fn files_read_earlier_in_the_conversation_are_not_asked_again() {
     let tree = Tree::new();
     let cases = vec![
-        Case::new("an approved file", &tree, &["home/.ssh/id_rsa"], false)
+        Case::new("a file read earlier", &tree, &["home/.ssh/id_rsa"], false)
             .with_approved(vec![tree.path("home/.ssh/id_rsa")]),
         Case::new(
-            "a file under an approved directory",
+            "a file under a place read earlier still asks",
             &tree,
             &["home/.ssh/id_rsa"],
-            false,
+            true,
         )
         .with_approved(vec![tree.path("home/.ssh")]),
         Case::new(
-            "a sibling of an approved file",
+            "a place read earlier that is now a directory",
+            &tree,
+            &["home/.ssh"],
+            true,
+        )
+        .with_approved(vec![tree.path("home/.ssh")]),
+        Case::new(
+            "a sibling of a file read earlier",
             &tree,
             &["home/.ssh/other"],
             true,
         )
         .with_approved(vec![tree.path("home/.ssh/id_rsa")]),
         Case::new(
-            "an approved directory inside does not cover a link under it that points out",
+            "a file read earlier through a link, read through it again",
             &tree,
-            &["home/project/link_out/id_rsa"],
-            true,
-        )
-        .with_approved(vec![tree.path("home/project")]),
-        Case::new(
-            "an approved link covers the files reached through it",
-            &tree,
-            &["home/project/link_out/id_rsa"],
+            &["home/project/key"],
             false,
         )
-        .with_approved(vec![tree.path("home/project/link_out")]),
+        .with_approved(vec![tree.path("home/project/key")]),
         Case::new(
-            "an approved link covers its target by its own name",
+            "a file read earlier through a link, read by its own name",
             &tree,
             &["home/.ssh/id_rsa"],
             false,
         )
-        .with_approved(vec![tree.path("home/project/link_out")]),
+        .with_approved(vec![tree.path("home/project/key")]),
         Case::new(
             "a file approved through a link above it, read the same way",
             &tree,
@@ -438,6 +448,183 @@ fn paths_approved_in_the_conversation_are_not_asked_again() {
     ];
     let mismatches = mismatches(cases);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn the_allowlist_is_read_without_asking_where_its_entries_lead() {
+    let tree = Tree::new();
+    let outside = vec![tree.path("outside")];
+    let cases = vec![
+        Case::new(
+            "a file in an allowlisted directory outside the workspace",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(outside.clone()),
+        Case::new(
+            "the allowlisted directory itself",
+            &tree,
+            &["outside"],
+            false,
+        )
+        .with_allowlist(outside.clone()),
+        Case::new(
+            "a file outside the workspace and the allowlist",
+            &tree,
+            &["home/.ssh/id_rsa"],
+            true,
+        )
+        .with_allowlist(outside.clone()),
+        Case::new(
+            "one path in the workspace and one in the allowlist",
+            &tree,
+            &["home/project/src/main.rs", "outside/file.txt"],
+            false,
+        )
+        .with_allowlist(outside.clone()),
+        Case::new(
+            "a link in an allowlisted directory that points out of it",
+            &tree,
+            &["outside/link_in/main.rs"],
+            true,
+        )
+        .in_directory(None)
+        .with_allowlist(outside.clone()),
+        Case::new("`..` that leads back into the allowlist", &tree, &[], true)
+            .with_paths(vec![tree.path("outside/../outside/file.txt")])
+            .with_allowlist(outside.clone()),
+        Case::new(
+            "an entry that is a link counts as where it leads",
+            &tree,
+            &["home/.ssh/id_rsa"],
+            false,
+        )
+        .with_allowlist(vec![tree.path("home/project/link_out")]),
+        Case::new(
+            "a relative entry is not a root, even one that leads to the file system root",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .in_directory(None)
+        .with_allowlist(vec![iter::repeat_n("..", 64).collect()]),
+        Case::new(
+            "an entry with a `..` component is not a root",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .in_directory(None)
+        .with_allowlist(vec![tree.path("home/../outside")]),
+    ];
+    let mismatches = mismatches(cases);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// An entry is looked up at each read, so a link listed in it may have been pointed elsewhere since
+/// the user listed it.
+#[test]
+fn an_allowlist_entry_counts_only_as_a_directory_that_does_not_open_home_unless_named() {
+    let tree = Tree::new();
+    let to_home = tree.path("outside/to_home");
+    let to_root = tree.path("outside/to_root");
+    symlink(tree.path("home"), &to_home).unwrap();
+    symlink("/", &to_root).unwrap();
+    let cases = vec![
+        Case::new(
+            "an entry that is a file",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .with_allowlist(vec![tree.path("outside/file.txt")]),
+        Case::new(
+            "an entry that does not exist",
+            &tree,
+            &["outside/missing/new.txt"],
+            true,
+        )
+        .with_allowlist(vec![tree.path("outside/missing")]),
+        Case::new(
+            "a link to the home directory",
+            &tree,
+            &["home/notes.txt"],
+            true,
+        )
+        .with_allowlist(vec![to_home]),
+        Case::new(
+            "a link to the file system root",
+            &tree,
+            &["outside/file.txt"],
+            true,
+        )
+        .with_allowlist(vec![to_root]),
+        Case::new(
+            "the home directory as written",
+            &tree,
+            &["home/notes.txt"],
+            false,
+        )
+        .with_allowlist(vec![tree.path("home")]),
+        Case::new(
+            "an ancestor of the home directory as written",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(vec![tree.root.clone()]),
+        Case::new(
+            "the file system root as written",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(vec![PathBuf::from("/")]),
+        Case {
+            home: None,
+            ..Case::new(
+                "without a home directory, an entry as written",
+                &tree,
+                &["outside/file.txt"],
+                false,
+            )
+            .with_allowlist(vec![tree.path("outside")])
+        },
+        Case {
+            home: None,
+            ..Case::new(
+                "without a home directory, a link",
+                &tree,
+                &["home/project/src/main.rs"],
+                true,
+            )
+            .with_allowlist(vec![tree.path("outside/link_in")])
+        },
+    ]
+    .into_iter()
+    .map(|case| case.in_directory(None))
+    .collect();
+    let mismatches = mismatches(cases);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn an_allowlist_entry_that_leads_nowhere_is_not_a_root() {
+    let tree = Tree::new();
+    for entry in [
+        PathBuf::new(),
+        tree.path("home/project/dangling"),
+        tree.path("home/project/loop"),
+    ] {
+        let roots = roots(
+            None,
+            None,
+            Some(&tree.path("home")),
+            slice::from_ref(&entry),
+        );
+        assert!(roots.is_empty(), "{entry:?}: {roots:?}");
+    }
 }
 
 /// On a case-insensitive volume a path in other letter case names the same file, and resolving it
@@ -483,12 +670,19 @@ fn letter_case_does_not_move_a_path_across_the_boundary_on_a_case_insensitive_vo
         )
         .in_directory(Some(tree.path("HOME"))),
         Case::new(
-            "an approved file read again in other case",
+            "a file read earlier, read again in other case",
             &tree,
             &["HOME/.SSH/ID_RSA"],
             false,
         )
         .with_approved(vec![tree.path("home/.ssh/id_rsa")]),
+        Case::new(
+            "an allowlist entry in other case",
+            &tree,
+            &["outside/file.txt"],
+            false,
+        )
+        .with_allowlist(vec![tree.path("OUTSIDE")]),
     ];
     let mismatches = mismatches(cases);
     assert!(mismatches.is_empty(), "{mismatches:#?}");

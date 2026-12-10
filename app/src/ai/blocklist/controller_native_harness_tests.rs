@@ -24,6 +24,8 @@ use ai::diff_validation::{
 };
 use ai::project_context::model::ProjectContextModel;
 use ai::skills::SkillPathOrigin;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{Local, Utc};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
@@ -57,13 +59,13 @@ use crate::ai::agent::api::{ConvertToAPITypeError, generate_multi_agent_output};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
-    AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType, AIAgentInput,
-    AIAgentOutputStatus, AIIdentifiers, AnyFileContent, AskUserQuestionAnswerItem,
-    AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType, CancellationReason,
-    FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput, GrepFileMatch, GrepLineMatch,
-    GrepResult, PassiveSuggestionTrigger, ReadFilesRequest, ReadFilesResult,
-    ReadShellCommandOutputResult, RequestCommandOutputResult, RequestFileEditsResult,
-    RunningCommand, ShellCommandDelay, UserQueryMode,
+    AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType,
+    AIAgentContext, AIAgentInput, AIAgentOutputStatus, AIIdentifiers, AnyFileContent,
+    AskUserQuestionAnswerItem, AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType,
+    CancellationReason, FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput,
+    GrepFileMatch, GrepLineMatch, GrepResult, ImageContext, PassiveSuggestionTrigger,
+    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
+    RequestFileEditsResult, RunningCommand, ShellCommandDelay, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -73,8 +75,8 @@ use crate::ai::blocklist::hooks::test_utils::{
 };
 use crate::ai::blocklist::{
     AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, FileReadResult,
-    RecordingController, RequestInput, ResponseStream, ResponseStreamId, SessionContext,
-    ShellCommandExecutor, ShellCommandExecutorEvent, apply_edits,
+    PendingAttachment, PendingFile, RecordingController, RequestInput, ResponseStream,
+    ResponseStreamId, SessionContext, ShellCommandExecutor, ShellCommandExecutorEvent, apply_edits,
 };
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::ActionPermission;
@@ -6483,5 +6485,183 @@ fn a_command_line_with_nothing_to_run_never_reaches_the_terminal() {
         end_stream(&mut app, &stream);
         settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
         assert_eq!(*executed.lock().unwrap(), [">{}"]);
+    });
+}
+
+/// A one-pixel PNG in base64, as the client holds an attached image.
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// An endpoint on loopback that records every body it receives and answers each with `answer`.
+fn recording_endpoint(
+    endpoint: &mut mockito::Server,
+    answer: &'static [&'static str],
+) -> (Bodies, mockito::Mock) {
+    let bodies = Bodies::default();
+    let recorded = bodies.clone();
+    let chat = endpoint
+        .mock("POST", "/v1/chat/completions")
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(request.body().unwrap()).unwrap());
+            chat_answer(answer)
+        })
+        .create();
+    (bodies, chat)
+}
+
+/// Stages `attachments` in the pane's input, where the attach button, a paste and a drop put them,
+/// then sends `query` in a new conversation through the controller's own query path and waits for
+/// the harness's answer.
+async fn send_with_attachments(
+    app: &mut App,
+    harness: &ControllerHarness,
+    bodies: &Bodies,
+    attachments: Vec<PendingAttachment>,
+    query: &str,
+) -> AIConversationId {
+    let context_model = harness
+        .terminal
+        .read(app, |view, _| view.ai_context_model().clone());
+    context_model.update(app, |context_model, ctx| {
+        context_model.append_pending_attachments(attachments, ctx);
+    });
+    let conversation_id = harness.send_prompt(app, query);
+    settle_slowly(app, |app| {
+        bodies.lock().unwrap().len() == 1
+            && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+    })
+    .await;
+    conversation_id
+}
+
+/// The last message of the one model call `bodies` hold.
+fn last_message(bodies: &Bodies) -> serde_json::Value {
+    let bodies = bodies.lock().unwrap();
+    let [body] = bodies.as_slice() else {
+        panic!("expected one model call, got {}", bodies.len());
+    };
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .cloned()
+        .expect("the call has messages")
+}
+
+/// An image staged in the input goes out with the query through the controller and the harness,
+/// and reaches the endpoint as an image part of the query's user message holding the same image.
+/// The conversation is persisted with the image's bytes: restored, its query's image context
+/// decodes to the bytes that were attached, and it sends the history the live one sends.
+#[test]
+fn an_attached_image_reaches_the_model_and_the_restored_query_holds_its_bytes() {
+    App::test((), |mut app| async move {
+        // The controller sends the request from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (bodies, _chat) = recording_endpoint(&mut endpoint, &["A dot."]);
+        let harness = logged_out_pane(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let mut persistence = PersistenceLog::install(&mut app);
+        let image = ImageContext {
+            data: PNG_BASE64.to_owned(),
+            mime_type: "image/png".to_owned(),
+            file_name: "dot.png".to_owned(),
+            is_figma: false,
+        };
+
+        let conversation_id = send_with_attachments(
+            &mut app,
+            &harness,
+            &bodies,
+            vec![PendingAttachment::Image(image)],
+            "what is in this picture?",
+        )
+        .await;
+
+        let message = last_message(&bodies);
+        assert_eq!(message["role"], "user", "{message:#}");
+        let parts = message["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the content is a list of parts: {message:#}"));
+        let [text, image_part] = parts.as_slice() else {
+            panic!("expected the text and the image: {message:#}");
+        };
+        assert!(
+            text["text"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("what is in this picture?")),
+            "{message:#}"
+        );
+        assert_eq!(
+            image_part,
+            &serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/png;base64,{PNG_BASE64}") }
+            })
+        );
+
+        let restored = restore(persistence.latest(&mut app, conversation_id).await);
+        let restored_images: Vec<_> = restored
+            .get_root_task()
+            .expect("the restored conversation has a root task")
+            .all_contexts()
+            .filter_map(|context| {
+                let AIAgentContext::Image(image) = context else {
+                    return None;
+                };
+                Some(
+                    STANDARD
+                        .decode(&image.data)
+                        .expect("a restored image is base64"),
+                )
+            })
+            .collect();
+        let attached = STANDARD.decode(PNG_BASE64).expect("the constant is base64");
+        assert_eq!(restored_images, [attached]);
+        assert_eq!(
+            restored.compute_active_tasks(),
+            next_request_tasks(&app, conversation_id),
+            "the restored conversation sends the same history"
+        );
+    });
+}
+
+#[test]
+fn an_attached_file_reaches_the_model_as_its_path_in_the_query_text() {
+    App::test((), |mut app| async move {
+        // The controller sends the request from a background thread.
+        let _offline = override_offline_on_all_threads(true);
+        let mut endpoint = mockito::Server::new();
+        let (bodies, _chat) = recording_endpoint(&mut endpoint, &["Noted."]);
+        let harness = logged_out_pane(&mut app);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let path = "/Users/someone/project/notes.txt";
+        let file = PendingFile {
+            file_name: "notes.txt".to_owned(),
+            file_path: path.into(),
+            mime_type: "text/plain".to_owned(),
+        };
+
+        send_with_attachments(
+            &mut app,
+            &harness,
+            &bodies,
+            vec![PendingAttachment::File(file)],
+            "summarize the attached notes",
+        )
+        .await;
+
+        let message = last_message(&bodies);
+        assert_eq!(message["role"], "user", "{message:#}");
+        let text = message["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("without an image the content is text: {message:#}"));
+        assert!(text.contains("summarize the attached notes"), "{text}");
+        assert!(
+            text.lines().any(|line| line == path),
+            "the path is a line of the text: {text}"
+        );
     });
 }

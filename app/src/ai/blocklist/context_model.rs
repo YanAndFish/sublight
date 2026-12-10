@@ -822,6 +822,9 @@ impl BlocklistAIContextModel {
         attachments: Vec<PendingAttachment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if !crate::offline_ui::offers_attachments(self.terminal_surface_id, ctx) {
+            return;
+        }
         if !attachments.is_empty() {
             ctx.emit(BlocklistAIContextEvent::UpdatedPendingContext {
                 previous_block_ids: self.pending_context_block_ids.clone(),

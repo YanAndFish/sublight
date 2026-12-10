@@ -852,6 +852,7 @@ impl View for UniversalDeveloperInputButtonBar {
                 .lock()
                 .shared_session_status()
                 .is_viewer()
+                && crate::offline_ui::offers_attachments(self.terminal_view_id, app)
             {
                 buttons = buttons.with_child(ChildView::new(&self.file_button).finish());
             }

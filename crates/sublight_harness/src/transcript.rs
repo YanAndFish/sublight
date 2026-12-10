@@ -2,6 +2,7 @@
 //! conversation rebuilds the same input.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::time::{Duration, SystemTime};
 
 use api::message::Message as Kind;
@@ -9,11 +10,11 @@ use api::message::tool_call_result::Result as Outcome;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
-use crate::chat_completions::wire::{ChatMessage, Reasoning, ReasoningField, ToolCall};
+use crate::chat_completions::wire::{
+    ChatMessage, Image, PART_SEPARATOR, Reasoning, ReasoningField, ToolCall,
+};
 use crate::server_data::{ModelCall, ServerData};
 use crate::{prompt, tools};
-
-const PART_SEPARATOR: &str = "\n\n";
 
 /// The name a rejected call goes back under when the model's own name is one that strict
 /// endpoints refuse in a request.
@@ -21,18 +22,19 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 
 /// The model input for `history`: the system message, then user and assistant messages in turn.
 /// An assistant message holds a round's text and tool calls; one `tool` message per call follows
-/// it, in call order, carrying the call's first result wherever that sits in the history. The reads
-/// the harness sent to wait for a command are no calls of their own: the command's call carries
-/// the first result of the wait's last read instead. Texts a request stored as separate messages
-/// join with a blank line, as the client shows them apart. The input ends with a user message or
-/// with `tool` messages.
+/// it, in call order, carrying the call's first result wherever that sits in the history. A `tool`
+/// message holds only text, so the images the results of a round return follow its `tool` messages
+/// in a user message of their own. The reads the harness sent to wait for a command are no calls
+/// of their own: the command's call carries the first result of the wait's last read instead.
+/// Texts a request stored as separate messages join with a blank line, as the client shows them
+/// apart. The input ends with a user message or with `tool` messages.
 ///
 /// The input of a request's first model call repeats that of the previous request's first model
-/// call, less a closing cut-off reminder, and may add text to the end of the last message it
-/// repeats: a query after a failed turn joins the failed turn's user message, and a resumed answer
-/// joins the answer it continues. The input of a later model call of a request, which adds a
-/// rejected round, is not repeated: the rejected round is withdrawn from the task, or, when the
-/// request gives up after it, keeps only its text there.
+/// call, less a closing cut-off reminder, and may add to the end of the last message it repeats: a
+/// query after a failed turn joins the failed turn's user message, and a resumed answer joins the
+/// answer it continues. The input of a later model call of a request, which adds a rejected round
+/// or leaves out the images, is not repeated: the rejected round is withdrawn from the task, and
+/// the task keeps the images.
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
@@ -54,6 +56,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
             content: system_prompt,
         }],
         pending_results: Vec::new(),
+        pending_images: Vec::new(),
     };
     // The request whose output the last assistant message holds, while nothing else followed it.
     let mut assistant_request: Option<&str> = None;
@@ -76,7 +79,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     query.context.as_ref().and_then(prompt::environment_message)
                 {
                     walk.push(ChatMessage::User {
-                        content: environment,
+                        content: environment.into(),
                     });
                 }
                 walk.push(ChatMessage::User {
@@ -143,6 +146,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     }
                     None => tools::result_text(&model_call, outcome(result)),
                 };
+                let images = tools::result_images(&model_call, outcome(result));
                 let round_reasoning = reasoning
                     .as_ref()
                     .filter(|round| round.request_id == message.request_id)
@@ -150,6 +154,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                 walk.add_call(
                     model_call,
                     text,
+                    images,
                     round_reasoning,
                     calls_request == Some(&message.request_id),
                 );
@@ -231,6 +236,30 @@ pub(crate) fn rejected_round(
     messages
 }
 
+/// `messages` with [`prompt::IMAGE_NOT_ACCEPTED`] in place of each image, or `None` when they hold
+/// no image.
+pub(crate) fn without_images(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+    let has_images = messages.iter().any(|message| match message {
+        ChatMessage::User { content } => content.has_images(),
+        ChatMessage::System { .. } | ChatMessage::Assistant { .. } | ChatMessage::Tool { .. } => {
+            false
+        }
+    });
+    has_images.then(|| {
+        messages
+            .iter()
+            .map(|message| match message {
+                ChatMessage::User { content } => ChatMessage::User {
+                    content: content.with_images_as(prompt::IMAGE_NOT_ACCEPTED),
+                },
+                ChatMessage::System { .. }
+                | ChatMessage::Assistant { .. }
+                | ChatMessage::Tool { .. } => message.clone(),
+            })
+            .collect()
+    })
+}
+
 fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {
     let Some(Kind::ToolCallResult(result)) = &result?.message else {
         return None;
@@ -274,21 +303,24 @@ struct Walk {
     messages: Vec<ChatMessage>,
     /// The `tool` messages owed to the calls of the last message.
     pending_results: Vec<ChatMessage>,
+    /// The images the results of those calls return, each with the path of its file.
+    pending_images: Vec<(String, Image)>,
 }
 
 impl Walk {
     fn push(&mut self, message: ChatMessage) {
-        self.messages.append(&mut self.pending_results);
+        self.close_round();
         self.messages.push(message);
     }
 
     /// Adds `call` to the last assistant message when it holds no calls yet, or holds those of the
     /// same request (`same_request`); otherwise to a new one. `result` is the text the model reads
-    /// for the call.
+    /// for the call, and `images` what it is shown with it.
     fn add_call(
         &mut self,
         call: ModelCall,
         result: String,
+        images: Vec<(String, Image)>,
         round_reasoning: Option<Reasoning>,
         same_request: bool,
     ) {
@@ -320,11 +352,21 @@ impl Walk {
             });
         }
         self.pending_results.push(result);
+        self.pending_images.extend(images);
     }
 
     fn finish(mut self) -> Vec<ChatMessage> {
-        self.messages.append(&mut self.pending_results);
+        self.close_round();
         self.messages
+    }
+
+    fn close_round(&mut self) {
+        self.messages.append(&mut self.pending_results);
+        if !self.pending_images.is_empty() {
+            self.messages.push(ChatMessage::User {
+                content: prompt::images_message(mem::take(&mut self.pending_images)),
+            });
+        }
     }
 }
 
@@ -337,7 +379,7 @@ fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     for message in messages {
         match (alternating.last_mut(), message) {
             (Some(ChatMessage::User { content }), ChatMessage::User { content: part }) => {
-                join(content, &part);
+                content.append(part);
             }
             (
                 Some(ChatMessage::Assistant {
@@ -362,7 +404,7 @@ fn alternate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     // assistant message last is an answer that was cut off.
     if let Some(ChatMessage::Assistant { .. }) = alternating.last() {
         alternating.push(ChatMessage::User {
-            content: prompt::CUT_OFF_REMINDER.to_owned(),
+            content: prompt::CUT_OFF_REMINDER.to_owned().into(),
         });
     }
     alternating
