@@ -113,8 +113,7 @@ fn render(outcome: &Outcome, arguments: &Map<String, Value>) -> Option<String> {
                 };
                 format!(
                     "Error: no command in this terminal has the id{id}. Check that the id is \
-                     copied exactly from the `Command id:` line of the result that gave it. Do \
-                     not read this id again."
+                     copied exactly from the result that gave it. Do not read this id again."
                 )
             }
             None => "Error: the command's output could not be read.".to_owned(),

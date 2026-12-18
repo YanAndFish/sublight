@@ -183,13 +183,12 @@ fn an_unknown_id_is_named_and_not_to_be_read_again() {
     assert_eq!(
         rendered(&not_found(), json!({ "command_id": "blk-x" })),
         "Error: no command in this terminal has the id `blk-x`. Check that the id is copied \
-         exactly from the `Command id:` line of the result that gave it. Do not read this id \
-         again."
+         exactly from the result that gave it. Do not read this id again."
     );
     assert_eq!(
         (TOOL.render)(&not_found(), &Map::new()).unwrap(),
         "Error: no command in this terminal has the id. Check that the id is copied exactly \
-         from the `Command id:` line of the result that gave it. Do not read this id again.",
+         from the result that gave it. Do not read this id again.",
         "arguments that no longer parse name no id"
     );
 }
