@@ -6665,3 +6665,6 @@ fn an_attached_file_reaches_the_model_as_its_path_in_the_query_text() {
         );
     });
 }
+
+#[path = "controller_native_harness_subtask_tests.rs"]
+mod subtask_tests;
