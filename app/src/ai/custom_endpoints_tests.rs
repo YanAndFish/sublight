@@ -119,6 +119,7 @@ fn offline_legacy_endpoints_move_to_the_settings_file_at_startup() {
                 name: "model".to_owned(),
                 alias: None,
                 config_key: "legacy-config-key".to_owned(),
+                context_window: None,
             }],
             schema: CustomEndpointSchema::OpenaiChatCompletions,
         };
@@ -174,7 +175,7 @@ fn endpoint_params(url: &str, api_key: &str) -> CustomEndpointParams {
         name: "Endpoint".to_owned(),
         url: url.to_owned(),
         api_key: api_key.to_owned(),
-        models: vec![("model".to_owned(), None, None)],
+        models: vec![("model".to_owned(), None, None, None)],
         schema: CustomEndpointSchema::OpenaiChatCompletions,
     }
 }

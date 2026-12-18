@@ -135,7 +135,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 
 | 事实 | 依据 |
 |---|---|
-| 密钥存系统钥匙串，端点定义存设置文件（`agents.custom_endpoints`）；端点自带三种协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages）和模型列表。每个模型只有名字、别名和一个标识，没有上下文窗口大小 | 【读码】`crates/ai/src/api_keys.rs:89-120,414-421,659-660,740-830`、`settings/ai.rs:1528-1539` |
+| 密钥存系统钥匙串，端点定义存设置文件（`agents.custom_endpoints`）；端点自带三种协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages）和模型列表。每个模型有名字、别名和一个标识；上游没有上下文窗口大小，第 4 步给每个模型加了一个可选的 `context_window`（token 数，不填不写进设置文件，旧设置文件照旧能读） | 【读码】`crates/ai/src/api_keys.rs:89-120,414-421,659-660,740-830`、`settings/ai.rs:1528-1539` |
 | 请求里已经带着可直接用的端点信息：`custom_model_providers` 每项是 `{base_url, api_key, schema, models[{slug, config_key}]}`；所选模型的 id 就是 `config_key` | 【读码】`api_keys.rs:1124-1164`、`llms.rs:2397` |
 | 未登录时自定义端点原本整体不可用：`is_byo_endpoint_enabled` 对未登录用户返回 false，由此模型选择器不列自定义模型、设置里的添加和保存被挡、请求里不带端点。所有调用点都汇到这一个函数。**这一处已经改了**：离线时跳过"未登录即 false"，后面的工作区策略检查保留。改后模型列表里有自定义模型，选中后请求的模型 id 是它的 `config_key`，请求里带着地址、协议、模型名和密钥 | 【读码】`billing_workspace_settings.rs:184-195`、`llms.rs:1110,1400-1412`、`warp_agent_page.rs:1541-1553,5888-5913`、`api.rs:356-363`；【测试】 |
 | 门放开之后，用户在 M3 的界面上仍然走不到：添加端点的控件只在 `WarpAgent` 设置页，这一页离线时被藏；Agent 面板的模型芯片被外部代理的菜单替换或隐藏；选中了也没用，提示仍被发给外部代理。**第 1 步已改**：端点在新的设置页"Models"里添加，直连引擎的面板显示上游的模型芯片，提示按对话的引擎路由（5.3、5.9 节） | 【读码】`offline_ui.rs`、`settings_view/agent_models_page.rs`、3.6 节 |
@@ -170,6 +170,15 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 对应的功能开关 `SummarizationViaMessageReplacement` 只在 dogfood 清单里；发布构建要 cargo 特性 `summarization_via_message_replacement`，它不在默认特性里。Sublight 的构建里是关的，这条路径在本分叉从没开过 | 【读码】`crates/warp_features/src/lib.rs:1079`、`app/Cargo.toml:994` |
 | 客户端这条路径有几处单元测试（挪动后的请求记录、恢复、回退） | 【读码】`request_metadata_tests.rs:800-960`、`task_tests.rs:374`、`history_model_tests.rs:5080-5090` |
 | `/compact` 发的是 `SummarizeConversation` 输入；上下文占用显示读 `StreamFinished.conversation_usage_metadata.context_window_usage` | 【读码】`convert_to.rs:200`、`conversation.rs:2499-2532` |
+| 摘要消息能流式写入：先用 `AddMessagesToTask` 加一条正文为空、没有 `finished_duration` 的 `Summarization{ConversationSummary}`，再用 `AppendToMessageContent`（掩码 `summarization.conversation_summary.summary`）逐段追加，最后用 `UpdateTaskMessage`（掩码 `summarization.finished_duration` 和 `summarization.conversation_summary.token_count`）收尾，正文不动。每一步都重绘。掩码路径写错时静默忽略 | 【测试】7.5 节 |
+| 完成的摘要消息连同它的 `server_message_data` 随下一个请求的根任务发回；落盘、恢复后不变，恢复后照样发回。客户端不裁掉它之前的消息 | 【测试】7.5 节 |
+| "正在总结"的判定：最新一轮的最后一条输出是没完成的摘要。之后出现任何消息就不算，哪怕摘要一直没完成。总结期间打的提问进队列，置上 `finished_duration` 不放，流结束才放出 | 【测试】7.5 节 |
+| 摘要写在回写的提问之前或之后都行，任务里的次序就是写入的次序，一轮仍是一个交换（输入是提问，输出是摘要加回答）。写在回写的工具结果之后时，调用和结果都完好，恢复后不变成"已取消" | 【测试】7.5 节 |
+| 总结被 Stop 或错误卡片打断：没完成的摘要留在任务里（取消时客户端提交没关的事务，3.1 节），随下一个请求发回，恢复后还在；下一轮有输出之前一直算"正在总结"，但提问不会卡住（排队要求对话在进行中） | 【测试】7.5 节；排队条件【读码】`input.rs:14787` |
+| 用量：`context_window_usage` 取最近一次报的值，落盘、恢复后还在；不带用量的 `StreamFinished` 保留旧值；`summarized` 置真后不回落，界面上没有地方读它。`ConversationSummary.token_count` 只留在那条消息上，不影响占用 | 【测试】7.5 节 |
+| 自定义模型的 `LLMInfo.context_window` 是默认值；请求里的 `base_model_context_window_limit` 只取执行配置里的覆盖值，而且只在模型"可配置窗口"时取，自定义模型不是，所以线上值是 0 | 【测试】7.5 节；【读码】`llms.rs:2409-2428`、`execution_profiles/mod.rs:169-206` |
+| `/compact 说明` 的输入是 `SummarizeConversation{prompt}`，不带说明时 `prompt` 为空。`/compact-and` 被隐藏时整句退化成不带说明的 `/compact`，后面的提问丢失 | 【测试】7.5 节 |
+| 回退（rewind）只会把摘要连同写它的那一轮一起删掉，不会留下悬空的摘要 | 【测试】7.5 节 |
 
 ## 4. 上游服务端发给模型的内容（抓包）
 
@@ -599,6 +608,12 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 - 还缺：自定义端点的上下文窗口大小从哪来（端点定义里没有这个字段，要用就得加；执行配置里有 `context_window_limit` 一项，请求里对应 `base_model_context_window_limit`）；本机端点不返回用量时怎么估；自动触发的阈值。
 - 倾向：乙。
 - **用户 2026-12-17 定：乙，并入 M4 作第 4 步。** 摘要不放任务的不透明字段，而是写成根任务里的一条摘要消息（`Message.summarization`），界面是原生的"Conversation summarized"折叠块，压缩点就是最近一条摘要消息的位置；这要求摘要消息落盘、恢复并随下一个请求发回，是第 4 步的准入验证。`/compact` 接 `SummarizeConversation` 输入。窗口大小：端点配置里每个模型一个可选的数，不填按 256,000。自动压缩不能关：保底是上一次模型调用的输入 token 达到窗口的 90%，用户可以用新的 `/auto-compact` 命令设一个更早的 token 数，取两者中较小的；端点报"超出上下文"时压缩后重试一次。端点不报用量时按字符数估算。
+- **准入验证之后的修正（2026-12-18，事实见 3.7 节，验了什么见 7.5 节）。** 前提成立：摘要消息落盘、恢复、随下一个请求发回。四处做法随之改细：
+  - 压缩点是最近一条**已完成**的摘要消息（`finished_duration` 已置）。Stop 会留下没完成的摘要，它不算压缩点，拼模型输入时跳过。
+  - 每个流结束都带用量，出卡片结束的也带。不带的话界面保留旧值。
+  - 窗口大小由应用一侧把所选端点模型的配置值交给 harness；让自定义模型变成"可配置窗口"会带出执行配置里的窗口控件，不走这条路。**做法（第 2 个小 PR，2026-12-18）：仍用请求里已有的 `base_model_context_window_limit`，只是它的来源换了。** 上游对自定义模型恒填 0；现在组请求时（`RequestParams::new`，上游文件 3 行）调分叉的 `context_window_limit_for_model`：所选模型是某个端点的模型时填它配置的窗口（没配就不填），其余模型照旧用执行配置的值。harness 在解析端点时读这个字段，0 当作没配，按 256,000（`DEFAULT_CONTEXT_WINDOW_TOKENS`，弹窗里的说明文字也取这个常量）。比另开一个传递通道薄：请求出口处拿不到应用的上下文，另开通道要么加全局镜像，要么给请求参数加字段。这个字段是基础模型的窗口；子代理的对话不压缩，用不到它自己的窗口。从请求参数到线上的那一跳是上游没改的一行，没有端到端的测试。
+  - `/compact` 和 `/compact-and` 一起放出，只放前一个时后一个的后续提问会丢。
+  - 事件次序。`/compact`：`StreamInit` → 开事务 → 加空摘要（带 harness 的标记）→ 逐段追加 → 置完成和 token 数 → 提交 → 结束（带用量，`summarized` 为真）；失败时回滚、发一条空的 `AddMessagesToTask`、出卡片。提问之前自动压缩：同样的摘要段，然后回写提问、回答。工具结果之后自动压缩：先回写结果，再写摘要段，再回答（摘要必须在结果之后，调用和结果不能跨在压缩点两侧）。摘要写在事务里这一点靠 3.1 节的事实推出，准入测试没有带着事务测。
 
 **U9 对"套餐类"端点的态度。** 一些服务商的编码套餐发的是 API Key，但条款限定只能在指定工具里用。Sublight 不会去读别的工具的令牌，但用户可能把这类 Key 填进自定义端点。甲：文档里明确写"是否允许在第三方客户端使用由用户自己向服务商确认"，不宣传对任何套餐的支持。乙：再进一步，对已知只限定工具使用的端点地址给提示。倾向：甲。
 
@@ -709,6 +724,24 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | 实机 | `sleep 6`：出原生的确认卡片，批准后是原生命令块，状态栏先"Executing command…"后"Waiting for command to exit…"，一条读取收尾。`sleep 150`：第一条读取在发出后整 120 秒返回被打断的快照，第二条在命令结束时返回，界面上一个命令块。`read answer`（等输入的命令）：等待中点进命令块敲字，字落在代理的输入框里；提交后等待被撤掉、命令继续跑，对话空闲后再敲字进了命令、命令结束。等待中点 Stop：命令被中断，读取返回退出码 130，对话带着结果继续。命令还在跑时再发一条命令：确认卡片照出，批准后是"终端忙"，块上有一行说明 |
 
 没验的：等待中重启应用（实机没做；用一次性的探针测试看过落盘恢复：等待中存下的对话恢复出来是已取消，历史是提问加一条没有结果的读取，动作不会被重新放回去执行）；排队中的提问遇到快照结果（只读了码）；全屏程序和分页器；不响应中断的命令上点 Stop。实机的点击和键入是在窗口不在前台的情况下注入的，键盘去向这一条另有读码作依据（3.3 节）。
+
+### 7.5 第 4 步的准入验证（2026-12-18）
+
+契约测试 12 个，在 `app/src/ai/blocklist/controller_native_harness_compaction_tests.rs`，留在仓库里。测试手写服务端事件，喂给真实的控制器，看下一个请求带什么、对话显示什么、落盘恢复后是什么。事实写在 3.7 节，做法的修正写在第 6 节 U8。
+
+| 验了什么 | 结论 |
+|---|---|
+| 摘要流式写入、完成、随下一个请求发回、落盘、恢复、恢复后再发回 | 成立（压缩点的前提） |
+| 总结期间的状态和排队的提问 | 提问在流结束时按次序放出 |
+| 摘要写在提问之前、之后，写在工具结果之后 | 次序都保持；调用和结果完好 |
+| `/compact`、带说明的 `/compact` 发什么；现在的 harness 拒绝它之后还能继续提问 | 成立 |
+| `/compact-and` 的后续提问 | 等到流结束才发；命令被隐藏时后续提问丢失（所以两个命令要一起放出） |
+| 总结到一半出错误卡片、到一半 Stop | 没完成的摘要留下（所以压缩点只认已完成的） |
+| 用量的取值、落盘恢复、`summarized` | 取最近一次的值；不带用量时保留旧值（所以每个流结束都要带） |
+| 自定义模型的窗口大小能不能经请求传到 harness | 上游的取值办法不能（恒为 0）。所以改由应用一侧在组请求时填这个字段，见第 6 节 U8 |
+| 回退 | 摘要只随写它的那一轮一起删 |
+
+没验的（要跑起来的应用）："Summarizing conversation..."的状态文字；"Conversation summarized"折叠块完成和没完成时的样子，含 Stop 之后；占用项本身（离线时现在是隐藏的）；`/compact-and` 在工作区一层的处理（测试重放了它的两次调用，没有驱动它本身）；只有 `StreamFinished`、传输没断时排队的提问放不放（测试里两者紧挨着到）。
 
 ## 8. 参考 OpenCode 与上游服务端的做法
 

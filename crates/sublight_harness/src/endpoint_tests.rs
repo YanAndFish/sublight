@@ -54,6 +54,49 @@ fn picks_the_model_whose_config_key_is_selected_and_strips_every_key() {
     }
 }
 
+fn with_context_window_limit(
+    mut settings: api::request::Settings,
+    limit: u32,
+) -> api::request::Settings {
+    settings
+        .model_config
+        .as_mut()
+        .expect("the settings select a model")
+        .base_model_context_window_limit = limit;
+    settings
+}
+
+#[test]
+fn the_selected_model_has_the_context_window_the_request_carries_and_256k_without_one() {
+    let two_models = || {
+        vec![provider(
+            "https://one.example.com/v1",
+            "key-one",
+            CustomEndpointSchema::OpenaiChatCompletions,
+            &[("alpha", "k-alpha"), ("beta", "k-beta")],
+        )]
+    };
+    for (selected, limit, model, context_window) in [
+        ("k-alpha", 400_000, "alpha", 400_000),
+        ("k-beta", 32_000, "beta", 32_000),
+        ("k-beta", 0, "beta", 256_000),
+    ] {
+        let mut request = request_with(with_context_window_limit(
+            settings(two_models(), selected),
+            limit,
+        ));
+
+        let endpoint = take_selected(&mut request).unwrap();
+
+        assert_eq!(endpoint.model(), model);
+        assert_eq!(
+            endpoint.context_window(),
+            context_window,
+            "{selected} {limit}"
+        );
+    }
+}
+
 #[test]
 fn an_empty_key_means_no_key() {
     let mut request = request_with(settings(

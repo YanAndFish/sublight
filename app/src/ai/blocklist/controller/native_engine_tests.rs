@@ -194,7 +194,7 @@ fn add_endpoint(app: &mut App, pane: &Pane, url: String) {
                 name: "Local endpoint".to_owned(),
                 url,
                 api_key: String::new(),
-                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()))],
+                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()), None)],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
             ctx,
