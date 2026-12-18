@@ -76,6 +76,10 @@ SCENARIOS = {
     "reasoning": "streams reasoning_content deltas, then the echo reply",
     "tokens-<N>": "echo whose usage chunk reports prompt_tokens N whatever it was sent, like "
                   "tokens-230000 (for the share of the context window and automatic compaction)",
+    "overflow-above-<N>": "400 context_length_exceeded for any request whose input counts more than N "
+                          "tokens (the words of its messages, as the usage chunk reports them), "
+                          "compaction requests included; under that, the read-files scenario. Like "
+                          "overflow-above-6000, for a long task whose tool results overflow the context",
     "slow": "one token per second for ten minutes (for Stop)",
     "no-done": "echo without the final [DONE] line",
     "no-finish": "echo whose chunks carry no finish_reason ([DONE] is still sent)",
@@ -155,6 +159,7 @@ COMPACTION_INSTRUCTIONS = re.compile(r"The user asked for this in particular: (.
 SUMMARY_HEADING = "Summary of the earlier conversation"
 SUMMARY_QUERY_CHARS = 80
 TOKENS_PREFIX = "tokens-"
+OVERFLOW_ABOVE_PREFIX = "overflow-above-"
 
 
 class Disconnected(Exception):
@@ -287,11 +292,20 @@ def carries_summary(messages):
                for message in messages)
 
 
+def error_body(model):
+    """The status, message, type and code of the scenario's error."""
+    return ERRORS["overflow"] if input_limit(model) is not None else ERRORS[model]
+
+
 def error_applies(model, messages):
     """Whether the request gets the scenario's error body. The context-length scenarios differ in
     which requests they refuse: `overflow` refuses every one, `overflow-after-summary` answers only
-    a compaction request, and `overflow-once` answers those and anything whose input already
-    carries a summary, so a conversation is refused once and goes on after the harness compacts."""
+    a compaction request, `overflow-once` answers those and anything whose input already carries a
+    summary, so a conversation is refused once and goes on after the harness compacts, and
+    `overflow-above-<N>` refuses any whose input counts more than N tokens."""
+    limit = input_limit(model)
+    if limit is not None:
+        return counted_tokens(messages) > limit
     if model not in ERRORS:
         return False
     if model == "overflow-after-summary":
@@ -330,17 +344,34 @@ def tokens(text):
     return [word + " " for word in words[:-1]] + [words[-1]] if words else []
 
 
-def reported_prompt_tokens(model):
-    """The prompt_tokens a `tokens-<N>` model reports instead of counting the words it was sent, or
-    None for every other model. N has to be a positive whole number, so `tokens-many` and
-    `tokens-0` stay unknown models."""
-    if not isinstance(model, str) or not model.startswith(TOKENS_PREFIX):
+def counted_tokens(messages):
+    """The size of an input as this mock counts it: the words of its messages' contents."""
+    return sum(len(text_of(message.get("content")).split()) for message in messages
+               if isinstance(message, dict))
+
+
+def numbered(model, prefix):
+    """N of a model named `<prefix><N>`, or None for every other model. N has to be a positive whole
+    number, so `tokens-many` and `tokens-0` stay unknown models."""
+    if not isinstance(model, str) or not model.startswith(prefix):
         return None
-    count = model[len(TOKENS_PREFIX):]
+    count = model[len(prefix):]
     if not (count.isascii() and count.isdigit()):
         return None
-    reported = int(count)
-    return reported if reported > 0 else None
+    number = int(count)
+    return number if number > 0 else None
+
+
+def reported_prompt_tokens(model):
+    """The prompt_tokens a `tokens-<N>` model reports instead of counting the words it was sent, or
+    None for every other model."""
+    return numbered(model, TOKENS_PREFIX)
+
+
+def input_limit(model):
+    """The most tokens an `overflow-above-<N>` model takes in an input, or None for every other
+    model."""
+    return numbered(model, OVERFLOW_ABOVE_PREFIX)
 
 
 class Server(ThreadingHTTPServer):
@@ -433,11 +464,13 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.path.join(self.server.dump_dir, name), "wb") as dump:
                 dump.write(raw)
         outcome = self.respond(model, request, messages, sequence)
+        if input_limit(model) is not None:
+            outcome += f" ({counted_tokens(messages)} tokens counted)"
         self.log_request_line(model, len(messages), outcome)
 
     def respond(self, model, request, messages, sequence):
         """Answers the request and returns what happened, for the log line."""
-        if model not in SCENARIOS and reported_prompt_tokens(model) is None:
+        if model not in SCENARIOS and reported_prompt_tokens(model) is None and input_limit(model) is None:
             self.send_error_body(404, f"The model `{model}` does not exist or you do not have access to it.",
                                  "invalid_request_error", "model_not_found")
             return "404 unknown model"
@@ -448,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
         if error_applies(model, messages):
             attempt = self.server.attempt(model, messages)
             if model not in TRANSIENT_FAILURES or attempt % (TRANSIENT_FAILURES[model] + 1) != TRANSIENT_FAILURES[model]:
-                status, message, kind, code = ERRORS[model]
+                status, message, kind, code = error_body(model)
                 headers = [("retry-after", "1")] if model == "error-429" else []
                 self.send_error_body(status, message, kind, code, headers)
                 return f"{status} (attempt {attempt + 1})"
@@ -536,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             # The harness keeps only the text of a compaction reply, so no scenario calls a tool for
             # one; the transport scenarios above keep their own behaviour.
             stream_tokens(tokens(reply))
-        elif model == "read-files":
+        elif model == "read-files" or input_limit(model) is not None:
             # Only a result that closes the input is answered, so a later query calls the tool again.
             last = messages[-1] if messages else None
             closes_with_result = isinstance(last, dict) and last.get("role") == "tool"
@@ -671,8 +704,7 @@ class Handler(BaseHTTPRequestHandler):
         if model != "no-finish":
             chunk({}, finish_reason)
         if include_usage:
-            counted = sum(len(text_of(m.get("content")).split()) for m in messages if isinstance(m, dict))
-            prompt_tokens = reported_prompt_tokens(model) or counted
+            prompt_tokens = reported_prompt_tokens(model) or counted_tokens(messages)
             completion_tokens = len(reply.split())
             event({"id": completion_id, "object": "chat.completion.chunk", "created": int(time.time()),
                    "model": model, "choices": [],

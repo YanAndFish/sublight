@@ -15,6 +15,10 @@ pub(crate) struct ServerData {
     /// that the summary shortened to is estimated to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<InputUsage>,
+    /// On a summary the harness wrote: the id of the last message of the root task that its
+    /// compaction call's input held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) covers_through: Option<String>,
     /// On a tool call message: the call as the model sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model_call: Option<ModelCall>,

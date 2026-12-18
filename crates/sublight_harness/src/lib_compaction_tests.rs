@@ -8,7 +8,6 @@ use super::*;
 use crate::server_data::InputUsage;
 
 const SUMMARY: &str = "The user said hello and asked about the repository.";
-const OVERFLOW: &str = r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#;
 
 /// A text answer whose endpoint reports `prompt_tokens` input tokens.
 fn answer_using(reply: &str, prompt_tokens: u64) -> Canned {
@@ -699,8 +698,12 @@ fn an_overflow_compacts_and_calls_the_model_once_more() {
 fn a_second_overflow_ends_with_the_card() {
     let cases = [
         (
-            "the compaction call is refused",
-            vec![Canned::status(400, OVERFLOW), Canned::status(400, OVERFLOW)],
+            "every compaction call is refused",
+            vec![
+                Canned::status(400, OVERFLOW),
+                Canned::status(400, OVERFLOW),
+                Canned::status(400, OVERFLOW),
+            ],
             false,
         ),
         (
@@ -746,4 +749,420 @@ fn a_second_overflow_ends_with_the_card() {
             "{case}"
         );
     }
+}
+
+/// The size of each file the long task reads, in bytes.
+const PAGE: usize = 20_000;
+const A_ARGS: &str = r#"{"files": [{"path": "/repo/a.rs"}]}"#;
+const B_ARGS: &str = r#"{"files": [{"path": "/repo/b.rs"}]}"#;
+
+/// A file of [`PAGE`] bytes, each line `letter` repeated.
+fn page(letter: char) -> String {
+    format!("{}\n", letter.to_string().repeat(99)).repeat(PAGE / 100)
+}
+
+/// The request that returns the file at `path`, a page of `letter`, for the last call in `store`.
+fn read_returned(store: &Store, path: &str, letter: char) -> api::Request {
+    let contents = page(letter);
+    with_read_files(store.request(inputs(
+        vec![read_files_result(
+            &last_call(store),
+            &[(path, contents.as_str())],
+        )],
+        None,
+    )))
+}
+
+/// The protocol id of the last call in the root task.
+fn last_call(store: &Store) -> String {
+    store
+        .root()
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(Kind::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .expect("the root holds a call")
+}
+
+/// A long task half done: the model read a.rs, whose contents take a page, and then asked for
+/// b.rs, which the client has yet to return. The responses after those two rounds are `later`.
+fn long_task(later: Vec<Canned>) -> (Harness, Store) {
+    let mut canned = vec![
+        read_files_round("call_a", "Let me look.", A_ARGS),
+        read_files_round("call_b", "Now b.rs.", B_ARGS),
+    ];
+    canned.extend(later);
+    let harness = Harness::new(canned);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("compare a.rs and b.rs"))));
+    store.apply(&harness.run(read_returned(&store, "/repo/a.rs", 'a')));
+    (harness, store)
+}
+
+/// Refuses every later request whose body is more than `margin` bytes longer than that of the last
+/// call made so far: an endpoint whose context that call nearly filled.
+fn refuse_beyond_last_call(harness: &Harness, margin: usize) {
+    let last = harness.transport.requests().last().unwrap().body.len();
+    harness.transport.refuse_over(last + margin);
+}
+
+/// The long task once b.rs came back, a page long, to an endpoint whose context the call that asked
+/// for it nearly filled: the compaction of the whole history was refused, the one of what that call
+/// held was answered, and the model then answered "Both are read.". The responses after that are
+/// `later`.
+fn narrowly_compacted(later: Vec<Canned>) -> (Harness, Store) {
+    let mut canned = vec![summary_answer(), answer_using("Both are read.", 9_000)];
+    canned.extend(later);
+    let (harness, mut store) = long_task(canned);
+    refuse_beyond_last_call(&harness, PAGE / 2);
+    let events = harness.run(read_returned(&store, "/repo/b.rs", 'b'));
+    assert!(is_done(&events));
+    store.apply(&events);
+    (harness, store)
+}
+
+/// `narrower` is `last_answered` and then the compaction prompt.
+fn assert_asks_after(last_answered: &[Value], narrower: &[Value]) {
+    assert_eq!(narrower[..last_answered.len()], last_answered[..]);
+    assert_eq!(
+        narrower[last_answered.len()..],
+        [json!({ "role": "user", "content": prompt::compaction_prompt("") })]
+    );
+}
+
+/// The roles of `messages`, in order.
+fn roles(messages: &[Value]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_compaction_refused_as_too_long_is_made_again_on_what_the_last_answered_call_held() {
+    let (harness, mut store) = long_task(vec![
+        summary_answer(),
+        answer_using("Both are read.", 9_000),
+    ]);
+    refuse_beyond_last_call(&harness, PAGE / 2);
+
+    let events = harness.run(read_returned(&store, "/repo/b.rs", 'b'));
+    store.apply(&events);
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(
+        harness.transport.requests().len(),
+        6,
+        "the call, the compaction of the whole, the narrower one, the call again"
+    );
+    assert_asks_after(
+        &chat_messages_sent(&harness, 1),
+        &chat_messages_sent(&harness, 4),
+    );
+    assert_eq!(
+        harness.transport.bodies()[4]["tools"],
+        harness.transport.bodies()[1]["tools"]
+    );
+    let answered = chat_messages_sent(&harness, 5);
+    assert_eq!(
+        roles(&answered),
+        ["system", "user", "assistant", "tool"],
+        "{answered:#?}"
+    );
+    assert!(content(&answered[1]).starts_with("Summary of the earlier conversation"));
+    assert!(content(&answered[1]).contains(SUMMARY));
+    assert_eq!(content(&answered[2]), "Now b.rs.");
+    assert_eq!(answered[2]["tool_calls"][0]["id"], "call_b");
+    assert_eq!(answered[3]["tool_call_id"], "call_b");
+    assert!(content(&answered[3]).contains(&"b".repeat(99)));
+    assert!(
+        !serde_json::to_string(&answered)
+            .unwrap()
+            .contains(&"a".repeat(99))
+    );
+    assert_eq!(
+        lines(store.root()),
+        [
+            "query:compare a.rs and b.rs".to_owned(),
+            "output:Let me look.".to_owned(),
+            "call".to_owned(),
+            "result".to_owned(),
+            "output:Now b.rs.".to_owned(),
+            "call".to_owned(),
+            "result".to_owned(),
+            format!("summary:{SUMMARY}:finished"),
+            "output:Both are read.".to_owned(),
+        ]
+    );
+    assert!(reported(&events).summarized);
+    assert_eq!(reported(&events).context_window_usage, share(9_000));
+}
+
+#[test]
+fn a_compaction_before_the_call_that_is_refused_as_too_long_is_made_again_on_less() {
+    let (mut harness, mut store) = long_task(vec![
+        summary_answer(),
+        answer_using("Both are read.", 9_000),
+    ]);
+    refuse_beyond_last_call(&harness, PAGE / 2);
+    harness.auto_compact_tokens = Some(4_000);
+
+    let events = harness.run(read_returned(&store, "/repo/b.rs", 'b'));
+    store.apply(&events);
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(
+        harness.transport.requests().len(),
+        5,
+        "the compaction of the whole, the narrower one, the call"
+    );
+    assert_asks_after(
+        &chat_messages_sent(&harness, 1),
+        &chat_messages_sent(&harness, 3),
+    );
+    let answered = chat_messages_sent(&harness, 4);
+    assert_eq!(roles(&answered), ["system", "user", "assistant", "tool"]);
+    assert!(content(&answered[1]).contains(SUMMARY));
+    assert_eq!(answered[3]["tool_call_id"], "call_b");
+    assert_eq!(
+        lines(store.root())[4..],
+        [
+            "output:Now b.rs.".to_owned(),
+            "call".to_owned(),
+            "result".to_owned(),
+            format!("summary:{SUMMARY}:finished"),
+            "output:Both are read.".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn compact_on_a_conversation_over_the_context_keeps_the_last_answer_after_the_summary() {
+    let printed = page('c');
+    let harness = Harness::new(vec![
+        answer_using("Hello", 1_000),
+        answer_using(&printed, 6_000),
+        summary_answer(),
+        answer_using("It printed c.rs.", 6_100),
+    ]);
+    let mut store = greeted(&harness);
+    store.apply(&harness.run(store.request(later_query("print c.rs"))));
+    refuse_beyond_last_call(&harness, PAGE / 2);
+
+    let events = harness.run(store.request(summarize_input("")));
+    store.apply(&events);
+    harness.transport.refuse_over(usize::MAX);
+    harness.run(store.request(later_query("what did it print?")));
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(
+        harness.transport.requests().len(),
+        5,
+        "the compaction of the whole, the narrower one, the next call"
+    );
+    let last_answered = chat_messages_sent(&harness, 1);
+    let narrower = chat_messages_sent(&harness, 3);
+    let (asked, settled) = narrower.split_last().unwrap();
+    let (query, before) = last_answered.split_last().unwrap();
+    assert_eq!(settled, before);
+    assert!(content(asked).starts_with(content(query)));
+    assert!(content(asked).ends_with(&prompt::compaction_prompt("")));
+    assert_eq!(
+        lines(store.root()),
+        [
+            "query:say hello".to_owned(),
+            "output:Hello".to_owned(),
+            "query:print c.rs".to_owned(),
+            format!("output:{printed}"),
+            format!("summary:{SUMMARY}:finished"),
+        ]
+    );
+    let after = *records(store.root()).last().unwrap();
+    assert!(after.estimated);
+    assert!(
+        after.tokens > (PAGE / 4) as u64,
+        "the answer that stays after the summary counts: {after:?}"
+    );
+    assert!(reported(&events).summarized);
+    assert_eq!(reported(&events).context_window_usage, share(after.tokens));
+    let next = chat_messages_sent(&harness, 4);
+    assert_eq!(roles(&next), ["system", "user", "assistant", "user"]);
+    assert!(content(&next[1]).starts_with("Summary of the earlier conversation"));
+    assert!(!content(&next[1]).contains("print c.rs"));
+    assert_eq!(content(&next[2]), printed);
+    assert!(content(&next[3]).ends_with("what did it print?"));
+}
+
+#[test]
+fn nothing_but_the_compaction_point_to_compact_ends_with_the_card() {
+    let refused_twice = || [Canned::status(400, OVERFLOW), Canned::status(400, OVERFLOW)];
+
+    let mut canned = vec![
+        Canned::sse(&[
+            call_pieces(&[(Some(0), Some("call_a"), Some("read_files"), Some(A_ARGS))]),
+            finish("tool_calls"),
+            usage(240_000, 5),
+        ]),
+        summary_answer(),
+        read_files_round("call_b", "Now b.rs.", B_ARGS),
+    ];
+    canned.extend(refused_twice());
+    let round_after_the_point = Harness::new(canned);
+    let mut after_the_point = Store::default();
+    after_the_point
+        .apply(&round_after_the_point.run(with_read_files(first_request("compare a.rs and b.rs"))));
+    after_the_point.apply(&round_after_the_point.run(read_returned(
+        &after_the_point,
+        "/repo/a.rs",
+        'a',
+    )));
+    let b_returned = read_returned(&after_the_point, "/repo/b.rs", 'b');
+
+    let mut canned = vec![
+        answer_using("Hello", 64_000),
+        Canned::status(400, OVERFLOW),
+        summary_answer(),
+        Canned::status(400, OVERFLOW),
+    ];
+    canned.extend(refused_twice());
+    let nothing_answered = Harness::new(canned);
+    let mut none_since = greeted(&nothing_answered);
+    none_since.apply(&nothing_answered.run(none_since.request(later_query("what is in /repo?"))));
+    let again = none_since.request(later_query("again"));
+
+    let cases = [
+        (
+            "the last answered round follows the compaction point",
+            round_after_the_point,
+            after_the_point,
+            b_returned,
+            "result",
+        ),
+        (
+            "no call was answered since the compaction point",
+            nothing_answered,
+            none_since,
+            again,
+            "query:again",
+        ),
+    ];
+    for (case, harness, mut store, request, written_back) in cases {
+        let before = lines(store.root());
+        assert_eq!(
+            before
+                .iter()
+                .filter(|line| line.starts_with("summary:"))
+                .count(),
+            1,
+            "{case}"
+        );
+        let sent = harness.transport.requests().len();
+
+        let events = harness.run(request);
+        store.apply(&events);
+
+        assert_eq!(card(&events).code, "context_overflow", "{case}");
+        assert_eq!(
+            harness.transport.requests().len(),
+            sent + 2,
+            "the call and the compaction of the whole: {case}"
+        );
+        assert_eq!(
+            transaction_actions(&events),
+            ["begin", "rollback"],
+            "{case}"
+        );
+        assert_eq!(
+            lines(store.root()),
+            [before, vec![written_back.to_owned()]].concat(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_narrower_compaction_refused_as_well_ends_with_the_card_once() {
+    let (harness, mut store) = long_task(Vec::new());
+    // Less than the compaction prompt takes.
+    refuse_beyond_last_call(&harness, 1_000);
+    let before = lines(store.root());
+
+    let events = harness.run(read_returned(&store, "/repo/b.rs", 'b'));
+    store.apply(&events);
+
+    let card = card(&events);
+    assert_eq!(card.code, "context_overflow");
+    assert!(action_names(card).is_empty());
+    assert_eq!(
+        harness.transport.requests().len(),
+        5,
+        "the call, the compaction of the whole, the narrower one"
+    );
+    assert_eq!(transaction_actions(&events), ["begin", "rollback"]);
+    assert_eq!(
+        lines(store.root()),
+        [before, vec!["result".to_owned()]].concat()
+    );
+    assert!(!reported(&events).summarized);
+}
+
+#[test]
+fn after_a_narrower_compaction_the_next_input_extends_it_and_a_restore_rebuilds_it() {
+    let (harness, store) = narrowly_compacted(vec![
+        answer_using("b.rs is longer.", 9_100),
+        answer_using("b.rs is longer.", 9_100),
+    ]);
+
+    harness.run(with_read_files(
+        store.request(later_query("which is longer?")),
+    ));
+    harness.run(with_read_files(
+        store.restored().request(later_query("which is longer?")),
+    ));
+
+    let next = chat_messages_sent(&harness, 6);
+    assert_extends(&chat_messages_sent(&harness, 5), &next);
+    assert_eq!(
+        next[4],
+        json!({ "role": "assistant", "content": "Both are read." })
+    );
+    assert!(content(&next[5]).ends_with("which is longer?"));
+    assert_eq!(
+        chat_messages_sent(&harness, 7),
+        next,
+        "a restore rebuilds it"
+    );
+}
+
+#[test]
+fn a_later_compaction_covers_the_summary_and_what_followed_it() {
+    const SECOND_SUMMARY: &str = "Both files were read, and b.rs is the longer.";
+    let (harness, mut store) = narrowly_compacted(vec![
+        answer_using("b.rs is longer.", 9_100),
+        answer(&[SECOND_SUMMARY]),
+        answer_using("You are welcome.", 100),
+    ]);
+    store.apply(&harness.run(with_read_files(
+        store.request(later_query("which is longer?")),
+    )));
+
+    let compact = harness.run(with_read_files(store.request(summarize_input(""))));
+    store.apply(&compact);
+    harness.run(with_read_files(store.request(later_query("thanks"))));
+
+    assert!(is_done(&compact));
+    assert_eq!(harness.transport.requests().len(), 9);
+    let compaction = serde_json::to_string(&chat_messages_sent(&harness, 7)).unwrap();
+    assert!(compaction.contains(SUMMARY));
+    assert!(compaction.contains(&"b".repeat(99)));
+    assert!(compaction.contains("which is longer?"));
+    let after = chat_messages_sent(&harness, 8);
+    assert_eq!(roles(&after), ["system", "user"], "{after:#?}");
+    assert!(content(&after[1]).contains(SECOND_SUMMARY));
+    assert!(!content(&after[1]).contains(SUMMARY));
+    assert!(!content(&after[1]).contains(&"b".repeat(99)));
+    assert!(content(&after[1]).ends_with("thanks"));
 }

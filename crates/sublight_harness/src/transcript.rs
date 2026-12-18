@@ -46,9 +46,8 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// together with their results.
 ///
 /// From a compaction point on (see [`compaction`]), the input is the system message, the user
-/// message that carries the summary and the environment the latest input before it recorded, the
-/// queries that the summary's request wrote back ahead of it, which the summary does not cover, and
-/// then the messages after it.
+/// message that carries the summary and the environment the latest input it covers recorded, and
+/// then the messages after the last one it covers, the summary excepted, in history order.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
     alternate(walked(system_prompt, history))
 }
@@ -186,18 +185,14 @@ fn walked(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
 }
 
 /// The user message that carries the summary at the compaction point of `history`, if it has one,
-/// and the messages of `history` that the model input holds as they are: those after the point and
-/// the queries the summary's request wrote back ahead of it, or else all of them.
+/// and the messages of `history` that the model input holds as they are: those the summary does not
+/// cover, or else all of them.
 fn compacted(history: &[api::Message]) -> (Option<UserContent>, Vec<&api::Message>) {
     let Some(at) = compaction::point(history) else {
         return (None, history.iter().collect());
     };
-    let point = &history[at];
-    let (kept, covered): (Vec<_>, Vec<_>) = history[..at].iter().partition(|message| {
-        message.request_id == point.request_id
-            && matches!(message.message, Some(Kind::UserQuery(_)))
-    });
-    let context = covered
+    let end = compaction::covered_end(history, at);
+    let context = history[..end]
         .iter()
         .rev()
         .find_map(|message| match &message.message {
@@ -205,11 +200,11 @@ fn compacted(history: &[api::Message]) -> (Option<UserContent>, Vec<&api::Messag
             Some(Kind::ToolCallResult(result)) => result.context.as_ref(),
             _ => None,
         });
-    let text = compaction::summary(point).unwrap_or_default();
+    let text = compaction::summary(&history[at]).unwrap_or_default();
     let summary = prompt::summary_message(text, context);
     (
         Some(summary),
-        kept.into_iter().chain(&history[at + 1..]).collect(),
+        history[end..at].iter().chain(&history[at + 1..]).collect(),
     )
 }
 

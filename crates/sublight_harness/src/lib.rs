@@ -98,7 +98,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// then ends the stream; before a model call whose input is projected to reach the threshold
 /// (`min(HarnessEnv::auto_compact_tokens, 90% of the context window)`); and once, followed by the
 /// call again, when the endpoint refuses a call as too long for its context before any output. The
-/// queries the request wrote back stay out of the summary and follow it as they are. Each main
+/// queries the request wrote back stay out of the summary and follow it as they are. A compaction
+/// call the endpoint refuses as too long before any output is made once more on what the input of
+/// the main model's last answered call held, when that holds more than the compaction point; the
+/// messages its round stored and everything after them follow the summary as they are. Each main
 /// model call that a round keeps records the size of its input on the round's last message, and
 /// every stream finishes with the share of the window the latest record takes.
 ///
@@ -230,15 +233,18 @@ pub fn run(
                     Compaction::Requested(instructions) => instructions.as_str(),
                     Compaction::Auto => "",
                 };
-                let covered: Vec<_> = history
+                let asked = prompt::compaction_prompt(instructions);
+                // The queries this request wrote back, which it wrote last, stay out of the
+                // summary.
+                let mut covered = history
                     .iter()
-                    .filter(|message| query_request(message) != Some(stamp.request_id.as_str()))
-                    .cloned()
-                    .collect();
+                    .position(|message| query_request(message) == Some(stamp.request_id.as_str()))
+                    .unwrap_or(history.len());
+                let mut narrower = compaction::last_answered_input(&history);
                 let mut input = transcript::compaction_messages(
                     system_prompt.clone(),
-                    &covered,
-                    prompt::compaction_prompt(instructions),
+                    &history[..covered],
+                    asked.clone(),
                 );
                 let (mut summary, opening) = SummaryWriter::open(task_stamp.clone());
                 for action in opening {
@@ -285,6 +291,22 @@ pub fn run(
                         input = without_images;
                         continue;
                     }
+                    if let Err(Failure::ContextOverflow { .. }) = &outcome
+                        && !streamed
+                        && let Some(answered) = narrower.take()
+                    {
+                        log::info!(
+                            "The model endpoint refused the compaction input as too long for its \
+                             context; compacting what its last answered call held"
+                        );
+                        covered = answered;
+                        input = transcript::compaction_messages(
+                            system_prompt.clone(),
+                            &history[..covered],
+                            asked.clone(),
+                        );
+                        continue;
+                    }
                     if responded && let Some(init) = take_pin(&mut pending_pin, &*env.ids) {
                         yield init;
                     }
@@ -312,19 +334,23 @@ pub fn run(
                     .map(|used| used.output)
                     .filter(|&tokens| tokens > 0)
                     .unwrap_or_else(|| usage::text_tokens(summary.text()));
-                history.push(summary.finished(i32::try_from(token_count).unwrap_or(i32::MAX)));
+                let mut data = ServerData {
+                    covers_through: history[..covered].last().map(|message| message.id.clone()),
+                    ..Default::default()
+                };
+                let mut finished_summary =
+                    summary.finished(i32::try_from(token_count).unwrap_or(i32::MAX));
+                finished_summary.server_message_data = data.encode();
+                history.push(finished_summary);
                 messages = transcript::chat_messages(system_prompt.clone(), &history);
                 let estimate = usage::estimate(&messages, &definitions);
+                data.usage = Some(InputUsage {
+                    tokens: estimate,
+                    estimated: true,
+                    estimate,
+                });
                 let stored = history.last_mut().expect("the summary was just added");
-                stored.server_message_data = ServerData {
-                    usage: Some(InputUsage {
-                        tokens: estimate,
-                        estimated: true,
-                        estimate,
-                    }),
-                    ..Default::default()
-                }
-                .encode();
+                stored.server_message_data = data.encode();
                 for action in summary.finish(stored) {
                     yield events::action(action);
                 }

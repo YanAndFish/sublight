@@ -88,10 +88,20 @@ pub(crate) fn record(reported: Option<Usage>, estimate: u64) -> InputUsage {
 
 /// The latest record in `history` from its compaction point on: the inputs before it are gone.
 pub(crate) fn latest(history: &[api::Message]) -> Option<InputUsage> {
-    history[compaction::point(history).unwrap_or(0)..]
+    ServerData::read(&history[latest_at(history)?].server_message_data).usage
+}
+
+/// The position in `history` of the message that holds its [`latest`] record.
+pub(crate) fn latest_at(history: &[api::Message]) -> Option<usize> {
+    let from = compaction::point(history).unwrap_or(0);
+    history[from..]
         .iter()
-        .rev()
-        .find_map(|message| ServerData::read(&message.server_message_data).usage)
+        .rposition(|message| {
+            ServerData::read(&message.server_message_data)
+                .usage
+                .is_some()
+        })
+        .map(|at| from + at)
 }
 
 /// The input tokens of a model call on `history` whose input is estimated at `estimate`: those of

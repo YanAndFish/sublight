@@ -1,9 +1,11 @@
-//! Replacing old history with a summary. A compaction call sends the main model its input with one
-//! more user message, the compaction prompt; what it writes back streams into a summary message in
-//! the root task, which the client shows as the conversation summarized. The latest finished summary
-//! is the compaction point: later model inputs start from it (see
-//! [`transcript::chat_messages`](crate::transcript::chat_messages)). The client keeps the whole
-//! history, and a summary that was never finished, as a Stop leaves one, is no point.
+//! Replacing old history with a summary. A compaction call sends the main model its input on the
+//! first messages of the root task with one more user message, the compaction prompt; what it
+//! writes back streams into a summary message in the root task, which the client shows as the
+//! conversation summarized, and the summary names the last message it covers. The latest finished
+//! summary is the compaction point: later model inputs start from it, followed by the messages it
+//! does not cover (see [`transcript::chat_messages`](crate::transcript::chat_messages)). The client
+//! keeps the whole history, and a summary that was never finished, as a Stop leaves one, is no
+//! point.
 
 use api::client_action::{
     Action, AppendToMessageContent, BeginTransaction, CommitTransaction, RollbackTransaction,
@@ -16,6 +18,8 @@ use prost_types::FieldMask;
 use warp_multi_agent_api as api;
 
 use crate::events::{self, Stamp};
+use crate::server_data::ServerData;
+use crate::usage;
 
 const SUMMARY_TEXT_PATH: &str = "summarization.conversation_summary.summary";
 const FINISHED_PATHS: [&str; 3] = [
@@ -37,6 +41,45 @@ pub(crate) fn point(history: &[api::Message]) -> Option<usize> {
     history
         .iter()
         .rposition(|message| summary(message).is_some())
+}
+
+/// Where the messages that the summary at `at` in `history` covers end: after the last message its
+/// compaction call held, or at the summary when it does not name that message.
+pub(crate) fn covered_end(history: &[api::Message], at: usize) -> usize {
+    ServerData::read(&history[at].server_message_data)
+        .covers_through
+        .and_then(|id| history[..at].iter().rposition(|message| message.id == id))
+        .map_or(at, |last| last + 1)
+}
+
+/// How many of the first messages of `history` the input of the latest main-model call answered
+/// since the compaction point held: those before the first message that call's round stored.
+/// `None` when no call was answered since the point, or when those messages hold nothing a summary
+/// would cover but the point.
+pub(crate) fn last_answered_input(history: &[api::Message]) -> Option<usize> {
+    let recorded_at = usage::latest_at(history)?;
+    let recorded = &history[recorded_at];
+    if summary(recorded).is_some() {
+        return None;
+    }
+    // The record sits on the round's last text or reasoning message, or on its first call when it
+    // stored neither, so the round's messages before it are its text and reasoning.
+    let start = history[..recorded_at]
+        .iter()
+        .rposition(|message| {
+            message.request_id != recorded.request_id
+                || !matches!(
+                    message.message,
+                    Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_))
+                )
+        })
+        .map_or(0, |before| before + 1);
+    let input = &history[..start];
+    let uncovered = match point(input) {
+        Some(at) => input.len() - covered_end(input, at) - 1,
+        None => input.len(),
+    };
+    (uncovered > 0).then_some(start)
 }
 
 /// The text of `message` when it is a finished conversation summary.

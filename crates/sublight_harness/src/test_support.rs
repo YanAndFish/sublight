@@ -68,6 +68,9 @@ pub(crate) const BASE_URL: &str = "http://127.0.0.1:8123/v1";
 pub(crate) const MODEL: &str = "test-model";
 pub(crate) const CONFIG_KEY: &str = "config-key-1";
 pub(crate) const PRODUCT: &str = "TestProduct";
+/// The body of a 400 that refuses an input as too long for the model's context.
+pub(crate) const OVERFLOW: &str =
+    r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#;
 
 #[derive(Clone)]
 pub(crate) enum Canned {
@@ -138,6 +141,8 @@ pub(crate) struct FakeTransport {
     requests: Mutex<Vec<HttpRequest>>,
     open_bodies: Arc<AtomicUsize>,
     dropped_bodies: Arc<AtomicUsize>,
+    /// The longest body, in bytes, that is not refused as too long for the model's context.
+    longest_body: AtomicUsize,
 }
 
 impl FakeTransport {
@@ -148,7 +153,14 @@ impl FakeTransport {
             requests: Mutex::default(),
             open_bodies: Arc::default(),
             dropped_bodies: Arc::default(),
+            longest_body: AtomicUsize::new(usize::MAX),
         })
+    }
+
+    /// From now on, answers each request whose body is longer than `bytes` with a 400 that
+    /// refuses it as too long for the model's context, without taking a canned response.
+    pub(crate) fn refuse_over(&self, bytes: usize) {
+        self.longest_body.store(bytes, Ordering::SeqCst);
     }
 
     pub(crate) fn requests(&self) -> Vec<HttpRequest> {
@@ -183,13 +195,17 @@ impl Drop for DropFlag {
 #[async_trait]
 impl Transport for FakeTransport {
     async fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let too_long = request.body.len() > self.longest_body.load(Ordering::SeqCst);
         self.requests.lock().unwrap().push(request);
-        let canned = self
-            .canned
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("the test canned a response for every request");
+        let canned = if too_long {
+            Canned::status(400, OVERFLOW)
+        } else {
+            self.canned
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the test canned a response for every request")
+        };
         match canned {
             Canned::Error(error) => Err(error),
             Canned::Hang => futures::future::pending().await,
