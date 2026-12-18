@@ -51,8 +51,8 @@ non-interactive, such as `--yes`. When a command has to be answered or driven wh
 as a prompt you can answer, a REPL, a debugger, an editor or any program with a text interface, \
 set `interactive` to true and say in `task` what is to be done inside it. The command then runs \
 with an agent at its side that reads its output and types into it for that task, and the call \
-returns when the command has ended or the task is done. A password or any other secret is entered \
-by the user: the command is handed to them at that point.
+returns when the command has ended. A password or any other secret is entered by the user: the \
+command is handed to them at that point.
 - Avoid pagers: pass the flag that turns them off, such as `git --no-pager log`, or pipe the output \
 to `cat`. Set `uses_pager` only for a command that would open a pager all the same. Its output is \
 then piped through `cat`, and the exit code you get back is that of the pipe, not of the command.
@@ -60,10 +60,11 @@ then piped through `cat`, and the exit code you get back is that of the pipe, no
 as a build or a test run.
 - The call returns when the command ends. A command still running after \
 `expected_duration_seconds` is looked at more closely: while it makes progress the wait goes on, \
-and when it is stuck it is cancelled, and the result says which input was sent to it. The call can \
-also return while the command is still running, such as a server that is up; the result then \
-gives the command id. While that command runs the terminal is busy and will not run another \
-command: check on it with `read_command_output` rather than sending it again.
+and when it is stuck it is cancelled. The result then lists the input that was sent to the command.
+- A command that keeps running, such as a server or a watcher, holds the terminal, and this call \
+does not return while it runs. When you need such a program running while you go on working, start \
+it in the background with its output sent to a file, such as `npm run dev > dev.log 2>&1 &`, and \
+read the file.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
 `cat`, `grep` or `find`. For changing files, prefer `edit_files` and `create_file` when you have \
 them, since the user reviews those changes. Edit with a command only where a command is the better \
@@ -106,7 +107,8 @@ fn parameters() -> Value {
             "uses_pager": {
                 "type": "boolean",
                 "description": "True only for a command that would open a pager such as `less` \
-                                even with the flags you give it. Defaults to false."
+                                even with the flags you give it. Defaults to false. Ignored with \
+                                `interactive`."
             },
             "expected_duration_seconds": {
                 "type": "integer",
@@ -123,8 +125,9 @@ fn parameters() -> Value {
             "task": {
                 "type": "string",
                 "description": "With `interactive`: what is to be done inside the running command \
-                                and when that counts as done. Say whether the command is to be \
-                                left running at the end."
+                                and when that counts as done. The command is ended once the task \
+                                is done, unless you say that it is to stay open for the user; the \
+                                call then does not return until the user ends it."
             }
         },
         "required": ["command"]
@@ -144,10 +147,11 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         Some(_) => return Err("`uses_pager` must be true or false".to_owned()),
     };
     expected_duration_seconds(arguments)?;
-    interaction(arguments)?;
+    // A command piped through `cat` has no terminal to drive.
+    let interactive = interaction(arguments)?.is_some();
     Ok(Action::RunShellCommand(RunShellCommand {
         command,
-        uses_pager,
+        uses_pager: uses_pager && !interactive,
         // The model's own word on risk is never sent: with a command marked safe, a profile that
         // lets the agent decide runs everything outside the denylist without asking.
         is_risky: true,
@@ -342,12 +346,12 @@ pub(crate) fn closed_text(
         Ending::Ended(finished) => command_results::finished(finished),
         Ending::Gone(error) => read_failed(error.as_ref(), &format!(" `{command_id}`")),
         Ending::Unseen => format!(
-            "The command started and this call waited for it, but the wait stopped before the \
-             command was seen to end, for example because the user took the command over or \
-             stopped it, or the app restarted. The command `{command_id}` may have ended, or it may \
-             still be running. Before you rely on either, check with `read_command_output` with \
-             `command_id` `{command_id}` and `wait_seconds` 0. After a restart, that read reports \
-             that no command has this id."
+            "The command started, but this call stopped watching it before it was seen to end, \
+             for example because the user took the command over or stopped it, or the app \
+             restarted. The command `{command_id}` may have ended, or it may still be running. \
+             Before you rely on either, check with `read_command_output` with `command_id` \
+             `{command_id}` and `wait_seconds` 0. After a restart, that read reports that no \
+             command has this id."
         ),
     };
     edited + &text
@@ -367,22 +371,20 @@ fn still_running_after(
     waited + &command_results::still_running(snapshot)
 }
 
-/// The text of a wait whose read could not tell how the command ended: `error` is what the read
-/// returned, `None` for no result, and `id` names the command after a space, or is empty.
+/// The text of a command whose read could not tell how it ended: `error` is what the read returned,
+/// `None` for no result, and `id` names the command after a space, or is empty.
 fn read_failed(error: Option<&ShellCommandError>, id: &str) -> String {
     let unknown_end = "Whether and how it ended is unknown.";
     match error.map(|error| &error.r#type) {
         Some(Some(ReadError::CommandNotFound(()))) => format!(
-            "Error: this call waited for the command to end, and then the terminal no longer had \
-             a command with the id{id}. {unknown_end} Do not read this id again."
+            "Error: the command started, and then the terminal no longer had a command with the \
+             id{id}. {unknown_end} Do not read this id again."
         ),
         Some(None) => format!(
-            "Error: this call waited for the command to end, and then its output could not be \
-             read. {unknown_end}"
+            "Error: the command started, and then its output could not be read. {unknown_end}"
         ),
         None => format!(
-            "Error: this call waited for the command to end, and then the read returned no \
-             result. {unknown_end}"
+            "Error: the command started, and then a read of it returned no result. {unknown_end}"
         ),
     }
 }

@@ -537,9 +537,8 @@ fn a_write_whose_result_is_an_error_closes_the_subtask_as_gone() {
     );
     let payload = closing_payload(&events);
     assert_eq!(payload["outcome"], "gone");
-    let gone = "Error: this call waited for the command to end, and then the terminal no longer had \
-                a command with the id `blk-1`. Whether and how it ended is unknown. Do not read \
-                this id again.";
+    let gone = "Error: the command started, and then the terminal no longer had a command with the \
+                id `blk-1`. Whether and how it ended is unknown. Do not read this id again.";
     assert_eq!(
         payload["result"], gone,
         "a write that never reached the command is not listed as input"

@@ -145,6 +145,23 @@ fn the_command_and_the_pager_flag_go_out_as_given() {
 }
 
 #[test]
+fn an_interactive_command_is_never_piped_through_a_pager() {
+    let pager = |arguments: Value| parsed(arguments.clone()).unwrap().uses_pager;
+
+    assert!(!pager(json!({
+        "command": "git log",
+        "uses_pager": true,
+        "interactive": true,
+        "task": "Show the first page, then quit."
+    })));
+    assert!(pager(json!({
+        "command": "git log",
+        "uses_pager": true,
+        "interactive": false
+    })));
+}
+
+#[test]
 fn malformed_arguments_say_what_is_wrong() {
     let cases = [
         (json!({}), "`command` is missing"),
@@ -474,21 +491,20 @@ fn a_wait_whose_read_failed_says_how_the_command_ended_is_unknown() {
     }));
     assert_eq!(
         waited(Some(&not_found)),
-        "Error: this call waited for the command to end, and then the terminal no longer had a \
-         command with the id `blk-1`. Whether and how it ended is unknown. Do not read this id \
-         again."
+        "Error: the command started, and then the terminal no longer had a command with the id \
+         `blk-1`. Whether and how it ended is unknown. Do not read this id again."
     );
     let unreadable = read(Read::Error(api::ShellCommandError { r#type: None }));
     assert_eq!(
         waited(Some(&unreadable)),
-        "Error: this call waited for the command to end, and then its output could not be read. \
-         Whether and how it ended is unknown."
+        "Error: the command started, and then its output could not be read. Whether and how it \
+         ended is unknown."
     );
     let empty = Outcome::ReadShellCommandOutput(api::ReadShellCommandOutputResult::default());
     assert_eq!(
         waited(Some(&empty)),
-        "Error: this call waited for the command to end, and then the read returned no result. \
-         Whether and how it ended is unknown."
+        "Error: the command started, and then a read of it returned no result. Whether and how \
+         it ended is unknown."
     );
 }
 

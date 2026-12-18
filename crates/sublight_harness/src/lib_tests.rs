@@ -3855,10 +3855,10 @@ fn only_tool_text(harness: &Harness) -> String {
     result["content"].as_str().unwrap().to_owned()
 }
 
-const UNSEEN: &str = "The command started and this call waited for it, but the wait stopped before \
-                      the command was seen to end, for example because the user took the command \
-                      over or stopped it, or the app restarted. The command `blk-1` may have \
-                      ended, or it may still be running. Before you rely on either, check with \
+const UNSEEN: &str = "The command started, but this call stopped watching it before it was seen to \
+                      end, for example because the user took the command over or stopped it, or \
+                      the app restarted. The command `blk-1` may have ended, or it may still be \
+                      running. Before you rely on either, check with \
                       `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0. After \
                       a restart, that read reports that no command has this id.";
 
@@ -4356,9 +4356,8 @@ fn a_command_gone_from_the_terminal_closes_its_subtask_and_reaches_the_model_as_
     assert_eq!(closing_payload(&events)["outcome"], "gone");
     assert_eq!(
         only_tool_text(&harness),
-        "Error: this call waited for the command to end, and then the terminal no longer had a \
-         command with the id `blk-1`. Whether and how it ended is unknown. Do not read this id \
-         again."
+        "Error: the command started, and then the terminal no longer had a command with the id \
+         `blk-1`. Whether and how it ended is unknown. Do not read this id again."
     );
 }
 

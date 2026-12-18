@@ -22,12 +22,11 @@ pub(super) const TOOL: Tool = Tool {
     no_result,
 };
 
-const DESCRIPTION: &str = "Reads the output of a command that was still running when \
-`run_shell_command` returned, and waits for it to end.
+const DESCRIPTION: &str = "Reads the output of a command that may still be running in the \
+terminal, and waits for it to end.
 
 Usage:
-- `command_id` is the id on the `Command id:` line of the result that said the command was still \
-running.
+- `command_id` is the command's id as a result gave it, on a `Command id:` line or in its text.
 - Leave out `wait_seconds` to wait until the command ends, for up to 120 seconds. If it is still \
 running then, you get its output so far and can call this tool again to keep waiting.
 - `wait_seconds: 0` returns the output so far at once. Any other number waits up to that many \
@@ -46,8 +45,8 @@ fn parameters() -> Value {
         "properties": {
             "command_id": {
                 "type": "string",
-                "description": "The id from the `Command id:` line of the result that said the \
-                                command was still running."
+                "description": "The command's id, from the `Command id:` line or the text of \
+                                the result that gave it."
             },
             "wait_seconds": {
                 "type": "integer",

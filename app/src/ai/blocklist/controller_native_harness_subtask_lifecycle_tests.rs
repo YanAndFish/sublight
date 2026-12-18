@@ -709,8 +709,8 @@ fn a_wait_resumed_after_a_restart_restores_only_the_interrupted_turn_as_cancelle
         let (result, _) = tool_result_and_after(&pane.model_input(0));
         assert!(
             result.starts_with(
-                "Error: this call waited for the command to end, and then the terminal no longer \
-                 had a command with the id"
+                "Error: the command started, and then the terminal no longer had a command with \
+                 the id"
             ),
             "{result}"
         );

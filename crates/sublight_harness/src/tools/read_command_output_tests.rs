@@ -56,7 +56,7 @@ fn the_model_sees_a_command_id_and_an_optional_wait() {
 #[test]
 fn the_description_says_where_the_id_comes_from_and_what_each_wait_does() {
     for needed in [
-        "the id on the `Command id:` line",
+        "as a result gave it, on a `Command id:` line or in its text",
         "Leave out `wait_seconds` to wait until the command ends, for up to 120 seconds",
         "`wait_seconds: 0` returns the output so far at once",
         "120 at most, and returns as soon as the command ends",
