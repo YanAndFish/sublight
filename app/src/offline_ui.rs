@@ -570,6 +570,15 @@ pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool 
             .is_some()
 }
 
+/// Whether asking the agent about a block or a selection in the pane `terminal_view_id` switches
+/// its input to agent mode where the input is locked to the shell, so that Enter sends the next
+/// prompt to the agent with what was attached. The input is left unlocked, since a locked agent
+/// input is refused outside the agent view; with autodetection off it stays in agent mode until
+/// the prompt is sent or Esc is pressed. The external agent takes no attached context.
+pub fn ask_switches_input_to_agent(terminal_view_id: EntityId, app: &AppContext) -> bool {
+    is_offline() && !agent_takes_text_only(Some(terminal_view_id), app)
+}
+
 /// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
 /// pane stops [offering attachments](offers_attachments), and says so in a toast. Otherwise they
 /// would stay in the input and be dropped from the next prompt without a word.
@@ -778,6 +787,10 @@ mod cards_tests;
 #[cfg(test)]
 #[path = "offline_ui_profiles_tests.rs"]
 mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_ask_tests.rs"]
+mod ask_tests;
 
 #[cfg(test)]
 #[path = "offline_ui_test_util.rs"]
