@@ -7,6 +7,7 @@
 
 mod cards;
 mod chat_completions;
+mod command_session;
 pub mod endpoint;
 mod env;
 mod events;
@@ -34,6 +35,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
+use command_session::{CommandSession, Decision};
 use endpoint::{ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
@@ -45,7 +47,6 @@ use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
-use wait::Hop;
 use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
@@ -79,8 +80,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// them, is withdrawn from the task, and the model is told what was wrong and called again, a
 /// bounded number of times; after the last such round, a card says why nothing ran.
 ///
-/// A request whose results say a command the model ran is still running is answered with a read
-/// of that command and no model call, while the time the model expected it to take lasts.
+/// A command the model ran that comes back still running goes on under a CLI subtask, which the
+/// client shows as monitored by an agent: the harness reads it there without a model call while the
+/// time the model expected it to take lasts, and closes the subtask before the model hears how it
+/// came out. The model is not called while the subtask is open.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the request was answered, the model is called once
@@ -106,17 +109,14 @@ pub fn run(
             .as_deref()
             .is_some_and(is_harness_conversation);
         let offered = tools::offered(&turn.supported_tools);
-        let can_read_output = turn
-            .supported_tools
-            .contains(&(api::ToolType::ReadShellCommandOutput as i32));
-        let (opening, opened) = open(turn, &env);
+        let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
         }
         let Opened {
             stamp,
             history,
-            hop,
+            next,
             shell,
         } = match opened {
             Ok(opened) => opened,
@@ -125,15 +125,12 @@ pub fn run(
                 return;
             }
         };
-        if let Some(hop) = hop.filter(|_| can_read_output) {
-            log::debug!(
-                "Waiting up to {} s for command {} without a model call",
-                hop.wait.hop_seconds,
-                hop.command_id
-            );
-            yield events::action(events::wait_read(hop, &stamp));
-            yield events::finished(Finish::Done, Vec::new());
-            return;
+        match next {
+            Next::CallModel => {}
+            Next::Finish => {
+                yield events::finished(Finish::Done, Vec::new());
+                return;
+            }
         }
         let card_context = CardContext {
             host: endpoint.host(),
@@ -414,7 +411,7 @@ pub fn refuse(
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
         log::debug!("Refusing a request: {error}");
-        let (opening, opened) = open(Turn::from_request(request), &env);
+        let (opening, opened) = open(Turn::from_request(request), &env, Reply::Refuse);
         for event in opening {
             yield event;
         }
@@ -448,21 +445,40 @@ struct Opened {
     stamp: Stamp,
     /// The root task's messages, the written-back inputs included.
     history: Vec<api::Message>,
-    /// The read to send in place of a model call, while a command is waited for.
-    hop: Option<Hop>,
+    next: Next,
     shell: ShellKind,
 }
 
-/// Builds the opening events for `turn` and either the context for the model call or a refusal.
-fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+/// What the stream does once its opening actions are out.
+enum Next {
+    /// Calls the main model on the root task's history.
+    CallModel,
+    /// Finishes without a model call.
+    Finish,
+}
+
+/// Whether the harness answers a request or refuses it. A refused request only writes its inputs
+/// back.
+#[derive(Clone, Copy)]
+enum Reply {
+    Answer,
+    Refuse,
+}
+
+/// Builds the opening events for `turn` and either what the stream does next or a refusal.
+fn open(
+    turn: Turn,
+    env: &HarnessEnv,
+    reply: Reply,
+) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
     let Turn {
         conversation_token,
         root,
         input,
-        supported_tools: _,
+        supported_tools,
     } = turn;
     let request_id = env.ids.new_id();
-    let (actions, opened) = prepare(root, input, &request_id, env);
+    let (actions, opened) = prepare(root, input, &supported_tools, reply, &request_id, env);
     let conversation_id = conversation_token.unwrap_or_else(|| env.ids.new_id());
     let opening = iter::once(events::stream_init(conversation_id, request_id))
         .chain(actions.into_iter().map(events::action))
@@ -470,24 +486,36 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
     (opening, opened)
 }
 
-/// The actions that set up the root task for the model call, or for the read that replaces it. A
-/// cancel result goes in first for every call that neither the history nor the new results answer,
-/// so each call has exactly one; the new results follow, and the queries go in last. The client
-/// restores an exchange whose last input is a cancel result as cancelled.
+/// The actions that write the request's inputs back and carry out what the request does about a
+/// command that runs on (see [`command_session::decide`]), and what the stream does after them.
+///
+/// Each input goes back to the task the client recorded it under: with a subtask open, the results
+/// of its calls and the prompts the client recorded under it go to the subtask, the rest to the
+/// root. In each task a cancel result goes in first for every call that neither the history nor the
+/// new results answer, so each call has exactly one; the new results follow, and the queries go in
+/// last. The client restores an exchange whose last input is a cancel result as cancelled. A
+/// Subagent result that closes the subtask goes into the root ahead of the root's new results, so
+/// the model sees it next to its call.
 fn prepare(
     root: Root,
     input: TurnInput,
+    supported_tools: &[i32],
+    reply: Reply,
     request_id: &str,
     env: &HarnessEnv,
 ) -> (Vec<Action>, Result<Opened, Refusal>) {
     let mut actions = Vec::new();
-    let (task_id, mut history) = match root {
+    let (task_id, mut history, subtasks) = match root {
         Root::New => {
             let task_id = env.ids.new_id();
             actions.push(events::create_root_task(&task_id));
-            (task_id, Vec::new())
+            (task_id, Vec::new(), Vec::new())
         }
-        Root::Existing { id, history } => (id, history),
+        Root::Existing {
+            id,
+            history,
+            subtasks,
+        } => (id, history, subtasks),
         Root::Missing => return (actions, Err(Refusal::MissingRootTask)),
     };
     let stamp = Stamp {
@@ -496,33 +524,8 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    let mut hop = None;
-    let context = match input {
-        TurnInput::New { items, context } => {
-            let (results, queries): (Vec<_>, Vec<_>) = items
-                .into_iter()
-                .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
-            let answered: HashSet<&str> = results
-                .iter()
-                .filter_map(|item| match item {
-                    NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
-                    NewInput::UserQuery(_) => None,
-                })
-                .collect();
-            let unanswered = tool_results::unanswered(&history)
-                .into_iter()
-                .filter(|id| !answered.contains(id.as_str()))
-                .collect();
-            let start = history.len();
-            history.extend(events::cancelled(unanswered, &stamp));
-            history.extend(events::written_back(results, context.as_deref(), &stamp));
-            history.extend(events::written_back(queries, context.as_deref(), &stamp));
-            let written = history[start..].to_vec();
-            log_ignored_context(&written);
-            hop = wait::next_hop(&history[..start], &written, env.clock.now());
-            actions.push(events::add_messages(&stamp.task_id, written));
-            context
-        }
+    let (items, context, resume) = match input {
+        TurnInput::New { items, context } => (items, context, false),
         TurnInput::Resume { context } => {
             let has_query = history
                 .iter()
@@ -531,16 +534,96 @@ fn prepare(
                 log::debug!("Refusing to resume a conversation that holds no query");
                 return (actions, Err(Refusal::NothingToResume));
             }
-            let cancels = events::cancelled(tool_results::unanswered(&history), &stamp);
-            if !cancels.is_empty() {
-                actions.push(events::add_messages(&stamp.task_id, cancels.clone()));
-                history.extend(cancels);
-            }
-            context
+            (Vec::new(), context, true)
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (actions, Err(Refusal::UnsupportedInput(kind)));
+        }
+    };
+    let mut session = CommandSession::find(&history, subtasks);
+    let decision = match reply {
+        Reply::Answer => command_session::decide(
+            &history,
+            session.as_ref(),
+            if resume {
+                command_session::Input::Resume
+            } else {
+                command_session::Input::New(&items)
+            },
+            env.clock.now(),
+            supported_tools,
+        ),
+        Reply::Refuse => Decision::Nothing,
+    };
+    let answered: HashSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            NewInput::UserQuery(_) => None,
+        })
+        .collect();
+    let (to_subtask, to_root): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| session.as_ref().is_some_and(|session| session.takes(item)));
+    if let Some(session) = &mut session
+        && (!to_subtask.is_empty() || matches!(decision, Decision::Read(_)))
+    {
+        let stamp = stamp.for_task(session.subtask_id.clone());
+        let written = write_back(
+            &session.history,
+            None,
+            to_subtask,
+            &answered,
+            context.as_deref(),
+            &stamp,
+        );
+        session.history.extend(written.clone());
+        actions.push(events::add_messages(&stamp.task_id, written));
+    }
+    let closing = if let (Decision::Close(ending), Some(session)) = (&decision, &session) {
+        Some(events::subagent_result(
+            session.call_id.clone(),
+            &session.close(&history, ending),
+            &stamp,
+        ))
+    } else {
+        None
+    };
+    let written = write_back(
+        &history,
+        closing,
+        to_root,
+        &answered,
+        context.as_deref(),
+        &stamp,
+    );
+    if !written.is_empty() {
+        history.extend(written.clone());
+        actions.push(events::add_messages(&stamp.task_id, written));
+    }
+    // `decide` reads and hands over only with a subtask open.
+    let next = match (decision, session) {
+        (Decision::CallModel | Decision::Close(_), _) => Next::CallModel,
+        (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent(_), None) => {
+            Next::Finish
+        }
+        (Decision::Open(opening), _) => {
+            actions.extend(events::open_subtask(opening, &stamp));
+            Next::Finish
+        }
+        (Decision::Read(hop), Some(session)) => {
+            let subtask = stamp.for_task(session.subtask_id);
+            actions.push(events::wait_read(
+                session.command_id,
+                session.call_id,
+                hop,
+                &subtask,
+            ));
+            Next::Finish
+        }
+        (Decision::HandToSubagent(snapshot), Some(session)) => {
+            hand_to_subagent(snapshot, &session, &mut history, &stamp, &mut actions)
         }
     };
     let shell = session_shell(context.as_deref(), &history);
@@ -549,10 +632,52 @@ fn prepare(
         Ok(Opened {
             stamp,
             history,
-            hop,
+            next,
             shell,
         }),
     )
+}
+
+/// Hands the subtask to its subagent, the command still running as `snapshot` shows. The subagent
+/// has no model loop yet: the subtask closes with the command left running, what the user said in
+/// it goes along, and the main model answers.
+fn hand_to_subagent(
+    snapshot: api::LongRunningShellCommandSnapshot,
+    session: &CommandSession,
+    history: &mut Vec<api::Message>,
+    stamp: &Stamp,
+    actions: &mut Vec<Action>,
+) -> Next {
+    let payload = session.close(history, &command_session::Ending::LeftRunning(snapshot));
+    let result = events::subagent_result(session.call_id.clone(), &payload, stamp);
+    history.push(result.clone());
+    actions.push(events::add_messages(&stamp.task_id, vec![result]));
+    Next::CallModel
+}
+
+/// The messages that record `items` in a task with `history`: a cancel result for each call that
+/// neither `history` nor `answered` answers, then `closing`, then the results, then the queries.
+fn write_back(
+    history: &[api::Message],
+    closing: Option<api::Message>,
+    items: Vec<NewInput>,
+    answered: &HashSet<String>,
+    context: Option<&api::InputContext>,
+    stamp: &Stamp,
+) -> Vec<api::Message> {
+    let (results, queries): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
+    let unanswered = tool_results::unanswered(history)
+        .into_iter()
+        .filter(|call| !answered.contains(&call.tool_call_id))
+        .collect();
+    let mut written = events::cancelled(unanswered, stamp);
+    written.extend(closing);
+    written.extend(events::written_back(results, context, stamp));
+    written.extend(events::written_back(queries, context, stamp));
+    log_ignored_context(&written);
+    written
 }
 
 /// The shell the session runs: the one the request's `context` names, or else the one named by the
