@@ -1141,6 +1141,7 @@ fn use_local_endpoint(app: &mut App, harness: &ControllerHarness, url: &str) {
                     LOCAL_MODEL.to_owned(),
                     None,
                     Some(LOCAL_MODEL_ID.to_owned()),
+                    None,
                 )],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
