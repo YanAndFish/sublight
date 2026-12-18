@@ -10,7 +10,9 @@ use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, Vi
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
-use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
+use crate::ai::blocklist::{
+    BlocklistAIContextEvent, BlocklistAIContextModel, BlocklistAIHistoryModel,
+};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
@@ -25,6 +27,7 @@ use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::settings_view::{SettingsSection, engine_label};
 use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
+use crate::terminal::model::block::Block;
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::view_components::DismissibleToast;
 use crate::workspace::{ToastStack, WorkspaceAction};
@@ -273,14 +276,17 @@ pub enum ProfileRow {
     PlanAutoSync,
 }
 
-/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
-/// these settings, and the external agent reads its own configuration.
+/// Whether the profile editor and its summary card leave out `row`. The external agent reads its
+/// own configuration. The harness reads two of these rows. The client checks the permission to
+/// interact with running commands before each write of the harness's subagent, so that row stays.
+/// The subagent calls the full terminal use model, but that row's list also offers the server's
+/// `auto`, for which the harness calls the base model.
 pub fn hides_profile_row(row: ProfileRow) -> bool {
     is_offline()
         && match row {
+            ProfileRow::InteractWithRunningCommands => false,
             ProfileRow::FullTerminalUseModel
             | ProfileRow::ContextWindow
-            | ProfileRow::InteractWithRunningCommands
             | ProfileRow::RunOrchestratedAgents
             | ProfileRow::CallMcpServers
             | ProfileRow::WebTools
@@ -645,6 +651,22 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
     })
 }
 
+/// Whether the "Use Agent" footer may show below the pane's active `block`. Offline it shows only
+/// while the user holds a command the harness monitored, to give it back: its button resumes the
+/// command's conversation, which the harness answers from the command's subtask. Its offer to bring
+/// the agent into a command the user started sends a question the harness does not answer, and the
+/// external agent never monitors a command.
+pub fn offers_use_agent_footer(block: &Block, app: &AppContext) -> bool {
+    !is_offline()
+        || (block.is_eligible_for_agent_handoff()
+            && block
+                .ai_conversation_id()
+                .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
+                .is_some_and(|conversation| {
+                    engine_for_conversation(conversation, app) == AgentEngine::DirectModel
+                }))
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
 /// usage belongs to Warp's agent. The model list shows the models the external agent offers the
 /// pane's conversation, or the model endpoints the harness calls.
@@ -778,6 +800,10 @@ mod cards_tests;
 #[cfg(test)]
 #[path = "offline_ui_profiles_tests.rs"]
 mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_footer_tests.rs"]
+mod footer_tests;
 
 #[cfg(test)]
 #[path = "offline_ui_test_util.rs"]
