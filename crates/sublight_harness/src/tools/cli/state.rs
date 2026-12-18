@@ -18,6 +18,9 @@ pub(crate) const HANDED_BACK: &str = "The user has given control of the command 
 /// The task of a subagent whose subtask waits for its command to end.
 const WAIT_TASK: &str = "Wait for this command to end.";
 
+/// The task of a subagent that answers the user's question about a command.
+const QUERY_TASK: &str = "The user is running this command and asked the question below about it.";
+
 /// How long the command has run, how long it was expected to take and how long its output has at
 /// least stayed the same, each as far as the stored times tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,6 +35,7 @@ pub(crate) fn task_text(cli: &Cli) -> String {
     let task = match (cli.task.as_str(), cli.mode) {
         ("", CliMode::Wait) => WAIT_TASK,
         (task, CliMode::Wait | CliMode::Interact) => task,
+        (_, CliMode::Query) => QUERY_TASK,
     };
     let mut text = format!("Task: {task}\n\nCommand:\n{}", cli.command);
     if let Some(seconds) = cli.expected_seconds {

@@ -1323,3 +1323,6 @@ fn a_failed_subagent_call_ends_with_its_card_and_leaves_the_subtask_open() {
 
 #[path = "lib_interactive_tests.rs"]
 mod interactive;
+
+#[path = "lib_question_tests.rs"]
+mod question;
