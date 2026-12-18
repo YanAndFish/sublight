@@ -356,7 +356,7 @@ PR #29 合入 `main` 之后，用户对整个第 2 步做了一次复审。复�
 | 2 | 端点配置加窗口大小，并传到 harness | **代码完成，未实机（2026-12-18，分支 `m4-step4-endpoint-window`，叠在 #58 上）。** 添加端点的弹窗里每个模型多一个可选的"Context window"输入，接受 `128000`、`400k`、`1m`、`1.5m` 这类写法，写错时红框、不能保存；不填按 256,000。存进设置文件的 `context_window`，旧设置文件照旧能读。所选模型的窗口随每个请求经已有的 `base_model_context_window_limit` 字段到 harness（native-harness.md 第 6 节 U8）。上游文件里弹窗约 120 行，其余几处各几行；解析和取值在分叉文件里。**没验的**：弹窗在屏幕上的样子（三栏的行、说明文字、红框）没看；从请求参数到线上那一跳没有端到端的测试；手改设置文件把这个字段写成错误类型时整条端点会被当作无效（读码推断）|
 | 3 | harness：记录每次调用的输入 token，流结束时带占用；工具栏的占用项按引擎放出 | 未开始，排在第 3 步的 harness 代码之后 |
 | 4 | harness：压缩（自动、超限兜底、总结的提示） | 未开始 |
-| 5 | `/compact`、`/compact-and`、`/auto-compact` 与设置 | 未开始 |
+| 5 | `/compact`、`/compact-and`、`/auto-compact` 与设置 | **`/auto-compact` 的应用一侧代码完成，未实机（2026-12-18，分支 `m4-step4-auto-compact-command`，叠在第 2 项上）；其余未开始。** `/auto-compact 400k` 把 token 数写进全局设置 `agents.auto_compact_tokens`，`/auto-compact default` 清掉，不带参数只显示当前值，都用提示条反馈；只在离线且该面板由直连引擎回答时出现。harness 还不读这个值（第 4 项接上，入口是 `native_harness::context_window::auto_compact_tokens`），所以现在设了不起作用。上游文件 23 行。测试 400 个通过（含新加的 5 个）。没验证的：提示条和斜杠菜单在屏幕上的样子。`/compact`、`/compact-and` 的门槛随第 4 项放开 |
 | 6 | 实机验收与文档 | 未开始 |
 
 ### 原"宿主工具"方案的收尾
