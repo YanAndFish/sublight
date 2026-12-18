@@ -30,6 +30,7 @@ use warpui::platform::keyboard::KeyCode;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, UpdateModel, WeakViewHandle};
 
 use crate::ai::execution_profiles::ExecutionProfilesConfig;
+use crate::ai::native_harness::auto_compact::AutoCompactTokens;
 use crate::ai::native_harness::engine::{AgentEngine, mirror_engine_setting};
 use crate::ai::request_usage_model::RequestLimitInfo;
 use crate::auth::AuthStateProvider;
@@ -2075,6 +2076,7 @@ define_settings_group!(AISettings, settings: [
     // Controls how agent thinking/reasoning traces are displayed.
     thinking_display_mode: ThinkingDisplayMode,
     agent_engine: AgentEngine,
+    auto_compact_tokens: AutoCompactTokens,
 
     // Controls how orchestration message bodies are expanded by default.
     orchestration_message_display_mode: OrchestrationMessageDisplayMode,

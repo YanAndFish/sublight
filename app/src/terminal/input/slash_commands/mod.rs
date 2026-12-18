@@ -41,6 +41,7 @@ use crate::ai::blocklist::{
     QueuedQueryId, QueuedQueryModel, QueuedQueryOrigin, SlashCommandRequest,
 };
 use crate::ai::conversation_rename::rename_conversation;
+use crate::ai::native_harness::auto_compact;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::code_review::telemetry_event::CodeReviewPaneEntrypoint;
 #[cfg(not(target_family = "wasm"))]
@@ -1269,6 +1270,11 @@ impl Input {
                     ctx.dispatch_typed_action(&summarize);
                 }
             }
+            SlashCommandKind::AutoCompact => {
+                if !auto_compact::run(argument.map(String::as_str), ctx) {
+                    return true;
+                }
+            }
             SlashCommandKind::Queue => {
                 let Some(conversation_id) = self
                     .ai_context_model
@@ -1683,3 +1689,7 @@ pub(crate) fn fork_button_action(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "auto_compact_tests.rs"]
+mod auto_compact_tests;

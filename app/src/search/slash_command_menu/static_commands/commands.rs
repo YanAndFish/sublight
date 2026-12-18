@@ -6,6 +6,7 @@ use uuid::Uuid;
 use warp_core::features::FeatureFlag;
 
 use super::{Availability, SlashCommandKind, SlashCommandSurfaces};
+pub use crate::ai::native_harness::auto_compact::AUTO_COMPACT;
 use crate::search::slash_command_menu::StaticCommand;
 use crate::search::slash_command_menu::static_commands::Argument;
 use crate::ui_components::color_dot;
@@ -976,6 +977,7 @@ fn all_commands_for_all_surfaces() -> Vec<StaticCommand> {
         ADD_PROMPT.clone(),
         ADD_RULE,
         AUTO_APPROVE,
+        AUTO_COMPACT,
         COST,
         EXIT,
         FEEDBACK.clone(),
