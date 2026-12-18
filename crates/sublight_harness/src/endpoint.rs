@@ -16,12 +16,18 @@ pub struct ResolvedEndpoint {
     base_url: Url,
     api_key: Option<Secret>,
     model: String,
+    context_window: u32,
 }
 
 impl ResolvedEndpoint {
     /// The model slug sent to the endpoint.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// The model's context window in tokens.
+    pub fn context_window(&self) -> u32 {
+        self.context_window
     }
 
     /// The host, with the port when the address names one. The only part of the address that may be
@@ -49,6 +55,7 @@ impl fmt::Debug for ResolvedEndpoint {
             .field("host", &self.host())
             .field("api_key", &self.api_key)
             .field("model", &self.model)
+            .field("context_window", &self.context_window)
             .finish()
     }
 }
@@ -82,8 +89,10 @@ pub enum UnsupportedProtocol {
 }
 
 /// Takes `settings.custom_model_providers` out of `request`, clears `settings.api_keys`, and
-/// returns the provider model whose `config_key` equals `settings.model_config.base`. Whatever the
-/// outcome, the request holds no credential afterwards.
+/// returns the provider model whose `config_key` equals `settings.model_config.base`, with the
+/// context window `settings.model_config.base_model_context_window_limit` gives, or
+/// [`DEFAULT_CONTEXT_WINDOW_TOKENS`] when that is 0. Whatever the outcome, the request holds no
+/// credential afterwards.
 pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, ResolveError> {
     let Some(settings) = request.settings.as_mut() else {
         return Err(ResolveError::NoEndpointConfigured);
@@ -97,11 +106,15 @@ pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, Res
     if providers.is_empty() {
         return Err(ResolveError::NoEndpointConfigured);
     }
-    let selected = settings
+    let (selected, context_window) = settings
         .model_config
         .as_ref()
-        .map(|config| config.base.clone())
+        .map(|config| (config.base.clone(), config.base_model_context_window_limit))
         .unwrap_or_default();
+    let context_window = match context_window {
+        0 => DEFAULT_CONTEXT_WINDOW_TOKENS,
+        window => window,
+    };
     let (provider, model) = providers
         .into_iter()
         .find_map(|provider| {
@@ -116,10 +129,14 @@ pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, Res
         .ok_or(ResolveError::ModelNotConfigured {
             config_key: selected,
         })?;
-    resolve(provider, model)
+    resolve(provider, model, context_window)
 }
 
-fn resolve(provider: CustomModelProvider, model: String) -> Result<ResolvedEndpoint, ResolveError> {
+fn resolve(
+    provider: CustomModelProvider,
+    model: String,
+    context_window: u32,
+) -> Result<ResolvedEndpoint, ResolveError> {
     let base_url = Url::parse(provider.base_url.trim())
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
@@ -150,6 +167,7 @@ fn resolve(provider: CustomModelProvider, model: String) -> Result<ResolvedEndpo
         base_url,
         api_key,
         model,
+        context_window,
     })
 }
 

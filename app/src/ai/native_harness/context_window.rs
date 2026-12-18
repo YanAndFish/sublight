@@ -1,4 +1,29 @@
-//! The context window of an endpoint model: how the user types it.
+//! The context window of an endpoint model: how the user types it and how it reaches the harness.
+
+use ai::api_keys::ApiKeyManager;
+use warpui::{AppContext, SingletonEntity as _};
+
+use crate::ai::llms::LLMId;
+
+/// The context window limit a request for `model` carries, which the harness reads as the model's
+/// context window. For a model of a configured endpoint, the window set for it, if any:
+/// `profile_limit` is for the profile's base model, which may be another one. For any other model,
+/// `profile_limit`.
+pub(crate) fn context_window_limit_for_model(
+    model: &LLMId,
+    profile_limit: Option<u32>,
+    app: &AppContext,
+) -> Option<u32> {
+    let endpoint_model = ApiKeyManager::as_ref(app)
+        .custom_endpoints()
+        .iter()
+        .flat_map(|endpoint| &endpoint.models)
+        .find(|endpoint_model| endpoint_model.config_key == model.as_str());
+    match endpoint_model {
+        Some(endpoint_model) => endpoint_model.context_window,
+        None => profile_limit,
+    }
+}
 
 /// Reads a token count the user typed: digits with an optional `k` (thousand) or `m` (million)
 /// suffix in either case, such as `256000`, `400k` or `1M`. After a suffix the digits may have a
