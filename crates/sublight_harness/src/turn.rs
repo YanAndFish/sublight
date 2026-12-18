@@ -12,6 +12,8 @@ pub(crate) struct Turn {
     pub(crate) input: TurnInput,
     /// The tools the client declared, as `ToolType` values.
     pub(crate) supported_tools: Vec<i32>,
+    /// The tools the client declared for the CLI agent, the subagent of a running command.
+    pub(crate) cli_agent_tools: Vec<i32>,
 }
 
 pub(crate) enum Root {
@@ -59,9 +61,9 @@ impl Turn {
             .metadata
             .map(|metadata| metadata.conversation_id)
             .filter(|token| !token.is_empty());
-        let supported_tools = request
+        let (supported_tools, cli_agent_tools) = request
             .settings
-            .map(|settings| settings.supported_tools)
+            .map(|settings| (settings.supported_tools, settings.supported_cli_agent_tools))
             .unwrap_or_default();
         let tasks = request
             .task_context
@@ -76,6 +78,7 @@ impl Turn {
             root: root(tasks),
             input: turn_input(input_type, context),
             supported_tools,
+            cli_agent_tools,
         }
     }
 }
