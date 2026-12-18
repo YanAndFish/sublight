@@ -22,8 +22,7 @@ const WAITING: &str = "Let me wait for it to finish.";
 const AFTER: &str = "did it work?";
 const MAIN_ANSWER: &str = "It finished cleanly.";
 
-const QUERY_TASK: &str =
-    "Task: The user is running this command and asked the question below about it.";
+const QUERY_TASK: &str = "Task: Answer the user's question below about this running command.";
 const RECORD_OPENING: &str = "I was running this command in the terminal and asked a helper \
                               agent about it while it ran:\n\n<running_command>\nCommand: npm run \
                               dev\n</running_command>\n\nWhat I asked the helper, in order:\n\n";

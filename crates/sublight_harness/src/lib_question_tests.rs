@@ -11,8 +11,8 @@ const QUESTION: &str = "what is it doing?";
 const ANSWER: &str = "It is serving on port 3000.";
 
 /// The subagent's first input for [`QUESTION`] about `npm run dev` showing [`LISTENING`].
-const FIRST_INPUT: &str = "Task: The user is running this command and asked the question below \
-                           about it.\n\nCommand:\nnpm run dev\n\nwhat is it doing?\n\n\
+const FIRST_INPUT: &str = "Task: Answer the user's question below about this running command.\n\n\
+                           Command:\nnpm run dev\n\nwhat is it doing?\n\n\
                            The command is still running.\n\
                            Output so far, with `<|cursor|>` where the cursor is:\n\
                            listening on 3000\n<|cursor|>";

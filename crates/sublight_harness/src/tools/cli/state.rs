@@ -19,7 +19,7 @@ pub(crate) const HANDED_BACK: &str = "The user has given control of the command 
 const WAIT_TASK: &str = "Wait for this command to end.";
 
 /// The task of a subagent that answers the user's question about a command.
-const QUERY_TASK: &str = "The user is running this command and asked the question below about it.";
+const QUERY_TASK: &str = "Answer the user's question below about this running command.";
 
 /// How long the command has run, how long it was expected to take and how long its output has at
 /// least stayed the same, each as far as the stored times tell.
