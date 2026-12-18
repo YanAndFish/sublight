@@ -159,3 +159,141 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
         );
     });
 }
+
+const INTERACTIVE_RUN_ARGUMENTS: &str = r#"{"command": "python3", "interactive": true, "task": "Print 2 + 2, then leave the interpreter open."}"#;
+
+#[test]
+fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_write() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut launched = Launched::start(
+            &mut app,
+            INTERACTIVE_RUN_ARGUMENTS,
+            ("python3", ">>> "),
+            vec![
+                chat_call(
+                    "The interpreter is ready.",
+                    "call_write",
+                    "write_line",
+                    r#"{"text": "print(2 + 2)"}"#,
+                ),
+                chat_call(
+                    "It printed 4.",
+                    "call_finish",
+                    "finish",
+                    &serde_json::json!({ "summary": SUMMARY }).to_string(),
+                ),
+                chat_answer(&["Python printed 4."]),
+            ],
+        )
+        .await;
+        let conversation_id = launched.conversation_id;
+        let root = optimistic_root_id(&app, conversation_id);
+        let harness = &launched.pane.harness;
+
+        settle_slowly(&mut app, |app| {
+            subtask_read(app, conversation_id).is_some_and(|(_, action)| {
+                matches!(
+                    action_status(app, harness, &action.id),
+                    Some(AIActionStatus::Blocked)
+                )
+            })
+        })
+        .await;
+        let (subtask, write) = subtask_read(&app, conversation_id).unwrap();
+        assert!(
+            matches!(
+                &write.action,
+                AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
+                    if *block_id == launched.block_id
+                        && input.as_ref() == b"print(2 + 2)"
+                        && *mode == AIAgentPtyWriteMode::Line
+            ),
+            "{:?}",
+            write.action
+        );
+        assert_eq!(write.task_id, subtask);
+        with_conversation(&app, conversation_id, |conversation| {
+            let task = conversation.get_task(&subtask).expect("the subtask");
+            assert!(task.is_cli_subagent());
+            assert_eq!(
+                task.cli_subagent_block_id(),
+                Some(launched.block_id.clone())
+            );
+        });
+        assert_eq!(
+            lines(&next_request_task(
+                &app,
+                conversation_id,
+                &subtask.to_string()
+            )),
+            [
+                "output:The interpreter is ready.".to_owned(),
+                format!("tool_call:{}", write.id),
+            ],
+            "no read comes before the subagent's first write"
+        );
+        let named = |line: &String| {
+            line.replace(&root.to_string(), "root")
+                .replace(&subtask.to_string(), "cli")
+                .replace(&launched.run.to_string(), "run")
+        };
+        assert_eq!(
+            with_conversation(&app, conversation_id, exchange_lines)
+                .iter()
+                .map(named)
+                .collect::<Vec<_>>(),
+            [
+                "root:[user_query:start the server]:success",
+                "root:[result:run]:success",
+                "cli:[]:success",
+            ],
+            "the subtask is made in the stream that answers the command's snapshot"
+        );
+        assert_eq!(launched.pane.model_calls(), 2);
+        let first = launched.pane.model_input(1);
+        assert!(
+            first[1]["content"].as_str().unwrap().starts_with(
+                "Task: Print 2 + 2, then leave the interpreter open.\n\nCommand:\npython3\n\n\
+                 The command is still running.\n"
+            ),
+            "{first:#?}"
+        );
+
+        approve(&mut app, harness, conversation_id, &write.id);
+        settle_slowly(&mut app, |app| {
+            conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+                && launched.pane.model_calls() == 4
+        })
+        .await;
+        let_requests_arrive(&mut app).await;
+
+        let main = launched.pane.model_input(3);
+        let closed = tool_text(&main, "call_run");
+        assert!(
+            closed.contains(
+                "\n\nInput sent to the command while it ran, in order:\n- write_line \
+                 \"print(2 + 2)\""
+            ) && closed.ends_with(&format!("\n\n{SUMMARY}")),
+            "{closed}"
+        );
+        assert!(main.starts_with(&launched.pane.model_input(0)));
+        assert_eq!(
+            next_request_task_ids(&app, conversation_id),
+            [root.to_string()],
+            "a closed subtask no longer travels"
+        );
+        let restored = restore(
+            launched
+                .pane
+                .persistence
+                .latest(&mut app, conversation_id)
+                .await,
+        );
+        assert_eq!(
+            task_lines(restored.compute_active_tasks()),
+            task_lines(next_request_tasks(&app, conversation_id)),
+            "the restored conversation sends the same history"
+        );
+    });
+}

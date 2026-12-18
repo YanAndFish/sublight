@@ -35,7 +35,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
-use command_session::{CommandSession, Decision};
+use command_session::{CommandSession, Decision, Opening};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
@@ -86,8 +86,9 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// time the model expected it to take lasts. Past that time, or once the user speaks in the
 /// subtask, a subagent with a model conversation of its own looks after the command, one call per
 /// round, until the command ends or the subagent finishes; then the subtask closes and the main
-/// model hears how the command came out, in the same request. The main model is not called while
-/// the subtask is open.
+/// model hears how the command came out, in the same request. A command the model ran
+/// interactively goes to the subagent in the request that opens its subtask. The main model is not
+/// called while the subtask is open.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
@@ -370,7 +371,7 @@ pub fn run(
 /// subagent finished, and never back.
 enum Agent {
     Main,
-    Subagent(CommandSession),
+    Subagent(Box<CommandSession>),
 }
 
 impl Agent {
@@ -559,7 +560,7 @@ enum Next {
     /// Calls the main model on the root task's history.
     CallModel,
     /// Calls the model of the subagent that looks after the command of this subtask.
-    CallSubagent(CommandSession),
+    CallSubagent(Box<CommandSession>),
     /// Finishes without a model call.
     Finish,
 }
@@ -673,6 +674,7 @@ fn prepare(
             },
             env.clock.now(),
             declared.main,
+            declared.cli_agent,
         ),
         Reply::Refuse => Decision::Nothing,
     };
@@ -733,10 +735,7 @@ fn prepare(
         (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
             Next::Finish
         }
-        (Decision::Open(opening), _) => {
-            actions.extend(events::open_subtask(opening, &stamp));
-            Next::Finish
-        }
+        (Decision::Open(opening), _) => open_subtask(opening, &mut history, &stamp, &mut actions),
         (Decision::Read(hop), Some(session)) => {
             let subtask = stamp.for_task(session.subtask_id);
             actions.push(events::wait_read(
@@ -748,7 +747,7 @@ fn prepare(
             Next::Finish
         }
         (Decision::HandToSubagent, Some(session)) if tools::cli::can_read(declared.cli_agent) => {
-            Next::CallSubagent(session)
+            Next::CallSubagent(Box::new(session))
         }
         (Decision::HandToSubagent, Some(session)) => {
             log::debug!(
@@ -767,6 +766,43 @@ fn prepare(
             shell,
         }),
     )
+}
+
+/// Opens the subtask `opening` describes under the root, whose history gains the Subagent call,
+/// and either sends the subtask's first read or hands the command to the subagent at once.
+fn open_subtask(
+    opening: Opening,
+    history: &mut Vec<api::Message>,
+    stamp: &Stamp,
+    actions: &mut Vec<Action>,
+) -> Next {
+    let Opening {
+        command_id,
+        cli,
+        read,
+    } = opening;
+    let session = CommandSession {
+        call_id: stamp.ids.new_id(),
+        subtask_id: stamp.ids.new_id(),
+        command_id,
+        cli,
+        history: Vec::new(),
+    };
+    let (call, create) = events::open_subtask(&session, stamp);
+    history.push(call.clone());
+    actions.push(events::add_messages(&stamp.task_id, vec![call]));
+    actions.push(create);
+    let Some(hop) = read else {
+        return Next::CallSubagent(Box::new(session));
+    };
+    let subtask = stamp.for_task(session.subtask_id);
+    actions.push(events::wait_read(
+        session.command_id,
+        session.call_id,
+        hop,
+        &subtask,
+    ));
+    Next::Finish
 }
 
 /// Closes the subtask with its command left running, as its latest snapshot shows, for the main

@@ -31,7 +31,7 @@ pub(crate) struct Timers {
 pub(crate) fn task_text(cli: &Cli) -> String {
     let task = match (cli.task.as_str(), cli.mode) {
         ("", CliMode::Wait) => WAIT_TASK,
-        (task, CliMode::Wait) => task,
+        (task, CliMode::Wait | CliMode::Interact) => task,
     };
     let mut text = format!("Task: {task}\n\nCommand:\n{}", cli.command);
     if let Some(seconds) = cli.expected_seconds {

@@ -225,7 +225,7 @@ pub(crate) enum Input<'a> {
 pub(crate) enum Decision {
     /// Call the main model on the root's history.
     CallModel,
-    /// Open a subtask that waits for the command a `run_shell_command` call left running.
+    /// Open a subtask for the command a `run_shell_command` call left running.
     Open(Opening),
     /// Send a read of the command in the open subtask.
     Read(Hop),
@@ -241,8 +241,9 @@ pub(crate) enum Decision {
 pub(crate) struct Opening {
     pub(crate) command_id: String,
     pub(crate) cli: Cli,
-    /// The subtask's first read.
-    pub(crate) read: Hop,
+    /// The subtask's first read, or `None` when there is nothing to wait for and the subagent takes
+    /// the command over at once, on the snapshot that opened the subtask.
+    pub(crate) read: Option<Hop>,
 }
 
 /// What the subtask saw of its command when it closed.
@@ -304,8 +305,10 @@ impl Payload {
     }
 }
 
-/// What the request does, given the root's history, the subtask open in it, the new input and the
-/// tools the client declared. A subtask opens only where the client can run its read.
+/// What the request does, given the root's history, the subtask open in it, the new input, and the
+/// tools the client declared for the main agent and for the CLI agent. A subtask opens only where
+/// the client can run its read, and one that the subagent takes over at once only where the client
+/// lets the subagent read the command too.
 ///
 /// With a subtask open: a result that saw the command end, or found it gone, closes the subtask. A
 /// prompt the client recorded under the root means the command is no longer watched, and closes
@@ -319,6 +322,7 @@ pub(crate) fn decide(
     input: Input,
     now: SystemTime,
     supported_tools: &[i32],
+    cli_agent_tools: &[i32],
 ) -> Decision {
     let now_ms = server_data::to_millis(now);
     let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
@@ -328,7 +332,11 @@ pub(crate) fn decide(
             return Decision::CallModel;
         };
         return match opening(root, items, now_ms) {
-            Some(opening) if can_read && declares(api::ToolType::Subagent) => {
+            Some(opening)
+                if can_read
+                    && declares(api::ToolType::Subagent)
+                    && (opening.read.is_some() || cli::can_read(cli_agent_tools)) =>
+            {
                 Decision::Open(opening)
             }
             Some(_) | None => Decision::CallModel,
@@ -391,6 +399,8 @@ pub(crate) fn decide(
 
 /// The subtask to open for a `run_shell_command` call of the model that came back still running,
 /// for the first time, in a request without a prompt: a prompt goes to the model with the snapshot.
+/// A command the model ran interactively goes to the subagent at once, and so does one whose wait
+/// would last less than a second.
 fn opening(root: &[api::Message], items: &[NewInput], now_ms: u64) -> Option<Opening> {
     if items
         .iter()
@@ -418,11 +428,20 @@ fn opening(root: &[api::Message], items: &[NewInput], now_ms: u64) -> Option<Ope
             if snapshot.command_id.is_empty() {
                 return None;
             }
-            // The wait starts when the first snapshot arrives, not when the call was sent: the call
-            // may have waited on its confirmation card for minutes.
-            let expected = tools::expected_duration(&model_call.arguments);
-            let deadline_ms =
-                now_ms.saturating_add(u64::try_from(expected.as_millis()).unwrap_or(u64::MAX));
+            let (mode, task, deadline_ms, read) =
+                match tools::interactive_task(&model_call.arguments) {
+                    Some(task) => (CliMode::Interact, task, now_ms, None),
+                    None => {
+                        // The wait starts when the first snapshot arrives, not when the call was
+                        // sent: the call may have waited on its confirmation card for minutes.
+                        let expected = tools::expected_duration(&model_call.arguments);
+                        let deadline_ms = now_ms.saturating_add(
+                            u64::try_from(expected.as_millis()).unwrap_or(u64::MAX),
+                        );
+                        let read = wait::next(deadline_ms, now_ms);
+                        (CliMode::Wait, String::new(), deadline_ms, read)
+                    }
+                };
             let command = if ran.command.is_empty() {
                 run.command.clone()
             } else {
@@ -432,14 +451,14 @@ fn opening(root: &[api::Message], items: &[NewInput], now_ms: u64) -> Option<Ope
                 command_id: snapshot.command_id.clone(),
                 cli: Cli {
                     for_call: tool_call_id.clone(),
-                    mode: CliMode::Wait,
+                    mode,
                     command,
-                    task: String::new(),
+                    task,
                     expected_seconds: tools::expected_seconds(&model_call.arguments),
                     started_ms: now_ms.saturating_sub(SNAPSHOT_AFTER_MS),
                     deadline_ms,
                 },
-                read: wait::next(deadline_ms, now_ms)?,
+                read,
             })
         })
 }

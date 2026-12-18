@@ -8,7 +8,7 @@ use api::run_shell_command_result::{Result as Ran, TerminalBusy};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::{TOOL, expected_duration, spoken, waited_text};
+use super::{TOOL, expected_duration, interactive_task, spoken, waited_text};
 use crate::server_data::ModelCall;
 
 fn object(arguments: Value) -> Map<String, Value> {
@@ -69,7 +69,13 @@ fn the_model_sees_a_command_with_an_optional_pager_flag_and_duration() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["command", "expected_duration_seconds", "uses_pager"],
+        [
+            "command",
+            "expected_duration_seconds",
+            "interactive",
+            "task",
+            "uses_pager"
+        ],
         "nothing about risk, and nothing only a server would use"
     );
     assert_eq!(properties["command"]["type"], "string");
@@ -77,6 +83,8 @@ fn the_model_sees_a_command_with_an_optional_pager_flag_and_duration() {
     assert_eq!(properties["expected_duration_seconds"]["type"], "integer");
     assert_eq!(properties["expected_duration_seconds"]["minimum"], 1);
     assert_eq!(properties["expected_duration_seconds"]["maximum"], 3600);
+    assert_eq!(properties["interactive"]["type"], "boolean");
+    assert_eq!(properties["task"]["type"], "string");
 }
 
 #[test]
@@ -118,7 +126,7 @@ fn the_model_cannot_set_the_risk_flags() {
                 error,
                 format!(
                     "`{flag}` is not an argument of this tool, which takes only `command`, \
-                     `uses_pager` and `expected_duration_seconds`"
+                     `uses_pager`, `expected_duration_seconds`, `interactive` and `task`"
                 ),
                 "{flag}: {value}"
             );
@@ -187,6 +195,79 @@ fn malformed_arguments_say_what_is_wrong() {
     }
     assert!(parsed(json!({ "command": "ls", "expected_duration_seconds": 1 })).is_ok());
     assert!(parsed(json!({ "command": "ls", "expected_duration_seconds": 3600 })).is_ok());
+}
+
+#[test]
+fn an_interactive_command_needs_a_task_and_a_task_alone_is_ignored() {
+    let cases = [
+        (
+            json!({ "command": "python3", "interactive": true }),
+            "`task` is missing: with `interactive` true, say in `task` what is to be done inside \
+             the command",
+        ),
+        (
+            json!({ "command": "python3", "interactive": true, "task": " \n" }),
+            "`task` must be a non-empty string",
+        ),
+        (
+            json!({ "command": "python3", "interactive": true, "task": null }),
+            "`task` must be a non-empty string",
+        ),
+        (
+            json!({ "command": "python3", "interactive": true, "task": ["print 4"] }),
+            "`task` must be a non-empty string",
+        ),
+        (
+            json!({ "command": "python3", "interactive": "yes", "task": "print 4" }),
+            "`interactive` must be true or false",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        assert_eq!(
+            parsed(arguments.clone()).expect_err(&arguments.to_string()),
+            expected,
+            "{arguments}"
+        );
+    }
+    for arguments in [
+        json!({ "command": "python3", "interactive": true, "task": "Print 2 + 2." }),
+        json!({ "command": "ls", "interactive": false, "task": ["ignored"] }),
+        json!({ "command": "ls", "interactive": null }),
+        json!({ "command": "ls", "task": "ignored" }),
+    ] {
+        let command =
+            parsed(arguments.clone()).unwrap_or_else(|error| panic!("{arguments}: {error}"));
+        assert_eq!(
+            command.command,
+            arguments["command"].as_str().unwrap(),
+            "{arguments}"
+        );
+        assert_eq!(
+            command.wait_until_complete_value,
+            Some(WaitUntilCompleteValue::WaitUntilComplete(true)),
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn a_stored_call_runs_its_command_interactively_only_with_a_task() {
+    for (arguments, task) in [
+        (
+            r#"{"command": "python3", "interactive": true, "task": "Print 2 + 2."}"#,
+            Some("Print 2 + 2."),
+        ),
+        (r#"{"command": "python3", "interactive": true}"#, None),
+        (
+            r#"{"command": "python3", "interactive": false, "task": "Print 2 + 2."}"#,
+            None,
+        ),
+        (r#"{"command": "python3", "task": "Print 2 + 2."}"#, None),
+        (r#"{"command": "python3"}"#, None),
+        ("not json", None),
+    ] {
+        assert_eq!(interactive_task(arguments).as_deref(), task, "{arguments}");
+    }
 }
 
 #[test]

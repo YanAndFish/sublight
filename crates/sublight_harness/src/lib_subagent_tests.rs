@@ -1173,3 +1173,6 @@ fn a_failed_subagent_call_ends_with_its_card_and_leaves_the_subtask_open() {
     assert!(!card(&events).actions.is_empty());
     assert_eq!(carried(&store), ["root", "subtask"]);
 }
+
+#[path = "lib_interactive_tests.rs"]
+mod interactive;

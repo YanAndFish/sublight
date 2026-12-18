@@ -100,29 +100,26 @@ fn subtask_read(app: &App, conversation_id: AIConversationId) -> Option<(TaskId,
     })
 }
 
-/// An agent's command that outlived its snapshot, waited for by the harness under a CLI subtask:
-/// the subtask's first read runs.
-struct Watched {
+/// An agent's command that the user approved and whose block runs `command`, showing `output`.
+struct Launched {
     pane: HarnessPane,
     conversation_id: AIConversationId,
     terminal_model: Arc<FairMutex<TerminalModel>>,
     block_id: BlockId,
     run: AIAgentActionId,
-    subtask: TaskId,
-    read: AIAgentActionId,
-    _executed: ModelHandle<ExecutedCommands>,
+    executed: ModelHandle<ExecutedCommands>,
 }
 
-impl Watched {
+impl Launched {
     /// The test pane has no shell, so the command's block is simulated in the terminal model and
-    /// tied to the call, as the terminal ties an agent's command to its block; the snapshot and the
-    /// reads are the executor's own.
-    async fn start(app: &mut App, later_answers: Vec<Vec<u8>>) -> Self {
-        Self::start_with(app, RUN_ARGUMENTS, later_answers).await
-    }
-
-    /// As [`Self::start`], with the model running the command with `run_arguments`.
-    async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+    /// tied to the call, as the terminal ties an agent's command to its block; the snapshot and
+    /// what follows it are the executor's own.
+    async fn start(
+        app: &mut App,
+        run_arguments: &str,
+        (command, output): (&str, &str),
+        later_answers: Vec<Vec<u8>>,
+    ) -> Self {
         let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
@@ -161,7 +158,7 @@ impl Watched {
             .read(app, |view, _| view.model.clone());
         let block_id = {
             let mut model = terminal_model.lock();
-            model.simulate_long_running_block("npm run dev", "listening on 3000");
+            model.simulate_long_running_block(command, output);
             model
                 .block_list_mut()
                 .active_block_mut()
@@ -172,6 +169,51 @@ impl Watched {
                 );
             model.active_block_id().clone()
         };
+        Self {
+            pane,
+            conversation_id,
+            terminal_model,
+            block_id,
+            run,
+            executed: executed_recorder,
+        }
+    }
+}
+
+/// An agent's command that outlived its snapshot, waited for by the harness under a CLI subtask:
+/// the subtask's first read runs.
+struct Watched {
+    pane: HarnessPane,
+    conversation_id: AIConversationId,
+    terminal_model: Arc<FairMutex<TerminalModel>>,
+    block_id: BlockId,
+    run: AIAgentActionId,
+    subtask: TaskId,
+    read: AIAgentActionId,
+    _executed: ModelHandle<ExecutedCommands>,
+}
+
+impl Watched {
+    async fn start(app: &mut App, later_answers: Vec<Vec<u8>>) -> Self {
+        Self::start_with(app, RUN_ARGUMENTS, later_answers).await
+    }
+
+    /// As [`Self::start`], with the model running the command with `run_arguments`.
+    async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+        let Launched {
+            pane,
+            conversation_id,
+            terminal_model,
+            block_id,
+            run,
+            executed,
+        } = Launched::start(
+            app,
+            run_arguments,
+            ("npm run dev", "listening on 3000"),
+            later_answers,
+        )
+        .await;
         let harness = &pane.harness;
         settle_slowly(app, |app| {
             subtask_read(app, conversation_id).is_some_and(|(_, read)| {
@@ -191,7 +233,7 @@ impl Watched {
             run,
             subtask,
             read: read.id,
-            _executed: executed_recorder,
+            _executed: executed,
         }
     }
 

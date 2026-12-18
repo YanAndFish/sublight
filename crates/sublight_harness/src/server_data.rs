@@ -62,7 +62,8 @@ pub(crate) struct Cli {
     pub(crate) expected_seconds: Option<u64>,
     /// When the command started: two seconds before its first snapshot arrived.
     pub(crate) started_ms: u64,
-    /// When the harness stops waiting for the command to end.
+    /// When the harness stops waiting for the command to end; when the subtask opened, for a
+    /// command it does not wait for.
     pub(crate) deadline_ms: u64,
 }
 
@@ -71,6 +72,9 @@ pub(crate) struct Cli {
 pub(crate) enum CliMode {
     /// The harness waits for the command to end.
     Wait,
+    /// The model ran the command to get its `task` done inside it: the subagent takes the command
+    /// over at once.
+    Interact,
 }
 
 impl ServerData {

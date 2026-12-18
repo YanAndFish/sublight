@@ -46,19 +46,24 @@ do not send your original again.
 - The terminal runs one command at a time. Send one `run_shell_command` call per response, with \
 commands that belong together in one command line. A second call in the same response does not \
 run when the first is still running after two seconds.
-- Never run a command that waits for input while it runs: password prompts, confirmation prompts, \
-REPLs, editors or any other interactive program. You cannot write to a running command, so it \
-would sit waiting. Pass the flags that make a command non-interactive, such as `--yes`.
+- Prefer commands that need no input while they run: pass the flags that make a command \
+non-interactive, such as `--yes`. When a command has to be answered or driven while it runs, such \
+as a prompt you can answer, a REPL, a debugger, an editor or any program with a text interface, \
+set `interactive` to true and say in `task` what is to be done inside it. The command then runs \
+with an agent at its side that reads its output and types into it for that task, and the call \
+returns when the command has ended or the task is done. A password or any other secret is entered \
+by the user: the command is handed to them at that point.
 - Avoid pagers: pass the flag that turns them off, such as `git --no-pager log`, or pipe the output \
 to `cat`. Set `uses_pager` only for a command that would open a pager all the same. Its output is \
 then piped through `cat`, and the exit code you get back is that of the pipe, not of the command.
 - Give `expected_duration_seconds` for a command you expect to take longer than a few seconds, such \
 as a build or a test run.
-- The call returns when the command ends. A command that runs longer than \
-`expected_duration_seconds` comes back with its output so far and a command id instead, so the \
-expected duration is also how long the call may take. While the command runs the terminal is busy \
-and will not run another command: wait for it with `read_command_output` rather than sending it \
-again.
+- The call returns when the command ends. A command still running after \
+`expected_duration_seconds` is looked at more closely: while it makes progress the wait goes on, \
+and when it is stuck it is cancelled, and the result says which input was sent to it. The call can \
+also return while the command is still running, such as a server that is up; the result then \
+gives the command id. While that command runs the terminal is busy and will not run another \
+command: check on it with `read_command_output` rather than sending it again.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
 `cat`, `grep` or `find`. For changing files, prefer `edit_files` and `create_file` when you have \
 them, since the user reviews those changes. Edit with a command only where a command is the better \
@@ -73,7 +78,13 @@ change its options: no `exit`, `logout`, `exec` or killing the shell, and no `se
 other option that makes the shell exit when a later command fails. Put such a command in a \
 subshell instead, such as `( set -e; … )`. A command that breaks this rule is not run.";
 
-const ARGUMENTS: [&str; 3] = ["command", "uses_pager", "expected_duration_seconds"];
+const ARGUMENTS: [&str; 5] = [
+    "command",
+    "uses_pager",
+    "expected_duration_seconds",
+    "interactive",
+    "task",
+];
 
 /// How long a command that does not say is expected to take, in seconds.
 const DEFAULT_DURATION_SECONDS: u64 = 600;
@@ -103,6 +114,17 @@ fn parameters() -> Value {
                 "maximum": MAX_DURATION_SECONDS,
                 "description": "How long you expect the command to take, in seconds. Defaults \
                                 to 600."
+            },
+            "interactive": {
+                "type": "boolean",
+                "description": "Set to true for a command that must be answered or driven while \
+                                it runs. Needs `task`."
+            },
+            "task": {
+                "type": "string",
+                "description": "With `interactive`: what is to be done inside the running command \
+                                and when that counts as done. Say whether the command is to be \
+                                left running at the end."
             }
         },
         "required": ["command"]
@@ -122,6 +144,7 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         Some(_) => return Err("`uses_pager` must be true or false".to_owned()),
     };
     expected_duration_seconds(arguments)?;
+    interaction(arguments)?;
     Ok(Action::RunShellCommand(RunShellCommand {
         command,
         uses_pager,
@@ -165,6 +188,34 @@ fn expected_duration_seconds(arguments: &Map<String, Value>) -> Result<u64, Stri
             .filter(|seconds| (1..=MAX_DURATION_SECONDS).contains(seconds))
             .ok_or_else(invalid),
         Some(_) => Err(invalid()),
+    }
+}
+
+/// What a call with these stored arguments asked to get done inside its command, when it ran the
+/// command interactively.
+pub(crate) fn interactive_task(arguments: &str) -> Option<String> {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
+        return None;
+    };
+    interaction(&arguments).ok().flatten()
+}
+
+/// The task to get done inside the command when `interactive` is true, `None` when it is not: a
+/// `task` without it counts for nothing.
+fn interaction(arguments: &Map<String, Value>) -> Result<Option<String>, String> {
+    match arguments.get("interactive") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err("`interactive` must be true or false".to_owned()),
+    }
+    match arguments.get("task") {
+        Some(Value::String(task)) if !task.trim().is_empty() => Ok(Some(task.clone())),
+        Some(_) => Err("`task` must be a non-empty string".to_owned()),
+        None => Err(
+            "`task` is missing: with `interactive` true, say in `task` what is to be done inside \
+             the command"
+                .to_owned(),
+        ),
     }
 }
 

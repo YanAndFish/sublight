@@ -25,7 +25,7 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
-use crate::command_session::{Opening, Payload};
+use crate::command_session::{CommandSession, Payload};
 use crate::server_data::{ModelCall, ServerData};
 use crate::tool_results::Unanswered;
 use crate::turn::NewInput;
@@ -292,44 +292,35 @@ pub(crate) fn wait_read(command_id: String, for_call: String, hop: Hop, stamp: &
     add_messages(&stamp.task_id, vec![message])
 }
 
-/// Opens a subtask that waits for a running command: the Subagent call in the root comes first, as
-/// the client makes a subtask a CLI subagent only when a Subagent call names it as it is created.
-pub(crate) fn open_subtask(opening: Opening, stamp: &Stamp) -> Vec<Action> {
-    let Opening {
-        command_id,
-        cli,
-        read,
-    } = opening;
-    let call_id = stamp.ids.new_id();
-    let subtask_id = stamp.ids.new_id();
+/// The Subagent call in the root that opens `session`'s subtask for a running command, and the
+/// subtask's creation, to send in that order: the client makes a subtask a CLI subagent only when a
+/// Subagent call names it as it is created.
+pub(crate) fn open_subtask(session: &CommandSession, stamp: &Stamp) -> (api::Message, Action) {
     let mut call = stamp.message(Kind::ToolCall(api::message::ToolCall {
-        tool_call_id: call_id.clone(),
+        tool_call_id: session.call_id.clone(),
         tool: Some(Tool::Subagent(Subagent {
-            task_id: subtask_id.clone(),
+            task_id: session.subtask_id.clone(),
             payload: String::new(),
             metadata: Some(Metadata::Cli(CliSubagent {
-                command_id: command_id.clone(),
+                command_id: session.command_id.clone(),
             })),
         })),
     }));
     call.server_message_data = ServerData {
-        cli: Some(cli),
+        cli: Some(session.cli.clone()),
         ..Default::default()
     }
     .encode();
-    vec![
-        add_messages(&stamp.task_id, vec![call]),
-        Action::CreateTask(CreateTask {
-            task: Some(api::Task {
-                id: subtask_id.clone(),
-                dependencies: Some(api::task::Dependencies {
-                    parent_task_id: stamp.task_id.clone(),
-                }),
-                ..Default::default()
+    let create = Action::CreateTask(CreateTask {
+        task: Some(api::Task {
+            id: session.subtask_id.clone(),
+            dependencies: Some(api::task::Dependencies {
+                parent_task_id: stamp.task_id.clone(),
             }),
+            ..Default::default()
         }),
-        wait_read(command_id, call_id, read, &stamp.for_task(subtask_id)),
-    ]
+    });
+    (call, create)
 }
 
 /// The result of the Subagent call `call_id`, which closes its subtask.
