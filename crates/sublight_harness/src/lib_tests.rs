@@ -4153,7 +4153,7 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
             "The command is still running.\nRunning for: 5 min 2 s\nExpected to take: 5 min\n\
-             Output unchanged for: 5 min\nOutput so far:\nstill listening"
+             Output unchanged for at least: 3 min\nOutput so far:\nstill listening"
         ),
         "{}",
         sent[1]
@@ -4244,7 +4244,7 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
             "The command is still running.\nRunning for: 12 s\nExpected to take: 5 min\n\
-             Output unchanged for: 10 s\nOutput so far:\nstill listening"
+             Output so far:\nstill listening"
         ),
         "{}",
         sent[1]
@@ -4631,7 +4631,7 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_subagent_wi
                 "content": "Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n\
                             Expected to take: 5 min\n\nis it up?\n\n\
                             The command is still running.\nRunning for: 22 s\n\
-                            Expected to take: 5 min\nOutput unchanged for: 20 s\n\
+                            Expected to take: 5 min\nOutput unchanged for at least: 20 s\n\
                             Output so far:\nlistening on 3000"
             }),
         ]

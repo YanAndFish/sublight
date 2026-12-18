@@ -182,7 +182,7 @@ fn subagent_prompt() -> String {
 const FIRST_STATE: &str = "Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n\
                            Expected to take: 5 min\n\nThe command is still running.\n\
                            Running for: 5 min 2 s\nExpected to take: 5 min\n\
-                           Output unchanged for: 5 min\n\
+                           Output unchanged for at least: 5 min\n\
                            Output so far, with `<|cursor|>` where the cursor is:\n\
                            listening on 3000\n<|cursor|>";
 
@@ -309,7 +309,7 @@ fn the_write_s_result_goes_back_to_the_subagent_whose_input_grows_and_survives_a
                 "role": "tool",
                 "tool_call_id": "w1",
                 "content": "The command is still running.\nRunning for: 5 min 3 s\n\
-                            Expected to take: 5 min\nOutput unchanged for: 1 s\n\
+                            Expected to take: 5 min\n\
                             Output so far, with `<|cursor|>` where the cursor is:\n\
                             Proceed? y\nlistening on 3000\n<|cursor|>"
             }),
@@ -497,6 +497,190 @@ fn a_write_whose_result_says_the_command_ended_closes_the_subtask_without_the_su
 }
 
 #[test]
+fn a_write_whose_result_is_an_error_closes_the_subtask_as_gone() {
+    let (harness, mut store, events) = past_its_time(vec![
+        calling_after(
+            "Answering the prompt.",
+            &[("w1", "write_line", r#"{"text": "y"}"#)],
+            "tool_calls",
+        ),
+        answer(&["The command is gone."]),
+    ]);
+    let (write_id, _) = subagent_call(&events, &store);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![result_of(
+            &write_id,
+            Sent::WriteToLongRunningShellCommand(api::WriteToLongRunningShellCommandResult {
+                result: Some(
+                    api::write_to_long_running_shell_command_result::Result::Error(
+                        api::ShellCommandError {
+                            r#type: Some(api::shell_command_error::Type::CommandNotFound(())),
+                        },
+                    ),
+                ),
+            }),
+        )],
+    );
+
+    assert_eq!(
+        model_calls_made(&harness),
+        3,
+        "the subagent is not called again"
+    );
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {write_id}"),
+            "root: subagent result".to_owned(),
+            "root: output".to_owned(),
+        ]
+    );
+    let payload = closing_payload(&events);
+    assert_eq!(payload["outcome"], "gone");
+    let gone = "Error: this call waited for the command to end, and then the terminal no longer had \
+                a command with the id `blk-1`. Whether and how it ended is unknown. Do not read \
+                this id again.";
+    assert_eq!(
+        payload["result"], gone,
+        "a write that never reached the command is not listed as input"
+    );
+    assert_eq!(
+        only_tool_text(&harness),
+        format!("{gone}\n\nAnswering the prompt.")
+    );
+    assert_eq!(carried(&store), ["root"]);
+}
+
+/// A result of a read of the subagent: the command still running, showing `output`.
+fn read_output_snapshot(
+    tool_call_id: &str,
+    snapshot: api::LongRunningShellCommandSnapshot,
+) -> UserInputKind {
+    result_of(
+        tool_call_id,
+        Sent::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+            command: "npm run dev".to_owned(),
+            result: Some(
+                api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(snapshot),
+            ),
+        }),
+    )
+}
+
+/// The output stayed the same at least since the earliest snapshot of the unbroken run of equal
+/// ones that ends at each snapshot; a snapshot whose output differs from the one before tells
+/// nothing of how long it stayed. The process activity a snapshot carries follows the timers.
+#[test]
+fn the_unchanged_time_counts_the_run_of_equal_snapshots_and_activity_follows_the_timers() {
+    let later = || {
+        vec![
+            calling_after(
+                "Looking again.",
+                &[("r1", "read_output", r#"{"wait_seconds": 10}"#)],
+                "tool_calls",
+            ),
+            calling(
+                &[("r2", "read_output", r#"{"wait_seconds": 5}"#)],
+                "tool_calls",
+            ),
+            calling(
+                &[("r3", "read_output", r#"{"wait_seconds": 7}"#)],
+                "tool_calls",
+            ),
+            answer(&["It waits for an answer."]),
+        ]
+    };
+    let (harness, mut store, events) = past_its_time(later());
+    let (first_read, _) = subagent_call(&events, &store);
+    let prompt = "Proceed? [y/N] <|cursor|>";
+
+    harness.clock.advance(secs(10));
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_output_snapshot(&first_read, snapshot(LISTENING))],
+    );
+    let (second_read, _) = subagent_call(&events, &store);
+    harness.clock.advance(secs(5));
+    let sampled = api::LongRunningShellCommandSnapshot {
+        activity: Some(api::LongRunningShellCommandActivity {
+            since_last_activity: Some(prost_types::Duration {
+                seconds: 3,
+                nanos: 0,
+            }),
+            process: Some(api::long_running_shell_command_activity::ProcessActivity {
+                cpu_time_delta_ms: 20,
+                state: api::long_running_shell_command_activity::process_activity::State::Sleeping
+                    as i32,
+                live_process_count: 1,
+                io_write_bytes_delta: 0,
+            }),
+        }),
+        ..snapshot(prompt)
+    };
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_output_snapshot(&second_read, sampled)],
+    );
+    let (third_read, _) = subagent_call(&events, &store);
+    harness.clock.advance(secs(7));
+    let restored = store.restored();
+    let input = vec![read_output_snapshot(&third_read, snapshot(prompt))];
+    send(&harness, &mut store, input.clone());
+    let after_restore = Harness::new(later()[3..].to_vec());
+    after_restore.clock.advance(
+        harness
+            .clock
+            .now()
+            .duration_since(after_restore.clock.now())
+            .unwrap(),
+    );
+    after_restore.run(with_commands(restored.request(inputs(input, None))));
+
+    assert_eq!(model_calls_made(&harness), 5);
+    assert_eq!(
+        chat_messages_sent(&harness, 1)[1]["content"],
+        FIRST_STATE,
+        "two equal snapshots: at least the time between them"
+    );
+    let inputs: Vec<_> = (1..5)
+        .map(|index| chat_messages_sent(&harness, index))
+        .collect();
+    for pair in inputs.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    let last = &inputs[3];
+    let texts: Vec<_> = tool_messages(last)
+        .iter()
+        .map(|message| message["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "The command is still running.\nRunning for: 5 min 12 s\nExpected to take: 5 min\n\
+             Output unchanged for at least: 5 min 10 s\n\
+             Output so far, with `<|cursor|>` where the cursor is:\nlistening on 3000\n<|cursor|>",
+            "The command is still running.\nRunning for: 5 min 17 s\nExpected to take: 5 min\n\
+             Processes last active: 3 s ago\nProcess state: sleeping, with 1 live process\n\
+             Output so far, with `<|cursor|>` where the cursor is:\nProceed? [y/N] <|cursor|>",
+            "The command is still running.\nRunning for: 5 min 24 s\nExpected to take: 5 min\n\
+             Output unchanged for at least: 7 s\n\
+             Output so far, with `<|cursor|>` where the cursor is:\nProceed? [y/N] <|cursor|>",
+        ],
+        "three equal snapshots, then a change, then the same output again"
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        *last,
+        "a restored conversation rebuilds the same input"
+    );
+}
+
+#[test]
 fn a_round_of_two_calls_is_withdrawn_and_the_subagent_asked_for_one() {
     let (harness, store, events) = past_its_time(vec![
         calling_after(
@@ -585,7 +769,7 @@ fn text_alone_leaves_the_subtask_open_and_a_prompt_to_it_carries_the_input_on() 
                 "role": "user",
                 "content": "is it still up?\n\nThe command is still running.\n\
                             Running for: 5 min 32 s\nExpected to take: 5 min\n\
-                            Output unchanged for: 5 min 30 s\n\
+                            Output unchanged for at least: 5 min 30 s\n\
                             Output so far, with `<|cursor|>` where the cursor is:\n\
                             listening on 3000\n<|cursor|>"
             }),
@@ -657,7 +841,7 @@ fn once_the_subagent_spoke_every_read_is_at_once_and_every_snapshot_goes_to_it()
             "content": "Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n\
                         Expected to take: 5 min\n\nis it up?\n\nThe command is still running.\n\
                         Running for: 23 s\nExpected to take: 5 min\n\
-                        Output unchanged for: 21 s\n\
+                        Output unchanged for at least: 21 s\n\
                         Output so far, with `<|cursor|>` where the cursor is:\n\
                         listening on 3000\n<|cursor|>"
         })

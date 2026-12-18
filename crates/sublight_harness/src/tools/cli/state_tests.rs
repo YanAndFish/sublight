@@ -51,9 +51,98 @@ fn the_state_shows_the_three_timers_and_the_output_with_the_cursor_marked() {
     assert_eq!(
         state_text(&snapshot("Compiling…\n> <|cursor|>\n\n", false), &timers),
         "The command is still running.\nRunning for: 1 h 2 min 5 s\nExpected to take: 10 min\n\
-         Output unchanged for: 42 s\nOutput so far, with `<|cursor|>` where the cursor is:\n\
-         Compiling…\n> <|cursor|>"
+         Output unchanged for at least: 42 s\n\
+         Output so far, with `<|cursor|>` where the cursor is:\nCompiling…\n> <|cursor|>"
     );
+}
+
+fn with_activity(
+    since_last_activity: Option<u64>,
+    process: Option<(ProcessState, u32)>,
+) -> LongRunningShellCommandSnapshot {
+    LongRunningShellCommandSnapshot {
+        activity: Some(api::LongRunningShellCommandActivity {
+            since_last_activity: since_last_activity.map(|seconds| prost_types::Duration {
+                seconds: seconds as i64,
+                nanos: 0,
+            }),
+            process: process.map(|(state, live_process_count)| {
+                api::long_running_shell_command_activity::ProcessActivity {
+                    cpu_time_delta_ms: 1_500,
+                    state: state as i32,
+                    live_process_count,
+                    io_write_bytes_delta: 4_096,
+                }
+            }),
+        }),
+        ..snapshot("Waiting for changes…", false)
+    }
+}
+
+#[test]
+fn the_state_shows_the_process_activity_the_client_sampled_after_the_timers() {
+    let timers = Timers {
+        running: Some(Duration::from_secs(95)),
+        ..Timers::default()
+    };
+
+    assert_eq!(
+        state_text(
+            &with_activity(Some(75), Some((ProcessState::Sleeping, 2))),
+            &timers
+        ),
+        "The command is still running.\nRunning for: 1 min 35 s\nProcesses last active: 1 min 15 \
+         s ago\nProcess state: sleeping, with 2 live processes\nOutput so far:\nWaiting for \
+         changes…"
+    );
+    for (process, line) in [
+        ((ProcessState::Running, 1), "running, with 1 live process"),
+        (
+            (ProcessState::DiskWait, 3),
+            "waiting on disk, with 3 live processes",
+        ),
+        ((ProcessState::Stopped, 1), "stopped, with 1 live process"),
+        (
+            (ProcessState::Zombie, 1),
+            "exited, not yet reaped, with 1 live process",
+        ),
+        (
+            (ProcessState::Unknown, 0),
+            "unknown, with no live processes",
+        ),
+        (
+            (ProcessState::Unspecified, 2),
+            "unknown, with 2 live processes",
+        ),
+    ] {
+        let text = state_text(&with_activity(None, Some(process)), &Timers::default());
+        assert_eq!(
+            text,
+            format!(
+                "The command is still running.\nProcess state: {line}\nOutput so far:\nWaiting \
+                 for changes…"
+            ),
+            "{process:?}"
+        );
+    }
+    assert_eq!(
+        state_text(&with_activity(Some(0), None), &Timers::default()),
+        "The command is still running.\nProcesses last active: 0 s ago\nOutput so far:\nWaiting \
+         for changes…"
+    );
+}
+
+#[test]
+fn without_process_activity_the_state_says_nothing_of_the_processes() {
+    let without = snapshot("Waiting for changes…", false);
+    let empty = with_activity(None, None);
+
+    for snapshot in [&without, &empty] {
+        assert_eq!(
+            state_text(snapshot, &Timers::default()),
+            "The command is still running.\nOutput so far:\nWaiting for changes…"
+        );
+    }
 }
 
 #[test]

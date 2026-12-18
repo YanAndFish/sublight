@@ -234,8 +234,9 @@ impl<'a> Timeline<'a> {
     }
 
     /// The timers of the snapshot `at` holds, of the command `cli` describes: how long it had run
-    /// then, and how long its output had stayed the same, from the latest earlier snapshot with
-    /// other output, or from the first snapshot when none had other output.
+    /// then, and how long its output had at least stayed the same: since the earliest snapshot of
+    /// the unbroken run of snapshots, ending at this one, that show the same output. Nothing when
+    /// the run is this snapshot alone: between two looks, the output may have changed at any time.
     fn timers(&self, at: &api::Message, cli: &Cli) -> Timers {
         let time = |message: &api::Message| SystemTime::try_from(message.timestamp?).ok();
         let started = SystemTime::UNIX_EPOCH + Duration::from_millis(cli.started_ms);
@@ -243,15 +244,15 @@ impl<'a> Timeline<'a> {
             .points
             .iter()
             .position(|(message, _)| ptr::eq(*message, at))
-            .filter(|index| *index > 0)
             .and_then(|index| {
                 let screen = &self.points[index].1;
                 let since = self.points[..index]
                     .iter()
                     .rev()
-                    .find(|(_, earlier)| earlier != screen)
-                    .unwrap_or(&self.points[0]);
-                time(at)?.duration_since(time(since.0)?).ok()
+                    .take_while(|(_, earlier)| earlier == screen)
+                    .last()?
+                    .0;
+                time(at)?.duration_since(time(since)?).ok()
             });
         Timers {
             running: time(at).and_then(|at| at.duration_since(started).ok()),
