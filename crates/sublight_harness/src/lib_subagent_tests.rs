@@ -1129,26 +1129,38 @@ fn without_a_read_for_the_cli_agent_the_harness_reads_on_past_the_deadline_until
     let (mut store, run_id) = command_started(&harness);
     let hop = send_without_cli_read(
         &mut store,
-        inputs(vec![command_snapshot(&run_id, "npm run dev", "blk-1")], None),
+        inputs(
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+            None,
+        ),
     );
     let (first, _, _) = wait_read(&hop);
     harness.clock.advance(secs(300));
 
     let past = send_without_cli_read(
         &mut store,
-        inputs(vec![read_snapshot(&first, "blk-1", "still listening")], None),
+        inputs(
+            vec![read_snapshot(&first, "blk-1", "still listening")],
+            None,
+        ),
     );
     let (second, _, past_delay) = wait_read(&past);
     harness.clock.advance(secs(120));
     let again = send_without_cli_read(
         &mut store,
-        inputs(vec![read_snapshot(&second, "blk-1", "still listening")], None),
+        inputs(
+            vec![read_snapshot(&second, "blk-1", "still listening")],
+            None,
+        ),
     );
     let (third, _, again_delay) = wait_read(&again);
     harness.clock.advance(secs(10));
     let early = send_without_cli_read(
         &mut store,
-        inputs(vec![read_snapshot(&third, "blk-1", "still listening")], None),
+        inputs(
+            vec![read_snapshot(&third, "blk-1", "still listening")],
+            None,
+        ),
     );
     let open = carried(&store);
     let resumed = send_without_cli_read(&mut store, resume_input());

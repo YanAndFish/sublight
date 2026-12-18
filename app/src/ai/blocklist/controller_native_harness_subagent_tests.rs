@@ -39,7 +39,10 @@ fn subagent_read_waits(
 ) -> bool {
     subtask_read(app, conversation_id).is_some_and(|(_, action)| {
         action.id != *write
-            && matches!(action.action, AIAgentActionType::ReadShellCommandOutput { .. })
+            && matches!(
+                action.action,
+                AIAgentActionType::ReadShellCommandOutput { .. }
+            )
             && matches!(
                 action_status(app, harness, &action.id),
                 Some(AIActionStatus::RunningAsync)
