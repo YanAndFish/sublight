@@ -4559,12 +4559,13 @@ fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
     });
 }
 
-/// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and the
-/// follow-up's request does not answer the read's call either.
+/// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and no
+/// request answers the read's call in the root. As online, the follow-up asks about the running
+/// command, in a CLI subtask; the harness refuses it for want of an endpoint, and the client keeps
+/// no exchange for it.
 #[test]
 fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
     App::test((), |mut app| async move {
-        // Online, a prompt while a command runs becomes a question about it, in a CLI subtask.
         let _offline = override_offline_on_all_threads(true);
         let harness = controller_harness(&mut app);
         let (terminal_model, block_id, conversation_id, read) =
@@ -4600,32 +4601,16 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
         );
         assert_eq!(
             exchange_count(&app, conversation_id),
-            2,
-            "the follow-up goes out, and no request answers the read"
+            1,
+            "no request answers the read in the root"
         );
         with_conversation(&app, conversation_id, |conversation| {
-            let follow_up = &conversation
-                .root_task_exchanges()
-                .nth(1)
-                .expect("the follow-up's exchange")
-                .input;
-            assert!(
-                follow_up.iter().any(|input| matches!(
-                    input,
-                    AIAgentInput::UserQuery { query, .. } if query == "never mind"
-                )),
-                "{follow_up:?}"
-            );
-            let sent_for_read = follow_up
-                .iter()
-                .filter_map(AIAgentInput::action_result)
-                .filter(|result| result.id == read)
-                .filter_map(|result| SentInput::try_from(result.clone()).ok())
-                .collect::<Vec<_>>();
-            assert!(
-                sent_for_read.is_empty(),
-                "the follow-up's request answers the read: {sent_for_read:?}"
-            );
+            let tasks: Vec<_> = conversation
+                .all_exchanges_by_task()
+                .into_iter()
+                .map(|(task_id, exchanges)| (task_id, exchanges.len()))
+                .collect();
+            assert_eq!(tasks, [(conversation.get_root_task_id().clone(), 1)]);
         });
     });
 }

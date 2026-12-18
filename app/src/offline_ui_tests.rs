@@ -172,7 +172,6 @@ fn agent_bindings_and_toggles_without_effect_are_hidden_offline() {
 fn toggles_are_hidden_by_their_full_enable_description_offline() {
     let descriptions = [
         "Show Agent changelog in new agent conversation view",
-        "Show \"Use Agent\" footer",
         "Allow auto-approve to bypass command denylist",
     ];
     {
@@ -183,6 +182,20 @@ fn toggles_are_hidden_by_their_full_enable_description_offline() {
     assert!(descriptions.iter().all(|d| hides_toggle_setting(d)));
     assert!(!hides_toggle_setting("Show agent tips"));
     assert!(!hides_toggle_setting("Hide \"Use Agent\" footer"));
+}
+
+/// The footer's offer on commands the user started shows only where the harness answers, and so
+/// does its toggle, which turns the offer back on after "Don't show again".
+#[test]
+fn the_use_agent_footer_toggle_is_hidden_offline_only_under_the_external_agent() {
+    const TOGGLE: &str = "Show \"Use Agent\" footer";
+    let _offline = override_offline(true);
+    {
+        let _engine = override_engine_setting(AgentEngine::DirectModel);
+        assert!(!hides_toggle_setting(TOGGLE));
+    }
+    let _engine = override_engine_setting(AgentEngine::ExternalAgent);
+    assert!(hides_toggle_setting(TOGGLE));
 }
 
 #[test]

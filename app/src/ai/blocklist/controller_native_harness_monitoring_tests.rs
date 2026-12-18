@@ -557,3 +557,6 @@ fn send_now_sends_a_prompt_queued_while_the_harness_watches_to_the_subagent() {
         );
     });
 }
+
+#[path = "controller_native_harness_question_tests.rs"]
+mod question_tests;

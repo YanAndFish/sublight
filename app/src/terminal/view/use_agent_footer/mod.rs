@@ -333,7 +333,7 @@ impl TerminalView {
 
         // All other footer variants require the global AI setting to be on.
         if !ai_settings.is_any_ai_enabled(app)
-            || !crate::offline_ui::offers_use_agent_footer(active_block, app)
+            || !crate::offline_ui::offers_use_agent_footer(active_block, self.view_id, app)
         {
             return false;
         }

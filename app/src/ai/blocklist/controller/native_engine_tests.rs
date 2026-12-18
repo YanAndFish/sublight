@@ -236,6 +236,24 @@ fn card(id: AIConversationId, ctx: &AppContext) -> Option<String> {
     }
 }
 
+/// The card each exchange of the conversation `id` ended with, in any of its tasks.
+fn cards(id: AIConversationId, ctx: &AppContext) -> Vec<String> {
+    conversation(id, ctx)
+        .all_exchanges()
+        .into_iter()
+        .filter_map(|exchange| match &exchange.output_status {
+            AIAgentOutputStatus::Finished {
+                finished_output:
+                    FinishedAIAgentOutput::Error {
+                        error: RenderableAIError::ChatGPTSubscriptionError { title, .. },
+                        ..
+                    },
+            } => Some(title.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Waits for the turn on `id` that `exchanges` brings the conversation to, and returns the card it
 /// ended with.
 async fn card_of_turn(app: &App, id: AIConversationId, exchanges: usize) -> String {
@@ -475,12 +493,15 @@ fn latest_query(id: AIConversationId, ctx: &AppContext) -> (String, bool) {
     }
 }
 
+/// Offline, a prompt sent while a command of the user's runs asks about the command where the
+/// harness answers, and reaches the external agent as a plain prompt. Measured: the harness refuses
+/// the question for want of an endpoint, and the client keeps no exchange for it, so the refusal's
+/// card is not kept either.
 #[test]
-fn a_prompt_sent_offline_while_a_command_runs_is_a_plain_prompt() {
+fn a_prompt_sent_offline_while_a_command_runs_asks_about_it_only_where_the_harness_answers() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let pane = Pane::new(&mut app);
-        set_engine(&mut app, AgentEngine::DirectModel);
         pane.harness.update_controller(&mut app, |controller, _| {
             controller
                 .terminal_model
@@ -488,22 +509,30 @@ fn a_prompt_sent_offline_while_a_command_runs_is_a_plain_prompt() {
                 .simulate_long_running_block("npm run dev", "listening on 3000");
         });
 
-        let id = pane.prompt_new_conversation(&mut app, "what is it doing");
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let asked = pane.prompt_new_conversation(&mut app, "what is it doing");
         app.read(|ctx| {
             assert_eq!(
-                latest_query(id, ctx),
-                ("what is it doing".to_owned(), false)
+                latest_query(asked, ctx),
+                ("what is it doing".to_owned(), true)
             );
-            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
         });
-        assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
-
-        pane.prompt(&mut app, id, "and now");
+        wait_until(&app, "the question's turn ends in an error", |ctx| {
+            conversation(asked, ctx).status() == &ConversationStatus::Error
+        })
+        .await;
         app.read(|ctx| {
-            assert_eq!(latest_query(id, ctx), ("and now".to_owned(), false));
-            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
+            assert_eq!(conversation(asked, ctx).all_exchanges().len(), 0);
+            assert_eq!(cards(asked, ctx), Vec::<String>::new());
         });
-        assert_eq!(card_of_turn(&app, id, 2).await, NO_ENDPOINT_CARD);
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        let plain = pane.prompt_new_conversation(&mut app, "and now");
+        app.read(|ctx| {
+            assert_eq!(latest_query(plain, ctx), ("and now".to_owned(), false));
+            assert_eq!(task_count(plain, ctx), 1, "no subtask for the command");
+        });
+        assert_eq!(card_of_turn(&app, plain, 1).await, EXTERNAL_AGENT_CARD);
     });
 }
 

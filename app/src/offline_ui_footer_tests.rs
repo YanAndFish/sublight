@@ -1,6 +1,7 @@
-//! The "Use Agent" footer offline: it gives back a command the harness monitored and the user took
-//! over, and offers nothing else.
+//! The "Use Agent" footer offline: where the harness answers, it gives back a command the harness
+//! monitored and the user took over, and offers the agent for a command the user started.
 
+use settings::Setting as _;
 use warp_core::offline::override_offline;
 use warpui::{App, SingletonEntity as _, ViewHandle};
 
@@ -10,6 +11,8 @@ use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
 use crate::ai::agent::task::TaskId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::block::cli_controller::UserTakeOverReason;
+use crate::ai::native_harness::engine::AgentEngine;
+use crate::settings::AISettings;
 use crate::terminal::TerminalView;
 use crate::terminal::model::ansi::{
     BootstrappedValue, CommandFinishedValue, CompletionMetadata, Handler as _, InitShellValue,
@@ -120,8 +123,21 @@ fn pane_running_a_command_of_the_user(app: &mut App) -> ViewHandle<TerminalView>
 /// Whether the footer may show below the command `pane` runs.
 fn offers_footer(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
     pane.read(app, |view, ctx| {
-        offers_use_agent_footer(view.model.lock().block_list().active_block(), ctx)
+        offers_use_agent_footer(
+            view.model.lock().block_list().active_block(),
+            pane.id(),
+            ctx,
+        )
     })
+}
+
+fn set_engine(app: &mut App, engine: AgentEngine) {
+    AISettings::handle(&*app).update(app, |settings, ctx| {
+        settings
+            .agent_engine
+            .set_value(engine, ctx)
+            .expect("the setting is written");
+    });
 }
 
 #[test]
@@ -137,13 +153,18 @@ fn offline_the_footer_gives_back_a_command_the_harness_monitored_but_not_the_ext
     })
 }
 
+/// A pane with no conversation is judged by the engine setting, which answers its next prompt.
 #[test]
-fn offline_the_footer_offers_no_agent_for_a_command_the_user_started() {
+fn offline_the_footer_offers_the_agent_for_a_command_the_user_started_only_where_the_harness_answers()
+ {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         initialize_app_for_terminal_view(&mut app);
         let pane = pane_running_a_command_of_the_user(&mut app);
 
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(offers_footer(&app, &pane));
+        set_engine(&mut app, AgentEngine::ExternalAgent);
         assert!(!offers_footer(&app, &pane));
     })
 }
