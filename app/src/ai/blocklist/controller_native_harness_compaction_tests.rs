@@ -1624,7 +1624,7 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
             .await;
             assert_eq!(usage(&app), expected, "after {request_id}");
             if request_id == "req-2" {
-                // The usage chip, which the fork hides offline, would show 58% remaining.
+                // The usage chip shows 58% remaining.
                 assert!(matches!(
                     icon_for_context_window_usage(usage(&app).0),
                     Icon::ContextRemaining60

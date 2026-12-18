@@ -436,6 +436,7 @@ struct Gates {
     model_chip: bool,
     external_model_menu: bool,
     attach_button: bool,
+    context_usage: bool,
 }
 
 fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
@@ -466,6 +467,11 @@ fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
                 surface,
                 ctx,
             ),
+            context_usage: !hides_agent_toolbar_item(
+                &AgentToolbarItemKind::ContextWindowUsage,
+                surface,
+                ctx,
+            ),
         }
     })
 }
@@ -486,6 +492,7 @@ const HARNESS: Gates = Gates {
     model_chip: true,
     external_model_menu: false,
     attach_button: true,
+    context_usage: true,
 };
 
 /// The gates of a pane whose next prompt the harness answers, with no endpoint configured.
@@ -503,6 +510,7 @@ const EXTERNAL_AGENT: Gates = Gates {
     model_chip: true,
     external_model_menu: true,
     attach_button: false,
+    context_usage: false,
 };
 
 /// The gates of a pane whose next prompt the external agent answers, with no models to offer: its

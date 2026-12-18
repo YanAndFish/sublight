@@ -130,10 +130,7 @@ pub fn take_selected(request: &mut api::Request) -> Result<Endpoints, ResolveErr
             )
         })
         .unwrap_or_default();
-    let context_window = match context_window {
-        0 => DEFAULT_CONTEXT_WINDOW_TOKENS,
-        window => window,
-    };
+    let context_window = window_or_default(context_window);
     let (provider, model) =
         find(&providers, &selected).ok_or(ResolveError::ModelNotConfigured {
             config_key: selected,
@@ -150,6 +147,23 @@ pub fn take_selected(request: &mut api::Request) -> Result<Endpoints, ResolveErr
         None => main.clone(),
     };
     Ok(Endpoints { main, cli_agent })
+}
+
+/// The context window of the base model `request` selects, as [`take_selected`] gives it.
+pub(crate) fn requested_context_window(request: &api::Request) -> u32 {
+    let limit = request
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.model_config.as_ref())
+        .map_or(0, |config| config.base_model_context_window_limit);
+    window_or_default(limit)
+}
+
+fn window_or_default(limit: u32) -> u32 {
+    match limit {
+        0 => DEFAULT_CONTEXT_WINDOW_TOKENS,
+        window => window,
+    }
 }
 
 /// The provider and model slug of the model whose `config_key` is `config_key`.

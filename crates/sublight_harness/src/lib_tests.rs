@@ -151,6 +151,7 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "begin",
             "add_messages",
             "append",
+            "update_message",
             "commit",
             "finished"
         ]
@@ -2084,6 +2085,7 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "append",
                 "update_message",
                 "add_messages",
+                "update_message",
                 "commit",
                 "finished"
             ],
@@ -2120,6 +2122,7 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
         [
             "begin",
             "add_messages",
+            "update_message",
             "update_message",
             "commit",
             "finished"
@@ -5113,6 +5116,7 @@ fn a_withdrawn_round_and_the_round_after_it_stream_in_transactions_of_their_own(
                 "add_nothing",
                 "begin",
                 "add_messages",
+                "update_message",
                 "commit",
                 "add_messages",
                 "finished"

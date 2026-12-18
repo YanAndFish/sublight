@@ -26,7 +26,7 @@ use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
 use crate::command_session::{CommandSession, Payload};
-use crate::server_data::{ModelCall, ServerData};
+use crate::server_data::{InputUsage, ModelCall, ServerData};
 use crate::tool_results::Unanswered;
 use crate::turn::NewInput;
 use crate::wait::Hop;
@@ -35,6 +35,7 @@ use crate::{Clock, IdSource};
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
 const REASONING_TEXT_PATH: &str = "agent_reasoning.reasoning";
 const REASONING_DURATION_PATH: &str = "agent_reasoning.finished_duration";
+const SERVER_DATA_PATH: &str = "server_message_data";
 
 pub(crate) enum Finish {
     Done,
@@ -73,9 +74,12 @@ pub(crate) fn add_messages(task_id: &str, messages: Vec<api::Message>) -> Action
     })
 }
 
+/// The stream's last event. `conversation` is what the conversation's usage is now; the client
+/// keeps the value it had when a finish carries none.
 pub(crate) fn finished(
     finish: Finish,
     token_usage: Vec<stream_finished::TokenUsage>,
+    conversation: Option<stream_finished::ConversationUsageMetadata>,
 ) -> api::ResponseEvent {
     let reason = match finish {
         Finish::Done => Reason::Done(stream_finished::Done {}),
@@ -84,6 +88,7 @@ pub(crate) fn finished(
     event(Type::Finished(StreamFinished {
         reason: Some(reason),
         token_usage,
+        conversation_usage_metadata: conversation,
         ..Default::default()
     }))
 }
@@ -253,8 +258,13 @@ pub(crate) fn cancelled(calls: Vec<Unanswered>, stamp: &Stamp) -> Vec<api::Messa
         .collect()
 }
 
-/// Adds the calls to run, in order, each recording the call as the model sent it.
-pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action {
+/// Adds the calls to run, in order, each recording the call as the model sent it; the first also
+/// records `usage`.
+pub(crate) fn tool_calls(
+    calls: Vec<(ModelCall, Tool)>,
+    mut usage: Option<InputUsage>,
+    stamp: &Stamp,
+) -> Action {
     let messages = calls
         .into_iter()
         .map(|(model_call, tool)| {
@@ -264,6 +274,7 @@ pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action
             }));
             message.server_message_data = ServerData {
                 model_call: Some(model_call),
+                usage: usage.take(),
                 ..Default::default()
             }
             .encode();
@@ -342,6 +353,8 @@ pub(crate) fn subagent_result(call_id: String, payload: &Payload, stamp: &Stamp)
 pub(crate) struct OutputWriter {
     stamp: Stamp,
     open: Option<OpenMessage>,
+    /// The id and data of the round's last message.
+    last: Option<(String, ServerData)>,
     in_transaction: bool,
 }
 
@@ -360,6 +373,7 @@ impl OutputWriter {
         Self {
             stamp,
             open: None,
+            last: None,
             in_transaction: false,
         }
     }
@@ -415,9 +429,32 @@ impl OutputWriter {
         }
     }
 
-    /// Keeps the round written so far and ends it.
-    pub(crate) fn commit(&mut self) -> Vec<Action> {
+    /// Whether the round has written a message.
+    pub(crate) fn wrote_message(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Keeps the round written so far and ends it, recording `usage` on its last message.
+    pub(crate) fn commit(&mut self, usage: Option<InputUsage>) -> Vec<Action> {
         let mut actions = self.close();
+        if let (Some(usage), Some((id, data))) = (usage, self.last.take()) {
+            let patch = api::Message {
+                id,
+                task_id: self.stamp.task_id.clone(),
+                request_id: self.stamp.request_id.clone(),
+                server_message_data: ServerData {
+                    usage: Some(usage),
+                    ..data
+                }
+                .encode(),
+                ..Default::default()
+            };
+            actions.push(Action::UpdateTaskMessage(UpdateTaskMessage {
+                task_id: self.stamp.task_id.clone(),
+                message: Some(patch),
+                mask: Some(mask(SERVER_DATA_PATH)),
+            }));
+        }
         if mem::take(&mut self.in_transaction) {
             actions.push(Action::CommitTransaction(CommitTransaction {}));
         }
@@ -427,6 +464,7 @@ impl OutputWriter {
     /// Takes the round written so far out of the task and ends it.
     pub(crate) fn withdraw(&mut self) -> Vec<Action> {
         self.open = None;
+        self.last = None;
         if !mem::take(&mut self.in_transaction) {
             return Vec::new();
         }
@@ -439,6 +477,10 @@ impl OutputWriter {
     }
 
     fn add(&mut self, message: api::Message, actions: &mut Vec<Action>) {
+        self.last = Some((
+            message.id.clone(),
+            ServerData::read(&message.server_message_data),
+        ));
         if !mem::replace(&mut self.in_transaction, true) {
             actions.push(Action::BeginTransaction(BeginTransaction {}));
         }

@@ -646,8 +646,8 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
 }
 
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
-/// usage belongs to Warp's agent. The model list shows the models the external agent offers the
-/// pane's conversation, or the model endpoints the harness calls.
+/// usage is the harness's, which reports it. The model list shows the models the external agent
+/// offers the pane's conversation, or the model endpoints the harness calls.
 pub fn hides_agent_toolbar_item(
     item: &AgentToolbarItemKind,
     terminal_view_id: EntityId,
@@ -666,7 +666,9 @@ pub fn hides_agent_toolbar_item(
                 }
             }
             AgentToolbarItemKind::FileAttach => !offers_attachments(terminal_view_id, ctx),
-            AgentToolbarItemKind::ContextWindowUsage => true,
+            AgentToolbarItemKind::ContextWindowUsage => {
+                agent_takes_text_only(Some(terminal_view_id), ctx)
+            }
             AgentToolbarItemKind::ContextChip(_)
             | AgentToolbarItemKind::NLDToggle
             | AgentToolbarItemKind::UsageSummary

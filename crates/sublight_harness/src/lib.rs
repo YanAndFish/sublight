@@ -8,6 +8,7 @@
 mod cards;
 mod chat_completions;
 mod command_session;
+mod compaction;
 pub mod endpoint;
 mod env;
 mod events;
@@ -21,6 +22,7 @@ mod tools;
 mod transcript;
 mod transport;
 mod turn;
+mod usage;
 mod wait;
 
 use std::collections::HashSet;
@@ -30,6 +32,7 @@ use std::time::Duration;
 
 use api::client_action::Action;
 use api::message::Message as MessageKind;
+use api::response_event::stream_finished::ConversationUsageMetadata;
 use async_stream::stream;
 use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
@@ -42,7 +45,7 @@ use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::{ModelCall, ServerData};
+use server_data::{InputUsage, ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
@@ -90,6 +93,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// the subagent in the request that opens its subtask, and an answer without a call leaves it to
 /// the user. The main model is not called while the subtask is open.
 ///
+/// Each main model call that a round keeps records the size of its input on the round's last
+/// message, and every stream finishes with the share of the context window the latest record
+/// takes.
+///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
 /// model is called once more with a note in place of each image, and that agent's later model calls
@@ -117,6 +124,8 @@ pub fn run(
         let offered = tools::offered(&turn.supported_tools);
         let cli_offered = tools::cli::offered(&turn.cli_agent_tools);
         let supported_tools = turn.supported_tools.clone();
+        let window = endpoints.main.context_window();
+        let reported_before = reported(&turn.root, window);
         let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
@@ -129,7 +138,7 @@ pub fn run(
         } = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
-                yield events::finished(Finish::Card(refusal.card()), Vec::new());
+                yield events::finished(Finish::Card(refusal.card()), Vec::new(), reported_before);
                 return;
             }
         };
@@ -137,7 +146,7 @@ pub fn run(
             Next::CallModel => Agent::Main,
             Next::CallSubagent(session) => Agent::Subagent(session),
             Next::Finish => {
-                yield events::finished(Finish::Done, Vec::new());
+                yield events::finished(Finish::Done, Vec::new(), report(&history, None, window));
                 return;
             }
         };
@@ -189,7 +198,10 @@ pub fn run(
         // Once a model call of this agent was answered, the endpoint took the images; a later
         // failure is about something else.
         let mut input_accepted = false;
+        // The size of the input of the main model's last answered call.
+        let mut record = None;
         let ending = loop {
+            let estimate = usage::estimate(&messages, &definitions);
             let http_request =
                 client::chat_request(endpoint, &messages, &definitions, &env.user_agent);
             let mut call = pin!(model_call(
@@ -253,6 +265,9 @@ pub fn run(
                 (Some(total), Some(more)) => Some(total + more),
                 (total, more) => total.or(more),
             };
+            if let Agent::Main = agent {
+                record = Some(usage::record(finished.usage, estimate));
+            }
             if finished.calls.is_empty() {
                 break Ending::Done(Vec::new());
             }
@@ -304,25 +319,36 @@ pub fn run(
                 }
             }
         };
+        // A kept round records the size of its model input on its last message, or on its first
+        // call when it wrote no text.
+        let wrote = writer.wrote_message();
+        let record = match &ending {
+            Ending::Done(calls) if wrote || !calls.is_empty() => record,
+            _ => None,
+        };
         // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept,
         // its text would read as the answer above the card, and the card's Retry would ask the
         // model to continue it. What a failed round streamed stays for its card's Retry to
         // continue.
         let closing = match ending {
-            Ending::Done(_) | Ending::Failed(_) => writer.commit(),
+            Ending::Done(_) | Ending::Failed(_) => writer.commit(record),
             Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
         };
         for action in closing {
             yield events::action(action);
         }
-        let usage: Vec<_> = usage
+        let token_usage: Vec<_> = usage
             .map(|usage| events::token_usage(endpoint.model(), usage))
             .into_iter()
             .collect();
-        match ending {
+        let finish = match ending {
             Ending::Done(calls) => {
                 if !calls.is_empty() {
-                    yield events::action(events::tool_calls(calls, &task_stamp));
+                    yield events::action(events::tool_calls(
+                        calls,
+                        record.filter(|_| !wrote),
+                        &task_stamp,
+                    ));
                 } else if let Agent::Subagent(session) = &agent
                     && let Some(hop) = command_session::read_after_stop(
                         session,
@@ -337,23 +363,42 @@ pub fn run(
                         &task_stamp,
                     ));
                 }
-                yield events::finished(Finish::Done, usage);
+                Finish::Done
             }
             Ending::Failed(failure) => {
                 log::warn!("Model call to {} failed: {failure:?}", card_context.host);
-                let card = cards::for_failure(failure, &card_context);
-                yield events::finished(Finish::Card(card), usage);
+                Finish::Card(cards::for_failure(failure, &card_context))
             }
             Ending::Rejected(cause) => {
                 log::warn!("The model kept sending rounds that were rejected ({})", cause.kind());
-                let card = cards::rejected_rounds(&cause, &card_context);
-                yield events::finished(Finish::Card(card), usage);
+                Finish::Card(cards::rejected_rounds(&cause, &card_context))
             }
-            Ending::ToolNotOffered => {
-                let card = cards::tool_not_offered(&card_context);
-                yield events::finished(Finish::Card(card), usage);
-            }
-        }
+            Ending::ToolNotOffered => Finish::Card(cards::tool_not_offered(&card_context)),
+        };
+        yield events::finished(finish, token_usage, report(&history, record, window));
+    }
+}
+
+/// What a stream reports of the conversation whose root holds `history`: the `latest` record, or
+/// else the latest one in `history`, against the context `window`.
+fn report(
+    history: &[api::Message],
+    latest: Option<InputUsage>,
+    window: u32,
+) -> Option<ConversationUsageMetadata> {
+    Some(usage::metadata(
+        latest.or_else(|| usage::latest(history)),
+        compaction::point(history).is_some(),
+        window,
+    ))
+}
+
+/// What a stream that stops before its inputs are written back reports, from the root it found.
+fn reported(root: &Root, window: u32) -> Option<ConversationUsageMetadata> {
+    match root {
+        Root::New => report(&[], None, window),
+        Root::Existing { history, .. } => report(history, None, window),
+        Root::Missing => None,
     }
 }
 
@@ -488,7 +533,10 @@ pub fn refuse(
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
         log::debug!("Refusing a request: {error}");
-        let (opening, opened) = open(Turn::from_request(request), &env, Reply::Refuse);
+        let window = endpoint::requested_context_window(&request);
+        let turn = Turn::from_request(request);
+        let reported = reported(&turn.root, window);
+        let (opening, opened) = open(turn, &env, Reply::Refuse);
         for event in opening {
             yield event;
         }
@@ -496,7 +544,7 @@ pub fn refuse(
             Ok(_) => cards::for_resolve_error(&error, env.settings_url.as_ref()),
             Err(refusal) => refusal.card(),
         };
-        yield events::finished(Finish::Card(card), Vec::new());
+        yield events::finished(Finish::Card(card), Vec::new(), reported);
     }
 }
 
