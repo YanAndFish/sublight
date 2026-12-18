@@ -321,11 +321,13 @@ fn the_write_s_result_goes_back_to_the_subagent_whose_input_grows_and_survives_a
     );
 }
 
-/// The subagent stops by saying so, without a call: the subtask stays open and nothing reads the
-/// command. A later read that sees the command end closes the subtask, with the subagent's last text
-/// as the summary, and the main model answers in the same stream.
+/// The subagent stops by saying so, without a call. The command it was to wait for stays watched:
+/// the stream ends with a read of the harness that waits for the command to end, and one that comes
+/// back still running is followed by the next, without a model call. The read that sees the command
+/// end closes the subtask, with the subagent's last text as the summary, and the main model answers
+/// in the same stream.
 #[test]
-fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_last_text() {
+fn text_alone_in_a_wait_is_followed_by_reads_until_the_command_s_end_closes_the_subtask() {
     let later = || {
         vec![
             calling_after(
@@ -346,15 +348,21 @@ fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_l
         &mut store,
         vec![write_snapshot(&write_id, LISTENING)],
     );
+    let (first, _, first_delay) = wait_read(&stopped);
+    harness.clock.advance(secs(120));
+    let again = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&first, "blk-1", LISTENING)],
+    );
+    let (second, _, second_delay) = wait_read(&again);
+    let calls_while_reading = model_calls_made(&harness);
     let open = carried(&store);
-    harness.clock.advance(secs(60));
-    let resumed = harness.run(with_commands(store.request(resume_input())));
-    store.apply(&resumed);
-    let (read, _, _) = wait_read(&resumed);
+    harness.clock.advance(secs(90));
     let events = send(
         &harness,
         &mut store,
-        vec![read_finished(&read, "blk-1", "bye\n", 0)],
+        vec![read_finished(&second, "blk-1", "bye\n", 0)],
     );
     let restored = store.restored();
     store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
@@ -366,26 +374,42 @@ fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_l
         [
             format!("subtask: result {write_id}"),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ],
-        "no Subagent result, and no read"
+        "no Subagent result, and a read after the answer"
     );
-    assert!(added_calls(&stopped).is_empty());
+    assert_eq!(transaction_actions(&stopped), ["begin", "commit"]);
     assert!(is_done(&stopped));
+    assert_eq!(
+        writes(&again, &store.root().id),
+        [
+            format!("subtask: result {first}"),
+            "subtask: read".to_owned()
+        ]
+    );
+    assert!(is_done(&again));
+    assert_eq!(
+        [first_delay, second_delay],
+        [Delay::OnCompletion(()), Delay::OnCompletion(())],
+        "each read waits for the command to end"
+    );
+    assert_eq!(calls_while_reading, 3, "the reads call no model");
     assert_eq!(open, ["root", "subtask"]);
     assert_eq!(
         model_calls_made(&harness),
         5,
-        "the subagent three times, then the main model twice"
+        "the main model, the subagent twice, then the main model twice"
     );
     assert_eq!(
         writes(&events, &store.root().id),
         [
-            format!("subtask: result {read}"),
+            format!("subtask: result {second}"),
             "root: subagent result".to_owned(),
             "root: output".to_owned(),
         ],
         "the subagent is not called once the command ended"
     );
+    assert_eq!(transaction_actions(&events), ["begin", "commit"]);
     assert_eq!(
         texts(store.subtask()),
         ["It asks to confirm.", "The server is up on port 3000."]
@@ -410,13 +434,22 @@ fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_l
             model_name: MODEL,
         })
     );
+    assert_extends(&chat_messages_sent(&harness, 0), &main);
+    let calls: Vec<_> = main
+        .iter()
+        .filter_map(|message| message.get("tool_calls"))
+        .flat_map(|calls| calls.as_array().unwrap())
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(calls, ["call_c"], "one call");
     assert_eq!(
         tool_messages(&main),
         [&json!({
             "role": "tool",
             "tool_call_id": "call_c",
             "content": format!("{result}\n\nThe server is up on port 3000.")
-        })]
+        })],
+        "and one result"
     );
     assert!(
         !main
@@ -431,6 +464,32 @@ fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_l
         last,
         "a restored conversation rebuilds the same input"
     );
+}
+
+/// A read after the subagent stopped that comes back still running long before its time stops the
+/// reading, as any read of the harness does, and the subtask stays open.
+#[test]
+fn a_read_after_the_subagent_stopped_that_comes_back_early_stops_the_reading() {
+    let (harness, mut store, events) = past_its_time(vec![answer(&[
+        "It is listening on 3000 and needs nothing.",
+    ])]);
+    let (read, _, _) = wait_read(&events);
+    harness.clock.advance(secs(10));
+
+    let early = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(
+        writes(&early, &store.root().id),
+        [format!("subtask: result {read}")],
+        "no read follows, and nothing closes the subtask"
+    );
+    assert!(is_done(&early));
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
 #[test]
@@ -714,14 +773,27 @@ fn a_round_of_two_calls_is_withdrawn_and_the_subagent_asked_for_one() {
     assert_eq!(retried[0]["content"], subagent_prompt());
 }
 
+/// A prompt to the subtask cancels the read that follows the subagent's stop and reads the command
+/// at once. The snapshot goes to the subagent with the prompt, in an input that extends its last one
+/// and that a restored conversation rebuilds; the reads after the stop show only in how long the
+/// output stayed the same. A second answer without a call is followed by a read again.
 #[test]
-fn text_alone_leaves_the_subtask_open_and_a_prompt_to_it_carries_the_input_on() {
-    let (harness, mut store, events) = past_its_time(vec![
-        answer(&["It is listening on 3000 and needs nothing."]),
-        answer(&["Yes, still listening."]),
-    ]);
-    assert!(subtask_calls(&events, &store).is_empty());
-    assert_eq!(carried(&store), ["root", "subtask"]);
+fn a_prompt_to_the_subtask_cancels_the_read_after_the_stop_and_reaches_the_subagent() {
+    let later = || {
+        vec![
+            answer(&["It is listening on 3000 and needs nothing."]),
+            answer(&["Yes, still listening."]),
+        ]
+    };
+    let (harness, mut store, events) = past_its_time(later());
+    let (after_stop, _, _) = wait_read(&events);
+    harness.clock.advance(secs(120));
+    let again = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&after_stop, "blk-1", LISTENING)],
+    );
+    let (pending, _, _) = wait_read(&again);
     harness.clock.advance(secs(30));
 
     let prompt = send(
@@ -730,12 +802,26 @@ fn text_alone_leaves_the_subtask_open_and_a_prompt_to_it_carries_the_input_on() 
         vec![prompt_for(api::AgentType::Cli, "is it still up?")],
     );
     let (read, _, delay) = wait_read(&prompt);
-    let events = send(
-        &harness,
-        &mut store,
-        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    let restored = store.restored();
+    let input = vec![read_snapshot(&read, "blk-1", LISTENING)];
+    let events = send(&harness, &mut store, input.clone());
+    let after_restore = Harness::new(later()[1..].to_vec());
+    after_restore.clock.advance(
+        harness
+            .clock
+            .now()
+            .duration_since(after_restore.clock.now())
+            .unwrap(),
     );
+    after_restore.run(with_commands(restored.request(inputs(input, None))));
 
+    assert_eq!(
+        writes(&prompt, &store.root().id),
+        [
+            format!("subtask: cancel {pending}, query is it still up?"),
+            "subtask: read".to_owned(),
+        ]
+    );
     assert_eq!(
         delay,
         Delay::Duration(prost_types::Duration {
@@ -749,8 +835,12 @@ fn text_alone_leaves_the_subtask_open_and_a_prompt_to_it_carries_the_input_on() 
         [
             format!("subtask: result {read}"),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ]
     );
+    assert_eq!(transaction_actions(&events), ["begin", "commit"]);
+    let (_, _, next_delay) = wait_read(&events);
+    assert_eq!(next_delay, Delay::OnCompletion(()));
     let first = chat_messages_sent(&harness, 1);
     let next = chat_messages_sent(&harness, 2);
     assert_extends(&first, &next);
@@ -764,18 +854,24 @@ fn text_alone_leaves_the_subtask_open_and_a_prompt_to_it_carries_the_input_on() 
             json!({
                 "role": "user",
                 "content": "is it still up?\n\nThe command is still running.\n\
-                            Running for: 5 min 32 s\nExpected to take: 5 min\n\
-                            Output unchanged for at least: 5 min 30 s\n\
+                            Running for: 7 min 32 s\nExpected to take: 5 min\n\
+                            Output unchanged for at least: 7 min 30 s\n\
                             Output so far, with `<|cursor|>` where the cursor is:\n\
                             listening on 3000\n<|cursor|>"
             }),
         ]
     );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        next,
+        "a restored conversation rebuilds the same input"
+    );
     assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
 /// Before the deadline, a prompt to the subtask brings the subagent in; once it spoke, a resume
-/// reads at once and a read that comes back still running goes to it, not on waiting.
+/// cancels the read that followed its answer, reads at once, and a read that comes back still
+/// running goes to it, not on waiting.
 #[test]
 fn once_the_subagent_spoke_every_read_is_at_once_and_every_snapshot_goes_to_it() {
     let harness = Harness::new(vec![
@@ -798,11 +894,12 @@ fn once_the_subagent_spoke_every_read_is_at_once_and_every_snapshot_goes_to_it()
     );
     let (read, _, _) = wait_read(&prompt);
     harness.clock.advance(secs(1));
-    send(
+    let answered = send(
         &harness,
         &mut store,
         vec![read_snapshot(&read, "blk-1", LISTENING)],
     );
+    let (after_stop, _, _) = wait_read(&answered);
     assert_eq!(
         model_calls_made(&harness),
         2,
@@ -819,6 +916,13 @@ fn once_the_subagent_spoke_every_read_is_at_once_and_every_snapshot_goes_to_it()
         vec![read_snapshot(&read, "blk-1", LISTENING)],
     );
 
+    assert_eq!(
+        writes(&resumed, &store.root().id),
+        [
+            format!("subtask: cancel {after_stop}"),
+            "subtask: read".to_owned()
+        ]
+    );
     assert_eq!(
         delay,
         Delay::Duration(prost_types::Duration {

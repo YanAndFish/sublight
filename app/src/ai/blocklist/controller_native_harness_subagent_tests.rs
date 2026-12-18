@@ -186,6 +186,97 @@ fn past_its_time_the_subagent_writes_to_the_command_and_the_command_s_end_closes
     });
 }
 
+/// Past its time the subagent answers without a call. The harness reads the command on, the turn
+/// waits for it, and once it ends the main model hears how it came out, with no prompt from the
+/// user.
+#[test]
+fn an_answer_without_a_call_leaves_the_command_watched_until_its_end_reaches_the_main_model() {
+    const STOPPED: &str = "The server is up; nothing to do.";
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut watched = Watched::start_with(
+            &mut app,
+            SHORT_RUN_ARGUMENTS,
+            vec![
+                chat_answer(&[STOPPED]),
+                chat_answer(&["The server stopped."]),
+            ],
+        )
+        .await;
+        let conversation_id = watched.conversation_id;
+        let root = optimistic_root_id(&app, conversation_id);
+        let harness = &watched.pane.harness;
+        let first_read = watched.read.clone();
+
+        settle_slowly(&mut app, |app| {
+            subtask_read(app, conversation_id).is_some_and(|(_, action)| {
+                action.id != first_read
+                    && matches!(
+                        action.action,
+                        AIAgentActionType::ReadShellCommandOutput {
+                            delay: Some(ShellCommandDelay::OnCompletion),
+                            ..
+                        }
+                    )
+                    && matches!(
+                        action_status(app, harness, &action.id),
+                        Some(AIActionStatus::RunningAsync)
+                    )
+            })
+        })
+        .await;
+        assert_eq!(watched.pane.model_calls(), 2);
+        assert_eq!(
+            conversation_status(&app, conversation_id),
+            Some(ConversationStatus::InProgress),
+            "the turn waits for the command"
+        );
+
+        watched.finish_command(&mut app);
+        watched
+            .until_status(&mut app, ConversationStatus::Success)
+            .await;
+        let_requests_arrive(&mut app).await;
+
+        assert_eq!(
+            watched.pane.model_calls(),
+            3,
+            "the subagent once, then the main model"
+        );
+        let main = watched.pane.model_input(2);
+        let closed = tool_text(&main, "call_run");
+        assert!(
+            closed.starts_with("Exit code: 0\nOutput:\n")
+                && closed.contains("listening on 3000")
+                && closed.ends_with(&format!("\n\n{STOPPED}")),
+            "{closed}"
+        );
+        assert!(main.starts_with(&watched.pane.model_input(0)));
+        assert_eq!(
+            next_request_task_ids(&app, conversation_id),
+            [root.to_string()],
+            "a closed subtask no longer travels"
+        );
+        let root_lines = lines(&next_request_task(&app, conversation_id, &root.to_string()));
+        assert_eq!(
+            root_lines.last().map(String::as_str),
+            Some("output:The server stopped.")
+        );
+        let restored = restore(
+            watched
+                .pane
+                .persistence
+                .latest(&mut app, conversation_id)
+                .await,
+        );
+        assert_eq!(
+            task_lines(restored.compute_active_tasks()),
+            task_lines(next_request_tasks(&app, conversation_id)),
+            "the restored conversation sends the same history"
+        );
+    });
+}
+
 const INTERACTIVE_RUN_ARGUMENTS: &str = r#"{"command": "python3", "interactive": true, "task": "Print 2 + 2, then leave the interpreter open."}"#;
 
 #[test]

@@ -44,6 +44,10 @@ pub(crate) struct Wait {
     pub(crate) sent_ms: u64,
     /// The longest this read asked the client to wait, in seconds.
     pub(crate) hop_seconds: u64,
+    /// Whether the read was sent because the subagent stopped, answering without a call: one that
+    /// comes back still running is followed by the next, without the subagent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) subagent_stopped: bool,
 }
 
 /// Why and since when a subtask watches a command. Times as in [`Wait`].

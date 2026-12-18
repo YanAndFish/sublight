@@ -281,12 +281,14 @@ impl Payload {
 /// prompt the client recorded under the root means the command is no longer watched, and closes
 /// it. Nothing else closes it while the command may still run. A read that comes back still running
 /// waits on while the wait lasts; once it is up, or after the user spoke in the subtask, the
-/// subagent takes over, and from its first output on, every result in the subtask goes to it. Where
-/// the client gives the subagent no read, the harness reads on until the command ends instead. A
-/// read that comes back still running long before its time, a read whose result is no read, and a
-/// client that no longer declares the read stop the reading, and the subtask stays open. A prompt to
-/// the subtask asks for a fresh look at the command, and so does a resume, which waits on if the
-/// wait is not up and the subagent has not spoken.
+/// subagent takes over, and from its first output on, every result in the subtask goes to it. A read
+/// that followed its stop (see [`read_after_stop`]) and comes back still running is followed by the
+/// next such read instead, unless the user spoke in the subtask in the same request. Where the
+/// client gives the subagent no read, the harness reads on until the command ends instead. A read
+/// that comes back still running long before its time, a read whose result is no read, and a client
+/// that no longer declares the read stop the reading, and the subtask stays open. A prompt to the
+/// subtask asks for a fresh look at the command, and so does a resume, which waits on if the wait is
+/// not up and the subagent has not spoken.
 pub(crate) fn decide(
     root: &[api::Message],
     session: Option<&CommandSession>,
@@ -364,6 +366,15 @@ pub(crate) fn decide(
                     .unwrap_or_else(|| wait::past_deadline(deadline_ms, now_ms)),
             );
         }
+        if let Some(wait) = wait
+            .as_ref()
+            .filter(|wait| wait.subagent_stopped && !to_subtask)
+        {
+            if wait::came_back_early(wait, now_ms) {
+                return Decision::Nothing;
+            }
+            return read(wait::after_subagent_stopped(deadline_ms, now_ms));
+        }
         let wait = wait.filter(|_| !to_subtask && !spoke && session.user_messages().is_empty());
         let hop = wait
             .filter(|wait| !wait::came_back_early(wait, now_ms))
@@ -374,6 +385,26 @@ pub(crate) fn decide(
         return read(wait::at_once(deadline_ms, now_ms));
     }
     Decision::Nothing
+}
+
+/// The read the harness sends at `now`, as the stream ends, after the subagent of `session` stopped
+/// by answering without a call, for a client that declared `supported_tools` for the main agent. In
+/// a subtask that waits for its command, such an answer most often comes from a model that forgot
+/// its call: the command stays watched until it ends, so that the main agent hears how it came out.
+/// Where the subagent interacts with the command, the answer says the command is ready for the user,
+/// whose next prompt must reach the subagent at once: no read follows.
+pub(crate) fn read_after_stop(
+    session: &CommandSession,
+    now: SystemTime,
+    supported_tools: &[i32],
+) -> Option<Hop> {
+    let can_read = supported_tools.contains(&(api::ToolType::ReadShellCommandOutput as i32));
+    match session.cli.mode {
+        CliMode::Wait => can_read.then(|| {
+            wait::after_subagent_stopped(session.cli.deadline_ms, server_data::to_millis(now))
+        }),
+        CliMode::Interact => None,
+    }
 }
 
 /// The subtask to open for a `run_shell_command` call of the model that came back still running,

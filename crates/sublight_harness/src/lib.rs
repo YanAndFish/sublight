@@ -85,9 +85,10 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// time the model expected it to take lasts. Past that time, or once the user speaks in the
 /// subtask, a subagent with a model conversation of its own looks after the command, one call per
 /// round, until the command ends; then the subtask closes and the main model hears how the command
-/// came out, in the same request. A command the model ran
-/// interactively goes to the subagent in the request that opens its subtask. The main model is not
-/// called while the subtask is open.
+/// came out, in the same request. Once the subagent answers without a call, the harness reads the
+/// command on, without a model call, until it ends. A command the model ran interactively goes to
+/// the subagent in the request that opens its subtask, and an answer without a call leaves it to
+/// the user. The main model is not called while the subtask is open.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
@@ -115,6 +116,7 @@ pub fn run(
             .is_some_and(is_harness_conversation);
         let offered = tools::offered(&turn.supported_tools);
         let cli_offered = tools::cli::offered(&turn.cli_agent_tools);
+        let supported_tools = turn.supported_tools.clone();
         let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
@@ -321,6 +323,19 @@ pub fn run(
             Ending::Done(calls) => {
                 if !calls.is_empty() {
                     yield events::action(events::tool_calls(calls, &task_stamp));
+                } else if let Agent::Subagent(session) = &agent
+                    && let Some(hop) = command_session::read_after_stop(
+                        session,
+                        env.clock.now(),
+                        &supported_tools,
+                    )
+                {
+                    yield events::action(events::wait_read(
+                        session.command_id.clone(),
+                        session.call_id.clone(),
+                        hop,
+                        &task_stamp,
+                    ));
                 }
                 yield events::finished(Finish::Done, usage);
             }

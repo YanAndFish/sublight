@@ -17,6 +17,7 @@ pub(crate) struct Hop {
     pub(crate) deadline_ms: u64,
     pub(crate) sent_ms: u64,
     pub(crate) hop_seconds: u64,
+    pub(crate) subagent_stopped: bool,
 }
 
 impl Hop {
@@ -27,6 +28,7 @@ impl Hop {
             deadline_ms: self.deadline_ms,
             sent_ms: self.sent_ms,
             hop_seconds: self.hop_seconds,
+            subagent_stopped: self.subagent_stopped,
         }
     }
 }
@@ -54,6 +56,7 @@ pub(crate) fn next(deadline_ms: u64, now_ms: u64) -> Option<Hop> {
         deadline_ms,
         sent_ms: now_ms,
         hop_seconds,
+        subagent_stopped: false,
     })
 }
 
@@ -65,6 +68,16 @@ pub(crate) fn past_deadline(deadline_ms: u64, now_ms: u64) -> Hop {
         deadline_ms,
         sent_ms: now_ms,
         hop_seconds: MAX_HOP_SECONDS,
+        subagent_stopped: false,
+    }
+}
+
+/// A read sent at `now_ms`, once the subagent stopped, for a wait that ends at `deadline_ms`: it
+/// waits as long as one read can, whatever the deadline.
+pub(crate) fn after_subagent_stopped(deadline_ms: u64, now_ms: u64) -> Hop {
+    Hop {
+        subagent_stopped: true,
+        ..past_deadline(deadline_ms, now_ms)
     }
 }
 
@@ -78,6 +91,7 @@ pub(crate) fn at_once(deadline_ms: u64, now_ms: u64) -> Hop {
         deadline_ms,
         sent_ms: now_ms,
         hop_seconds: 0,
+        subagent_stopped: false,
     }
 }
 

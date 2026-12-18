@@ -4138,14 +4138,18 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
         ],
         "five minutes from the first snapshot, the last read cut to what is left"
     );
-    assert!(added_calls(&events).is_empty());
     assert_eq!(
         writes(&events, &store.root().id),
         [
-            format!("subtask: result {}", subtask_reads(&store).last().unwrap()),
+            format!(
+                "subtask: result {}",
+                subtask_reads(&store).iter().rev().nth(1).unwrap()
+            ),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ],
-        "once the wait is up, the subagent takes the command over in the subtask"
+        "once the wait is up, the subagent takes the command over in the subtask, and its answer \
+         without a call is followed by a read"
     );
     assert_eq!(carried(&store), ["root", "subtask"]);
     let sent = chat_messages_sent(&harness, 1);
@@ -4230,14 +4234,14 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
     );
 
     assert_eq!(model_calls_made(&harness), 2);
-    assert!(added_calls(&events).is_empty());
     assert_eq!(
         writes(&events, &store.root().id),
         [
             format!("subtask: result {read}"),
-            "subtask: output".to_owned()
+            "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ],
-        "the subagent takes the command over rather than the harness reading again"
+        "the subagent takes the command over, and the harness reads again only once it stopped"
     );
     let sent = chat_messages_sent(&harness, 1);
     assert_eq!(sent[0]["content"], subagent_prompt_for(MODEL));
@@ -4264,14 +4268,13 @@ fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_withou
     let (read, _, _) = wait_read(&hop);
     harness.clock.set_back_wall_clock(secs(60));
 
-    let events = send(
+    send(
         &harness,
         &mut store,
         vec![read_snapshot(&read, "blk-1", "still listening")],
     );
 
     assert_eq!(model_calls_made(&harness), 2);
-    assert!(added_calls(&events).is_empty());
     let sent = chat_messages_sent(&harness, 1);
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
@@ -4689,6 +4692,7 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_subagent_wi
         [
             format!("subtask: result {fresh_read}"),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ]
     );
     let answers: Vec<_> = store
@@ -4849,6 +4853,7 @@ fn a_wait_in_the_root_from_before_subtasks_still_folds_into_its_command_call() {
                 deadline_ms: sent_ms + 300_000,
                 sent_ms,
                 hop_seconds: 120,
+                subagent_stopped: false,
             }),
             ..Default::default()
         }
