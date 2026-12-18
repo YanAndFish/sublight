@@ -273,14 +273,17 @@ pub enum ProfileRow {
     PlanAutoSync,
 }
 
-/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
-/// these settings, and the external agent reads its own configuration.
+/// Whether the profile editor and its summary card leave out `row`. The external agent reads its
+/// own configuration. The harness reads two of these rows. The client checks the permission to
+/// interact with running commands before each write of the harness's subagent, so that row stays.
+/// The subagent calls the full terminal use model, but that row's list also offers the server's
+/// `auto`, for which the harness calls the base model.
 pub fn hides_profile_row(row: ProfileRow) -> bool {
     is_offline()
         && match row {
+            ProfileRow::InteractWithRunningCommands => false,
             ProfileRow::FullTerminalUseModel
             | ProfileRow::ContextWindow
-            | ProfileRow::InteractWithRunningCommands
             | ProfileRow::RunOrchestratedAgents
             | ProfileRow::CallMcpServers
             | ProfileRow::WebTools

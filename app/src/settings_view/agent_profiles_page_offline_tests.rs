@@ -101,7 +101,6 @@ fn online_the_page_is_found_by_its_planning_row() {
 
 const HIDDEN_CARD_ROWS: &[&str] = &[
     "Full terminal use:",
-    "Interact with running commands:",
     "Run agents:",
     "MCP",
     "Call web tools:",
@@ -113,6 +112,7 @@ const KEPT_CARD_ROWS: &[&str] = &[
     "Apply code diffs:",
     "Read files:",
     "Execute commands:",
+    "Interact with running commands:",
     "Ask questions:",
 ];
 
@@ -132,7 +132,7 @@ fn card_text(app: &mut App) -> String {
 }
 
 #[test]
-fn offline_the_summary_card_leaves_out_the_rows_the_local_agent_never_reads() {
+fn offline_the_summary_card_leaves_out_the_rows_the_editor_leaves_out() {
     App::test((), |mut app| async move {
         let _web_tools = FeatureFlag::WebSearchUI.override_enabled(true);
         let _offline = override_offline(true);
