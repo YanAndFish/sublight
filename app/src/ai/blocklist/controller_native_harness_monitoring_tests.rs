@@ -498,9 +498,16 @@ fn send_now_sends_a_prompt_queued_while_the_harness_watches_to_the_subagent() {
         panel.update(&mut app, |panel, ctx| {
             panel.handle_action(&QueuedPromptsPanelAction::SendNow(query_id), ctx)
         });
+        // The subagent answers with text alone, and the harness goes on reading the command.
         settle_slowly(&mut app, |app| {
             watched.pane.model_calls() == 2
-                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+                && subtask_read(app, conversation_id).is_some_and(|(_, read)| {
+                    read.id != watched.read
+                        && matches!(
+                            action_status(app, harness, &read.id),
+                            Some(AIActionStatus::RunningAsync)
+                        )
+                })
         })
         .await;
         let_requests_arrive(&mut app).await;
