@@ -9,7 +9,8 @@ use api::client_action::{
     CreateTask, RollbackTransaction, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
-use api::message::tool_call::{ReadShellCommandOutput, Tool};
+use api::message::tool_call::subagent::{CliSubagent, Metadata};
+use api::message::tool_call::{ReadShellCommandOutput, Subagent, Tool};
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };
@@ -24,7 +25,9 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
+use crate::command_session::{CommandSession, Payload};
 use crate::server_data::{ModelCall, ServerData};
+use crate::tool_results::Unanswered;
 use crate::turn::NewInput;
 use crate::wait::Hop;
 use crate::{Clock, IdSource};
@@ -134,6 +137,14 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    /// This stamp for the messages the request adds to the task `task_id`.
+    pub(crate) fn for_task(&self, task_id: String) -> Self {
+        Self {
+            task_id,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn message(&self, kind: Kind) -> api::Message {
         api::Message {
             id: self.ids.new_id(),
@@ -222,15 +233,22 @@ fn without_images(context: &api::InputContext) -> api::InputContext {
     }
 }
 
-pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {
-    tool_call_ids
+/// Cancel results for `calls`. A cancel for a read the harness sent itself joins the exchange that
+/// sent the read, the turn the cancel cut short: the client restores an exchange whose last input
+/// is a cancel result as cancelled, and the turn that fills the cancel goes on to answer.
+pub(crate) fn cancelled(calls: Vec<Unanswered>, stamp: &Stamp) -> Vec<api::Message> {
+    calls
         .into_iter()
-        .map(|tool_call_id| {
-            stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
-                tool_call_id,
+        .map(|call| {
+            let mut message = stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id: call.tool_call_id,
                 context: None,
                 result: Some(api::message::tool_call_result::Result::Cancel(())),
-            }))
+            }));
+            if let Some(request_id) = call.wait_request_id {
+                message.request_id = request_id;
+            }
+            message
         })
         .collect()
 }
@@ -255,21 +273,67 @@ pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action
     add_messages(&stamp.task_id, messages)
 }
 
-/// Adds the read that goes on waiting for a command, marked as the harness's own.
-pub(crate) fn wait_read(hop: Hop, stamp: &Stamp) -> Action {
+/// Adds a read of the command `command_id` for the wait that `for_call` stands for, marked as the
+/// harness's own.
+pub(crate) fn wait_read(command_id: String, for_call: String, hop: Hop, stamp: &Stamp) -> Action {
+    let wait = hop.marker(for_call);
     let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
         tool_call_id: stamp.ids.new_id(),
         tool: Some(Tool::ReadShellCommandOutput(ReadShellCommandOutput {
-            command_id: hop.command_id,
+            command_id,
             delay: Some(hop.delay),
         })),
     }));
     message.server_message_data = ServerData {
-        wait: Some(hop.wait),
+        wait: Some(wait),
         ..Default::default()
     }
     .encode();
     add_messages(&stamp.task_id, vec![message])
+}
+
+/// The Subagent call in the root that opens `session`'s subtask for a running command, and the
+/// subtask's creation, to send in that order: the client makes a subtask a CLI subagent only when a
+/// Subagent call names it as it is created.
+pub(crate) fn open_subtask(session: &CommandSession, stamp: &Stamp) -> (api::Message, Action) {
+    let mut call = stamp.message(Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: session.call_id.clone(),
+        tool: Some(Tool::Subagent(Subagent {
+            task_id: session.subtask_id.clone(),
+            payload: String::new(),
+            metadata: Some(Metadata::Cli(CliSubagent {
+                command_id: session.command_id.clone(),
+            })),
+        })),
+    }));
+    call.server_message_data = ServerData {
+        cli: Some(session.cli.clone()),
+        ..Default::default()
+    }
+    .encode();
+    let create = Action::CreateTask(CreateTask {
+        task: Some(api::Task {
+            id: session.subtask_id.clone(),
+            dependencies: Some(api::task::Dependencies {
+                parent_task_id: stamp.task_id.clone(),
+            }),
+            ..Default::default()
+        }),
+    });
+    (call, create)
+}
+
+/// The result of the Subagent call `call_id`, which closes its subtask.
+pub(crate) fn subagent_result(call_id: String, payload: &Payload, stamp: &Stamp) -> api::Message {
+    stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+        tool_call_id: call_id,
+        context: None,
+        result: Some(api::message::tool_call_result::Result::Subagent(
+            api::message::tool_call_result::SubagentResult {
+                payload: payload.encode(),
+            },
+        )),
+    }))
 }
 
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a
