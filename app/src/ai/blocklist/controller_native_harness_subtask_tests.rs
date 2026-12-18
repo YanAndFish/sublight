@@ -1862,3 +1862,6 @@ fn a_second_command_after_the_subtask_closed_opens_a_second_subtask() {
         );
     });
 }
+
+#[path = "controller_native_harness_subtask_close_tests.rs"]
+mod close_tests;
