@@ -324,14 +324,12 @@ pub(crate) fn waited_text(
 
 /// The text of a call whose command ran under a subtask, as the subtask closed on `ending`: what the
 /// subtask saw of the command `command_id`, after what the call's own first result says about what
-/// ran. `arguments` are the call's stored ones, and `waited` is how long the subtask watched the
-/// command, when the stored times tell.
+/// ran. `arguments` are the call's stored ones.
 pub(crate) fn closed_text(
     arguments: &str,
     first: Option<&Outcome>,
     command_id: &str,
     ending: &Ending,
-    waited: Option<Duration>,
 ) -> String {
     let edited = match first {
         Some(Outcome::RunShellCommand(result)) => edited(
@@ -343,7 +341,6 @@ pub(crate) fn closed_text(
     let text = match ending {
         Ending::Ended(finished) => command_results::finished(finished),
         Ending::Gone(error) => read_failed(error.as_ref(), &format!(" `{command_id}`")),
-        Ending::LeftRunning(snapshot) => still_running_after(snapshot, waited),
         Ending::Unseen => format!(
             "The command started and this call waited for it, but the wait stopped before the \
              command was seen to end, for example because the user took the command over or \

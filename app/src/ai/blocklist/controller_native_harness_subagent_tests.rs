@@ -1,5 +1,5 @@
 //! The subagent the harness calls for a command it stopped waiting on, driven through the
-//! controller: its calls run as actions of the command's subtask, and its finish closes it.
+//! controller: its calls run as actions of the command's subtask, and the command's end closes it.
 
 use super::*;
 use crate::ai::agent::AIAgentPtyWriteMode;
@@ -30,8 +30,25 @@ fn tool_text(input: &[serde_json::Value], call_id: &str) -> String {
         .to_owned()
 }
 
+/// The subagent's latest read of the command is waiting for it to end.
+fn subagent_read_waits(
+    app: &App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    write: &AIAgentActionId,
+) -> bool {
+    subtask_read(app, conversation_id).is_some_and(|(_, action)| {
+        action.id != *write
+            && matches!(action.action, AIAgentActionType::ReadShellCommandOutput { .. })
+            && matches!(
+                action_status(app, harness, &action.id),
+                Some(AIActionStatus::RunningAsync)
+            )
+    })
+}
+
 #[test]
-fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_subtask() {
+fn past_its_time_the_subagent_writes_to_the_command_and_the_command_s_end_closes_the_subtask() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut watched = Watched::start_with(
@@ -44,13 +61,8 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
                     "write_line",
                     r#"{"text": "y"}"#,
                 ),
-                chat_call(
-                    "The server is up.",
-                    "call_finish",
-                    "finish",
-                    &serde_json::json!({ "summary": SUMMARY }).to_string(),
-                ),
-                chat_answer(&["The server is running."]),
+                chat_call(SUMMARY, "call_read", "read_output", "{}"),
+                chat_answer(&["The server stopped."]),
             ],
         )
         .await;
@@ -91,7 +103,6 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
         let expected: Vec<_> = ["write_line", "write_text", "press_keys", "read_output"]
             .into_iter()
             .chain(hand_over)
-            .chain(["finish"])
             .collect();
         assert_eq!(offered_tools(&watched.pane, 1), expected);
         let first = watched.pane.model_input(1);
@@ -104,6 +115,16 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
         );
 
         approve(&mut app, harness, conversation_id, &write.id);
+        settle_slowly(&mut app, |app| {
+            subagent_read_waits(app, harness, conversation_id, &write.id)
+        })
+        .await;
+        assert_eq!(
+            watched.pane.model_calls(),
+            3,
+            "the subtask stays open while the command runs"
+        );
+        watched.finish_command(&mut app);
         watched
             .until_status(&mut app, ConversationStatus::Success)
             .await;
@@ -123,9 +144,11 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
         let main = watched.pane.model_input(3);
         let closed = tool_text(&main, "call_run");
         assert!(
-            closed.contains(
-                "\n\nInput sent to the command while it ran, in order:\n- write_line \"y\""
-            ) && closed.ends_with(&format!("\n\n{SUMMARY}")),
+            closed.starts_with("Exit code: 0\nOutput:\n")
+                && closed.contains(
+                    "\n\nInput sent to the command while it ran, in order:\n- write_line \"y\""
+                )
+                && closed.ends_with(&format!("\n\n{SUMMARY}")),
             "{closed}"
         );
         assert!(main.starts_with(&watched.pane.model_input(0)));
@@ -137,7 +160,7 @@ fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_su
         let root_lines = lines(&next_request_task(&app, conversation_id, &root.to_string()));
         assert_eq!(
             root_lines.last().map(String::as_str),
-            Some("output:The server is running.")
+            Some("output:The server stopped.")
         );
         assert_eq!(
             with_conversation(&app, conversation_id, |conversation| conversation
@@ -177,12 +200,7 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
                     "write_line",
                     r#"{"text": "print(2 + 2)"}"#,
                 ),
-                chat_call(
-                    "It printed 4.",
-                    "call_finish",
-                    "finish",
-                    &serde_json::json!({ "summary": SUMMARY }).to_string(),
-                ),
+                chat_call("It printed 4.", "call_read", "read_output", "{}"),
                 chat_answer(&["Python printed 4."]),
             ],
         )
@@ -262,6 +280,17 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
 
         approve(&mut app, harness, conversation_id, &write.id);
         settle_slowly(&mut app, |app| {
+            subagent_read_waits(app, harness, conversation_id, &write.id)
+        })
+        .await;
+        assert_eq!(
+            launched.pane.model_calls(),
+            3,
+            "the subtask stays open while the command runs"
+        );
+        launched.terminal_model.lock().finish_block();
+        report_precmd(&mut app, harness);
+        settle_slowly(&mut app, |app| {
             conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
                 && launched.pane.model_calls() == 4
         })
@@ -271,10 +300,12 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
         let main = launched.pane.model_input(3);
         let closed = tool_text(&main, "call_run");
         assert!(
-            closed.contains(
-                "\n\nInput sent to the command while it ran, in order:\n- write_line \
-                 \"print(2 + 2)\""
-            ) && closed.ends_with(&format!("\n\n{SUMMARY}")),
+            closed.starts_with("Exit code: 0\nOutput:\n")
+                && closed.contains(
+                    "\n\nInput sent to the command while it ran, in order:\n- write_line \
+                     \"print(2 + 2)\""
+                )
+                && closed.ends_with("\n\nIt printed 4."),
             "{closed}"
         );
         assert!(main.starts_with(&launched.pane.model_input(0)));

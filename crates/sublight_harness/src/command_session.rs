@@ -19,7 +19,7 @@ use crate::server_data::{self, Cli, CliMode, ServerData};
 use crate::tools::cli::{self, CommandState};
 use crate::turn::NewInput;
 use crate::wait::{self, Hop};
-use crate::{tool_results, tools, transcript};
+use crate::{tool_results, tools};
 
 /// How long the client lets a command run before it returns a snapshot instead of the result.
 const SNAPSHOT_AFTER_MS: u64 = 2_000;
@@ -95,18 +95,11 @@ impl CommandSession {
             .and_then(|call| ServerData::read(&call.server_message_data).model_call)
             .map(|model_call| model_call.arguments)
             .unwrap_or_default();
-        let first = self.first_result(root);
-        let last = self
-            .history
-            .iter()
-            .rev()
-            .find(|message| matches!(message.message, Some(Kind::ToolCallResult(_))));
         let mut result = tools::closed_text(
             &arguments,
-            outcome(first),
+            outcome(self.first_result(root)),
             &self.command_id,
             ending,
-            transcript::between(first, last),
         );
         if let Some(sent) = cli::sent_input(&self.history) {
             result.push_str(PART_SEPARATOR);
@@ -126,28 +119,6 @@ impl CommandSession {
         root.iter().find(|message| {
             matches!(&message.message, Some(Kind::ToolCallResult(result))
                 if result.tool_call_id == self.cli.for_call)
-        })
-    }
-
-    /// The latest snapshot of the command: from the subtask's results, or else the first one the
-    /// command's call in `root` returned.
-    pub(crate) fn latest_snapshot(
-        &self,
-        root: &[api::Message],
-    ) -> Option<api::LongRunningShellCommandSnapshot> {
-        let in_subtask = self.history.iter().rev().find_map(|message| {
-            let Some(CommandState::Running(snapshot)) = cli::command_state(outcome(Some(message))?)
-            else {
-                return None;
-            };
-            Some(snapshot.clone())
-        });
-        in_subtask.or_else(|| match outcome(self.first_result(root)) {
-            Some(Outcome::RunShellCommand(api::RunShellCommandResult {
-                result: Some(Ran::LongRunningCommandSnapshot(snapshot)),
-                ..
-            })) => Some(snapshot.clone()),
-            _ => None,
         })
     }
 
@@ -252,8 +223,6 @@ pub(crate) enum Ending {
     Ended(api::ShellCommandFinished),
     /// The read found no such command or could not read it; `None` when it returned no result.
     Gone(Option<api::ShellCommandError>),
-    /// The command still ran, as this snapshot shows.
-    LeftRunning(api::LongRunningShellCommandSnapshot),
     /// The subtask closed without seeing how the command came out.
     Unseen,
 }
@@ -263,7 +232,6 @@ impl Ending {
         match self {
             Self::Ended(_) => PayloadOutcome::Ended,
             Self::Gone(_) => PayloadOutcome::Gone,
-            Self::LeftRunning(_) => PayloadOutcome::LeftRunning,
             Self::Unseen => PayloadOutcome::Unseen,
         }
     }
@@ -277,7 +245,7 @@ pub(crate) struct Payload {
     pub(crate) outcome: PayloadOutcome,
     /// What the main model reads for the command, rendered once, as the subtask closed.
     pub(crate) result: String,
-    /// What the subagent said as it closed the subtask; empty without one.
+    /// The last text the subagent said; empty without one.
     #[serde(default)]
     pub(crate) summary: String,
     /// What the user said in the subtask, in order.
@@ -290,7 +258,6 @@ pub(crate) struct Payload {
 pub(crate) enum PayloadOutcome {
     Ended,
     Gone,
-    LeftRunning,
     Unseen,
 }
 
@@ -312,10 +279,14 @@ impl Payload {
 ///
 /// With a subtask open: a result that saw the command end, or found it gone, closes the subtask. A
 /// prompt the client recorded under the root means the command is no longer watched, and closes
-/// it. A read that comes back still running waits on while the wait lasts; once it is up, or after
-/// the user spoke in the subtask, the subagent takes over, and from its first output on, every
-/// result in the subtask goes to it. A prompt to the subtask asks for a fresh look at the command,
-/// and so does a resume, which waits on if the wait is not up and the subagent has not spoken.
+/// it. Nothing else closes it while the command may still run. A read that comes back still running
+/// waits on while the wait lasts; once it is up, or after the user spoke in the subtask, the
+/// subagent takes over, and from its first output on, every result in the subtask goes to it. Where
+/// the client gives the subagent no read, the harness reads on until the command ends instead. A
+/// read that comes back still running long before its time, a read whose result is no read, and a
+/// client that no longer declares the read stop the reading, and the subtask stays open. A prompt to
+/// the subtask asks for a fresh look at the command, and so does a resume, which waits on if the
+/// wait is not up and the subagent has not spoken.
 pub(crate) fn decide(
     root: &[api::Message],
     session: Option<&CommandSession>,
@@ -346,8 +317,8 @@ pub(crate) fn decide(
         if can_read {
             Decision::Read(hop)
         } else {
-            log::debug!("Closing a command's subtask: the client no longer declares its read");
-            Decision::Close(Ending::Unseen)
+            log::debug!("Stopped reading a command: the client no longer declares its read");
+            Decision::Nothing
         }
     };
     let deadline_ms = session.cli.deadline_ms;
@@ -383,9 +354,17 @@ pub(crate) fn decide(
     }
     if let Some(call) = running {
         // A result of the subagent's own call carries no wait.
-        let wait = ServerData::read(&call.server_message_data)
-            .wait
-            .filter(|_| !to_subtask && !spoke && session.user_messages().is_empty());
+        let wait = ServerData::read(&call.server_message_data).wait;
+        if !cli::can_read(cli_agent_tools) {
+            if wait.is_some_and(|wait| wait::came_back_early(&wait, now_ms)) {
+                return Decision::Nothing;
+            }
+            return read(
+                wait::next(deadline_ms, now_ms)
+                    .unwrap_or_else(|| wait::past_deadline(deadline_ms, now_ms)),
+            );
+        }
+        let wait = wait.filter(|_| !to_subtask && !spoke && session.user_messages().is_empty());
         let hop = wait
             .filter(|wait| !wait::came_back_early(wait, now_ms))
             .and_then(|wait| wait::next(wait.deadline_ms, now_ms));
@@ -470,8 +449,8 @@ enum Seen {
     Over(Ending),
 }
 
-/// What `outcome`, the result of `call`, says; `None` for a call the client cancelled, which saw
-/// nothing: what comes with the cancel decides.
+/// What `outcome`, the result of `call`, says; `None` for a call the client cancelled, and for a read
+/// of the harness whose result is no read, which saw nothing: what comes with it decides.
 fn seen(call: &api::Message, outcome: &Outcome) -> Option<Seen> {
     if let Outcome::Cancel(()) = outcome {
         return None;
@@ -488,7 +467,7 @@ fn seen(call: &api::Message, outcome: &Outcome) -> Option<Seen> {
         }
         None => {
             log::debug!("A read of a command's subtask has a result that is no read");
-            Seen::Over(Ending::Unseen)
+            return None;
         }
     })
 }

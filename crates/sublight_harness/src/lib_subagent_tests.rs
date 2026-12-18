@@ -210,8 +210,7 @@ fn past_its_time_the_command_goes_to_the_subagent_with_its_task_and_its_state() 
             "write_text",
             "press_keys",
             "read_output",
-            "hand_over_to_user",
-            "finish"
+            "hand_over_to_user"
         ]
     );
     let read = store.subtask().messages[0].clone();
@@ -322,8 +321,11 @@ fn the_write_s_result_goes_back_to_the_subagent_whose_input_grows_and_survives_a
     );
 }
 
+/// The subagent stops by saying so, without a call: the subtask stays open and nothing reads the
+/// command. A later read that sees the command end closes the subtask, with the subagent's last text
+/// as the summary, and the main model answers in the same stream.
 #[test]
-fn finish_closes_the_subtask_left_running_and_the_main_model_answers_in_the_same_stream() {
+fn text_alone_leaves_the_subtask_open_and_the_command_s_end_closes_it_with_the_last_text() {
     let later = || {
         vec![
             calling_after(
@@ -331,78 +333,74 @@ fn finish_closes_the_subtask_left_running_and_the_main_model_answers_in_the_same
                 &[("w1", "write_line", r#"{"text": "y"}"#)],
                 "tool_calls",
             ),
-            calling_after(
-                "The server is up.",
-                &[(
-                    "f1",
-                    "finish",
-                    r#"{"summary": "Confirmed the prompt; the server listens on 3000."}"#,
-                )],
-                "tool_calls",
-            ),
-            answer(&["The server is running on port 3000."]),
+            answer(&["The server is up on port 3000."]),
+            answer(&["The server stopped."]),
             answer(&["You are welcome."]),
         ]
     };
     let (harness, mut store, events) = past_its_time(later());
     let (write_id, _) = subagent_call(&events, &store);
 
-    let events = send(
+    let stopped = send(
         &harness,
         &mut store,
         vec![write_snapshot(&write_id, LISTENING)],
+    );
+    let open = carried(&store);
+    harness.clock.advance(secs(60));
+    let resumed = harness.run(with_commands(store.request(resume_input())));
+    store.apply(&resumed);
+    let (read, _, _) = wait_read(&resumed);
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_finished(&read, "blk-1", "bye\n", 0)],
     );
     let restored = store.restored();
     store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
     let after_restore = Harness::new(later()[3..].to_vec());
     after_restore.run(with_commands(restored.request(query_input("thanks", None))));
 
-    assert_eq!(model_calls_made(&harness), 5);
     assert_eq!(
-        writes(&events, &store.root().id),
+        writes(&stopped, &store.root().id),
         [
             format!("subtask: result {write_id}"),
             "subtask: output".to_owned(),
+        ],
+        "no Subagent result, and no read"
+    );
+    assert!(added_calls(&stopped).is_empty());
+    assert!(is_done(&stopped));
+    assert_eq!(open, ["root", "subtask"]);
+    assert_eq!(
+        model_calls_made(&harness),
+        5,
+        "the subagent three times, then the main model twice"
+    );
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {read}"),
             "root: subagent result".to_owned(),
             "root: output".to_owned(),
         ],
-        "the finish goes nowhere: the subtask's result closes it"
-    );
-    assert!(
-        added_calls(&events).is_empty(),
-        "the client is sent no call: {:?}",
-        added_calls(&events)
+        "the subagent is not called once the command ended"
     );
     assert_eq!(
         texts(store.subtask()),
-        ["It asks to confirm.", "The server is up."]
+        ["It asks to confirm.", "The server is up on port 3000."]
     );
     assert_eq!(
         texts(store.root()),
-        [
-            "Let me look.",
-            "The server is running on port 3000.",
-            "You are welcome."
-        ]
+        ["Let me look.", "The server stopped.", "You are welcome."]
     );
     let payload = closing_payload(&events);
-    assert_eq!(payload["outcome"], "left_running");
-    assert_eq!(
-        payload["summary"],
-        "Confirmed the prompt; the server listens on 3000."
-    );
-    let result = payload["result"].as_str().unwrap();
-    assert!(
-        result
-            .ends_with("\n\nInput sent to the command while it ran, in order:\n- write_line \"y\""),
-        "{result}"
-    );
+    assert_eq!(payload["outcome"], "ended");
+    assert_eq!(payload["summary"], "The server is up on port 3000.");
+    let result = "Exit code: 0\nOutput:\nbye\n\n\
+                  Input sent to the command while it ran, in order:\n- write_line \"y\"";
+    assert_eq!(payload["result"], result);
     assert!(is_done(&events));
-    assert_eq!(
-        finished(&events).token_usage.len(),
-        1,
-        "both models are the same model, summed"
-    );
     assert_eq!(carried(&store), ["root"]);
     let main = chat_messages_sent(&harness, 3);
     assert_eq!(
@@ -412,14 +410,13 @@ fn finish_closes_the_subtask_left_running_and_the_main_model_answers_in_the_same
             model_name: MODEL,
         })
     );
-    let tools = tool_messages(&main);
-    let [tool] = tools.as_slice() else {
-        panic!("the main model sees one call with one result, got {tools:?}");
-    };
-    assert_eq!(tool["tool_call_id"], "call_c");
     assert_eq!(
-        tool["content"],
-        format!("{result}\n\nConfirmed the prompt; the server listens on 3000.")
+        tool_messages(&main),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_c",
+            "content": format!("{result}\n\nThe server is up on port 3000.")
+        })]
     );
     assert!(
         !main
@@ -1058,12 +1055,8 @@ fn the_subagent_calls_the_cli_agent_s_model_or_else_the_base_model() {
     ] {
         let harness = Harness::new(vec![
             running(RUN_ARGS),
-            calling_after(
-                "Done here.",
-                &[("f1", "finish", r#"{"summary": "Nothing to do."}"#)],
-                "tool_calls",
-            ),
-            answer(&["It runs."]),
+            answer(&["It waits; nothing to do."]),
+            answer(&["It ended."]),
         ]);
         let run = |store: &Store, items| {
             with_cli_model(with_commands(store.request(inputs(items, None))), cli_agent)
@@ -1079,6 +1072,13 @@ fn the_subagent_calls_the_cli_agent_s_model_or_else_the_base_model() {
 
         let events = harness.run(run(&store, vec![read_snapshot(&read, "blk-1", LISTENING)]));
         store.apply(&events);
+        let resumed = harness.run(with_cli_model(
+            with_commands(store.request(resume_input())),
+            cli_agent,
+        ));
+        store.apply(&resumed);
+        let (read, _, _) = wait_read(&resumed);
+        let closed = harness.run(run(&store, vec![read_finished(&read, "blk-1", "bye\n", 0)]));
 
         let requests = harness.transport.requests();
         assert_eq!(requests[1].url.as_str(), url, "{cli_agent:?}");
@@ -1097,53 +1097,93 @@ fn the_subagent_calls_the_cli_agent_s_model_or_else_the_base_model() {
         assert_eq!(
             requests[2].url.as_str(),
             "http://127.0.0.1:8123/v1/chat/completions",
-            "the main model answers after the subagent finished"
+            "the main model answers once the command's end closed the subtask"
         );
         assert_eq!(harness.transport.bodies()[2]["model"], MODEL);
-        let usage: Vec<_> = finished(&events)
-            .token_usage
-            .iter()
-            .map(|usage| usage.model_id.as_str())
-            .collect();
-        let expected: &[&str] = if model == MODEL {
-            &[MODEL]
-        } else {
-            &["cli-model", MODEL]
+        let usage = |events: &[api::ResponseEvent]| -> Vec<String> {
+            finished(events)
+                .token_usage
+                .iter()
+                .map(|usage| usage.model_id.clone())
+                .collect()
         };
-        assert_eq!(usage, expected);
+        assert_eq!(usage(&events), [model], "{cli_agent:?}");
+        assert_eq!(usage(&closed), [MODEL], "{cli_agent:?}");
     }
 }
 
-/// A client that offers the CLI agent no way to read the command gets the command left running at
-/// its deadline, and the main model hears it.
+/// A client that offers the CLI agent no way to read the command leaves no one to hand the command
+/// to: past its deadline the harness reads on, read after read, until the command ends. A read that
+/// comes back still running long before its time stops the reading with the subtask left open, and
+/// a resume reads again.
 #[test]
-fn without_a_read_for_the_cli_agent_the_subtask_closes_left_running_at_its_deadline() {
-    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
-    let without_cli_read = |request| {
-        declaring_for_cli_agent(
-            with_commands(request),
+fn without_a_read_for_the_cli_agent_the_harness_reads_on_past_the_deadline_until_the_end() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It ended."])]);
+    let send_without_cli_read = |store: &mut Store, input| {
+        let events = harness.run(declaring_for_cli_agent(
+            with_commands(store.request(input)),
             &[api::ToolType::WriteToLongRunningShellCommand],
-        )
+        ));
+        store.apply(&events);
+        events
     };
     let (mut store, run_id) = command_started(&harness);
-    let hop = harness.run(without_cli_read(store.request(inputs(
-        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
-        None,
-    ))));
-    store.apply(&hop);
-    let (read, _, _) = wait_read(&hop);
+    let hop = send_without_cli_read(
+        &mut store,
+        inputs(vec![command_snapshot(&run_id, "npm run dev", "blk-1")], None),
+    );
+    let (first, _, _) = wait_read(&hop);
     harness.clock.advance(secs(300));
 
-    let events = harness.run(without_cli_read(store.request(inputs(
-        vec![read_snapshot(&read, "blk-1", "still listening")],
-        None,
-    ))));
-    store.apply(&events);
+    let past = send_without_cli_read(
+        &mut store,
+        inputs(vec![read_snapshot(&first, "blk-1", "still listening")], None),
+    );
+    let (second, _, past_delay) = wait_read(&past);
+    harness.clock.advance(secs(120));
+    let again = send_without_cli_read(
+        &mut store,
+        inputs(vec![read_snapshot(&second, "blk-1", "still listening")], None),
+    );
+    let (third, _, again_delay) = wait_read(&again);
+    harness.clock.advance(secs(10));
+    let early = send_without_cli_read(
+        &mut store,
+        inputs(vec![read_snapshot(&third, "blk-1", "still listening")], None),
+    );
+    let open = carried(&store);
+    let resumed = send_without_cli_read(&mut store, resume_input());
+    let (fourth, _, resumed_delay) = wait_read(&resumed);
+    let events = send_without_cli_read(
+        &mut store,
+        inputs(vec![read_finished(&fourth, "blk-1", "bye\n", 0)], None),
+    );
 
-    assert_eq!(model_calls_made(&harness), 2);
-    let payload = closing_payload(&events);
-    assert_eq!(payload["outcome"], "left_running");
-    assert_eq!(payload["summary"], "");
+    assert_eq!(
+        [past_delay, again_delay],
+        [Delay::OnCompletion(()), Delay::OnCompletion(())],
+        "past the deadline, each read waits for the command to end"
+    );
+    assert_eq!(
+        writes(&early, &store.root().id),
+        [format!("subtask: result {third}")],
+        "a read back early stops the reading, and nothing closes the subtask"
+    );
+    assert!(added_calls(&early).is_empty());
+    assert_eq!(open, ["root", "subtask"]);
+    assert_eq!(
+        resumed_delay,
+        Delay::Duration(prost_types::Duration {
+            seconds: 0,
+            nanos: 0
+        })
+    );
+    assert_eq!(
+        model_calls_made(&harness),
+        2,
+        "no model is called until the command ended"
+    );
+    assert_eq!(closing_payload(&events)["outcome"], "ended");
     assert_eq!(
         chat_messages_sent(&harness, 1)[0]["content"],
         prompt::system_prompt(&PromptValues {
@@ -1151,15 +1191,7 @@ fn without_a_read_for_the_cli_agent_the_subtask_closes_left_running_at_its_deadl
             model_name: MODEL,
         })
     );
-    assert!(
-        only_tool_text(&harness).starts_with(
-            "This call waited about 5 minutes for the command to end.\n\
-             The command was still running when this result was taken.\nCommand id: blk-1\n\
-             Output so far:\nstill listening\n\n"
-        ),
-        "{}",
-        only_tool_text(&harness)
-    );
+    assert_eq!(only_tool_text(&harness), "Exit code: 0\nOutput:\nbye");
     assert_eq!(carried(&store), ["root"]);
 }
 

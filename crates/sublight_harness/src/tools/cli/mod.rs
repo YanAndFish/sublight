@@ -2,7 +2,6 @@
 //! that command alone, so no call names it: the harness addresses each action to the subtask's
 //! command. Each tool lives in a file of its own and is listed in [`TOOLS`].
 
-mod finish;
 mod hand_over_to_user;
 mod press_keys;
 mod read_output;
@@ -29,24 +28,14 @@ use crate::server_data::{ModelCall, ServerData};
 
 pub(crate) struct CliTool {
     pub(crate) name: &'static str,
-    /// The tool the client declares among the CLI agent's tools for this one to be offered; `None`
-    /// for one the harness carries out itself.
-    declared_as: Option<api::ToolType>,
+    /// The tool the client declares among the CLI agent's tools for this one to be offered.
+    declared_as: api::ToolType,
     description: &'static str,
     /// The JSON schema of the arguments.
     parameters: fn() -> Value,
     /// What a call with these arguments does to the command with the given id, or what is wrong
     /// with them.
-    parse: fn(&Map<String, Value>, &str) -> Result<Step, String>,
-}
-
-/// What a call of the subagent does.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Step {
-    /// The client acts on the command.
-    Act(Box<Action>),
-    /// The subagent stops looking after the command, which runs on, and reports this summary.
-    Finish(String),
+    parse: fn(&Map<String, Value>, &str) -> Result<Action, String>,
 }
 
 const TOOLS: &[CliTool] = &[
@@ -55,7 +44,6 @@ const TOOLS: &[CliTool] = &[
     press_keys::TOOL,
     read_output::TOOL,
     hand_over_to_user::TOOL,
-    finish::TOOL,
 ];
 
 /// The tools whose calls send input to the command.
@@ -79,10 +67,7 @@ pub(crate) fn can_read(cli_agent_tools: &[i32]) -> bool {
 pub(crate) fn offered(cli_agent_tools: &[i32]) -> Vec<&'static CliTool> {
     TOOLS
         .iter()
-        .filter(|tool| {
-            tool.declared_as
-                .is_none_or(|declared| cli_agent_tools.contains(&(declared as i32)))
-        })
+        .filter(|tool| cli_agent_tools.contains(&(tool.declared_as as i32)))
         .collect()
 }
 
@@ -105,7 +90,7 @@ pub(crate) fn check(
     calls: &[ModelCall],
     finish_reason: Option<FinishReason>,
     command_id: &str,
-) -> Result<Step, Rejected> {
+) -> Result<Action, Rejected> {
     let unusable = |texts| Rejected {
         texts,
         cause: Cause::UnusableCalls,

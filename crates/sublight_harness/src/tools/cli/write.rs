@@ -6,12 +6,12 @@ use api::message::tool_call::{Tool as Action, WriteToLongRunningShellCommand};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::{CliTool, Step};
+use super::CliTool;
 use crate::tools::only_arguments;
 
 pub(super) const WRITE_LINE: CliTool = CliTool {
     name: "write_line",
-    declared_as: Some(api::ToolType::WriteToLongRunningShellCommand),
+    declared_as: api::ToolType::WriteToLongRunningShellCommand,
     description: "Types `text` into the running command and presses Enter. Use it for a \
 program that reads whole lines: a shell prompt, a REPL such as `python`, `node` or `psql`, or a \
 yes/no question. An empty `text` presses Enter alone. The result shows the command's output a \
@@ -22,7 +22,7 @@ moment after the write.",
 
 pub(super) const WRITE_TEXT: CliTool = CliTool {
     name: "write_text",
-    declared_as: Some(api::ToolType::WriteToLongRunningShellCommand),
+    declared_as: api::ToolType::WriteToLongRunningShellCommand,
     description: "Pastes `text` into the running command as it is, without pressing Enter. \
 Use it for input of several lines, or input whose indentation must survive. The result shows the \
 command's output a moment after the write.",
@@ -57,7 +57,7 @@ fn text_parameters() -> Value {
     })
 }
 
-fn parse_line(arguments: &Map<String, Value>, command_id: &str) -> Result<Step, String> {
+fn parse_line(arguments: &Map<String, Value>, command_id: &str) -> Result<Action, String> {
     only_arguments(arguments, &["text"])?;
     let text = match arguments.get("text") {
         Some(Value::String(text)) => text,
@@ -71,7 +71,7 @@ fn parse_line(arguments: &Map<String, Value>, command_id: &str) -> Result<Step, 
     ))
 }
 
-fn parse_text(arguments: &Map<String, Value>, command_id: &str) -> Result<Step, String> {
+fn parse_text(arguments: &Map<String, Value>, command_id: &str) -> Result<Action, String> {
     only_arguments(arguments, &["text"])?;
     let text = match arguments.get("text") {
         Some(Value::String(text)) if !text.is_empty() => text,
@@ -86,12 +86,10 @@ fn parse_text(arguments: &Map<String, Value>, command_id: &str) -> Result<Step, 
 }
 
 /// The write of `input` into the command `command_id` in `mode`.
-pub(super) fn write(input: Vec<u8>, mode: mode::Mode, command_id: &str) -> Step {
-    Step::Act(Box::new(Action::WriteToLongRunningShellCommand(
-        WriteToLongRunningShellCommand {
-            input,
-            mode: Some(Mode { mode: Some(mode) }),
-            command_id: command_id.to_owned(),
-        },
-    )))
+pub(super) fn write(input: Vec<u8>, mode: mode::Mode, command_id: &str) -> Action {
+    Action::WriteToLongRunningShellCommand(WriteToLongRunningShellCommand {
+        input,
+        mode: Some(Mode { mode: Some(mode) }),
+        command_id: command_id.to_owned(),
+    })
 }

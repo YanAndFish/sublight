@@ -29,7 +29,7 @@ fn call(name: &str, arguments: &str) -> ModelCall {
 }
 
 /// What the one call `name` with `arguments` does, offered every tool.
-fn step(name: &str, arguments: &str) -> Result<Step, Vec<String>> {
+fn step(name: &str, arguments: &str) -> Result<Action, Vec<String>> {
     check(
         &offered(&every_tool()),
         &[call(name, arguments)],
@@ -41,10 +41,7 @@ fn step(name: &str, arguments: &str) -> Result<Step, Vec<String>> {
 
 /// What the client does for the one call `name` with `arguments`.
 fn acting(name: &str, arguments: &str) -> Action {
-    match step(name, arguments) {
-        Ok(Step::Act(action)) => *action,
-        other => panic!("expected an action, got {other:?}"),
-    }
+    step(name, arguments).unwrap_or_else(|texts| panic!("expected an action, got {texts:?}"))
 }
 
 /// The bytes and mode of the write the one call `name` with `arguments` sends.
@@ -85,14 +82,13 @@ fn the_tools_offered_follow_what_the_client_declares_for_the_cli_agent() {
             "press_keys",
             "read_output",
             "hand_over_to_user",
-            "finish"
         ]
     );
     assert_eq!(
         names(&[api::ToolType::ReadShellCommandOutput]),
-        ["read_output", "finish"]
+        ["read_output"]
     );
-    assert_eq!(names(&[]), ["finish"]);
+    assert!(names(&[]).is_empty());
     assert!(can_read(&every_tool()));
     assert!(!can_read(&[
         api::ToolType::WriteToLongRunningShellCommand as i32
@@ -121,7 +117,6 @@ fn every_definition_names_its_tool_and_requires_what_the_tool_requires() {
             ("press_keys", json!(["keys"]), json!("object")),
             ("read_output", Value::Null, json!("object")),
             ("hand_over_to_user", json!(["reason"]), json!("object")),
-            ("finish", json!(["summary"]), json!("object")),
         ]
     );
 }
@@ -256,8 +251,9 @@ fn read_output_waits_until_the_end_at_once_or_up_to_two_minutes() {
     }
 }
 
+/// The subagent stops by saying so: no tool leaves a running command behind.
 #[test]
-fn a_hand_over_carries_its_reason_and_finish_its_summary() {
+fn a_hand_over_carries_its_reason_and_there_is_no_finish() {
     assert_eq!(
         acting(
             "hand_over_to_user",
@@ -269,13 +265,15 @@ fn a_hand_over_carries_its_reason_and_finish_its_summary() {
     );
     assert_eq!(
         step("finish", r#"{"summary": "The server is up on port 3000."}"#),
-        Ok(Step::Finish("The server is up on port 3000.".to_owned()))
+        Err(vec![
+            "Error: there is no tool named `finish`. The call was not run. The tools you can call \
+             are: write_line, write_text, press_keys, read_output, hand_over_to_user."
+                .to_owned()
+        ])
     );
     for (name, arguments) in [
         ("hand_over_to_user", "{}"),
         ("hand_over_to_user", r#"{"reason": "  "}"#),
-        ("finish", r#"{"summary": ""}"#),
-        ("finish", r#"{"summary": "done", "status": "ok"}"#),
         ("write_text", r#"{"text": ""}"#),
         ("write_line", r#"{"line": "y"}"#),
     ] {
@@ -312,7 +310,7 @@ fn an_unoffered_tool_a_cut_off_call_and_bad_json_are_not_run() {
         texts(&[call("write_line", r#"{"text": "y"}"#)], None),
         [
             "Error: there is no tool named `write_line`. The call was not run. The tools you can \
-          call are: read_output, finish."
+          call are: read_output."
         ]
     );
     assert_eq!(

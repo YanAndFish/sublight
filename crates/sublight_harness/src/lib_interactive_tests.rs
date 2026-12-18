@@ -105,8 +105,7 @@ fn an_interactive_command_s_first_snapshot_opens_its_subtask_straight_into_the_s
             "write_text",
             "press_keys",
             "read_output",
-            "hand_over_to_user",
-            "finish"
+            "hand_over_to_user"
         ]
     );
     let (_, write) = subagent_call(&events, &store);
@@ -222,18 +221,15 @@ fn an_interactive_command_that_ends_reaches_the_main_model_as_one_call_with_the_
     assert_eq!(carried(&store), ["root"]);
 }
 
+/// A task that leaves the command open for the user ends with text alone: the subtask stays open and
+/// the main model is not called while the command runs.
 #[test]
-fn finish_leaves_an_interactive_command_running_with_the_subagent_s_summary() {
-    const SUMMARY: &str = "Printed 4; the interpreter is open for the user.";
+fn text_alone_leaves_an_interactive_command_running_under_its_open_subtask() {
+    const LEFT_OPEN: &str = "Printed 4; the interpreter is open for the user.";
     let harness = Harness::new(vec![
         running(INTERACTIVE_ARGS),
         first_write(),
-        calling_after(
-            "It printed 4.",
-            &[("f1", "finish", &json!({ "summary": SUMMARY }).to_string())],
-            "tool_calls",
-        ),
-        answer(&["Python printed 4; the interpreter is still open."]),
+        answer(&[LEFT_OPEN]),
     ]);
     let (mut store, run_id) = command_started(&harness);
     let events = send(&harness, &mut store, vec![python_snapshot(&run_id, PROMPT)]);
@@ -248,30 +244,22 @@ fn finish_leaves_an_interactive_command_running_with_the_subagent_s_summary() {
         )],
     );
 
-    assert_eq!(model_calls_made(&harness), 4);
+    assert_eq!(model_calls_made(&harness), 3);
     assert_eq!(
         writes(&events, &store.root().id),
         [
             format!("subtask: result {write_id}"),
             "subtask: output".to_owned(),
-            "root: subagent result".to_owned(),
-            "root: output".to_owned(),
-        ]
+        ],
+        "no Subagent result, and no read"
     );
-    let payload = closing_payload(&events);
-    assert_eq!(payload["outcome"], "left_running");
-    assert_eq!(payload["summary"], SUMMARY);
-    let result = payload["result"].as_str().unwrap();
-    assert!(
-        result.contains("\nCommand id: blk-1\nOutput so far:\n>>> print(2 + 2)\n4\n>>>\n")
-            && result.ends_with(
-                "\n\nInput sent to the command while it ran, in order:\n\
-                 - write_line \"print(2 + 2)\""
-            ),
-        "{result}"
+    assert!(added_calls(&events).is_empty());
+    assert!(is_done(&events));
+    assert_eq!(
+        texts(store.subtask()),
+        ["The interpreter is ready.", LEFT_OPEN]
     );
-    assert_eq!(only_tool_text(&harness), format!("{result}\n\n{SUMMARY}"));
-    assert_eq!(carried(&store), ["root"]);
+    assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
 /// A client that offers the CLI agent no way to read the command gets no subtask: the snapshot

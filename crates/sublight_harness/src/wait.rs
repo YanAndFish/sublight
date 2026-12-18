@@ -1,6 +1,7 @@
 //! Waiting for a long command without calling the model: how long each read the harness sends in
-//! its place waits, and when the wait stops. A wait ends at a deadline; its last read is cut to the
-//! time left, and a read that comes back still running long before its time stops the wait.
+//! its place waits, and when the wait stops. A wait ends at a deadline, unless it goes on until the
+//! command ends; its last read before the deadline is cut to the time left, and a read that comes
+//! back still running long before its time stops the wait.
 
 use api::message::tool_call::read_shell_command_output::Delay;
 use warp_multi_agent_api as api;
@@ -54,6 +55,17 @@ pub(crate) fn next(deadline_ms: u64, now_ms: u64) -> Option<Hop> {
         sent_ms: now_ms,
         hop_seconds,
     })
+}
+
+/// A read past the deadline `deadline_ms`, sent at `now_ms`, for a wait that goes on until the
+/// command ends: it waits as long as one read can.
+pub(crate) fn past_deadline(deadline_ms: u64, now_ms: u64) -> Hop {
+    Hop {
+        delay: Delay::OnCompletion(()),
+        deadline_ms,
+        sent_ms: now_ms,
+        hop_seconds: MAX_HOP_SECONDS,
+    }
 }
 
 /// A read that returns at once, sent at `now_ms` for a wait that ends at `deadline_ms`.

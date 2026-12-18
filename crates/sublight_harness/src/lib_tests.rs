@@ -4480,6 +4480,91 @@ fn a_read_the_client_declares_no_tool_for_is_never_sent() {
     assert!(added_calls(&events).is_empty());
 }
 
+/// A read of the harness that a hook denied saw nothing of the command: the reading stops and the
+/// subtask stays open, and a resume reads again.
+#[test]
+fn a_read_a_hook_denied_stops_the_reading_and_leaves_the_subtask_open() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(20));
+
+    let denied = send(
+        &harness,
+        &mut store,
+        vec![UserInputKind::ToolCallResult(
+            api::request::input::ToolCallResult {
+                tool_call_id: read.clone(),
+                result: Some(api::request::input::tool_call_result::Result::DeniedByHook(
+                    api::DeniedByHook {
+                        reason: "no polling".to_owned(),
+                    },
+                )),
+            },
+        )],
+    );
+    let open = carried(&store);
+    let resumed = harness.run(with_commands(store.request(resume_input())));
+
+    assert_eq!(
+        writes(&denied, &store.root().id),
+        [format!("subtask: result {read}")]
+    );
+    assert!(added_calls(&denied).is_empty());
+    assert!(is_done(&denied));
+    assert_eq!(model_calls_made(&harness), 1);
+    assert_eq!(open, ["root", "subtask"]);
+    let (_, command_id, delay) = wait_read(&resumed);
+    assert_eq!(
+        (command_id.as_str(), delay),
+        ("blk-1", Delay::OnCompletion(())),
+        "the wait goes on to its deadline"
+    );
+}
+
+/// A client that stops declaring the read while the subtask reads gets no further read; the subtask
+/// stays open, and no model is called.
+#[test]
+fn a_client_that_no_longer_declares_the_read_leaves_the_subtask_open_unread() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+    let without_read = |request| {
+        declaring(
+            with_commands(request),
+            &[api::ToolType::RunShellCommand, api::ToolType::Subagent],
+        )
+    };
+
+    let events = harness.run(without_read(store.request(inputs(
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+        None,
+    ))));
+    store.apply(&events);
+    let resumed = harness.run(without_read(store.request(resume_input())));
+
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [format!("subtask: result {read}")]
+    );
+    assert!(added_calls(&events).is_empty());
+    assert!(is_done(&events));
+    assert_eq!(shape(&resumed), ["init", "finished"]);
+    assert_eq!(model_calls_made(&harness), 1);
+    assert_eq!(carried(&store), ["root", "subtask"]);
+}
+
 /// Prompts the client records under the root, the primary agent's or with no agent named, both
 /// mean nobody watches the command any longer.
 #[test]
