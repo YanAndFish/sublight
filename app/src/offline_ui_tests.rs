@@ -10,15 +10,14 @@ use warp_core::offline::override_offline;
 use warpui::clipboard::{ClipboardContent, ImageData};
 use warpui::{App, ViewHandle};
 
-use super::test_util::move_to_an_undrawn_window;
+use super::test_util::{move_to_an_undrawn_window, open_in_agent_view, record_toasts};
 use super::*;
-use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::{
     AIConversation, AIConversationId, ConversationDriver, ConversationStatus,
 };
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
-use crate::ai::blocklist::agent_view::{AgentInputFooter, AgentMessageBar, AgentViewEntryOrigin};
+use crate::ai::blocklist::agent_view::{AgentInputFooter, AgentMessageBar};
 use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle};
 use crate::ai::blocklist::{
     BlocklistAIHistoryModel, InputConfig, InputType, PendingAttachment, PendingFile,
@@ -38,7 +37,6 @@ use crate::terminal::view::AskAISource;
 use crate::terminal::view::init::{CAN_ATTACH_FILE_KEY, CAN_RESUME_CONVERSATION_KEY};
 use crate::terminal::{CLIAgent, TerminalView};
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
-use crate::workspace::{ToastStack, ToastStackEvent};
 
 /// A token the harness gives the conversations it answers.
 const HARNESS_TOKEN: &str = "native-harness:4a3c2e0d-1b9f-4c8e-8f6a-0d2c1b3a4e5f";
@@ -419,36 +417,6 @@ fn earlier_exchange() -> AIAgentExchange {
         computer_use_model_id: LLMId::from("model"),
         response_initiator: None,
     }
-}
-
-/// Opens `conversation` in the pane's agent view, the way selecting it does in a pane the app
-/// tracks.
-fn open_in_agent_view(
-    app: &mut App,
-    pane: &ViewHandle<TerminalView>,
-    conversation: AIConversation,
-) -> AIConversationId {
-    let id = conversation.id();
-    let surface = pane.id();
-    app.update(|ctx| {
-        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
-            history.restore_conversations(surface, vec![conversation], ctx);
-        });
-    });
-    let (controller, session) = pane.read(app, |view, _| {
-        (
-            view.agent_view_controller().clone(),
-            view.active_session().clone(),
-        )
-    });
-    ActiveAgentViewsModel::handle(&*app).update(app, |views, ctx| {
-        views.register_agent_view_controller(&controller, &session, surface, ctx);
-    });
-    controller.update(app, |controller, ctx| {
-        controller
-            .try_enter_agent_view(Some(id), AgentViewEntryOrigin::ConversationSelector, ctx)
-            .expect("the agent view opens")
-    })
 }
 
 fn close_agent_view(app: &mut App, pane: &ViewHandle<TerminalView>) {
@@ -1475,23 +1443,6 @@ fn add_an_endpoint_taking_images(app: &mut App) {
         )
     })
     .expect("a local endpoint is saved");
-}
-
-/// The text of every toast shown from now on.
-fn record_toasts(app: &mut App) -> Rc<RefCell<Vec<String>>> {
-    let toasts = app.add_singleton_model(|_| ToastStack);
-    let shown = Rc::new(RefCell::new(Vec::new()));
-    let recorded = Rc::clone(&shown);
-    app.update(|ctx| {
-        ctx.subscribe_to_model(&toasts, move |_, event, _| {
-            if let ToastStackEvent::AddEphemeralToast { toast, .. }
-            | ToastStackEvent::AddPersistentToast { toast, .. } = event
-            {
-                recorded.borrow_mut().push(toast.main_text().to_owned());
-            }
-        });
-    });
-    shown
 }
 
 fn assert_one_removal_notice(toasts: &RefCell<Vec<String>>) {
