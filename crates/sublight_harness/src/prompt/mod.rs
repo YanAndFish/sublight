@@ -11,6 +11,7 @@ use warp_multi_agent_api as api;
 use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserContent};
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
+const CLI_SUBAGENT_TEMPLATE: &str = include_str!("cli_subagent.md");
 
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
@@ -37,11 +38,20 @@ pub(crate) struct PromptValues<'a> {
 }
 
 pub(crate) fn system_prompt(values: &PromptValues) -> String {
-    render(SYSTEM_TEMPLATE, |slot| match slot {
+    render(SYSTEM_TEMPLATE, |slot| fill(values, slot))
+}
+
+/// The system prompt of the subagent that looks after a running command.
+pub(crate) fn cli_subagent_prompt(values: &PromptValues) -> String {
+    render(CLI_SUBAGENT_TEMPLATE, |slot| fill(values, slot))
+}
+
+fn fill<'a>(values: &PromptValues<'a>, slot: &str) -> Option<&'a str> {
+    match slot {
         "product_name" => Some(values.product_name),
         "model_name" => Some(values.model_name),
         _ => None,
-    })
+    }
 }
 
 /// Fills `{{slot}}` placeholders. `value` returns `None` for a slot it does not know, which stays
