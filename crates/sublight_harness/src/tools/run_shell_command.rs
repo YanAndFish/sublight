@@ -10,11 +10,13 @@ use api::permission_denied::Reason as DeniedBecause;
 use api::read_shell_command_output_result::Result as Read;
 use api::run_shell_command_result::{Result as Ran, TerminalBusy};
 use api::shell_command_error::Type as ReadError;
+use api::{LongRunningShellCommandSnapshot, ShellCommandError};
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
 use super::command_results::{self, COMMAND_ID_LINE};
 use super::{Tool, only_arguments};
+use crate::command_session::Ending;
 use crate::server_data::ModelCall;
 
 pub(super) const TOOL: Tool = Tool {
@@ -132,16 +134,21 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
     }))
 }
 
-/// How long a call with these stored arguments expects its command to take; arguments that no
-/// longer parse expect the default.
+/// How long a call with these stored arguments expects its command to take; arguments that do not
+/// say expect the default.
 pub(crate) fn expected_duration(arguments: &str) -> Duration {
-    let seconds = match serde_json::from_str(arguments) {
-        Ok(Value::Object(arguments)) => {
-            expected_duration_seconds(&arguments).unwrap_or(DEFAULT_DURATION_SECONDS)
-        }
-        Ok(_) | Err(_) => DEFAULT_DURATION_SECONDS,
+    Duration::from_secs(expected_seconds(arguments).unwrap_or(DEFAULT_DURATION_SECONDS))
+}
+
+/// How long the model said, in a call with these stored arguments, that its command would take.
+pub(crate) fn expected_seconds(arguments: &str) -> Option<u64> {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
+        return None;
     };
-    Duration::from_secs(seconds)
+    match arguments.get("expected_duration_seconds") {
+        None | Some(Value::Null) => None,
+        Some(_) => expected_duration_seconds(&arguments).ok(),
+    }
 }
 
 fn expected_duration_seconds(arguments: &Map<String, Value>) -> Result<u64, String> {
@@ -231,7 +238,6 @@ pub(crate) fn waited_text(
              `read_command_output` with {check} before you assume either."
         )
     };
-    let unknown_end = "Whether and how it ended is unknown.";
     let read = match last_read {
         None | Some(Outcome::Cancel(())) => {
             return format!(
@@ -258,26 +264,76 @@ pub(crate) fn waited_text(
     match &read.result {
         Some(Read::CommandFinished(finished)) => edited + &command_results::finished(finished),
         Some(Read::LongRunningCommandSnapshot(snapshot)) => {
-            let waited = waited.map_or_else(String::new, |waited| {
-                format!(
-                    "This call waited {} for the command to end.\n",
-                    spoken(waited)
-                )
-            });
-            edited + &waited + &command_results::still_running(snapshot)
+            edited + &still_running_after(snapshot, waited)
         }
-        Some(Read::Error(error)) => match error.r#type {
-            Some(ReadError::CommandNotFound(())) => format!(
-                "{edited}Error: this call waited for the command to end, and then the terminal no \
-                 longer had a command with the id{id}. {unknown_end} Do not read this id again."
-            ),
-            None => format!(
-                "{edited}Error: this call waited for the command to end, and then its output could \
-                 not be read. {unknown_end}"
-            ),
-        },
+        Some(Read::Error(error)) => edited + &read_failed(Some(error), &id),
+        None => edited + &read_failed(None, &id),
+    }
+}
+
+/// The text of a call whose command ran under a subtask, as the subtask closed on `ending`: what the
+/// subtask saw of the command `command_id`, after what the call's own first result says about what
+/// ran. `arguments` are the call's stored ones, and `waited` is how long the subtask watched the
+/// command, when the stored times tell.
+pub(crate) fn closed_text(
+    arguments: &str,
+    first: Option<&Outcome>,
+    command_id: &str,
+    ending: &Ending,
+    waited: Option<Duration>,
+) -> String {
+    let edited = match first {
+        Some(Outcome::RunShellCommand(result)) => edited(
+            &result.command,
+            &serde_json::from_str(arguments).unwrap_or_default(),
+        ),
+        Some(_) | None => String::new(),
+    };
+    let text = match ending {
+        Ending::Ended(finished) => command_results::finished(finished),
+        Ending::Gone(error) => read_failed(error.as_ref(), &format!(" `{command_id}`")),
+        Ending::LeftRunning(snapshot) => still_running_after(snapshot, waited),
+        Ending::Unseen => format!(
+            "The command started and this call waited for it, but the wait stopped before the \
+             command was seen to end, for example because the user took the command over or \
+             stopped it, or the app restarted. The command `{command_id}` may have ended, or it may \
+             still be running. Before you rely on either, check with `read_command_output` with \
+             `command_id` `{command_id}` and `wait_seconds` 0. After a restart, that read reports \
+             that no command has this id."
+        ),
+    };
+    edited + &text
+}
+
+/// The text of a snapshot the call returned once its wait stopped, `waited` after it began.
+fn still_running_after(
+    snapshot: &LongRunningShellCommandSnapshot,
+    waited: Option<Duration>,
+) -> String {
+    let waited = waited.map_or_else(String::new, |waited| {
+        format!(
+            "This call waited {} for the command to end.\n",
+            spoken(waited)
+        )
+    });
+    waited + &command_results::still_running(snapshot)
+}
+
+/// The text of a wait whose read could not tell how the command ended: `error` is what the read
+/// returned, `None` for no result, and `id` names the command after a space, or is empty.
+fn read_failed(error: Option<&ShellCommandError>, id: &str) -> String {
+    let unknown_end = "Whether and how it ended is unknown.";
+    match error.map(|error| &error.r#type) {
+        Some(Some(ReadError::CommandNotFound(()))) => format!(
+            "Error: this call waited for the command to end, and then the terminal no longer had \
+             a command with the id{id}. {unknown_end} Do not read this id again."
+        ),
+        Some(None) => format!(
+            "Error: this call waited for the command to end, and then its output could not be \
+             read. {unknown_end}"
+        ),
         None => format!(
-            "{edited}Error: this call waited for the command to end, and then the read returned no \
+            "Error: this call waited for the command to end, and then the read returned no \
              result. {unknown_end}"
         ),
     }

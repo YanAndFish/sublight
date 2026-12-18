@@ -3581,6 +3581,7 @@ fn with_commands(request: api::Request) -> api::Request {
         &[
             api::ToolType::RunShellCommand,
             api::ToolType::ReadShellCommandOutput,
+            api::ToolType::Subagent,
         ],
     )
 }
@@ -3697,25 +3698,138 @@ fn send(
 /// The one read a stream adds that the model did not send: its protocol id, the command it reads,
 /// and how long it waits.
 fn wait_read(events: &[api::ResponseEvent]) -> (String, String, Delay) {
-    let calls = added_calls(events);
-    let [(call, model_call)] = calls.as_slice() else {
-        panic!("expected one read, got {calls:?}");
+    let reads: Vec<_> = added_calls(events)
+        .into_iter()
+        .filter_map(|(call, model_call)| match &call.tool {
+            Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)) => {
+                Some((call, model_call, read))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(call, model_call, read)] = reads.as_slice() else {
+        panic!("expected one read, got {reads:?}");
     };
     assert_eq!(
         *model_call, None,
         "the harness sends the read, not the model"
     );
-    let Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)) = &call.tool else {
-        panic!(
-            "expected a ReadShellCommandOutput call, got {:?}",
-            call.tool
-        );
-    };
     (
         call.tool_call_id.clone(),
         read.command_id.clone(),
         read.delay.expect("the read says how long to wait"),
     )
+}
+
+/// A `ReadShellCommandOutput` result as the client sends it for a command its terminal no longer
+/// has, as after a restart.
+fn read_not_found(tool_call_id: &str) -> UserInputKind {
+    UserInputKind::ToolCallResult(api::request::input::ToolCallResult {
+        tool_call_id: tool_call_id.to_owned(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: String::new(),
+                    result: Some(api::read_shell_command_output_result::Result::Error(
+                        api::ShellCommandError {
+                            r#type: Some(api::shell_command_error::Type::CommandNotFound(())),
+                        },
+                    )),
+                },
+            ),
+        ),
+    })
+}
+
+/// A prompt the client recorded under the agent `agent`.
+fn prompt_for(agent: api::AgentType, query: &str) -> UserInputKind {
+    UserInputKind::UserQuery(api::request::input::UserQuery {
+        query: query.to_owned(),
+        intended_agent: agent as i32,
+        ..Default::default()
+    })
+}
+
+/// What each `CreateTask` and each `AddMessagesToTask` that adds anything does, in order, with the
+/// root task written `root` and any other task `subtask`.
+fn writes(events: &[api::ResponseEvent], root_id: &str) -> Vec<String> {
+    let task = |id: &str| if id == root_id { "root" } else { "subtask" };
+    actions(events)
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::CreateTask(create) => {
+                let created = create.task.as_ref().unwrap();
+                let parent = created
+                    .dependencies
+                    .as_ref()
+                    .map_or("", |dependencies| task(&dependencies.parent_task_id));
+                Some(format!("create {} under {parent}", task(&created.id)))
+            }
+            Action::AddMessagesToTask(add) if !add.messages.is_empty() => {
+                let messages: Vec<_> = add.messages.iter().map(written).collect();
+                Some(format!("{}: {}", task(&add.task_id), messages.join(", ")))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn written(message: &api::Message) -> String {
+    use api::message::tool_call::Tool;
+    use api::message::tool_call_result::Result as Outcome;
+    match &message.message {
+        Some(Kind::ToolCall(call)) => match &call.tool {
+            Some(Tool::ReadShellCommandOutput(_)) => "read".to_owned(),
+            Some(Tool::Subagent(_)) => "subagent call".to_owned(),
+            _ => "model call".to_owned(),
+        },
+        Some(Kind::ToolCallResult(result)) => match &result.result {
+            Some(Outcome::Cancel(())) => format!("cancel {}", result.tool_call_id),
+            Some(Outcome::Subagent(_)) => "subagent result".to_owned(),
+            _ => format!("result {}", result.tool_call_id),
+        },
+        Some(Kind::UserQuery(query)) => format!("query {}", query.query),
+        Some(Kind::AgentOutput(_)) => "output".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The payload of the Subagent result a stream adds, which closes the subtask.
+fn closing_payload(events: &[api::ResponseEvent]) -> Value {
+    let payloads: Vec<_> = added_messages(events)
+        .into_iter()
+        .filter_map(|message| match &message.message {
+            Some(Kind::ToolCallResult(api::message::ToolCallResult {
+                result: Some(api::message::tool_call_result::Result::Subagent(result)),
+                ..
+            })) => Some(serde_json::from_str::<Value>(&result.payload).unwrap()),
+            _ => None,
+        })
+        .collect();
+    let [payload] = payloads.as_slice() else {
+        panic!("expected one Subagent result, got {payloads:?}");
+    };
+    payload.clone()
+}
+
+/// The ids of the tasks a request carries, with the root written `root` and any other task
+/// `subtask`.
+fn carried(store: &Store) -> Vec<&'static str> {
+    let root_id = store.root().id.clone();
+    store
+        .request(resume_input())
+        .task_context
+        .unwrap()
+        .tasks
+        .iter()
+        .map(|task| {
+            if task.id == root_id {
+                "root"
+            } else {
+                "subtask"
+            }
+        })
+        .collect()
 }
 
 fn model_calls_made(harness: &Harness) -> usize {
@@ -3732,17 +3846,18 @@ fn only_tool_text(harness: &Harness) -> String {
     result["content"].as_str().unwrap().to_owned()
 }
 
-const WAIT_CANCELLED: &str = "The command started, and this call waited for it to end, but the \
-                              wait was cancelled before it returned a result, for example because \
-                              the user sent a new message or the app restarted. The command \
-                              `blk-1` may still be running, or it may have ended. Check with \
-                              `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0 \
-                              before you assume either.";
+const UNSEEN: &str = "The command started and this call waited for it, but the wait stopped before \
+                      the command was seen to end, for example because the user took the command \
+                      over or stopped it, or the app restarted. The command `blk-1` may have \
+                      ended, or it may still be running. Before you rely on either, check with \
+                      `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0. After \
+                      a restart, that read reports that no command has this id.";
 
 #[test]
-fn a_snapshot_of_a_command_the_model_ran_is_answered_with_a_read_of_it_and_no_model_call() {
+fn a_snapshot_of_a_command_the_model_ran_opens_a_subtask_that_reads_it_without_a_model_call() {
     let harness = Harness::new(vec![running(RUN_ARGS)]);
     let (mut store, run_id) = command_started(&harness);
+    let now_ms = server_data::to_millis(harness.clock.now());
 
     let events = send(
         &harness,
@@ -3756,29 +3871,101 @@ fn a_snapshot_of_a_command_the_model_ran_is_answered_with_a_read_of_it_and_no_mo
         "only the first request called the model"
     );
     assert_eq!(
-        shape(&events),
-        ["init", "add_messages", "add_messages", "finished"]
+        writes(&events, &store.root().id),
+        [
+            format!("root: result {run_id}"),
+            "root: subagent call".to_owned(),
+            "create subtask under root".to_owned(),
+            "subtask: read".to_owned(),
+        ]
     );
-    let written: Vec<_> = written_inputs(&events)
-        .into_iter()
-        .map(|message| match &message.message {
-            Some(Kind::ToolCallResult(result)) => result.tool_call_id.clone(),
-            other => panic!("unexpected message {other:?}"),
+    let messages = added_messages(&events);
+    let [_, call, read] = messages.as_slice() else {
+        panic!("expected three messages, got {messages:?}");
+    };
+    let Some(Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: subagent_call_id,
+        tool: Some(api::message::tool_call::Tool::Subagent(subagent)),
+    })) = &call.message
+    else {
+        panic!("expected a Subagent call, got {call:?}");
+    };
+    assert_eq!(subagent.task_id, store.subtask().id);
+    assert_eq!(
+        subagent.metadata,
+        Some(api::message::tool_call::subagent::Metadata::Cli(
+            api::message::tool_call::subagent::CliSubagent {
+                command_id: "blk-1".to_owned()
+            }
+        ))
+    );
+    assert_eq!(
+        ServerData::read(&call.server_message_data).cli,
+        Some(server_data::Cli {
+            for_call: run_id,
+            mode: server_data::CliMode::Wait,
+            command: "npm run dev".to_owned(),
+            task: String::new(),
+            expected_seconds: Some(300),
+            started_ms: now_ms - 2_000,
+            deadline_ms: now_ms + 300_000,
         })
-        .collect();
-    assert_eq!(written, [run_id], "the snapshot is written back first");
+    );
     let (_, command_id, delay) = wait_read(&events);
     assert_eq!(command_id, "blk-1");
     assert_eq!(delay, Delay::OnCompletion(()));
-    let read = added_messages(&events).pop().unwrap();
-    assert_eq!(read.request_id, init(&events).request_id);
-    assert_eq!(read.task_id, store.root().id);
+    assert_eq!(
+        ServerData::read(&read.server_message_data)
+            .wait
+            .map(|wait| wait.for_call),
+        Some(subagent_call_id.clone()),
+        "the subtask's reads wait for the Subagent call"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.request_id == init(&events).request_id)
+    );
     assert!(is_done(&events));
     assert!(finished(&events).token_usage.is_empty());
+    assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
 #[test]
-fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
+fn a_client_that_declares_no_subagent_gets_the_snapshot_to_the_model() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
+    let without_subagents = |request| {
+        declaring(
+            request,
+            &[
+                api::ToolType::RunShellCommand,
+                api::ToolType::ReadShellCommandOutput,
+            ],
+        )
+    };
+    let first = harness.run(without_subagents(first_request("start the server")));
+    let run_id = added_calls(&first)[0].0.tool_call_id.clone();
+    let mut store = Store::default();
+    store.apply(&first);
+
+    let events = harness.run(without_subagents(store.request(inputs(
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+        None,
+    ))));
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert!(added_calls(&events).is_empty());
+    assert!(!shape(&events).contains(&"create_task"));
+    assert!(
+        only_tool_text(&harness)
+            .starts_with("The command was still running when this result was taken.\n"),
+        "{}",
+        only_tool_text(&harness)
+    );
+}
+
+#[test]
+fn a_command_that_ends_in_its_subtask_reaches_the_model_as_one_call_with_its_final_result() {
     let canned = || {
         vec![
             running(RUN_ARGS),
@@ -3824,8 +4011,16 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
         (command_id.as_str(), delay),
         ("blk-1", Delay::OnCompletion(()))
     );
+    assert_eq!(
+        writes(&hop, &store.root().id),
+        [
+            format!("subtask: result {first_read}"),
+            "subtask: read".to_owned()
+        ],
+        "a read that comes back still running is answered with the next one, in the subtask"
+    );
     harness.clock.advance(secs(30));
-    send(
+    let closing = send(
         &harness,
         &mut store,
         vec![read_finished(
@@ -3835,6 +4030,17 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
             0,
         )],
     );
+    assert_eq!(
+        writes(&closing, &store.root().id),
+        [
+            format!("subtask: result {second_read}"),
+            "root: subagent result".to_owned(),
+            "root: output".to_owned(),
+        ],
+        "the subtask closes before the model answers, in the same stream"
+    );
+    assert_eq!(closing_payload(&closing)["outcome"], "ended");
+    assert_eq!(carried(&store), ["root"]);
     let restored = store.restored();
     store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
     let after_restore = Harness::new(canned()[2..].to_vec());
@@ -3859,7 +4065,7 @@ fn a_command_waited_for_reaches_the_model_as_one_call_with_its_final_result() {
     assert_eq!(
         calls,
         ["run_shell_command"],
-        "the reads are no calls of their own"
+        "the Subagent call and the reads are no calls of their own"
     );
     assert_eq!(
         tool_messages(&sent),
@@ -3924,6 +4130,12 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
         "five minutes from the first snapshot, the last read cut to what is left"
     );
     assert!(added_calls(&events).is_empty());
+    assert_eq!(
+        closing_payload(&events)["outcome"],
+        "left_running",
+        "once the wait is up, the subtask closes with the command running"
+    );
+    assert_eq!(carried(&store), ["root"]);
     assert!(
         only_tool_text(&harness).starts_with(
             "This call waited about 5 minutes for the command to end.\n\
@@ -3985,6 +4197,7 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
 
     assert_eq!(model_calls_made(&harness), 2);
     assert!(added_calls(&events).is_empty());
+    assert_eq!(closing_payload(&events)["outcome"], "left_running");
     assert!(
         only_tool_text(&harness).starts_with(
             "This call waited 10 seconds for the command to end.\n\
@@ -4069,7 +4282,39 @@ fn a_snapshot_after_an_earlier_result_of_the_same_read_in_one_request_ends_the_w
 
     assert_eq!(model_calls_made(&harness), 2);
     assert!(added_calls(&events).is_empty());
+    assert_eq!(closing_payload(&events)["outcome"], "ended");
     assert_eq!(only_tool_text(&harness), "Exit code: 0\nOutput:\nbye");
+}
+
+#[test]
+fn a_command_gone_from_the_terminal_closes_its_subtask_and_reaches_the_model_as_gone() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is gone."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+
+    let events = send(&harness, &mut store, vec![read_not_found(&read)]);
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {read}"),
+            "root: subagent result".to_owned(),
+            "root: output".to_owned(),
+        ]
+    );
+    assert_eq!(closing_payload(&events)["outcome"], "gone");
+    assert_eq!(
+        only_tool_text(&harness),
+        "Error: this call waited for the command to end, and then the terminal no longer had a \
+         command with the id `blk-1`. Whether and how it ended is unknown. Do not read this id \
+         again."
+    );
 }
 
 #[test]
@@ -4190,13 +4435,78 @@ fn a_read_the_client_declares_no_tool_for_is_never_sent() {
     assert!(added_calls(&events).is_empty());
 }
 
+/// Prompts the client records under the root, the primary agent's or with no agent named, both
+/// mean nobody watches the command any longer.
 #[test]
-fn a_wait_cut_short_by_a_new_message_is_cancelled_and_reads_as_cancelled_ever_after() {
+fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen_ever_after() {
+    for agent in [api::AgentType::Primary, api::AgentType::Unknown] {
+        let canned = || {
+            vec![
+                running(RUN_ARGS),
+                answer(&["I will check on it."]),
+                answer(&["Still checking."]),
+                answer(&["You are welcome."]),
+            ]
+        };
+        let harness = Harness::new(canned());
+        let (mut store, run_id) = command_started(&harness);
+        let hop = send(
+            &harness,
+            &mut store,
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+        );
+        let (read, _, _) = wait_read(&hop);
+
+        let events = send(&harness, &mut store, vec![prompt_for(agent, "never mind")]);
+        // Should a result of the read still come after the close, the model reads what the close left.
+        harness.clock.advance(secs(120));
+        send(
+            &harness,
+            &mut store,
+            vec![read_snapshot(&read, "blk-1", "still listening")],
+        );
+        let restored = store.restored();
+        store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
+        let after_restore = Harness::new(canned()[3..].to_vec());
+        after_restore.run(with_commands(restored.request(query_input("thanks", None))));
+
+        assert_eq!(
+            writes(&events, &store.root().id),
+            [
+                "root: subagent result, query never mind".to_owned(),
+                "root: output".to_owned(),
+            ],
+            "{agent:?}: the close comes first, and the subtask's read stays as the client left it"
+        );
+        assert_eq!(closing_payload(&events)["outcome"], "unseen");
+        assert_eq!(model_calls_made(&harness), 4, "{agent:?}");
+        let sent: Vec<_> = (1..4)
+            .map(|index| chat_messages_sent(&harness, index))
+            .collect();
+        assert_eq!(
+            tool_messages(&sent[0]),
+            [&json!({ "role": "tool", "tool_call_id": "call_c", "content": UNSEEN })],
+            "{agent:?}"
+        );
+        assert_extends(&sent[0], &sent[1]);
+        assert_extends(&sent[1], &sent[2]);
+        assert_eq!(tool_messages(&sent[2]).len(), 1);
+        assert_eq!(
+            chat_messages_sent(&after_restore, 0),
+            sent[2],
+            "a restored conversation rebuilds the same input"
+        );
+    }
+}
+
+/// The read the client cancelled for the prompt gets its one result from the harness, and the
+/// prompt asks for a fresh look at the command, at once and without a model call.
+#[test]
+fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_model_with_it() {
     let canned = || {
         vec![
             running(RUN_ARGS),
-            answer(&["I will check on it."]),
-            answer(&["Still checking."]),
+            answer(&["It is up."]),
             answer(&["You are welcome."]),
         ]
     };
@@ -4207,65 +4517,104 @@ fn a_wait_cut_short_by_a_new_message_is_cancelled_and_reads_as_cancelled_ever_af
         &mut store,
         vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
     );
-    let (read, _, _) = wait_read(&hop);
+    let (first_read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(20));
 
-    let events = harness.run(with_commands(
-        store.request(query_input("never mind", None)),
-    ));
-    store.apply(&events);
-    // Should a result of the read still come after its cancel, the model goes on reading the cancel.
-    harness.clock.advance(secs(120));
-    send(
+    let prompt = send(
         &harness,
         &mut store,
-        vec![read_snapshot(&read, "blk-1", "still listening")],
+        vec![prompt_for(api::AgentType::Cli, "is it up?")],
+    );
+    let (fresh_read, command_id, delay) = wait_read(&prompt);
+    let looked = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&fresh_read, "blk-1", "listening on 3000")],
     );
     let restored = store.restored();
     store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
-    let after_restore = Harness::new(canned()[3..].to_vec());
+    let after_restore = Harness::new(canned()[2..].to_vec());
     after_restore.run(with_commands(restored.request(query_input("thanks", None))));
 
-    let written: Vec<_> = written_inputs(&events)
-        .into_iter()
-        .map(|message| match &message.message {
-            Some(Kind::ToolCallResult(api::message::ToolCallResult {
-                tool_call_id,
-                result: Some(api::message::tool_call_result::Result::Cancel(())),
-                ..
-            })) => format!("cancel {tool_call_id}"),
-            Some(Kind::UserQuery(query)) => format!("query {}", query.query),
-            other => panic!("unexpected message {other:?}"),
+    assert_eq!(
+        writes(&prompt, &store.root().id),
+        [
+            format!("subtask: cancel {first_read}, query is it up?"),
+            "subtask: read".to_owned(),
+        ]
+    );
+    assert_eq!(
+        (command_id.as_str(), delay),
+        (
+            "blk-1",
+            Delay::Duration(prost_types::Duration {
+                seconds: 0,
+                nanos: 0
+            })
+        )
+    );
+    assert_eq!(
+        writes(&looked, &store.root().id),
+        [
+            format!("subtask: result {fresh_read}"),
+            "root: subagent result".to_owned(),
+            "root: output".to_owned(),
+        ]
+    );
+    let payload = closing_payload(&looked);
+    assert_eq!(payload["outcome"], "left_running");
+    assert_eq!(payload["user_messages"], json!(["is it up?"]));
+    let answers: Vec<_> = store
+        .subtask()
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(&message.message, Some(Kind::ToolCallResult(result))
+                if result.tool_call_id == first_read)
         })
         .collect();
     assert_eq!(
-        written,
-        [format!("cancel {read}"), "query never mind".to_owned()]
+        answers.len(),
+        1,
+        "the cancelled read has exactly one result"
     );
     assert_eq!(
         model_calls_made(&harness),
-        4,
-        "a late read result waits no more"
+        3,
+        "only the hand-over called the model"
     );
-    let sent: Vec<_> = (1..4)
-        .map(|index| chat_messages_sent(&harness, index))
-        .collect();
+    let sent = chat_messages_sent(&harness, 1);
+    let [.., tool, said] = sent.as_slice() else {
+        panic!("expected the result and what was said last, got {sent:?}");
+    };
+    assert_eq!(tool["tool_call_id"], "call_c");
+    assert!(
+        tool["content"].as_str().unwrap().starts_with(
+            "This call waited 20 seconds for the command to end.\n\
+             The command was still running when this result was taken.\nCommand id: blk-1\n\
+             Output so far:\nlistening on 3000\n\n"
+        ),
+        "{tool}"
+    );
     assert_eq!(
-        tool_messages(&sent[0]),
-        [&json!({ "role": "tool", "tool_call_id": "call_c", "content": WAIT_CANCELLED })]
+        *said,
+        json!({
+            "role": "user",
+            "content": "While that command was running, I said:\n\nis it up?"
+        })
     );
-    assert_extends(&sent[0], &sent[1]);
-    assert_extends(&sent[1], &sent[2]);
-    assert_eq!(tool_messages(&sent[2]).len(), 1);
+    let last = chat_messages_sent(&harness, 2);
+    assert_extends(&sent, &last);
     assert_eq!(
         chat_messages_sent(&after_restore, 0),
-        sent[2],
+        last,
         "a restored conversation rebuilds the same input"
     );
 }
 
 #[test]
-fn a_resume_during_a_wait_cancels_the_read_and_calls_the_model() {
-    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["Let me check."])]);
+fn a_resume_while_the_subtask_reads_cancels_the_read_and_waits_on_in_the_subtask() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
     let (mut store, run_id) = command_started(&harness);
     let hop = send(
         &harness,
@@ -4273,19 +4622,126 @@ fn a_resume_during_a_wait_cancels_the_read_and_calls_the_model() {
         vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
     );
     let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(240));
+
+    let events = harness.run(with_commands(store.request(resume_input())));
+    store.apply(&events);
+
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: cancel {read}"),
+            "subtask: read".to_owned()
+        ]
+    );
+    let messages = added_messages(&events);
+    assert_eq!(
+        messages[0].request_id,
+        init(&hop).request_id,
+        "the cancel joins the turn that sent the read, which it cut short"
+    );
+    assert_eq!(messages[1].request_id, init(&events).request_id);
+    let (_, command_id, delay) = wait_read(&events);
+    assert_eq!(
+        (command_id.as_str(), delay),
+        (
+            "blk-1",
+            Delay::Duration(prost_types::Duration {
+                seconds: 60,
+                nanos: 0
+            })
+        ),
+        "the wait goes on to its deadline"
+    );
+    assert_eq!(model_calls_made(&harness), 1);
+    assert_eq!(carried(&store), ["root", "subtask"]);
+}
+
+#[test]
+fn a_resume_after_the_wait_is_up_reads_the_command_at_once() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+    send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    harness.clock.advance(secs(3_600));
 
     let events = harness.run(with_commands(store.request(resume_input())));
 
-    assert!(matches!(
-        &added_messages(&events)[0].message,
-        Some(Kind::ToolCallResult(api::message::ToolCallResult {
-            tool_call_id,
-            result: Some(api::message::tool_call_result::Result::Cancel(())),
-            ..
-        })) if *tool_call_id == read
+    let (_, _, delay) = wait_read(&events);
+    assert_eq!(
+        delay,
+        Delay::Duration(prost_types::Duration {
+            seconds: 0,
+            nanos: 0
+        })
+    );
+    assert_eq!(model_calls_made(&harness), 1);
+}
+
+/// Before subtasks, the harness waited with reads in the root; a conversation from then still
+/// reads as one call with its final result.
+#[test]
+fn a_wait_in_the_root_from_before_subtasks_still_folds_into_its_command_call() {
+    let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It stopped."])]);
+    let (mut store, run_id) = command_started(&harness);
+    let snapshot = collect(refuse(
+        with_commands(store.request(inputs(
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+            None,
+        ))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
     ));
+    store.apply(&snapshot);
+    let sent_ms = server_data::to_millis(harness.clock.now());
+    let read = api::Message {
+        id: "root-read-message".to_owned(),
+        task_id: store.root().id.clone(),
+        request_id: "step-2-request".to_owned(),
+        message: Some(Kind::ToolCall(api::message::ToolCall {
+            tool_call_id: "root-read".to_owned(),
+            tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(
+                api::message::tool_call::ReadShellCommandOutput {
+                    command_id: "blk-1".to_owned(),
+                    delay: Some(Delay::OnCompletion(())),
+                },
+            )),
+        })),
+        server_message_data: ServerData {
+            wait: Some(server_data::Wait {
+                for_call: run_id,
+                deadline_ms: sent_ms + 300_000,
+                sent_ms,
+                hop_seconds: 120,
+            }),
+            ..Default::default()
+        }
+        .encode(),
+        ..Default::default()
+    };
+    store.tasks[0].messages.push(read);
+    harness.clock.advance(secs(40));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![read_finished("root-read", "blk-1", "bye\n", 0)],
+    );
+
+    assert!(!shape(&events).contains(&"create_task"));
     assert_eq!(model_calls_made(&harness), 2);
-    assert_eq!(only_tool_text(&harness), WAIT_CANCELLED);
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        tool_messages(&sent),
+        [&json!({
+            "role": "tool",
+            "tool_call_id": "call_c",
+            "content": "Exit code: 0\nOutput:\nbye"
+        })]
+    );
 }
 
 #[test]
@@ -4342,6 +4798,7 @@ fn the_other_results_of_the_batch_go_back_at_once_and_reach_the_model_after_the_
                 api::ToolType::ReadFiles,
                 api::ToolType::RunShellCommand,
                 api::ToolType::ReadShellCommandOutput,
+                api::ToolType::Subagent,
             ],
         )
     };
