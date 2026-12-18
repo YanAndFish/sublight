@@ -3,10 +3,12 @@ use ai::api_keys::{
     CustomEndpointSchema,
 };
 use settings::Setting as _;
+use warpui::{App, SingletonEntity as _};
 use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
 
-use super::parse_token_count;
-use crate::settings::CustomEndpoints;
+use super::{auto_compact_tokens, parse_token_count};
+use crate::settings::{AISettings, CustomEndpoints};
+use crate::test_util::settings::initialize_settings_for_tests;
 
 #[test]
 fn a_context_window_reaches_the_settings_file_only_when_set_and_reads_back() {
@@ -42,6 +44,27 @@ fn a_context_window_reaches_the_settings_file_only_when_set_and_reads_back() {
         CustomEndpoints::read_from_preferences(&preferences),
         Some(definitions)
     );
+}
+
+#[test]
+fn the_auto_compact_count_reads_as_stored_and_a_stored_zero_as_unset() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let store = |app: &mut App, tokens: Option<u32>| {
+            AISettings::handle(&*app).update(app, |settings, ctx| {
+                settings
+                    .auto_compact_tokens
+                    .set_value(tokens, ctx)
+                    .expect("the setting is written");
+            });
+        };
+
+        assert_eq!(app.read(auto_compact_tokens), None);
+        store(&mut app, Some(400_000));
+        assert_eq!(app.read(auto_compact_tokens), Some(400_000));
+        store(&mut app, Some(0));
+        assert_eq!(app.read(auto_compact_tokens), None);
+    });
 }
 
 #[test]

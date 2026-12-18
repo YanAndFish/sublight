@@ -18,6 +18,7 @@ use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonE
 use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConversationsModelEvent};
 use crate::ai::blocklist::block::cli_controller::{CLISubagentController, CLISubagentEvent};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
+use crate::ai::native_harness::auto_compact;
 use crate::ai::skills::{SkillDescriptor, SkillManager};
 use crate::offline_ui;
 use crate::search::slash_command_menu::fuzzy_match::SlashCommandFuzzyMatchResult;
@@ -69,6 +70,7 @@ pub struct CommonCommandGates {
     is_cloud_handoff_enabled: bool,
     has_default_host: bool,
     is_cli_agent_input: bool,
+    offers_auto_compact: bool,
 }
 
 /// Subscribe a concrete surface data source to dependencies that affect both GUI and TUI command
@@ -101,6 +103,7 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
             AISettingsChangedEvent::IsAnyAIEnabled { .. }
                 | AISettingsChangedEvent::ShouldForceDisableCloudHandoff { .. }
                 | AISettingsChangedEvent::AIAutoDetectionEnabled { .. }
+                | AISettingsChangedEvent::AgentEngine { .. }
         ) {
             recompute_active_commands(me, ctx);
         }
@@ -430,6 +433,9 @@ pub trait SlashCommandDataSource {
         if command.name == commands::HOST.name && !gates.has_default_host {
             return false;
         }
+        if command.name == commands::AUTO_COMPACT.name && !gates.offers_auto_compact {
+            return false;
+        }
         // When CLI agent input is open, restrict to the explicit allowlist.
         if gates.is_cli_agent_input && !CLI_AGENT_INPUT_ALLOWED_COMMANDS.contains(&command.name) {
             return false;
@@ -453,6 +459,7 @@ pub trait SlashCommandDataSource {
             is_cloud_handoff_enabled: ai_settings.is_cloud_handoff_enabled(ctx),
             has_default_host,
             is_cli_agent_input: self.is_cli_agent_input_open(ctx),
+            offers_auto_compact: auto_compact::is_offered(self.terminal_view_id(), ctx),
         }
     }
 

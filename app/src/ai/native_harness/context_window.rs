@@ -4,6 +4,7 @@ use ai::api_keys::ApiKeyManager;
 use warpui::{AppContext, SingletonEntity as _};
 
 use crate::ai::llms::LLMId;
+use crate::settings::AISettings;
 
 /// The context window limit a request for `model` carries, which the harness reads as the model's
 /// context window. For a model of a configured endpoint, the window set for it, if any:
@@ -23,6 +24,15 @@ pub(crate) fn context_window_limit_for_model(
         Some(endpoint_model) => endpoint_model.context_window,
         None => profile_limit,
     }
+}
+
+/// The token count set with `/auto-compact`: a conversation is compacted once a model call's input
+/// reaches it, unless 90% of the model's context window is lower. `None` when unset; a zero in the
+/// settings file counts as unset.
+pub(crate) fn auto_compact_tokens(app: &AppContext) -> Option<u32> {
+    AISettings::as_ref(app)
+        .auto_compact_tokens
+        .filter(|&tokens| tokens > 0)
 }
 
 /// Reads a token count the user typed: digits with an optional `k` (thousand) or `m` (million)
