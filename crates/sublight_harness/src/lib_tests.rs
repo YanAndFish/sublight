@@ -3575,13 +3575,22 @@ fn a_question_round_asks_the_user_and_the_answers_reach_the_model_in_the_order_a
     );
 }
 
+/// `request` from a client that runs commands and their subtasks, declaring for the CLI agent what
+/// the app declares.
 fn with_commands(request: api::Request) -> api::Request {
-    declaring(
-        request,
+    declaring_for_cli_agent(
+        declaring(
+            request,
+            &[
+                api::ToolType::RunShellCommand,
+                api::ToolType::ReadShellCommandOutput,
+                api::ToolType::Subagent,
+            ],
+        ),
         &[
-            api::ToolType::RunShellCommand,
+            api::ToolType::WriteToLongRunningShellCommand,
             api::ToolType::ReadShellCommandOutput,
-            api::ToolType::Subagent,
+            api::ToolType::TransferShellCommandControlToUser,
         ],
     )
 }
@@ -4131,20 +4140,45 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
     );
     assert!(added_calls(&events).is_empty());
     assert_eq!(
-        closing_payload(&events)["outcome"],
-        "left_running",
-        "once the wait is up, the subtask closes with the command running"
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {}", subtask_reads(&store).last().unwrap()),
+            "subtask: output".to_owned(),
+        ],
+        "once the wait is up, the subagent takes the command over in the subtask"
     );
-    assert_eq!(carried(&store), ["root"]);
+    assert_eq!(carried(&store), ["root", "subtask"]);
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(sent[0]["content"], subagent_prompt_for(MODEL));
     assert!(
-        only_tool_text(&harness).starts_with(
-            "This call waited about 5 minutes for the command to end.\n\
-             The command was still running when this result was taken.\nCommand id: blk-1\n\
-             Output so far:\nstill listening\n\n"
+        sent[1]["content"].as_str().unwrap().ends_with(
+            "The command is still running.\nRunning for: 5 min 2 s\nExpected to take: 5 min\n\
+             Output unchanged for: 5 min\nOutput so far:\nstill listening"
         ),
         "{}",
-        only_tool_text(&harness)
+        sent[1]
     );
+}
+
+/// The protocol ids of the reads the harness sent in the subtask, in order.
+fn subtask_reads(store: &Store) -> Vec<String> {
+    store
+        .subtask()
+        .messages
+        .iter()
+        .filter_map(|message| match &message.message {
+            Some(Kind::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The subagent's system prompt, with the model it calls.
+fn subagent_prompt_for(model: &str) -> String {
+    prompt::cli_subagent_prompt(&PromptValues {
+        product_name: PRODUCT,
+        model_name: model,
+    })
 }
 
 #[test]
@@ -4197,17 +4231,27 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
 
     assert_eq!(model_calls_made(&harness), 2);
     assert!(added_calls(&events).is_empty());
-    assert_eq!(closing_payload(&events)["outcome"], "left_running");
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {read}"),
+            "subtask: output".to_owned()
+        ],
+        "the subagent takes the command over rather than the harness reading again"
+    );
+    let sent = chat_messages_sent(&harness, 1);
+    assert_eq!(sent[0]["content"], subagent_prompt_for(MODEL));
     assert!(
-        only_tool_text(&harness).starts_with(
-            "This call waited 10 seconds for the command to end.\n\
-             The command was still running when this result was taken.\nCommand id: blk-1\n"
+        sent[1]["content"].as_str().unwrap().ends_with(
+            "The command is still running.\nRunning for: 12 s\nExpected to take: 5 min\n\
+             Output unchanged for: 10 s\nOutput so far:\nstill listening"
         ),
         "{}",
-        only_tool_text(&harness)
+        sent[1]
     );
 }
 
+/// The times the stored timestamps cannot tell, the subagent is not told.
 #[test]
 fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_without_a_waited_time() {
     let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It is still running."])]);
@@ -4228,13 +4272,14 @@ fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_withou
 
     assert_eq!(model_calls_made(&harness), 2);
     assert!(added_calls(&events).is_empty());
+    let sent = chat_messages_sent(&harness, 1);
     assert!(
-        only_tool_text(&harness).starts_with(
-            "The command was still running when this result was taken.\nCommand id: blk-1\n\
-             Output so far:\nstill listening\n\n"
+        sent[1]["content"].as_str().unwrap().ends_with(
+            "\n\nThe command is still running.\nExpected to take: 5 min\nOutput so far:\n\
+             still listening"
         ),
         "{}",
-        only_tool_text(&harness)
+        sent[1]
     );
 }
 
@@ -4500,9 +4545,10 @@ fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen
 }
 
 /// The read the client cancelled for the prompt gets its one result from the harness, and the
-/// prompt asks for a fresh look at the command, at once and without a model call.
+/// prompt asks for a fresh look at the command, at once and without a model call. The subagent
+/// answers the prompt; the main model hears of it once the subtask closes.
 #[test]
-fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_model_with_it() {
+fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_subagent_with_it() {
     let canned = || {
         vec![
             running(RUN_ARGS),
@@ -4532,7 +4578,8 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_model_with_
         vec![read_snapshot(&fresh_read, "blk-1", "listening on 3000")],
     );
     let restored = store.restored();
-    store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
+    let thanks = harness.run(with_commands(store.request(query_input("thanks", None))));
+    store.apply(&thanks);
     let after_restore = Harness::new(canned()[2..].to_vec());
     after_restore.run(with_commands(restored.request(query_input("thanks", None))));
 
@@ -4557,13 +4604,9 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_model_with_
         writes(&looked, &store.root().id),
         [
             format!("subtask: result {fresh_read}"),
-            "root: subagent result".to_owned(),
-            "root: output".to_owned(),
+            "subtask: output".to_owned(),
         ]
     );
-    let payload = closing_payload(&looked);
-    assert_eq!(payload["outcome"], "left_running");
-    assert_eq!(payload["user_messages"], json!(["is it up?"]));
     let answers: Vec<_> = store
         .subtask()
         .messages
@@ -4578,36 +4621,42 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_model_with_
         1,
         "the cancelled read has exactly one result"
     );
+    let subagent = chat_messages_sent(&harness, 1);
     assert_eq!(
-        model_calls_made(&harness),
-        3,
-        "only the hand-over called the model"
+        subagent,
+        [
+            json!({ "role": "system", "content": subagent_prompt_for(MODEL) }),
+            json!({
+                "role": "user",
+                "content": "Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n\
+                            Expected to take: 5 min\n\nis it up?\n\n\
+                            The command is still running.\nRunning for: 22 s\n\
+                            Expected to take: 5 min\nOutput unchanged for: 20 s\n\
+                            Output so far:\nlistening on 3000"
+            }),
+        ]
     );
-    let sent = chat_messages_sent(&harness, 1);
+    let payload = closing_payload(&thanks);
+    assert_eq!(payload["outcome"], "unseen");
+    assert_eq!(payload["summary"], "It is up.");
+    assert_eq!(payload["user_messages"], json!(["is it up?"]));
+    assert_eq!(model_calls_made(&harness), 3);
+    let sent = chat_messages_sent(&harness, 2);
     let [.., tool, said] = sent.as_slice() else {
         panic!("expected the result and what was said last, got {sent:?}");
     };
     assert_eq!(tool["tool_call_id"], "call_c");
-    assert!(
-        tool["content"].as_str().unwrap().starts_with(
-            "This call waited 20 seconds for the command to end.\n\
-             The command was still running when this result was taken.\nCommand id: blk-1\n\
-             Output so far:\nlistening on 3000\n\n"
-        ),
-        "{tool}"
-    );
+    assert_eq!(tool["content"], format!("{UNSEEN}\n\nIt is up."));
     assert_eq!(
         *said,
         json!({
             "role": "user",
-            "content": "While that command was running, I said:\n\nis it up?"
+            "content": "While that command was running, I said:\n\nis it up?\n\nthanks"
         })
     );
-    let last = chat_messages_sent(&harness, 2);
-    assert_extends(&sent, &last);
     assert_eq!(
         chat_messages_sent(&after_restore, 0),
-        last,
+        sent,
         "a restored conversation rebuilds the same input"
     );
 }
@@ -6051,3 +6100,6 @@ fn a_refused_request_stores_an_attached_image_as_its_bytes_so_a_retry_sends_it_o
         [format!("data:image/png;base64,{PNG_BASE64}")]
     );
 }
+
+#[path = "lib_subagent_tests.rs"]
+mod subagent;

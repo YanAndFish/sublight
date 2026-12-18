@@ -24,7 +24,7 @@ use prost::Message as _;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
-use crate::endpoint::{ResolvedEndpoint, take_selected};
+use crate::endpoint::{Endpoints, take_selected};
 use crate::server_data::{ModelCall, ServerData};
 use crate::{
     Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
@@ -349,9 +349,9 @@ impl Harness {
     pub(crate) fn run_with(
         &self,
         request: api::Request,
-        endpoint: ResolvedEndpoint,
+        endpoints: Endpoints,
     ) -> Vec<api::ResponseEvent> {
-        collect(crate::run(request, endpoint, self.env()))
+        collect(crate::run(request, endpoints, self.env()))
     }
 }
 
@@ -440,6 +440,18 @@ pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canne
 pub(crate) fn declaring(mut request: api::Request, tools: &[api::ToolType]) -> api::Request {
     request.settings.get_or_insert_default().supported_tools =
         tools.iter().map(|tool| *tool as i32).collect();
+    request
+}
+
+/// `request` with the client declaring `tools` for the CLI agent.
+pub(crate) fn declaring_for_cli_agent(
+    mut request: api::Request,
+    tools: &[api::ToolType],
+) -> api::Request {
+    request
+        .settings
+        .get_or_insert_default()
+        .supported_cli_agent_tools = tools.iter().map(|tool| *tool as i32).collect();
     request
 }
 
