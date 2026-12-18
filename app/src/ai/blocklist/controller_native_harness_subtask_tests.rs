@@ -1023,35 +1023,111 @@ fn handing_back_after_a_transfer_resumes_and_holds_back_the_transfer_result() {
     });
 }
 
-/// When the command exits while the user holds control after a transfer, the transfer's result goes
-/// out first and the auto-resume runs into the in-flight request: a debug assertion in debug builds
-/// (the test output shows its panic), a reported error in release, and no resume either way.
+/// Every panic in the process while it is installed. A debug assertion on a path whose panic is
+/// caught before it reaches the test leaves only this trace.
+struct PanicLog(Arc<Mutex<Vec<String>>>);
+
+impl PanicLog {
+    fn install() -> Self {
+        let panics = Arc::new(Mutex::new(Vec::new()));
+        let recorded = panics.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            recorded.lock().unwrap().push(info.to_string());
+            previous(info);
+        }));
+        Self(panics)
+    }
+
+    /// The panics of the controller's assertion that a conversation has one request in flight.
+    fn in_flight_assertions(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|panic| panic.contains("there is an in-flight request"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for PanicLog {
+    fn drop(&mut self) {
+        // The hook cannot be changed from a panicking thread; the failing test ends the process.
+        if !std::thread::panicking() {
+            drop(std::panic::take_hook());
+        }
+    }
+}
+
+/// The inputs of the first request after a command ended under the user's control after a
+/// transfer, and of every request after it. The first is answered only once the transfer has its
+/// result.
+async fn after_the_transfer_ended(
+    monitored: &Monitored,
+    app: &mut App,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    let first = monitored.server.request(app, 2).await;
+    assert!(matches!(
+        monitored.result_of(app, TRANSFER).await,
+        AIAgentActionResultType::TransferShellCommandControlToUser(
+            TransferShellCommandControlToUserResult::CommandFinished { .. }
+        )
+    ));
+    monitored
+        .server
+        .answer(vec![init("req-3"), actions(vec![]), done()]);
+    let_requests_arrive(app).await;
+    let_requests_arrive(app).await;
+    (sent_inputs(&first), monitored.server.inputs_from(3))
+}
+
+/// When the command exits while the user holds control after a transfer, the transfer's result and
+/// the client's resume race, and one request tells the agent. In this test the transfer learns of
+/// the exit first and usually wins; the resume is then not sent while the transfer's request is in
+/// flight. When the resume wins, the test goes as in the app's order. The in-flight assertion never
+/// fires.
 #[test]
 fn the_command_exiting_under_user_control_after_a_transfer() {
     App::test((), |mut app| async move {
         let monitored = transferred(&mut app).await;
+        let panics = PanicLog::install();
+        let transfer_finished = format!("tool_result:{TRANSFER}:finished");
 
         monitored.finish_command(&mut app);
 
-        let first = monitored.server.request(&mut app, 2).await;
-        let_requests_arrive(&mut app).await;
-        assert_eq!(
-            sent_inputs(&first),
-            [format!("tool_result:{TRANSFER}:finished")]
+        let (told, followed) = after_the_transfer_ended(&monitored, &mut app).await;
+        assert!(
+            told == [transfer_finished] || told == ["resume_conversation"],
+            "{told:?}"
         );
-        assert_eq!(sent_task_ids(&first), [CLI, ROOT]);
-        assert_eq!(monitored.server.request_count(), 3);
-        monitored
-            .server
-            .answer(vec![init("req-3"), actions(vec![]), done()]);
-        let_requests_arrive(&mut app).await;
-        let_requests_arrive(&mut app).await;
+        assert_eq!(followed, Vec::<Vec<String>>::new());
+        assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
+        assert_eq!(monitored.status(&app), Some(ConversationStatus::Success));
+    });
+}
+
+/// The terminal reports a command's end before the prompt that follows it, and the transfer learns
+/// of the end only from that prompt, so in the app the client's resume goes out first. The
+/// transfer's result, ready while the resume's request is in flight, does not follow once that
+/// request ends. The in-flight assertion never fires.
+#[test]
+fn in_the_apps_order_the_transfers_result_does_not_follow_the_resume() {
+    App::test((), |mut app| async move {
+        let monitored = transferred(&mut app).await;
+        let panics = PanicLog::install();
+
+        monitored.terminal_model.lock().finish_block();
+
         assert_eq!(
-            monitored.server.inputs_from(3),
-            Vec::<Vec<String>>::new(),
-            "the auto-resume never goes out"
+            after_the_transfer_ended(&monitored, &mut app).await,
+            (
+                vec!["resume_conversation".to_owned()],
+                Vec::<Vec<String>>::new(),
+            )
         );
-        assert_eq!(monitored.status(&app), Some(ConversationStatus::InProgress));
+        assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
+        assert_eq!(monitored.status(&app), Some(ConversationStatus::Success));
     });
 }
 
