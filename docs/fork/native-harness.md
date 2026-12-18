@@ -135,7 +135,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 
 | 事实 | 依据 |
 |---|---|
-| 密钥存系统钥匙串，端点定义存设置文件（`agents.custom_endpoints`）；端点自带三种协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages）和模型列表。每个模型只有名字、别名和一个标识，没有上下文窗口大小 | 【读码】`crates/ai/src/api_keys.rs:89-120,414-421,659-660,740-830`、`settings/ai.rs:1528-1539` |
+| 密钥存系统钥匙串，端点定义存设置文件（`agents.custom_endpoints`）；端点自带三种协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages）和模型列表。每个模型有名字、别名和一个标识；上游没有上下文窗口大小，第 4 步给每个模型加了一个可选的 `context_window`（token 数，不填不写进设置文件，旧设置文件照旧能读） | 【读码】`crates/ai/src/api_keys.rs:89-120,414-421,659-660,740-830`、`settings/ai.rs:1528-1539` |
 | 请求里已经带着可直接用的端点信息：`custom_model_providers` 每项是 `{base_url, api_key, schema, models[{slug, config_key}]}`；所选模型的 id 就是 `config_key` | 【读码】`api_keys.rs:1124-1164`、`llms.rs:2397` |
 | 未登录时自定义端点原本整体不可用：`is_byo_endpoint_enabled` 对未登录用户返回 false，由此模型选择器不列自定义模型、设置里的添加和保存被挡、请求里不带端点。所有调用点都汇到这一个函数。**这一处已经改了**：离线时跳过"未登录即 false"，后面的工作区策略检查保留。改后模型列表里有自定义模型，选中后请求的模型 id 是它的 `config_key`，请求里带着地址、协议、模型名和密钥 | 【读码】`billing_workspace_settings.rs:184-195`、`llms.rs:1110,1400-1412`、`warp_agent_page.rs:1541-1553,5888-5913`、`api.rs:356-363`；【测试】 |
 | 门放开之后，用户在 M3 的界面上仍然走不到：添加端点的控件只在 `WarpAgent` 设置页，这一页离线时被藏；Agent 面板的模型芯片被外部代理的菜单替换或隐藏；选中了也没用，提示仍被发给外部代理。**第 1 步已改**：端点在新的设置页"Models"里添加，直连引擎的面板显示上游的模型芯片，提示按对话的引擎路由（5.3、5.9 节） | 【读码】`offline_ui.rs`、`settings_view/agent_models_page.rs`、3.6 节 |
@@ -611,7 +611,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 - **准入验证之后的修正（2026-12-18，事实见 3.7 节，验了什么见 7.5 节）。** 前提成立：摘要消息落盘、恢复、随下一个请求发回。四处做法随之改细：
   - 压缩点是最近一条**已完成**的摘要消息（`finished_duration` 已置）。Stop 会留下没完成的摘要，它不算压缩点，拼模型输入时跳过。
   - 每个流结束都带用量，出卡片结束的也带。不带的话界面保留旧值。
-  - 窗口大小不走请求里的 `base_model_context_window_limit`（对自定义模型恒为 0）。由应用一侧把所选端点模型的配置值交给 harness；让自定义模型变成"可配置窗口"会带出执行配置里的窗口控件，不走这条路。
+  - 窗口大小由应用一侧把所选端点模型的配置值交给 harness；让自定义模型变成"可配置窗口"会带出执行配置里的窗口控件，不走这条路。**做法（第 2 个小 PR，2026-12-18）：仍用请求里已有的 `base_model_context_window_limit`，只是它的来源换了。** 上游对自定义模型恒填 0；现在组请求时（`RequestParams::new`，上游文件 3 行）调分叉的 `context_window_limit_for_model`：所选模型是某个端点的模型时填它配置的窗口（没配就不填），其余模型照旧用执行配置的值。harness 在解析端点时读这个字段，0 当作没配，按 256,000（`DEFAULT_CONTEXT_WINDOW_TOKENS`，弹窗里的说明文字也取这个常量）。比另开一个传递通道薄：请求出口处拿不到应用的上下文，另开通道要么加全局镜像，要么给请求参数加字段。这个字段是基础模型的窗口；子代理的对话不压缩，用不到它自己的窗口。从请求参数到线上的那一跳是上游没改的一行，没有端到端的测试。
   - `/compact` 和 `/compact-and` 一起放出，只放前一个时后一个的后续提问会丢。
   - 事件次序。`/compact`：`StreamInit` → 开事务 → 加空摘要（带 harness 的标记）→ 逐段追加 → 置完成和 token 数 → 提交 → 结束（带用量，`summarized` 为真）；失败时回滚、发一条空的 `AddMessagesToTask`、出卡片。提问之前自动压缩：同样的摘要段，然后回写提问、回答。工具结果之后自动压缩：先回写结果，再写摘要段，再回答（摘要必须在结果之后，调用和结果不能跨在压缩点两侧）。摘要写在事务里这一点靠 3.1 节的事实推出，准入测试没有带着事务测。
 
@@ -738,7 +738,7 @@ generate_multi_agent_output                        agent/api/impl.rs:16 【读�
 | `/compact-and` 的后续提问 | 等到流结束才发；命令被隐藏时后续提问丢失（所以两个命令要一起放出） |
 | 总结到一半出错误卡片、到一半 Stop | 没完成的摘要留下（所以压缩点只认已完成的） |
 | 用量的取值、落盘恢复、`summarized` | 取最近一次的值；不带用量时保留旧值（所以每个流结束都要带） |
-| 自定义模型的窗口大小能不能经请求传到 harness | 不能（所以改由应用一侧传） |
+| 自定义模型的窗口大小能不能经请求传到 harness | 上游的取值办法不能（恒为 0）。所以改由应用一侧在组请求时填这个字段，见第 6 节 U8 |
 | 回退 | 摘要只随写它的那一轮一起删 |
 
 没验的（要跑起来的应用）："Summarizing conversation..."的状态文字；"Conversation summarized"折叠块完成和没完成时的样子，含 Stop 之后；占用项本身（离线时现在是隐藏的）；`/compact-and` 在工作区一层的处理（测试重放了它的两次调用，没有驱动它本身）；只有 `StreamFinished`、传输没断时排队的提问放不放（测试里两者紧挨着到）。
