@@ -31,7 +31,8 @@ use warpui::{AppContext, Entity, ModelContext, SingletonEntity, UpdateModel, Wea
 
 use crate::ai::execution_profiles::ExecutionProfilesConfig;
 use crate::ai::native_harness::auto_compact::AutoCompactTokens;
-use crate::ai::native_harness::engine::{AgentEngine, mirror_engine_setting};
+use crate::ai::native_harness::context_window::mirror_auto_compact_tokens;
+use crate::ai::native_harness::engine::AgentEngine;
 use crate::ai::request_usage_model::RequestLimitInfo;
 use crate::auth::AuthStateProvider;
 use crate::settings::PrivacySettings;
@@ -2248,7 +2249,7 @@ define_settings_group!(AISettings, settings: [
 impl AISettings {
     pub fn register_and_subscribe_to_events(app: &mut AppContext) {
         Self::register(app);
-        mirror_engine_setting(app);
+        mirror_auto_compact_tokens(app);
         app.add_singleton_model(FocusedTerminalInfo::new);
         CompiledCommandsForCodingAgentToolbar::register(app);
 

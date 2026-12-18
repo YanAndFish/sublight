@@ -6,6 +6,9 @@ Serves `POST /v1/chat/completions` (streaming only) and `GET /v1/models` on 127.
 Responses use HTTP/1.1 chunked encoding, as real endpoints do, so a dropped connection (no final
 chunk) is distinguishable from a clean end of body.
 
+Every scenario that answers with text answers a compaction request, the one whose last user message
+carries the harness's summarizing prompt, with a short mock summary and no tool call.
+
 One line per request goes to stderr: time, model, message count, whether an Authorization header
 was present (never its value), and whether the client disconnected early.
 
@@ -62,6 +65,8 @@ ERRORS = {
                  "invalid_request_error", "context_length_exceeded"),
 }
 ERRORS["error-500-forever"] = ERRORS["error-500"]
+ERRORS["overflow-once"] = ERRORS["overflow"]
+ERRORS["overflow-after-summary"] = ERRORS["overflow"]
 
 # model -> how many consecutive attempts at the same request fail before one succeeds.
 TRANSIENT_FAILURES = {"error-429": 1, "error-500": 2}
@@ -69,6 +74,8 @@ TRANSIENT_FAILURES = {"error-429": 1, "error-500": 2}
 SCENARIOS = {
     "echo": "streams a reply derived from the last user message, then usage and [DONE]",
     "reasoning": "streams reasoning_content deltas, then the echo reply",
+    "tokens-<N>": "echo whose usage chunk reports prompt_tokens N whatever it was sent, like "
+                  "tokens-230000 (for the share of the context window and automatic compaction)",
     "slow": "one token per second for ten minutes (for Stop)",
     "no-done": "echo without the final [DONE] line",
     "no-finish": "echo whose chunks carry no finish_reason ([DONE] is still sent)",
@@ -81,7 +88,12 @@ SCENARIOS = {
     "error-500": "500 twice for the same request, then success",
     "error-500-forever": "500 on every attempt",
     "stream-error": "200 whose stream carries an error object after a few content chunks",
-    "overflow": "400 context_length_exceeded",
+    "overflow": "400 context_length_exceeded, compaction requests included",
+    "overflow-once": "400 context_length_exceeded until the input carries a summary, so the first "
+                     "call of a conversation is refused and the one the harness retries after "
+                     "compacting is answered",
+    "overflow-after-summary": "400 context_length_exceeded for every request but a compaction one, "
+                              "so the call retried after compacting is refused too",
     "markdown": "a canned answer with a path=/start= code block, a table and a file:line path",
     "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
                   "absolute path in the user's last query (default /etc/hosts); when the input ends "
@@ -132,6 +144,17 @@ COMMAND_ID = re.compile(r"^Command id: (\S+)$", re.MULTILINE)
 # How the harness says that the command of a result was still running, as opposed to another command
 # keeping the terminal busy; see still_running in the same file.
 STILL_RUNNING = "The command was still running when this result was taken."
+# What the harness asks for when it compacts, the paragraph it adds for `/compact <instructions>`,
+# and the heading of the user message it then carries the summary in. These match the harness word
+# for word, so a compaction request is told apart from an ordinary one.
+COMPACTION_PROMPT = ("Summarize the conversation so far. The summary will stand in for everything "
+                     "before this message, and the work must be able to go on from the summary "
+                     "alone.")
+COMPACTION_INSTRUCTIONS = re.compile(r"The user asked for this in particular: (.+?)(?:\n\n|$)",
+                                     re.DOTALL)
+SUMMARY_HEADING = "Summary of the earlier conversation"
+SUMMARY_QUERY_CHARS = 80
+TOKENS_PREFIX = "tokens-"
 
 
 class Disconnected(Exception):
@@ -228,6 +251,56 @@ def ask_inputs(text):
     return subject, (spans if len(spans) >= 2 else ASK_DEFAULT_OPTIONS)
 
 
+def compaction_inputs(messages):
+    """The query to quote and the `/compact` instructions of a compaction request, or None when the
+    request is not one. The harness puts its summarizing prompt in the last user message, which may
+    carry the rest of that turn before it, so the query is the last user text left once the prompt
+    and the instructions are taken out."""
+    texts = [text_of(message.get("content")) for message in messages
+             if isinstance(message, dict) and message.get("role") == "user"]
+    if not texts or COMPACTION_PROMPT not in texts[-1]:
+        return None
+    # A blank line in the prompt's place keeps the instructions paragraph from running past it.
+    texts[-1] = texts[-1].replace(COMPACTION_PROMPT, "\n\n")
+    found = COMPACTION_INSTRUCTIONS.search(texts[-1])
+    texts[-1] = COMPACTION_INSTRUCTIONS.sub(" ", texts[-1])
+    queries = [" ".join(ENVIRONMENT_BLOCKS.split(text)[-1].split()) for text in texts]
+    return (next((query for query in reversed(queries) if query), ""),
+            " ".join(found.group(1).split()) if found else None)
+
+
+def compaction_summary(messages, query, instructions):
+    """The stand-in summary a text scenario answers a compaction request with. It names what it
+    replaced, so the history the harness keeps shows which request produced the summary in it."""
+    summary = (f"MOCK SUMMARY of {len(messages) - 1} earlier messages. "
+               f'Last request: "{query[:SUMMARY_QUERY_CHARS]}".')
+    if instructions:
+        summary += f" Instructions: {instructions}"
+    return summary
+
+
+def carries_summary(messages):
+    """Whether the input already holds the summary of an earlier compaction, which the harness puts
+    in a user message of its own."""
+    return any(isinstance(message, dict) and message.get("role") == "user"
+               and text_of(message.get("content")).lstrip().startswith(SUMMARY_HEADING)
+               for message in messages)
+
+
+def error_applies(model, messages):
+    """Whether the request gets the scenario's error body. The context-length scenarios differ in
+    which requests they refuse: `overflow` refuses every one, `overflow-after-summary` answers only
+    a compaction request, and `overflow-once` answers those and anything whose input already
+    carries a summary, so a conversation is refused once and goes on after the harness compacts."""
+    if model not in ERRORS:
+        return False
+    if model == "overflow-after-summary":
+        return not compaction_inputs(messages)
+    if model == "overflow-once":
+        return not compaction_inputs(messages) and not carries_summary(messages)
+    return True
+
+
 def results_since_last_user(messages):
     """The tool messages after the last user message, in order, each as (tool name, text): the
     name comes from the call the message answers."""
@@ -255,6 +328,19 @@ def pieces(text, count):
 def tokens(text):
     words = text.split(" ")
     return [word + " " for word in words[:-1]] + [words[-1]] if words else []
+
+
+def reported_prompt_tokens(model):
+    """The prompt_tokens a `tokens-<N>` model reports instead of counting the words it was sent, or
+    None for every other model. N has to be a positive whole number, so `tokens-many` and
+    `tokens-0` stay unknown models."""
+    if not isinstance(model, str) or not model.startswith(TOKENS_PREFIX):
+        return None
+    count = model[len(TOKENS_PREFIX):]
+    if not (count.isascii() and count.isdigit()):
+        return None
+    reported = int(count)
+    return reported if reported > 0 else None
 
 
 class Server(ThreadingHTTPServer):
@@ -351,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, model, request, messages, sequence):
         """Answers the request and returns what happened, for the log line."""
-        if model not in SCENARIOS:
+        if model not in SCENARIOS and reported_prompt_tokens(model) is None:
             self.send_error_body(404, f"The model `{model}` does not exist or you do not have access to it.",
                                  "invalid_request_error", "model_not_found")
             return "404 unknown model"
@@ -359,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_body(400, "This mock only streams; send \"stream\": true.",
                                  "invalid_request_error", None)
             return "400 not streaming"
-        if model in ERRORS:
+        if error_applies(model, messages):
             attempt = self.server.attempt(model, messages)
             if model not in TRANSIENT_FAILURES or attempt % (TRANSIENT_FAILURES[model] + 1) != TRANSIENT_FAILURES[model]:
                 status, message, kind, code = ERRORS[model]
@@ -412,7 +498,13 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(CHUNK_DELAY)
 
         user = last_user_text(messages)
-        reply = MARKDOWN_ANSWER if model == "markdown" else f"You said: {user}" if user else "You said nothing."
+        compaction = compaction_inputs(messages)
+        if compaction:
+            reply = compaction_summary(messages, *compaction)
+        elif model == "markdown":
+            reply = MARKDOWN_ANSWER
+        else:
+            reply = f"You said: {user}" if user else "You said nothing."
         include_usage = (request.get("stream_options") or {}).get("include_usage")
         finish_reason = "stop"
         chunk({"role": "assistant", "content": ""})
@@ -440,6 +532,10 @@ class Handler(BaseHTTPRequestHandler):
             event("[DONE]")
             self.wfile.write(b"0\r\n\r\n")
             return "200 streamed an error object"
+        elif compaction:
+            # The harness keeps only the text of a compaction reply, so no scenario calls a tool for
+            # one; the transport scenarios above keep their own behaviour.
+            stream_tokens(tokens(reply))
         elif model == "read-files":
             # Only a result that closes the input is answered, so a later query calls the tool again.
             last = messages[-1] if messages else None
@@ -575,7 +671,8 @@ class Handler(BaseHTTPRequestHandler):
         if model != "no-finish":
             chunk({}, finish_reason)
         if include_usage:
-            prompt_tokens = sum(len(text_of(m.get("content")).split()) for m in messages if isinstance(m, dict))
+            counted = sum(len(text_of(m.get("content")).split()) for m in messages if isinstance(m, dict))
+            prompt_tokens = reported_prompt_tokens(model) or counted
             completion_tokens = len(reply.split())
             event({"id": completion_id, "object": "chat.completion.chunk", "created": int(time.time()),
                    "model": model, "choices": [],
@@ -596,8 +693,9 @@ def main():
     args = parser.parse_args()
 
     if args.list:
+        width = max(len(name) for name in SCENARIOS)
         for name, description in SCENARIOS.items():
-            print(f"{name:18} {description}")
+            print(f"{name:{width}} {description}")
         return 0
     if args.dump_dir:
         os.makedirs(args.dump_dir, exist_ok=True)

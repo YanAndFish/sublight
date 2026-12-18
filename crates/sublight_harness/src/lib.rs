@@ -39,6 +39,7 @@ use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
 use command_session::{CommandSession, Decision, Opening};
+use compaction::{Compaction, SummaryWriter};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
@@ -93,9 +94,13 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// the subagent in the request that opens its subtask, and an answer without a call leaves it to
 /// the user. The main model is not called while the subtask is open.
 ///
-/// Each main model call that a round keeps records the size of its input on the round's last
-/// message, and every stream finishes with the share of the context window the latest record
-/// takes.
+/// The main model's history is compacted into a summary (see [`compaction`]) on `/compact`, which
+/// then ends the stream; before a model call whose input is projected to reach the threshold
+/// (`min(HarnessEnv::auto_compact_tokens, 90% of the context window)`); and once, followed by the
+/// call again, when the endpoint refuses a call as too long for its context before any output. The
+/// queries the request wrote back stay out of the summary and follow it as they are. Each main
+/// model call that a round keeps records the size of its input on the round's last message, and
+/// every stream finishes with the share of the window the latest record takes.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
@@ -132,7 +137,7 @@ pub fn run(
         }
         let Opened {
             stamp,
-            history,
+            mut history,
             next,
             shell,
         } = match opened {
@@ -142,14 +147,16 @@ pub fn run(
                 return;
             }
         };
-        let agent = match next {
-            Next::CallModel => Agent::Main,
-            Next::CallSubagent(session) => Agent::Subagent(session),
+        let (agent, mut pending) = match next {
+            Next::CallModel => (Agent::Main, None),
+            Next::Compact(instructions) => (Agent::Main, Some(Compaction::Requested(instructions))),
+            Next::CallSubagent(session) => (Agent::Subagent(session), None),
             Next::Finish => {
                 yield events::finished(Finish::Done, Vec::new(), report(&history, None, window));
                 return;
             }
         };
+        let requested = pending.is_some();
         let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
         let mut taken_ids: HashSet<String> = agent
             .subtask_history()
@@ -176,31 +183,156 @@ pub fn run(
             product_name: &env.product_name,
             model_name: endpoint.model(),
         };
+        let system_prompt = match &agent {
+            Agent::Main => prompt::system_prompt(&values),
+            Agent::Subagent(_) => prompt::cli_subagent_prompt(&values),
+        };
         let (definitions, nothing_offered, mut messages) = match &agent {
             Agent::Main => (
                 tools::definitions(&offered),
                 offered.is_empty(),
-                transcript::chat_messages(prompt::system_prompt(&values), &history),
+                transcript::chat_messages(system_prompt.clone(), &history),
             ),
             Agent::Subagent(session) => (
                 tools::cli::definitions(&cli_offered),
                 cli_offered.is_empty(),
-                transcript::subagent_messages(
-                    prompt::cli_subagent_prompt(&values),
-                    &history,
-                    session,
-                ),
+                transcript::subagent_messages(system_prompt.clone(), &history, session),
             ),
         };
+        // The queries this request wrote back stay out of a summary, so there is something to
+        // compact only when an earlier query is there.
+        let compactable = history
+            .iter()
+            .filter_map(query_request)
+            .any(|request_id| request_id != stamp.request_id);
+        if let Agent::Main = agent
+            && compactable
+            && pending.is_none()
+            && usage::projected(&history, usage::estimate(&messages, &definitions))
+                >= usage::threshold(window, env.auto_compact_tokens)
+        {
+            log::debug!("Compacting the conversation before calling the model");
+            pending = Some(Compaction::Auto);
+        }
         let mut writer = OutputWriter::new(task_stamp.clone());
         let mut usage: Option<Usage> = None;
         let mut rejected_rounds = 0;
         // Once a model call of this agent was answered, the endpoint took the images; a later
         // failure is about something else.
         let mut input_accepted = false;
+        let mut compacted = false;
         // The size of the input of the main model's last answered call.
         let mut record = None;
         let ending = loop {
+            if let Some(compaction) = pending.take() {
+                compacted = true;
+                let instructions = match &compaction {
+                    Compaction::Requested(instructions) => instructions.as_str(),
+                    Compaction::Auto => "",
+                };
+                let covered: Vec<_> = history
+                    .iter()
+                    .filter(|message| query_request(message) != Some(stamp.request_id.as_str()))
+                    .cloned()
+                    .collect();
+                let mut input = transcript::compaction_messages(
+                    system_prompt.clone(),
+                    &covered,
+                    prompt::compaction_prompt(instructions),
+                );
+                let (mut summary, opening) = SummaryWriter::open(task_stamp.clone());
+                for action in opening {
+                    yield events::action(action);
+                }
+                let outcome = loop {
+                    let http_request =
+                        client::chat_request(endpoint, &input, &definitions, &env.user_agent);
+                    let mut call = pin!(model_call(
+                        &env,
+                        http_request,
+                        endpoint.api_key().cloned(),
+                        card_context.host.clone(),
+                    ));
+                    let mut streamed = false;
+                    let mut end = None;
+                    while let Some(event) = call.next().await {
+                        match event {
+                            CallEvent::Delta(delta) => {
+                                streamed = true;
+                                if let Some(init) = take_pin(&mut pending_pin, &*env.ids) {
+                                    yield init;
+                                }
+                                // The text is the summary; reasoning and tool calls are dropped.
+                                if let Delta::Text(text) = delta {
+                                    yield events::action(summary.append(text));
+                                }
+                            }
+                            CallEvent::End { outcome, responded } => {
+                                end = Some((outcome, responded));
+                            }
+                        }
+                    }
+                    let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
+                    if let Err(failure) = &outcome
+                        && !streamed
+                        && failure.may_refuse_input()
+                        && let Some(without_images) = transcript::without_images(&input)
+                    {
+                        log::warn!(
+                            "The model endpoint refused a compaction input that holds images \
+                             ({failure:?}); calling it again without them"
+                        );
+                        input = without_images;
+                        continue;
+                    }
+                    if responded && let Some(init) = take_pin(&mut pending_pin, &*env.ids) {
+                        yield init;
+                    }
+                    break outcome;
+                };
+                let finished = match outcome {
+                    Ok(finished) => finished,
+                    Err(failure) => {
+                        for action in summary.withdraw() {
+                            yield events::action(action);
+                        }
+                        break Ending::Failed(failure);
+                    }
+                };
+                log_usage(endpoint, finished.usage);
+                usage = add_usage(usage, finished.usage);
+                if summary.text().trim().is_empty() {
+                    for action in summary.withdraw() {
+                        yield events::action(action);
+                    }
+                    break Ending::NoSummary;
+                }
+                let token_count = finished
+                    .usage
+                    .map(|used| used.output)
+                    .filter(|&tokens| tokens > 0)
+                    .unwrap_or_else(|| usage::text_tokens(summary.text()));
+                history.push(summary.finished(i32::try_from(token_count).unwrap_or(i32::MAX)));
+                messages = transcript::chat_messages(system_prompt.clone(), &history);
+                let estimate = usage::estimate(&messages, &definitions);
+                let stored = history.last_mut().expect("the summary was just added");
+                stored.server_message_data = ServerData {
+                    usage: Some(InputUsage {
+                        tokens: estimate,
+                        estimated: true,
+                        estimate,
+                    }),
+                    ..Default::default()
+                }
+                .encode();
+                for action in summary.finish(stored) {
+                    yield events::action(action);
+                }
+                match compaction {
+                    Compaction::Requested(_) => break Ending::Compacted,
+                    Compaction::Auto => continue,
+                }
+            }
             let estimate = usage::estimate(&messages, &definitions);
             let http_request =
                 client::chat_request(endpoint, &messages, &definitions, &env.user_agent);
@@ -217,10 +349,8 @@ pub fn run(
                 match event {
                     CallEvent::Delta(delta) => {
                         streamed = true;
-                        if let Some(request_id) = pending_pin.take() {
-                            let token =
-                                format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
-                            yield events::stream_init(token, request_id);
+                        if let Some(init) = take_pin(&mut pending_pin, &*env.ids) {
+                            yield init;
                         }
                         round.record(&delta);
                         for action in writer.write(delta) {
@@ -244,27 +374,28 @@ pub fn run(
                 messages = without_images;
                 continue;
             }
-            if responded && let Some(request_id) = pending_pin.take() {
-                let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
-                yield events::stream_init(token, request_id);
+            if let (Agent::Main, Err(Failure::ContextOverflow { .. })) = (&agent, &outcome)
+                && !streamed
+                && compactable
+                && !compacted
+            {
+                log::info!(
+                    "The model endpoint refused the input as too long for its context; \
+                     compacting the conversation and calling it again"
+                );
+                pending = Some(Compaction::Auto);
+                continue;
+            }
+            if responded && let Some(init) = take_pin(&mut pending_pin, &*env.ids) {
+                yield init;
             }
             let finished = match outcome {
                 Ok(finished) => finished,
                 Err(failure) => break Ending::Failed(failure),
             };
             input_accepted = true;
-            if let Some(used) = finished.usage {
-                log::info!(
-                    "A model call to {} used {} prompt and {} completion tokens",
-                    endpoint.model(),
-                    used.input,
-                    used.output
-                );
-            }
-            usage = match (usage, finished.usage) {
-                (Some(total), Some(more)) => Some(total + more),
-                (total, more) => total.or(more),
-            };
+            log_usage(endpoint, finished.usage);
+            usage = add_usage(usage, finished.usage);
             if let Agent::Main = agent {
                 record = Some(usage::record(finished.usage, estimate));
             }
@@ -331,7 +462,9 @@ pub fn run(
         // model to continue it. What a failed round streamed stays for its card's Retry to
         // continue.
         let closing = match ending {
-            Ending::Done(_) | Ending::Failed(_) => writer.commit(record),
+            Ending::Done(_) | Ending::Failed(_) | Ending::Compacted | Ending::NoSummary => {
+                writer.commit(record)
+            }
             Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
         };
         for action in closing {
@@ -365,9 +498,14 @@ pub fn run(
                 }
                 Finish::Done
             }
+            Ending::Compacted => Finish::Done,
             Ending::Failed(failure) => {
                 log::warn!("Model call to {} failed: {failure:?}", card_context.host);
                 Finish::Card(cards::for_failure(failure, &card_context))
+            }
+            Ending::NoSummary => {
+                log::warn!("The compaction call to {} wrote no summary", card_context.host);
+                Finish::Card(cards::no_summary(&card_context))
             }
             Ending::Rejected(cause) => {
                 log::warn!("The model kept sending rounds that were rejected ({})", cause.kind());
@@ -375,8 +513,44 @@ pub fn run(
             }
             Ending::ToolNotOffered => Finish::Card(cards::tool_not_offered(&card_context)),
         };
+        // The card's Retry resumes the conversation, which answers it rather than compacting it.
+        let finish = match finish {
+            Finish::Card(card) if requested => Finish::Card(card.without_retry()),
+            finish => finish,
+        };
         yield events::finished(finish, token_usage, report(&history, record, window));
     }
+}
+
+/// The second `StreamInit`, which pins the conversation, when it is still `pending`.
+fn take_pin(pending: &mut Option<String>, ids: &dyn IdSource) -> Option<api::ResponseEvent> {
+    let request_id = pending.take()?;
+    let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", ids.new_id());
+    Some(events::stream_init(token, request_id))
+}
+
+fn log_usage(endpoint: &ResolvedEndpoint, used: Option<Usage>) {
+    if let Some(used) = used {
+        log::info!(
+            "A model call to {} used {} prompt and {} completion tokens",
+            endpoint.model(),
+            used.input,
+            used.output
+        );
+    }
+}
+
+fn add_usage(total: Option<Usage>, more: Option<Usage>) -> Option<Usage> {
+    match (total, more) {
+        (Some(total), Some(more)) => Some(total + more),
+        (total, more) => total.or(more),
+    }
+}
+
+/// The request that wrote `message` back, when it is a query.
+fn query_request(message: &api::Message) -> Option<&str> {
+    matches!(message.message, Some(MessageKind::UserQuery(_)))
+        .then_some(message.request_id.as_str())
 }
 
 /// What a stream reports of the conversation whose root holds `history`: the `latest` record, or
@@ -428,6 +602,10 @@ enum Ending {
     Rejected(Cause),
     /// The model answered only with calls while no tool was offered.
     ToolNotOffered,
+    /// `/compact` wrote its summary.
+    Compacted,
+    /// A compaction call answered without any text.
+    NoSummary,
 }
 
 /// What one model call streamed, for the model input of a round that is called again.
@@ -554,6 +732,10 @@ enum Refusal {
     /// A resume on a root task that holds no user query, which would call the model on the system
     /// prompt alone.
     NothingToResume,
+    /// `/compact` on a root task that holds no user query.
+    NothingToCompact,
+    /// `/compact` while a subtask watches a running command, when the main model is not called.
+    CommandRunning,
 }
 
 impl Refusal {
@@ -562,6 +744,8 @@ impl Refusal {
             Self::MissingRootTask => cards::missing_root_task(),
             Self::UnsupportedInput(kind) => cards::unsupported_input(kind),
             Self::NothingToResume => cards::nothing_to_resume(),
+            Self::NothingToCompact => cards::nothing_to_compact(),
+            Self::CommandRunning => cards::compact_while_command_runs(),
         }
     }
 }
@@ -578,6 +762,8 @@ struct Opened {
 enum Next {
     /// Calls the main model on the root task's history.
     CallModel,
+    /// Compacts the root task's history, with what the user asked for in particular, and finishes.
+    Compact(String),
     /// Calls the model of the subagent that looks after the command of this subtask.
     CallSubagent(Box<CommandSession>),
     /// Finishes without a model call.
@@ -664,17 +850,28 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    let (items, context, resume) = match input {
-        TurnInput::New { items, context } => (items, context, false),
+    let has_query = history
+        .iter()
+        .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
+    // `requested` holds the instructions of `/compact`.
+    let (items, context, resume, requested) = match input {
+        TurnInput::New { items, context } => (items, context, false, None),
         TurnInput::Resume { context } => {
-            let has_query = history
-                .iter()
-                .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
             if !has_query {
                 log::debug!("Refusing to resume a conversation that holds no query");
                 return (actions, Err(Refusal::NothingToResume));
             }
-            (Vec::new(), context, true)
+            (Vec::new(), context, true, None)
+        }
+        TurnInput::Summarize {
+            instructions,
+            context,
+        } => {
+            if !has_query {
+                log::debug!("Refusing to compact a conversation that holds no query");
+                return (actions, Err(Refusal::NothingToCompact));
+            }
+            (Vec::new(), context, false, Some(instructions))
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
@@ -682,6 +879,10 @@ fn prepare(
         }
     };
     let mut session = CommandSession::find(&history, subtasks);
+    if requested.is_some() && session.is_some() {
+        log::debug!("Refusing to compact while a command's subtask is open");
+        return (actions, Err(Refusal::CommandRunning));
+    }
     let decision = match reply {
         Reply::Answer => command_session::decide(
             &history,
@@ -750,7 +951,10 @@ fn prepare(
     }
     // `decide` reads and hands over only with a subtask open.
     let next = match (decision, session) {
-        (Decision::CallModel | Decision::Close(_), _) => Next::CallModel,
+        (Decision::CallModel | Decision::Close(_), _) => match requested {
+            Some(instructions) => Next::Compact(instructions),
+            None => Next::CallModel,
+        },
         (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
             Next::Finish
         }

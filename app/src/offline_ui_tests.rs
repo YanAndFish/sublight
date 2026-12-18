@@ -24,7 +24,6 @@ use crate::ai::blocklist::{
 };
 use crate::ai::custom_endpoints;
 use crate::ai::llms::LLMId;
-use crate::ai::native_harness::engine::override_engine_setting;
 use crate::editor::Event as EditorEvent;
 use crate::menu::MenuItemFields;
 use crate::settings::import::model::ImportedConfigModel;
@@ -185,13 +184,11 @@ fn toggles_are_hidden_by_their_full_enable_description_offline() {
 
 #[test]
 fn dead_slash_commands_are_hidden_offline() {
-    let _engine = override_engine_setting(AgentEngine::ExternalAgent);
     let hidden = [
         commands::MODEL.name,
         commands::INVOKE_SKILL.name,
         commands::FORK.name,
         commands::USAGE.name,
-        commands::COMPACT_AND.name,
         commands::PLAN.name,
         commands::ADD_MCP.name,
         commands::OPEN_PROJECT_RULES.name,
@@ -209,41 +206,6 @@ fn dead_slash_commands_are_hidden_offline() {
     let _offline = override_offline(true);
     assert!(hidden.iter().all(|name| hides_slash_command(name)));
     assert!(working.iter().all(|name| !hides_slash_command(name)));
-}
-
-#[test]
-fn compact_is_hidden_offline_only_under_the_direct_engine() {
-    for (offline, engine, hidden) in [
-        (false, AgentEngine::DirectModel, false),
-        (false, AgentEngine::ExternalAgent, false),
-        (true, AgentEngine::DirectModel, true),
-        (true, AgentEngine::ExternalAgent, false),
-    ] {
-        let _offline = override_offline(offline);
-        let _engine = override_engine_setting(engine);
-        assert_eq!(
-            hides_slash_command(commands::COMPACT.name),
-            hidden,
-            "offline {offline}, {engine:?}"
-        );
-        assert!(!hides_slash_command(commands::AGENT.name));
-    }
-}
-
-#[test]
-fn the_slash_command_gate_follows_the_engine_setting_without_an_app_context() {
-    App::test((), |mut app| async move {
-        let _offline = override_offline(true);
-        initialize_app_for_terminal_view(&mut app);
-        for engine in [AgentEngine::ExternalAgent, AgentEngine::DirectModel] {
-            set_engine(&mut app, engine);
-            assert_eq!(engine_setting(), engine);
-            assert_eq!(
-                hides_slash_command(commands::COMPACT.name),
-                engine == AgentEngine::DirectModel
-            );
-        }
-    });
 }
 
 #[test]
@@ -437,6 +399,7 @@ struct Gates {
     external_model_menu: bool,
     attach_button: bool,
     context_usage: bool,
+    compact_and: bool,
 }
 
 fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
@@ -472,6 +435,7 @@ fn gates(app: &App, pane: &ViewHandle<TerminalView>) -> Gates {
                 surface,
                 ctx,
             ),
+            compact_and: !hides_slash_command_in_pane(commands::COMPACT_AND.name, surface, ctx),
         }
     })
 }
@@ -493,6 +457,7 @@ const HARNESS: Gates = Gates {
     external_model_menu: false,
     attach_button: true,
     context_usage: true,
+    compact_and: true,
 };
 
 /// The gates of a pane whose next prompt the harness answers, with no endpoint configured.
@@ -511,6 +476,7 @@ const EXTERNAL_AGENT: Gates = Gates {
     external_model_menu: true,
     attach_button: false,
     context_usage: false,
+    compact_and: false,
 };
 
 /// The gates of a pane whose next prompt the external agent answers, with no models to offer: its

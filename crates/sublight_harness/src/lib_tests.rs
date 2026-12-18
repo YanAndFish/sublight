@@ -364,10 +364,6 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
         ),
         ("empty_user_inputs", inputs(Vec::new(), None)),
         (
-            "summarize_conversation",
-            typed(InputType::SummarizeConversation(Default::default())),
-        ),
-        (
             "init_project_rules",
             typed(InputType::InitProjectRules(Default::default())),
         ),
@@ -6196,3 +6192,6 @@ fn a_refused_request_stores_an_attached_image_as_its_bytes_so_a_retry_sends_it_o
 
 #[path = "lib_subagent_tests.rs"]
 mod subagent;
+
+#[path = "lib_compaction_tests.rs"]
+mod compaction;

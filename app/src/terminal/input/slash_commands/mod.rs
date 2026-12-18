@@ -485,7 +485,7 @@ impl Input {
             show_error_toast(format!("{} requires AI to be enabled", command.name), ctx);
             return true;
         }
-        if offline_ui::hides_slash_command(command.name) {
+        if offline_ui::hides_slash_command_in_pane(command.name, self.terminal_view_id, ctx) {
             return false;
         }
 

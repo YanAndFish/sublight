@@ -18,7 +18,7 @@ use crate::chat_completions::wire::{
 };
 use crate::command_session::Payload;
 use crate::server_data::{ModelCall, ServerData};
-use crate::{prompt, tools};
+use crate::{compaction, prompt, tools};
 
 /// The name a rejected call goes back under when the model's own name is one that strict
 /// endpoints refuse in a request.
@@ -44,13 +44,39 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
+///
+/// From a compaction point on (see [`compaction`]), the input is the system message, the user
+/// message that carries the summary and the environment the latest input before it recorded, the
+/// queries that the summary's request wrote back ahead of it, which the summary does not cover, and
+/// then the messages after it.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
+    alternate(walked(system_prompt, history))
+}
+
+/// The input of a compaction call: that of a model call on `history`, then a user message with
+/// `prompt`. The previous input is its prefix, as the model input of a request's first call keeps
+/// that of the last request; an assistant message last stays without a cut-off reminder.
+pub(crate) fn compaction_messages(
+    system_prompt: String,
+    history: &[api::Message],
+    prompt: String,
+) -> Vec<ChatMessage> {
+    let mut messages = walked(system_prompt, history);
+    messages.push(ChatMessage::User {
+        content: prompt.into(),
+    });
+    alternate(messages)
+}
+
+/// The messages of a model input on `history`, before they alternate.
+fn walked(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
+    let (summary, history) = compacted(history);
     let mut results: HashMap<&str, &api::Message> = HashMap::new();
     // The last read of each wait in the root, by the command call it waited for.
     let mut last_reads: HashMap<String, &str> = HashMap::new();
     // The Subagent call that ran each command under a subtask, by the command's call.
     let mut subagents: HashMap<String, &str> = HashMap::new();
-    for message in history {
+    for &message in &history {
         if let Some(Kind::ToolCallResult(result)) = &message.message {
             results.entry(&result.tool_call_id).or_insert(message);
         } else if let Some(Kind::ToolCall(call)) = &message.message {
@@ -64,9 +90,12 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
         }
     }
     let mut walk = Walk::new(system_prompt);
+    if let Some(summary) = summary {
+        walk.user(summary);
+    }
     let mut called = HashSet::new();
     let mut skipped = 0;
-    for message in history {
+    for &message in &history {
         let Some(kind) = &message.message else {
             skipped += 1;
             continue;
@@ -153,7 +182,35 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     if skipped > 0 {
         log::debug!("Left {skipped} stored message(s) out of the model input");
     }
-    alternate(walk.finish())
+    walk.finish()
+}
+
+/// The user message that carries the summary at the compaction point of `history`, if it has one,
+/// and the messages of `history` that the model input holds as they are: those after the point and
+/// the queries the summary's request wrote back ahead of it, or else all of them.
+fn compacted(history: &[api::Message]) -> (Option<UserContent>, Vec<&api::Message>) {
+    let Some(at) = compaction::point(history) else {
+        return (None, history.iter().collect());
+    };
+    let point = &history[at];
+    let (kept, covered): (Vec<_>, Vec<_>) = history[..at].iter().partition(|message| {
+        message.request_id == point.request_id
+            && matches!(message.message, Some(Kind::UserQuery(_)))
+    });
+    let context = covered
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(Kind::UserQuery(query)) => query.context.as_ref(),
+            Some(Kind::ToolCallResult(result)) => result.context.as_ref(),
+            _ => None,
+        });
+    let text = compaction::summary(point).unwrap_or_default();
+    let summary = prompt::summary_message(text, context);
+    (
+        Some(summary),
+        kept.into_iter().chain(&history[at + 1..]).collect(),
+    )
 }
 
 /// The model input of a round whose calls cannot run: the round's assistant message, then the

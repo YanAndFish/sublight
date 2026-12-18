@@ -15,9 +15,7 @@ use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
 use crate::ai::llms::LLMPreferences;
-use crate::ai::native_harness::engine::{
-    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
-};
+use crate::ai::native_harness::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
@@ -163,9 +161,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "input:toggle_natural_language_command_search",
 ];
 
-/// Agent-panel slash commands that need the hosted backend or Warp's own agent. `/compact` is
-/// decided in [`hides_slash_command`]: the local agent runs its own command of that name.
-fn hidden_slash_commands() -> [&'static str; 19] {
+/// Agent-panel slash commands that need the hosted backend or Warp's own agent.
+fn hidden_slash_commands() -> [&'static str; 18] {
     [
         // Installs a server as a Drive object, which needs an account and which the local agent
         // is not handed.
@@ -189,8 +186,6 @@ fn hidden_slash_commands() -> [&'static str; 19] {
         commands::USAGE.name,
         commands::COST.name,
         commands::COPY_DEBUGGING_ID.name,
-        // Summarizes the conversation on the server.
-        commands::COMPACT_AND.name,
         // Plan mode is Warp's agent's; the local agent would be sent the literal text.
         commands::PLAN.name,
     ]
@@ -538,12 +533,36 @@ pub fn hides_toggle_setting(enable_description: &str) -> bool {
                 .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
 }
 
-/// Whether the slash command named `name` is neither listed nor run. Under the direct engine
-/// `/compact` would ask the harness for a summary, which it does not make.
+/// Whether the slash command named `name` is neither listed nor run in any pane.
 pub fn hides_slash_command(name: &str) -> bool {
-    is_offline()
-        && (hidden_slash_commands().contains(&name)
-            || (name == commands::COMPACT.name && engine_setting() == AgentEngine::DirectModel))
+    is_offline() && hidden_slash_commands().contains(&name)
+}
+
+/// Whether the slash command named `name` is neither listed nor run in the pane
+/// `terminal_view_id`: in no pane, or not in this one.
+pub fn hides_slash_command_in_pane(
+    name: &str,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    hides_slash_command(name)
+        || slash_commands_hidden_in_pane(terminal_view_id, app).contains(&name)
+}
+
+/// The slash commands hidden in the pane `terminal_view_id` unless the harness answers its next
+/// prompt. Only the harness reads the count `/auto-compact` sets, and only the harness answers the
+/// summary request of `/compact-and`; the external agent compacts on the text `/compact`.
+pub fn slash_commands_hidden_in_pane(
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> Vec<&'static str> {
+    if !is_offline() {
+        vec![commands::AUTO_COMPACT.name]
+    } else if agent_takes_text_only(Some(terminal_view_id), app) {
+        vec![commands::AUTO_COMPACT.name, commands::COMPACT_AND.name]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether forking a conversation is hidden. The fork would have no agent session of its own, so

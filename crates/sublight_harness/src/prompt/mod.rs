@@ -12,6 +12,12 @@ use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserConten
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 const CLI_SUBAGENT_TEMPLATE: &str = include_str!("cli_subagent.md");
+const COMPACTION_PROMPT: &str = include_str!("compaction.md");
+
+/// Opens the user message that stands in for the history a summary replaced.
+const SUMMARY_HEADER: &str = "Summary of the earlier conversation\n\nThe messages before this \
+     point were replaced by the summary below. The user still sees the whole conversation, so do \
+     not mention that it was summarized.";
 
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
@@ -44,6 +50,33 @@ pub(crate) fn system_prompt(values: &PromptValues) -> String {
 /// The system prompt of the subagent that looks after a running command.
 pub(crate) fn cli_subagent_prompt(values: &PromptValues) -> String {
     render(CLI_SUBAGENT_TEMPLATE, |slot| fill(values, slot))
+}
+
+/// The user message that asks the model for a summary of the conversation before it, with what the
+/// user asked for in particular when `instructions` holds anything.
+pub(crate) fn compaction_prompt(instructions: &str) -> String {
+    let prompt = COMPACTION_PROMPT.trim();
+    match instructions.trim() {
+        "" => prompt.to_owned(),
+        instructions => format!(
+            "{prompt}{PART_SEPARATOR}The user asked for this in particular: {}",
+            escape_harness_tags(instructions)
+        ),
+    }
+}
+
+/// The user message that stands in for the history `summary` replaced, with the environment
+/// `context` records, as a first query carries it.
+pub(crate) fn summary_message(summary: &str, context: Option<&api::InputContext>) -> UserContent {
+    let mut message = format!(
+        "{SUMMARY_HEADER}{PART_SEPARATOR}{}",
+        escape_harness_tags(summary.trim())
+    );
+    if let Some(environment) = context.and_then(environment_message) {
+        message.push_str(PART_SEPARATOR);
+        message.push_str(&environment);
+    }
+    message.into()
 }
 
 fn fill<'a>(values: &PromptValues<'a>, slot: &str) -> Option<&'a str> {

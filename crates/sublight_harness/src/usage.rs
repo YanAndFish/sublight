@@ -15,6 +15,8 @@ const ASCII_CHARS_PER_TOKEN: u64 = 4;
 /// What an image is estimated to take, in tokens: about what providers charge for one at the
 /// client's limit of 1.15 megapixels.
 const IMAGE_TOKENS: u64 = 1_600;
+/// The share of the context window at which the harness compacts first, in tenths.
+const COMPACT_AT_TENTHS: u64 = 9;
 
 /// An estimate of the input tokens of a model call that sends `messages` and offers `tools`.
 pub(crate) fn estimate(messages: &[ChatMessage], tools: &[ToolDefinition]) -> u64 {
@@ -31,6 +33,13 @@ pub(crate) fn estimate(messages: &[ChatMessage], tools: &[ToolDefinition]) -> u6
         counter.add(tool.description);
         counter.add(&tool.parameters.to_string());
     }
+    counter.tokens()
+}
+
+/// An estimate of the tokens of `text`.
+pub(crate) fn text_tokens(text: &str) -> u64 {
+    let mut counter = Counter::default();
+    counter.add(text);
     counter.tokens()
 }
 
@@ -83,6 +92,24 @@ pub(crate) fn latest(history: &[api::Message]) -> Option<InputUsage> {
         .iter()
         .rev()
         .find_map(|message| ServerData::read(&message.server_message_data).usage)
+}
+
+/// The input tokens of a model call on `history` whose input is estimated at `estimate`: those of
+/// the latest record, plus what the input grew by since, by estimate. Without a record, the
+/// estimate.
+pub(crate) fn projected(history: &[api::Message], estimate: u64) -> u64 {
+    latest(history).map_or(estimate, |latest| {
+        latest
+            .tokens
+            .saturating_add(estimate.saturating_sub(latest.estimate))
+    })
+}
+
+/// The input tokens at which the harness compacts a conversation before calling the model: 90% of
+/// `window`, or `user_count` when lower.
+pub(crate) fn threshold(window: u32, user_count: Option<u32>) -> u64 {
+    let share = u64::from(window) * COMPACT_AT_TENTHS / 10;
+    user_count.map_or(share, |count| share.min(count.into()))
 }
 
 /// What a stream reports of the conversation: the share of `window` that the `latest` record's

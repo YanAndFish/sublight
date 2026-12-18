@@ -1,6 +1,7 @@
-//! `/auto-compact` as a pane's input offers and runs it.
+//! The compaction commands as a pane's input offers them, and `/auto-compact` as it runs it.
 
 use settings::Setting as _;
+use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warpui::{App, SingletonEntity as _, ViewHandle};
 
@@ -8,7 +9,10 @@ use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
 use crate::ai::native_harness::context_window::auto_compact_tokens;
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::offline_ui::test_util::{open_in_agent_view, record_toasts};
-use crate::search::slash_command_menu::static_commands::commands::AUTO_COMPACT;
+use crate::search::slash_command_menu::StaticCommand;
+use crate::search::slash_command_menu::static_commands::commands::{
+    AUTO_COMPACT, COMPACT, COMPACT_AND,
+};
 use crate::settings::AISettings;
 use crate::terminal::TerminalView;
 use crate::terminal::input::slash_commands::SlashCommandDataSource as _;
@@ -33,19 +37,28 @@ fn pane_showing(app: &mut App, driver: ConversationDriver) -> ViewHandle<Termina
     pane
 }
 
-/// Whether the pane's slash command menu lists `/auto-compact` and its input takes it as the
+/// Whether the pane's slash command menu lists `command` and its input takes `typed` as the
 /// command.
-fn offers_command(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
+fn offers(
+    app: &App,
+    pane: &ViewHandle<TerminalView>,
+    command: &StaticCommand,
+    typed: &str,
+) -> bool {
     let input = pane.read(app, |view, _| view.input().clone());
     let data_source = input.read(app, |input, _| input.slash_command_data_source.clone());
     data_source.read(app, |data_source, ctx| {
         let listed = data_source
-            .parse_slash_command("/auto-compact 400k")
-            .is_some();
-        let runs = data_source.command_is_active(&AUTO_COMPACT, ctx);
-        assert_eq!(listed, runs, "the menu and the input agree");
+            .parse_slash_command(typed)
+            .is_some_and(|detected| detected.command.name == command.name);
+        let runs = data_source.command_is_active(command, ctx);
+        assert_eq!(listed, runs, "the menu and the input agree on {typed:?}");
         runs
     })
+}
+
+fn offers_command(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
+    offers(app, pane, &AUTO_COMPACT, "/auto-compact 400k")
 }
 
 #[test]
@@ -70,6 +83,28 @@ fn offline_the_command_is_offered_only_in_a_pane_the_harness_answers() {
         let _online = override_offline(false);
         set_engine(&mut app, AgentEngine::DirectModel);
         assert!(!offers_command(&app, &unanswered));
+    });
+}
+
+/// `/compact` and `/compact-and` are offered together where the harness answers; where the
+/// external agent does, `/compact` stays for the agent's own command of that name.
+#[test]
+fn offline_compact_and_is_offered_with_compact_only_in_a_pane_the_harness_answers() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _summarize = FeatureFlag::SummarizationConversationCommand.override_enabled(true);
+        initialize_app_for_terminal_view(&mut app);
+        let unanswered = pane_showing(&mut app, ConversationDriver::Native);
+        let external = pane_showing(&mut app, ConversationDriver::ExternalHarness);
+        set_engine(&mut app, AgentEngine::DirectModel);
+
+        for (pane, by_the_harness) in [(&unanswered, true), (&external, false)] {
+            assert!(offers(&app, pane, &COMPACT, "/compact keep it short"));
+            assert_eq!(
+                offers(&app, pane, &COMPACT_AND, "/compact-and now fix it"),
+                by_the_harness
+            );
+        }
     });
 }
 

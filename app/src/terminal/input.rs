@@ -14521,7 +14521,11 @@ impl Input {
             commands::strip_command_prefix(&prompt, commands::COMPACT_AND.name).map(Some)
         };
         if let Some(argument) = compact_and_argument
-            && !crate::offline_ui::hides_slash_command(commands::COMPACT_AND.name)
+            && !crate::offline_ui::hides_slash_command_in_pane(
+                commands::COMPACT_AND.name,
+                self.terminal_view_id,
+                ctx,
+            )
         {
             self.execute_queued_compact_and(conversation_id, query_id, argument, ctx);
             return;

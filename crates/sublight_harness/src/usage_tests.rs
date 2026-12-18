@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn the_threshold_is_the_users_count_or_ninety_percent_of_the_window_whichever_is_lower() {
+    assert_eq!(threshold(256_000, None), 230_400);
+    assert_eq!(threshold(256_000, Some(100_000)), 100_000);
+    assert_eq!(threshold(256_000, Some(230_399)), 230_399);
+    assert_eq!(threshold(256_000, Some(230_401)), 230_400);
+    assert_eq!(threshold(256_000, Some(1_000_000)), 230_400);
+    assert_eq!(threshold(u32::MAX, None), u64::from(u32::MAX) * 9 / 10);
+}
+
+#[test]
 fn an_estimate_counts_four_ascii_characters_a_token_and_any_other_character_as_one() {
     let user = |text: &str| ChatMessage::User {
         content: text.to_owned().into(),
@@ -8,6 +18,7 @@ fn an_estimate_counts_four_ascii_characters_a_token_and_any_other_character_as_o
     assert_eq!(estimate(&[user("abcd")], &[]), 1);
     assert_eq!(estimate(&[user("abcde")], &[]), 2);
     assert_eq!(estimate(&[user("你好")], &[]), 2);
+    assert_eq!(text_tokens("abcd你好"), 3);
     assert_eq!(
         estimate(
             &[

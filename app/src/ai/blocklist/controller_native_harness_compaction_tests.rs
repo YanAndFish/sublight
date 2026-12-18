@@ -1354,83 +1354,6 @@ fn prompts_queued_during_a_summary_go_out_in_order_once_the_stream_ends() {
     });
 }
 
-/// `/compact` typed as a prompt reaches the controller as a summarize request, with the text after
-/// the command as its prompt, on the conversation's history as it stands; `/compact-and` typed the
-/// same way loses its follow-up. The harness answers a summarize input today with its "not
-/// supported" card, without calling the model: the exchange ends in an error, the task is
-/// unchanged, and the user can go on with a prompt.
-#[test]
-fn compact_sends_a_summarize_input_which_the_harness_refuses_and_the_user_can_go_on() {
-    App::test((), |mut app| async move {
-        let _offline = override_offline_on_all_threads(true);
-        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
-        let mut endpoint = mockito::Server::new();
-        let (harness, bodies, _chat, conversation_id) =
-            offline_pane_with_first_turn(&mut app, &mut endpoint, "Going on.").await;
-        let history = next_request_tasks(&app, conversation_id);
-
-        harness.send_prompt_in(&mut app, conversation_id, "/compact keep the file names");
-        assert_eq!(
-            shown(&app, conversation_id)[1].0,
-            vec![format!("summarize:{:?}", Some("keep the file names"))]
-        );
-        assert_eq!(
-            next_request_tasks(&app, conversation_id),
-            history,
-            "the request carries the history as it stands"
-        );
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-        let card = with_conversation(&app, conversation_id, |conversation| {
-            format!(
-                "{:?}",
-                conversation.latest_exchange().unwrap().output_status
-            )
-        });
-        assert!(card.contains("Not supported yet"), "{card}");
-        assert!(bodies.lock().unwrap().is_empty(), "the model is not called");
-        assert_eq!(next_request_tasks(&app, conversation_id), history);
-        assert!(!is_summarizing(&app, conversation_id));
-
-        harness.send_prompt_in(&mut app, conversation_id, "/compact");
-        assert_eq!(
-            shown(&app, conversation_id)[2].0,
-            vec!["summarize:None".to_owned()]
-        );
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-        assert_eq!(next_request_tasks(&app, conversation_id), history);
-
-        // Read as a prompt, `/compact-and` is `/compact` followed by "-and ...", which is no prompt.
-        harness.send_prompt_in(&mut app, conversation_id, "/compact-and now fix it");
-        assert_eq!(
-            shown(&app, conversation_id)[3].0,
-            vec!["summarize:None".to_owned()]
-        );
-        assert!(queue(&app, conversation_id).is_empty());
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-
-        harness.send_prompt_in(&mut app, conversation_id, "go on");
-        settle_slowly(&mut app, |app| {
-            bodies.lock().unwrap().len() == 1
-                && status(app, conversation_id) == Some(ConversationStatus::Success)
-        })
-        .await;
-        assert!(last_user_text(&bodies.lock().unwrap()[0]).contains("go on"));
-        assert_eq!(
-            shown(&app, conversation_id)[4].0,
-            vec!["user_query:go on".to_owned()]
-        );
-    });
-}
-
 /// The harness's failure card ending a stream whose summary was opened but never finished: the
 /// unfinished summary stays in the task and goes out with the next request. On screen the card
 /// replaces the exchange's output, so the conversation is not summarizing; a restore rebuilds the
@@ -1757,3 +1680,6 @@ fn rewinding_removes_a_summary_only_with_the_exchange_that_wrote_it() {
         assert_eq!(shown(&app, conversation_id).len(), 1);
     });
 }
+
+#[path = "controller_native_harness_compaction_run_tests.rs"]
+mod harness_runs;

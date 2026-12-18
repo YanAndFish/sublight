@@ -11,7 +11,8 @@ pub(crate) struct ServerData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_field: Option<String>,
     /// On the last message a main-agent model call stored, or on its first tool call when it stored
-    /// no text: how large that call's input was.
+    /// no text: how large that call's input was. On a summary the harness wrote: how large the input
+    /// that the summary shortened to is estimated to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<InputUsage>,
     /// On a tool call message: the call as the model sent it.

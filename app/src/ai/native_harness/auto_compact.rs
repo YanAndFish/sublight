@@ -4,12 +4,10 @@
 use settings::macros::maybe_define_setting;
 use settings::{Setting as _, SupportedPlatforms, SyncToCloud};
 use thousands::Separable as _;
-use warp_core::offline::is_offline;
 use warp_errors::report_if_error;
-use warpui::{AppContext, EntityId, SingletonEntity as _, View, ViewContext};
+use warpui::{SingletonEntity as _, View, ViewContext};
 
 use super::context_window::{auto_compact_tokens, parse_token_count};
-use super::engine::{AgentEngine, engine_for_pane};
 use crate::search::slash_command_menu::StaticCommand;
 use crate::search::slash_command_menu::static_commands::{
     Argument, Availability, SlashCommandKind, SlashCommandSurfaces,
@@ -44,12 +42,6 @@ pub const AUTO_COMPACT: StaticCommand = StaticCommand {
         should_execute_on_selection: false,
     }),
 };
-
-/// Whether [`AUTO_COMPACT`] is offered in the pane `terminal_view_id`: only while the harness, the
-/// only reader of the setting, answers the pane's next prompt.
-pub(crate) fn is_offered(terminal_view_id: EntityId, app: &AppContext) -> bool {
-    is_offline() && engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
-}
 
 /// What [`AUTO_COMPACT`] is asked to do by its argument.
 enum Request {

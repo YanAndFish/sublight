@@ -43,6 +43,13 @@ pub(crate) enum TurnInput {
         /// model, so a retry sends the model input of the request it retries.
         context: Option<Box<api::InputContext>>,
     },
+    /// Replace the history with a summary, focused by what the user asked for in particular, if
+    /// anything.
+    Summarize {
+        instructions: String,
+        /// Read only for the shell the session runs now, as for a resume.
+        context: Option<Box<api::InputContext>>,
+    },
     /// Anything the harness cannot answer; the name identifies the kind in logs and card codes.
     Unsupported(&'static str),
 }
@@ -125,8 +132,11 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
         InputType::CreateNewProject(_) => return TurnInput::Unsupported("create_new_project"),
         InputType::CloneRepository(_) => return TurnInput::Unsupported("clone_repository"),
         InputType::CodeReview(_) => return TurnInput::Unsupported("code_review"),
-        InputType::SummarizeConversation(_) => {
-            return TurnInput::Unsupported("summarize_conversation");
+        InputType::SummarizeConversation(summarize) => {
+            return TurnInput::Summarize {
+                instructions: summarize.prompt,
+                context: context.map(Box::new),
+            };
         }
         InputType::CreateEnvironment(_) => return TurnInput::Unsupported("create_environment"),
         InputType::FetchReviewComments(_) => {

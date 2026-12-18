@@ -315,6 +315,7 @@ pub(crate) struct Harness {
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) ids: Arc<CountingIds>,
     pub(crate) settings_url: Option<String>,
+    pub(crate) auto_compact_tokens: Option<u32>,
 }
 
 impl Harness {
@@ -325,6 +326,7 @@ impl Harness {
             clock,
             ids: Arc::default(),
             settings_url: Some("app://settings/models".to_owned()),
+            auto_compact_tokens: None,
         }
     }
 
@@ -337,6 +339,7 @@ impl Harness {
             user_agent: "test-agent/1.0".to_owned(),
             settings_url: self.settings_url.clone(),
             splitter: Arc::new(FakeSplitter),
+            auto_compact_tokens: self.auto_compact_tokens,
         }
     }
 

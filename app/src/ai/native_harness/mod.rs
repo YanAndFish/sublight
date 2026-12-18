@@ -58,6 +58,7 @@ fn harness_env() -> HarnessEnv {
         },
         settings_url: Some(settings_url()),
         splitter: Arc::new(ClientSplitter),
+        auto_compact_tokens: context_window::auto_compact_tokens_setting(),
     }
 }
 

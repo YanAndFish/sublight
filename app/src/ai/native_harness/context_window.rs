@@ -1,10 +1,12 @@
 //! The context window of an endpoint model: how the user types it and how it reaches the harness.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use ai::api_keys::ApiKeyManager;
 use warpui::{AppContext, SingletonEntity as _};
 
 use crate::ai::llms::LLMId;
-use crate::settings::AISettings;
+use crate::settings::{AISettings, AISettingsChangedEvent};
 
 /// The context window limit a request for `model` carries, which the harness reads as the model's
 /// context window. For a model of a configured endpoint, the window set for it, if any:
@@ -33,6 +35,28 @@ pub(crate) fn auto_compact_tokens(app: &AppContext) -> Option<u32> {
     AISettings::as_ref(app)
         .auto_compact_tokens
         .filter(|&tokens| tokens > 0)
+}
+
+/// The count [`auto_compact_tokens`] returns, as last seen by [`mirror_auto_compact_tokens`]; zero
+/// when unset.
+static AUTO_COMPACT_TOKENS: AtomicU32 = AtomicU32::new(0);
+
+/// The count [`auto_compact_tokens`] returns, for code that has no `AppContext` to read it from.
+pub(crate) fn auto_compact_tokens_setting() -> Option<u32> {
+    Some(AUTO_COMPACT_TOKENS.load(Ordering::Relaxed)).filter(|&tokens| tokens > 0)
+}
+
+/// Keeps [`auto_compact_tokens_setting`] in step with the setting from now on.
+pub(crate) fn mirror_auto_compact_tokens(ctx: &mut AppContext) {
+    fn store(ctx: &AppContext) {
+        AUTO_COMPACT_TOKENS.store(auto_compact_tokens(ctx).unwrap_or(0), Ordering::Relaxed);
+    }
+    store(ctx);
+    ctx.subscribe_to_model(&AISettings::handle(ctx), |_, event, ctx| {
+        if matches!(event, AISettingsChangedEvent::AutoCompactTokens { .. }) {
+            store(ctx);
+        }
+    });
 }
 
 /// Reads a token count the user typed: digits with an optional `k` (thousand) or `m` (million)
