@@ -8,13 +8,13 @@ use crate::ai::agent::AIAgentAction;
 const PROMPT: &str = "is it still running?";
 const RUN_ARGUMENTS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 300}"#;
 
-/// The model's first answer: it runs the command.
-fn runs_the_command() -> Vec<u8> {
+/// The model's first answer: it runs the command with `arguments`.
+fn runs_the_command(arguments: &str) -> Vec<u8> {
     chat_call(
         "Let me start it.",
         "call_run",
         "run_shell_command",
-        RUN_ARGUMENTS,
+        arguments,
     )
 }
 
@@ -118,7 +118,12 @@ impl Watched {
     /// tied to the call, as the terminal ties an agent's command to its block; the snapshot and the
     /// reads are the executor's own.
     async fn start(app: &mut App, later_answers: Vec<Vec<u8>>) -> Self {
-        let mut script = vec![runs_the_command()];
+        Self::start_with(app, RUN_ARGUMENTS, later_answers).await
+    }
+
+    /// As [`Self::start`], with the model running the command with `run_arguments`.
+    async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+        let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
         let conversation_id = new_conversation(app, &pane.harness);
@@ -706,3 +711,6 @@ fn a_wait_resumed_after_a_restart_restores_only_the_interrupted_turn_as_cancelle
         );
     });
 }
+
+#[path = "controller_native_harness_subagent_tests.rs"]
+mod subagent_tests;
