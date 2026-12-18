@@ -117,13 +117,26 @@ impl Launched {
     async fn start(
         app: &mut App,
         run_arguments: &str,
+        shown: (&str, &str),
+        later_answers: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::start_prepared(app, run_arguments, shown, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
         (command, output): (&str, &str),
         later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
     ) -> Self {
         let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
         let conversation_id = new_conversation(app, &pane.harness);
+        prepare(app, &pane.harness, conversation_id);
         let (executed_recorder, executed) = record_executed_commands(app, &pane.harness);
 
         harness_request(
@@ -200,6 +213,17 @@ impl Watched {
 
     /// As [`Self::start`], with the model running the command with `run_arguments`.
     async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+        Self::start_prepared(app, run_arguments, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start_with`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
+        later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
+    ) -> Self {
         let Launched {
             pane,
             conversation_id,
@@ -207,11 +231,12 @@ impl Watched {
             block_id,
             run,
             executed,
-        } = Launched::start(
+        } = Launched::start_prepared(
             app,
             run_arguments,
             ("npm run dev", "listening on 3000"),
             later_answers,
+            prepare,
         )
         .await;
         let harness = &pane.harness;
@@ -756,3 +781,6 @@ fn a_wait_resumed_after_a_restart_restores_only_the_interrupted_turn_as_cancelle
 
 #[path = "controller_native_harness_subagent_tests.rs"]
 mod subagent_tests;
+
+#[path = "controller_native_harness_monitoring_tests.rs"]
+mod monitoring_tests;
