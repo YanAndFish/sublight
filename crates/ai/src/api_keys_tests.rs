@@ -284,6 +284,7 @@ fn endpoint_with_keys(
                 name: (*n).into(),
                 alias: a.map(|s| s.into()),
                 config_key: (*cfg).into(),
+                context_window: None,
             })
             .collect(),
     }
@@ -560,6 +561,33 @@ fn stored_definitions_read_the_same_from_the_settings_file_and_through_serde() {
     assert_eq!(ids(&from_serde), ids(&from_file));
     assert_eq!(from_file.ignored_entries(), 1);
     assert_eq!(from_serde.ignored_entries(), 1);
+}
+
+#[test]
+fn a_model_stored_without_a_context_window_loads_without_one_and_a_stored_one_reads_back() {
+    let stored = serde_json::json!({
+        "endpoint-old": stored_entry("https://api.example.com/v1", "key-old"),
+        "endpoint-new": {
+            "name": "Endpoint",
+            "base_url": "https://other.example.com/v1",
+            "models": [{ "name": "model", "config_key": "key-new", "context_window": 400000 }],
+        },
+    });
+    let definitions =
+        CustomEndpointDefinitions::from_file_value(&stored).expect("an object of entries loads");
+    let window = |definitions: &CustomEndpointDefinitions, id: &str| {
+        let id = CustomEndpointId::parse(id).expect("a valid id");
+        definitions.get(&id).expect("the entry is kept").models[0].context_window
+    };
+
+    assert_eq!(definitions.ignored_entries(), 0);
+    assert_eq!(window(&definitions, "endpoint-old"), None);
+    assert_eq!(window(&definitions, "endpoint-new"), Some(400_000));
+
+    let reread = CustomEndpointDefinitions::from_file_value(&definitions.to_file_value())
+        .expect("the written value loads");
+    assert_eq!(window(&reread, "endpoint-old"), None);
+    assert_eq!(window(&reread, "endpoint-new"), Some(400_000));
 }
 
 #[test]
@@ -982,6 +1010,7 @@ fn display_label_uses_alias_when_present() {
         name: "raw-name".into(),
         alias: Some("My Alias".into()),
         config_key: "k".into(),
+        context_window: None,
     };
     assert_eq!(m.display_label(), "My Alias");
 }
@@ -992,6 +1021,7 @@ fn display_label_falls_back_to_name_when_alias_missing() {
         name: "raw-name".into(),
         alias: None,
         config_key: "k".into(),
+        context_window: None,
     };
     assert_eq!(m.display_label(), "raw-name");
 }
@@ -1002,6 +1032,7 @@ fn display_label_falls_back_to_name_when_alias_is_whitespace() {
         name: "raw-name".into(),
         alias: Some("   ".into()),
         config_key: "k".into(),
+        context_window: None,
     };
     assert_eq!(m.display_label(), "raw-name");
 }

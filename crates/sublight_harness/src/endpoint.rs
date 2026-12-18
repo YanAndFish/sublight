@@ -8,6 +8,9 @@ use warp_multi_agent_api as api;
 
 use crate::Secret;
 
+/// The context window, in tokens, of a model the request carries none for.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
+
 /// The endpoint and model one request talks to.
 pub struct ResolvedEndpoint {
     base_url: Url,

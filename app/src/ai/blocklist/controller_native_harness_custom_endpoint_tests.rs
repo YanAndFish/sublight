@@ -43,7 +43,12 @@ fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
         name: "Fake endpoint".to_owned(),
         url: url.to_owned(),
         api_key: FAKE_KEY.to_owned(),
-        models: vec![(MODEL_NAME.to_owned(), None, Some(config_key.to_owned()))],
+        models: vec![(
+            MODEL_NAME.to_owned(),
+            None,
+            Some(config_key.to_owned()),
+            None,
+        )],
         schema: CustomEndpointSchema::AnthropicMessages,
     }
 }
