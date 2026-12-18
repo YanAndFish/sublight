@@ -1,4 +1,4 @@
-//! Picks the endpoint the request selected and strips every credential from the request.
+//! Picks the endpoints the request selected and strips every credential from the request.
 
 use std::fmt;
 
@@ -11,7 +11,8 @@ use crate::Secret;
 /// The context window, in tokens, of a model the request carries none for.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
 
-/// The endpoint and model one request talks to.
+/// An endpoint and the model a request talks to there.
+#[derive(Clone)]
 pub struct ResolvedEndpoint {
     base_url: Url,
     api_key: Option<Secret>,
@@ -88,12 +89,24 @@ pub enum UnsupportedProtocol {
     Unknown,
 }
 
+/// The models one request talks to.
+#[derive(Debug)]
+pub struct Endpoints {
+    /// The model that answers the user: the request's base slot.
+    pub main: ResolvedEndpoint,
+    /// The model of the subagent that looks after a running command: the request's CLI agent slot,
+    /// or the main model when that slot names none of the user's models or one that cannot be used.
+    pub cli_agent: ResolvedEndpoint,
+}
+
 /// Takes `settings.custom_model_providers` out of `request`, clears `settings.api_keys`, and
-/// returns the provider model whose `config_key` equals `settings.model_config.base`, with the
-/// context window `settings.model_config.base_model_context_window_limit` gives, or
-/// [`DEFAULT_CONTEXT_WINDOW_TOKENS`] when that is 0. Whatever the outcome, the request holds no
-/// credential afterwards.
-pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, ResolveError> {
+/// returns the provider models whose `config_key` equals `settings.model_config.base` and
+/// `settings.model_config.cli_agent`. The base model gets the context window
+/// `settings.model_config.base_model_context_window_limit` gives, or
+/// [`DEFAULT_CONTEXT_WINDOW_TOKENS`] when that is 0; the request carries no window for the CLI
+/// agent's model, which gets the default unless the base model stands in for it. Whatever the
+/// outcome, the request holds no credential afterwards.
+pub fn take_selected(request: &mut api::Request) -> Result<Endpoints, ResolveError> {
     let Some(settings) = request.settings.as_mut() else {
         return Err(ResolveError::NoEndpointConfigured);
     };
@@ -106,30 +119,51 @@ pub fn take_selected(request: &mut api::Request) -> Result<ResolvedEndpoint, Res
     if providers.is_empty() {
         return Err(ResolveError::NoEndpointConfigured);
     }
-    let (selected, context_window) = settings
+    let (selected, cli_agent, context_window) = settings
         .model_config
         .as_ref()
-        .map(|config| (config.base.clone(), config.base_model_context_window_limit))
+        .map(|config| {
+            (
+                config.base.clone(),
+                config.cli_agent.clone(),
+                config.base_model_context_window_limit,
+            )
+        })
         .unwrap_or_default();
     let context_window = match context_window {
         0 => DEFAULT_CONTEXT_WINDOW_TOKENS,
         window => window,
     };
-    let (provider, model) = providers
-        .into_iter()
-        .find_map(|provider| {
-            let model = provider
-                .models
-                .iter()
-                .find(|model| model.config_key == selected)?
-                .slug
-                .clone();
-            Some((provider, model))
-        })
-        .ok_or(ResolveError::ModelNotConfigured {
+    let (provider, model) =
+        find(&providers, &selected).ok_or(ResolveError::ModelNotConfigured {
             config_key: selected,
         })?;
-    resolve(provider, model, context_window)
+    let main = resolve(provider, model, context_window)?;
+    let cli_agent = match find(&providers, &cli_agent)
+        .map(|(provider, model)| resolve(provider, model, DEFAULT_CONTEXT_WINDOW_TOKENS))
+    {
+        Some(Ok(endpoint)) => endpoint,
+        Some(Err(error)) => {
+            log::warn!("The CLI agent's model cannot be used ({error}); the base model stands in");
+            main.clone()
+        }
+        None => main.clone(),
+    };
+    Ok(Endpoints { main, cli_agent })
+}
+
+/// The provider and model slug of the model whose `config_key` is `config_key`.
+fn find(
+    providers: &[CustomModelProvider],
+    config_key: &str,
+) -> Option<(CustomModelProvider, String)> {
+    providers.iter().find_map(|provider| {
+        let model = provider
+            .models
+            .iter()
+            .find(|model| model.config_key == config_key)?;
+        Some((provider.clone(), model.slug.clone()))
+    })
 }
 
 fn resolve(

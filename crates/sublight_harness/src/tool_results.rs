@@ -55,18 +55,34 @@ pub(crate) fn to_history(result: Sent) -> Stored {
     }
 }
 
-/// The ids of the calls in `history` that no result answers, in call order. Only the calls the model
-/// input accounts for count, the model's own and the reads the harness sent to wait for one: the
-/// input leaves out the others together with their results.
-pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
-    let answered: HashSet<&str> = history
+/// A call that no result answers.
+pub(crate) struct Unanswered {
+    pub(crate) tool_call_id: String,
+    /// The request that sent the call, when it is a read the harness sent itself to wait for a
+    /// command.
+    pub(crate) wait_request_id: Option<String>,
+}
+
+/// The calls in `history` that no result answers, in call order. Only the calls the model input
+/// accounts for count, the model's own and the reads the harness sent to wait for one: the input
+/// leaves out the others together with their results.
+pub(crate) fn unanswered(history: &[api::Message]) -> Vec<Unanswered> {
+    let answered = answered(history);
+    history
         .iter()
         .filter_map(|message| match message.message.as_ref()? {
-            Kind::ToolCallResult(result) => Some(result.tool_call_id.as_str()),
-            Kind::UserQuery(_)
+            Kind::ToolCall(call) if !answered.contains(call.tool_call_id.as_str()) => {
+                let data = ServerData::read(&message.server_message_data);
+                (data.model_call.is_some() || data.wait.is_some()).then(|| Unanswered {
+                    tool_call_id: call.tool_call_id.clone(),
+                    wait_request_id: data.wait.map(|_| message.request_id.clone()),
+                })
+            }
+            Kind::ToolCall(_)
+            | Kind::ToolCallResult(_)
+            | Kind::UserQuery(_)
             | Kind::AgentOutput(_)
             | Kind::AgentReasoning(_)
-            | Kind::ToolCall(_)
             | Kind::ServerEvent(_)
             | Kind::SystemQuery(_)
             | Kind::UpdateTodos(_)
@@ -85,20 +101,19 @@ pub(crate) fn unanswered(history: &[api::Message]) -> Vec<String> {
             | Kind::OrchestrationConfigSnapshot(_)
             | Kind::RequestMetadata(_) => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The ids of the calls that a result in `history` answers.
+pub(crate) fn answered(history: &[api::Message]) -> HashSet<&str> {
     history
         .iter()
         .filter_map(|message| match message.message.as_ref()? {
-            Kind::ToolCall(call) if !answered.contains(call.tool_call_id.as_str()) => {
-                let data = ServerData::read(&message.server_message_data);
-                (data.model_call.is_some() || data.wait.is_some())
-                    .then(|| call.tool_call_id.clone())
-            }
-            Kind::ToolCall(_)
-            | Kind::ToolCallResult(_)
-            | Kind::UserQuery(_)
+            Kind::ToolCallResult(result) => Some(result.tool_call_id.as_str()),
+            Kind::UserQuery(_)
             | Kind::AgentOutput(_)
             | Kind::AgentReasoning(_)
+            | Kind::ToolCall(_)
             | Kind::ServerEvent(_)
             | Kind::SystemQuery(_)
             | Kind::UpdateTodos(_)
