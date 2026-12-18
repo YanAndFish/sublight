@@ -2,6 +2,7 @@
 //! a request offers the ones the client declared in it.
 
 mod ask_user_question;
+pub(crate) mod cli;
 mod command_guard;
 mod command_results;
 mod create_file;
@@ -18,7 +19,7 @@ use std::collections::HashSet;
 use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
 pub(crate) use command_guard::Refusal;
-pub(crate) use run_shell_command::{expected_duration, waited_text};
+pub(crate) use run_shell_command::{closed_text, expected_duration, expected_seconds, waited_text};
 use serde_json::{Map, Value};
 use warp_multi_agent_api as api;
 
@@ -220,12 +221,7 @@ fn check_one(
     }
     let Some(tool) = offered.iter().find(|tool| tool.name == call.name) else {
         let names: Vec<_> = offered.iter().map(|tool| tool.name).collect();
-        return Err(Problem::Unusable(format!(
-            "Error: there is no tool named `{}`. The call was not run. The tools you can call \
-             are: {}.",
-            call.name,
-            names.join(", ")
-        )));
+        return Err(Problem::Unusable(unknown_tool(&call.name, &names)));
     };
     if tool.one_per_batch && !called_once.insert(tool.name) {
         let name = tool.name;
@@ -235,17 +231,28 @@ fn check_one(
         )));
     }
     let arguments = arguments_object(&call.arguments).map_err(Problem::Unusable)?;
-    let action = (tool.parse)(&arguments).map_err(|problem| {
-        Problem::Unusable(format!(
-            "Error: {problem}. The call was not run. Fix the arguments and send it again."
-        ))
-    })?;
+    let action = (tool.parse)(&arguments)
+        .map_err(|problem| Problem::Unusable(unusable_arguments(&problem)))?;
     if let Action::RunShellCommand(run) = &action
         && let Some(refusal) = command_guard::refusal(&run.command, shell, splitter)
     {
         return Err(Problem::Refused(refusal));
     }
     Ok(action)
+}
+
+/// What the model reads for a call of `name`, which is none of the `offered` tools.
+fn unknown_tool(name: &str, offered: &[&str]) -> String {
+    format!(
+        "Error: there is no tool named `{name}`. The call was not run. The tools you can call are: \
+         {}.",
+        offered.join(", ")
+    )
+}
+
+/// What the model reads for a call whose arguments are wrong, as `problem` says.
+fn unusable_arguments(problem: &str) -> String {
+    format!("Error: {problem}. The call was not run. Fix the arguments and send it again.")
 }
 
 fn arguments_object(arguments: &str) -> Result<Map<String, Value>, String> {

@@ -1,0 +1,161 @@
+//! The subagent the harness calls for a command it stopped waiting on, driven through the
+//! controller: its calls run as actions of the command's subtask, and its finish closes it.
+
+use super::*;
+use crate::ai::agent::AIAgentPtyWriteMode;
+
+/// A command the model expects to take two seconds, so the first read of its subtask ends at the
+/// deadline and the subagent takes over.
+const SHORT_RUN_ARGUMENTS: &str = r#"{"command": "npm run dev", "expected_duration_seconds": 2}"#;
+
+const SUMMARY: &str = "Confirmed the prompt; the server listens on 3000.";
+
+/// The names of the tools the model call at `index` offered.
+fn offered_tools(pane: &HarnessPane, index: usize) -> Vec<String> {
+    pane.bodies.lock().unwrap()[index]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The content of the `tool` message for `call_id` in a model input.
+fn tool_text(input: &[serde_json::Value], call_id: &str) -> String {
+    input
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {call_id} in {input:#?}"))
+        .to_owned()
+}
+
+#[test]
+fn past_its_time_the_subagent_writes_to_the_command_and_its_finish_closes_the_subtask() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut watched = Watched::start_with(
+            &mut app,
+            SHORT_RUN_ARGUMENTS,
+            vec![
+                chat_call(
+                    "It asks to confirm.",
+                    "call_write",
+                    "write_line",
+                    r#"{"text": "y"}"#,
+                ),
+                chat_call(
+                    "The server is up.",
+                    "call_finish",
+                    "finish",
+                    &serde_json::json!({ "summary": SUMMARY }).to_string(),
+                ),
+                chat_answer(&["The server is running."]),
+            ],
+        )
+        .await;
+        let conversation_id = watched.conversation_id;
+        let root = optimistic_root_id(&app, conversation_id);
+        let harness = &watched.pane.harness;
+
+        settle_slowly(&mut app, |app| {
+            subtask_read(app, conversation_id).is_some_and(|(_, action)| {
+                action.action.is_write_to_shell_command()
+                    && matches!(
+                        action_status(app, harness, &action.id),
+                        Some(AIActionStatus::Blocked)
+                    )
+            })
+        })
+        .await;
+        let (task, write) = subtask_read(&app, conversation_id).unwrap();
+        assert_eq!(task, watched.subtask);
+        assert_eq!(write.task_id, watched.subtask);
+        assert!(
+            matches!(
+                &write.action,
+                AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
+                    if *block_id == watched.block_id
+                        && input.as_ref() == b"y"
+                        && *mode == AIAgentPtyWriteMode::Line
+            ),
+            "{:?}",
+            write.action
+        );
+        assert_eq!(watched.pane.model_calls(), 2);
+        // The client declares the hand-over for the CLI agent only with this flag, which tests leave
+        // off.
+        let hand_over = FeatureFlag::TransferControlTool
+            .is_enabled()
+            .then_some("hand_over_to_user");
+        let expected: Vec<_> = ["write_line", "write_text", "press_keys", "read_output"]
+            .into_iter()
+            .chain(hand_over)
+            .chain(["finish"])
+            .collect();
+        assert_eq!(offered_tools(&watched.pane, 1), expected);
+        let first = watched.pane.model_input(1);
+        assert!(
+            first[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n"),
+            "{first:#?}"
+        );
+
+        approve(&mut app, harness, conversation_id, &write.id);
+        watched
+            .until_status(&mut app, ConversationStatus::Success)
+            .await;
+        let_requests_arrive(&mut app).await;
+
+        assert_eq!(
+            watched.pane.model_calls(),
+            4,
+            "the subagent twice, then the main model"
+        );
+        let second = watched.pane.model_input(2);
+        assert!(second.starts_with(&first[..2]), "{second:#?}");
+        assert!(
+            tool_text(&second, "call_write").starts_with("The command is still running.\n"),
+            "{second:#?}"
+        );
+        let main = watched.pane.model_input(3);
+        let closed = tool_text(&main, "call_run");
+        assert!(
+            closed.contains(
+                "\n\nInput sent to the command while it ran, in order:\n- write_line \"y\""
+            ) && closed.ends_with(&format!("\n\n{SUMMARY}")),
+            "{closed}"
+        );
+        assert!(main.starts_with(&watched.pane.model_input(0)));
+        assert_eq!(
+            next_request_task_ids(&app, conversation_id),
+            [root.to_string()],
+            "a closed subtask no longer travels"
+        );
+        let root_lines = lines(&next_request_task(&app, conversation_id, &root.to_string()));
+        assert_eq!(
+            root_lines.last().map(String::as_str),
+            Some("output:The server is running.")
+        );
+        assert_eq!(
+            with_conversation(&app, conversation_id, |conversation| conversation
+                .is_subagent_task_finished(&watched.subtask)
+                .ok()),
+            Some(true)
+        );
+        let restored = restore(
+            watched
+                .pane
+                .persistence
+                .latest(&mut app, conversation_id)
+                .await,
+        );
+        assert_eq!(
+            task_lines(restored.compute_active_tasks()),
+            task_lines(next_request_tasks(&app, conversation_id)),
+            "the restored conversation sends the same history"
+        );
+    });
+}

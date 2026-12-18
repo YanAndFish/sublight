@@ -12,6 +12,8 @@ pub(crate) struct Turn {
     pub(crate) input: TurnInput,
     /// The tools the client declared, as `ToolType` values.
     pub(crate) supported_tools: Vec<i32>,
+    /// The tools the client declared for the CLI agent, the subagent of a running command.
+    pub(crate) cli_agent_tools: Vec<i32>,
 }
 
 pub(crate) enum Root {
@@ -21,6 +23,9 @@ pub(crate) enum Root {
     Existing {
         id: String,
         history: Vec<api::Message>,
+        /// The other tasks the request carries: the client sends a subtask while a Subagent call
+        /// that no result answers names it.
+        subtasks: Vec<api::Task>,
     },
     /// The request carries tasks but none of them is a root.
     Missing,
@@ -56,9 +61,9 @@ impl Turn {
             .metadata
             .map(|metadata| metadata.conversation_id)
             .filter(|token| !token.is_empty());
-        let supported_tools = request
+        let (supported_tools, cli_agent_tools) = request
             .settings
-            .map(|settings| settings.supported_tools)
+            .map(|settings| (settings.supported_tools, settings.supported_cli_agent_tools))
             .unwrap_or_default();
         let tasks = request
             .task_context
@@ -73,6 +78,7 @@ impl Turn {
             root: root(tasks),
             input: turn_input(input_type, context),
             supported_tools,
+            cli_agent_tools,
         }
     }
 }
@@ -81,23 +87,18 @@ fn root(tasks: Vec<api::Task>) -> Root {
     if tasks.is_empty() {
         return Root::New;
     }
-    let task_count = tasks.len();
-    let Some(root) = tasks.into_iter().find(|task| {
+    let (roots, subtasks): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|task| {
         task.dependencies
             .as_ref()
             .is_none_or(|dependencies| dependencies.parent_task_id.is_empty())
-    }) else {
+    });
+    let Some(root) = roots.into_iter().next() else {
         return Root::Missing;
     };
-    if task_count > 1 {
-        log::debug!(
-            "Ignoring {} subtask(s); only the root task feeds the model",
-            task_count - 1
-        );
-    }
     Root::Existing {
         id: root.id,
         history: root.messages,
+        subtasks,
     }
 }
 
