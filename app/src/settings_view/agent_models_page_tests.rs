@@ -12,7 +12,9 @@ use crate::offline_ui;
 use crate::settings_view::custom_inference_modal::CustomEndpointModalAction;
 use crate::settings_view::keybindings::KeybindingChangedNotifier;
 use crate::settings_view::settings_page::FilteredPageType;
+use crate::settings_view::warp_agent_page::{self, WarpAgentPageAction};
 use crate::test_util::settings::initialize_settings_for_tests;
+use crate::workspaces::user_workspaces::UserWorkspaces;
 
 const LOCAL_URL: &str = "http://localhost:11434/v1";
 const PUBLIC_URL: &str = "https://models.example.invalid/v1";
@@ -77,13 +79,128 @@ fn local_endpoint_without_key() -> CustomEndpointModalEvent {
 #[test]
 fn search_keeps_one_row_and_the_page_title() {
     App::test((), |mut app| async move {
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
         init_app(&mut app);
         let page = add_page(&mut app);
 
         assert_eq!(search(&mut app, &page, "api keys"), (1, true));
         assert_eq!(search(&mut app, &page, "external agent"), (1, true));
         assert_eq!(search(&mut app, &page, "new conversations"), (1, true));
-        assert_eq!(search(&mut app, &page, ""), (2, true));
+        assert_eq!(search(&mut app, &page, "autodetect"), (1, true));
+        assert_eq!(search(&mut app, &page, "agent prompts terminal"), (1, true));
+        assert_eq!(search(&mut app, &page, ""), (3, true));
+    })
+}
+
+const AGENT_PROMPT_AUTODETECTION_LABEL: &str = "Autodetect agent prompts in terminal input";
+
+/// The text of the rows the page shows with no search.
+fn page_text(app: &mut App, page: &ViewHandle<AgentModelsPageView>) -> String {
+    page.update(app, |view, ctx| {
+        view.update_filter("", ctx);
+        let FilteredPageType::Uncategorized { widgets, .. } = view.page.get_filtered() else {
+            panic!("the page is a list of widgets");
+        };
+        widgets
+            .iter()
+            .filter_map(|widget| {
+                widget
+                    .render(view, Appearance::as_ref(ctx), ctx)
+                    .debug_text_content()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn agent_prompt_autodetection(app: &App) -> bool {
+    app.read(|ctx| AISettings::as_ref(ctx).is_nld_in_terminal_enabled(ctx))
+}
+
+#[test]
+fn the_agent_prompt_autodetection_toggle_is_shown_off_and_flips_the_setting() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        let text = page_text(&mut app, &page);
+        assert!(text.contains(AGENT_PROMPT_AUTODETECTION_LABEL), "{text}");
+        assert!(!agent_prompt_autodetection(&app));
+
+        let toggle = |app: &mut App| {
+            page.update(app, |view, ctx| {
+                view.handle_action(&AgentModelsPageAction::ToggleAgentPromptAutodetection, ctx);
+            });
+        };
+        toggle(&mut app);
+        assert!(agent_prompt_autodetection(&app));
+        toggle(&mut app);
+        assert!(!agent_prompt_autodetection(&app));
+    })
+}
+
+#[test]
+fn the_agent_prompt_autodetection_toggle_is_left_out_without_the_agent_view() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+
+        assert!(!page_text(&mut app, &page).contains(AGENT_PROMPT_AUTODETECTION_LABEL));
+        assert_eq!(search(&mut app, &page, "autodetect"), (0, true));
+    })
+}
+
+/// The command palette entries that toggle agent prompt autodetection.
+fn agent_prompt_autodetection_palette_entries(
+    app: &App,
+    window_id: WindowId,
+    view_id: warpui::EntityId,
+) -> Vec<String> {
+    app.read(|ctx| {
+        ctx.key_bindings_for_view(window_id, view_id)
+            .into_iter()
+            .filter(|binding| {
+                matches!(
+                    (**binding.action).as_any().downcast_ref::<SettingsAction>(),
+                    Some(SettingsAction::WarpAgent(
+                        WarpAgentPageAction::ToggleNLDInTerminal
+                    ))
+                )
+            })
+            .filter_map(|binding| binding.description)
+            .map(|description| {
+                description
+                    .in_context(DescriptionContext::Default)
+                    .to_owned()
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn the_palette_offers_to_enable_agent_prompt_autodetection_offline() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        init_app(&mut app);
+        app.add_singleton_model(UserWorkspaces::default_mock);
+        app.update(|ctx| {
+            ctx.set_editable_binding_filter(offline_ui::is_binding_allowed);
+            warp_agent_page::init_actions_from_parent_view(ctx, &id!("Workspace"), |action| action);
+        });
+        let (window_id, root) = app.add_window(WindowStyle::NotStealFocus, |_| WorkspaceContext);
+
+        assert_eq!(
+            agent_prompt_autodetection_palette_entries(&app, window_id, root.id()),
+            [
+                BindingDescription::new("Enable agent prompt autodetection in terminal input")
+                    .in_context(DescriptionContext::Default)
+                    .to_owned()
+            ]
+        );
     })
 }
 

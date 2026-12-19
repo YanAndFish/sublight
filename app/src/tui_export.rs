@@ -178,6 +178,7 @@ pub use crate::code_review::git_repo_model::{
 pub use crate::code_review::github_repo_model::GitHubRepoModel;
 pub use crate::completer::SessionContext;
 pub use crate::global_resource_handles::GlobalResourceHandlesProvider;
+pub use crate::offline_ui::allows_enabling_auto_approve;
 pub use crate::persistence::PersistenceWriter;
 pub use crate::persistence::model::ChargedUsageTotals;
 pub use crate::prefix::longest_common_prefix;
