@@ -71,8 +71,8 @@ use crate::ai::agent::{
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
-    ControllerHarness, controller_harness, conversation_status,
-    has_unfinished_actions, let_background_work_settle, record_statuses, settle,
+    ControllerHarness, controller_harness, conversation_status, has_unfinished_actions,
+    let_background_work_settle, record_statuses, settle,
 };
 use crate::ai::blocklist::{
     AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, FileReadResult,
@@ -4601,7 +4601,9 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
             "{statuses:?}"
         );
         with_conversation(&app, conversation_id, |conversation| {
-            let follow_up = conversation.latest_exchange().expect("the follow-up's exchange");
+            let follow_up = conversation
+                .latest_exchange()
+                .expect("the follow-up's exchange");
             assert!(
                 matches!(
                     follow_up.input.as_slice(),
@@ -4631,7 +4633,11 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
                     let is_cli = conversation
                         .get_task(&task_id)
                         .is_some_and(|task| task.is_cli_subagent());
-                    (task_id == *conversation.get_root_task_id(), is_cli, exchanges.len())
+                    (
+                        task_id == *conversation.get_root_task_id(),
+                        is_cli,
+                        exchanges.len(),
+                    )
                 })
                 .collect();
             assert_eq!(tasks, [(true, false, 2), (false, true, 1)]);

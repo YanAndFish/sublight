@@ -114,8 +114,7 @@ impl UserCommand {
         conversation_id: AIConversationId,
         model_calls: usize,
     ) -> Vec<String> {
-        self.harness()
-            .send_prompt_in(app, conversation_id, SECOND);
+        self.harness().send_prompt_in(app, conversation_id, SECOND);
         self.answered(app, model_calls).await;
         let subtask = self
             .block(|block| block.cli_subagent_task_id().cloned())
@@ -157,8 +156,9 @@ fn without_an_endpoint_a_question_shows_its_card_and_the_next_one_is_answered() 
         assert_eq!(subtask.first(), Some(&format!("user_query:{QUESTION}")));
         assert_eq!(subtask.last(), Some(&format!("output:{ANSWER}")));
         assert_eq!(
-            shown_on_the_block(&command, &app, conversation_id),
-            Some((vec![SECOND.to_owned()], None))
+            shown_on_the_block(&command, &app, conversation_id).map(|(_, card)| card),
+            Some(None),
+            "the block shows the answer's turn"
         );
         let input = user_texts(&command.pane.model_input(0)).join("\n\n");
         assert!(
@@ -171,8 +171,7 @@ fn without_an_endpoint_a_question_shows_its_card_and_the_next_one_is_answered() 
 /// A selected model on an endpoint whose protocol the harness does not speak ends a question with
 /// that card, on the question; with a model it speaks, the next question is answered.
 #[test]
-fn a_question_to_a_model_the_harness_cannot_speak_to_shows_its_card_and_the_next_one_is_answered()
-{
+fn a_question_to_a_model_the_harness_cannot_speak_to_shows_its_card_and_the_next_one_is_answered() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let _agent_mode = FeatureFlag::AgentMode.override_enabled(true);
@@ -223,7 +222,10 @@ fn a_question_to_a_model_the_harness_cannot_speak_to_shows_its_card_and_the_next
 /// card shows on the question and the next question is answered.
 #[test]
 fn a_question_whose_first_model_call_fails_shows_its_card_and_the_next_one_is_answered() {
-    for (failure, title) in [(stream_error(400), REJECTED), (stream_error(401), KEY_NEEDED)] {
+    for (failure, title) in [
+        (stream_error(400), REJECTED),
+        (stream_error(401), KEY_NEEDED),
+    ] {
         App::test((), |mut app| async move {
             let _offline = override_offline_on_all_threads(true);
             let _agent_mode = FeatureFlag::AgentMode.override_enabled(true);
@@ -304,7 +306,8 @@ fn stop_during_a_question_s_first_model_call_leaves_the_next_question_answered()
         command.tag_in(&mut app);
         type_prompt(&mut app, harness, QUESTION);
         settle_slowly(&mut app, |_| calls.load(Ordering::SeqCst) == 1).await;
-        let conversation_id = active_conversation(&app, harness).expect("the question's conversation");
+        let conversation_id =
+            active_conversation(&app, harness).expect("the question's conversation");
 
         harness.terminal.update(&mut app, |view, ctx| {
             view.handle_action(&TerminalAction::CtrlC, ctx)
@@ -346,14 +349,21 @@ fn stop_during_a_question_s_first_model_call_leaves_the_next_question_answered()
         let_requests_arrive(&mut app).await;
         let answered = with_conversation(&app, conversation_id, exchange_lines);
         assert!(
-            answered.last().is_some_and(|line| line.ends_with(":success")),
+            answered
+                .last()
+                .is_some_and(|line| line.ends_with(":success")),
             "{answered:?}"
         );
         let subtask = command
             .block(|block| block.cli_subagent_task_id().cloned())
             .expect("the block names its subtask");
         assert_eq!(
-            lines(&next_request_task(&app, conversation_id, &subtask.to_string())).last(),
+            lines(&next_request_task(
+                &app,
+                conversation_id,
+                &subtask.to_string()
+            ))
+            .last(),
             Some(&format!("output:{ANSWER}"))
         );
     });

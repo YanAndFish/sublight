@@ -675,7 +675,10 @@ fn after_a_refused_question_the_next_one_reaches_the_subagent_with_both() {
 
     assert_eq!(
         writes(&looking, &store.root().id),
-        [format!("subtask: query {SECOND}"), "subtask: read".to_owned()]
+        [
+            format!("subtask: query {SECOND}"),
+            "subtask: read".to_owned()
+        ]
     );
     assert_eq!(command_id, "blk-1");
     assert_eq!(

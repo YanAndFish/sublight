@@ -292,7 +292,8 @@ pub(crate) fn said_while_running(messages: &[String]) -> UserContent {
 
 /// The user message that records the questions the user asked a helper about `command` while it
 /// ran: `asked` in order, then what the helper's subtask left as it closed with `outcome`, the
-/// command's `result` and the helper's last message `summary`, which may be empty.
+/// command's `result` and the helper's last message `summary`, which is empty when the helper never
+/// answered, as when the questions were refused.
 pub(crate) fn asked_while_running(
     command: &str,
     asked: &[String],
@@ -323,6 +324,9 @@ pub(crate) fn asked_while_running(
         PayloadOutcome::Ended | PayloadOutcome::Gone => {
             "The helper's work ended there, before it could tell me how things turned out. Tell \
              me now, briefly."
+        }
+        PayloadOutcome::Unseen if summary.is_empty() => {
+            "The helper did not answer me. This is a record of what happened, not a request."
         }
         PayloadOutcome::Unseen => {
             "The helper has already answered me. This is a record of what happened, not a request."

@@ -316,8 +316,8 @@ impl Payload {
 /// tools the client declared for the main agent and for the CLI agent. A subtask opens only where
 /// the client can run its read, and one that the subagent takes over at once only where the client
 /// lets the subagent read the command too. A question about a command opens a subtask that the
-/// subagent answers at once; the caller refuses a question that the client
-/// [cannot have answered](answers_questions).
+/// subagent answers at once. The caller refuses a question that the client
+/// [cannot have answered](answers_questions); [`decide_refused`] says what a refused request does.
 ///
 /// With a subtask open: a result that saw the command end, or found it gone, closes the subtask. A
 /// prompt the client recorded under the root means the command is no longer watched, and closes
@@ -343,10 +343,7 @@ pub(crate) fn decide(
     let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
     let can_read = declares(api::ToolType::ReadShellCommandOutput);
     if let Input::New(items) = &input
-        && let Some(question) = items.iter().find_map(|item| match item {
-            NewInput::CommandQuestion(question) => Some(question),
-            NewInput::UserQuery(_) | NewInput::ToolCallResult { .. } => None,
-        })
+        && let Some(question) = question(items)
     {
         return Decision::Open(asked(question, now_ms));
     }
@@ -466,6 +463,23 @@ pub(crate) fn answers_questions(supported_tools: &[i32], cli_agent_tools: &[i32]
     declares(api::ToolType::Subagent)
         && declares(api::ToolType::ReadShellCommandOutput)
         && cli::can_read(cli_agent_tools)
+}
+
+/// What a request the harness refuses at `now`, with the new inputs `items`, does about a command.
+/// A question still opens its subtask, where the client recorded it and keeps the card, so the
+/// command stays watched and the next prompt about it reaches that subtask. Any other refused
+/// request does nothing about a command.
+pub(crate) fn decide_refused(items: &[NewInput], now: SystemTime) -> Decision {
+    question(items).map_or(Decision::Nothing, |question| {
+        Decision::Open(asked(question, server_data::to_millis(now)))
+    })
+}
+
+fn question(items: &[NewInput]) -> Option<&CommandQuestion> {
+    items.iter().find_map(|item| match item {
+        NewInput::CommandQuestion(question) => Some(question.as_ref()),
+        NewInput::UserQuery(_) | NewInput::ToolCallResult { .. } => None,
+    })
 }
 
 /// The subtask to open, at `now_ms`, for the command `question` asks about. The subagent answers

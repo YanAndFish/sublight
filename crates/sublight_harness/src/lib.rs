@@ -538,7 +538,7 @@ enum Next {
 }
 
 /// Whether the harness answers a request or refuses it. A refused request only writes its inputs
-/// back.
+/// back, a question included: it still opens the subtask the client recorded it in.
 #[derive(Clone, Copy)]
 enum Reply {
     Answer,
@@ -580,7 +580,8 @@ struct DeclaredTools<'a> {
 }
 
 /// The actions that write the request's inputs back and carry out what the request does about a
-/// command that runs on (see [`command_session::decide`]), and what the stream does after them.
+/// command that runs on (see [`command_session::decide`]), and what the stream does after them. A
+/// question the client cannot have answered is refused after the same actions as a refused request.
 ///
 /// Each input goes back to the task the client recorded it under: with a subtask open, the results
 /// of its calls and the prompts the client recorded under it go to the subtask, a question about a
@@ -641,15 +642,18 @@ fn prepare(
     let asks = items
         .iter()
         .any(|item| matches!(item, NewInput::CommandQuestion(_)));
-    if asks && !command_session::answers_questions(declared.main, declared.cli_agent) {
-        log::debug!(
-            "Refusing a question about a command: the client runs no subagent to answer it"
-        );
-        return (
-            actions,
-            Err(Refusal::UnsupportedInput("cli_agent_user_query")),
-        );
-    }
+    let refusal = (asks && !command_session::answers_questions(declared.main, declared.cli_agent))
+        .then(|| {
+            log::debug!(
+                "Refusing a question about a command: the client runs no subagent to answer it"
+            );
+            Refusal::UnsupportedInput("cli_agent_user_query")
+        });
+    let reply = if refusal.is_some() {
+        Reply::Refuse
+    } else {
+        reply
+    };
     let mut session = CommandSession::find(&history, subtasks);
     let decision = match reply {
         Reply::Answer => command_session::decide(
@@ -664,7 +668,7 @@ fn prepare(
             declared.main,
             declared.cli_agent,
         ),
-        Reply::Refuse => Decision::Nothing,
+        Reply::Refuse => command_session::decide_refused(&items, env.clock.now()),
     };
     let mut answered: HashSet<String> = items
         .iter()
@@ -678,7 +682,7 @@ fn prepare(
     if resume && let Some(session) = &session {
         answered.extend(session.unanswered_hand_overs());
     }
-    // A question goes to the subtask it opens; a refused request records none.
+    // A question goes to the subtask it opens.
     let (asked, items): (Vec<_>, Vec<_>) = items
         .into_iter()
         .partition(|item| matches!(item, NewInput::CommandQuestion(_)));
@@ -753,6 +757,9 @@ fn prepare(
         }
         (Decision::HandToSubagent, Some(session)) => Next::CallSubagent(Box::new(session)),
     };
+    if let Some(refusal) = refusal {
+        return (actions, Err(refusal));
+    }
     let shell = session_shell(context.as_deref(), &history);
     (
         actions,
