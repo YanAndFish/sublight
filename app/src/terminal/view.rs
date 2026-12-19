@@ -20573,12 +20573,17 @@ impl TerminalView {
             return;
         }
 
+        let switches_input_to_agent =
+            crate::offline_ui::ask_switches_input_to_agent(self.view_id, ctx);
         self.ai_input_model.update(ctx, |ai_input, ctx| {
             ai_input.set_input_type(
                 InputType::AI,
                 Some(InputTypeAutoDetectionSource::AskAi),
                 ctx,
             );
+            if switches_input_to_agent && !ai_input.is_ai_input_enabled() {
+                ai_input.enable_autodetection(InputType::AI, ctx);
+            }
         });
 
         if !context_block_indices.is_empty() {
