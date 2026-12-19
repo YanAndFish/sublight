@@ -91,8 +91,8 @@ fn past_its_time_the_subagent_writes_to_the_command_and_the_command_s_end_closes
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == watched.block_id
-                        && input.as_ref() == b"y"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"y\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
@@ -318,8 +318,8 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == launched.block_id
-                        && input.as_ref() == b"print(2 + 2)"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"print(2 + 2)\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
