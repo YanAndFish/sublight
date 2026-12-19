@@ -44,8 +44,8 @@ use crate::test_util::terminal::add_window_with_terminal;
 const EXTERNAL_AGENT_CARD: &str = "Local agent not found";
 /// The card of a turn the harness was asked to run with no endpoint configured.
 const NO_ENDPOINT_CARD: &str = "No model endpoint";
-/// The card of a request the harness does not take.
-const UNSUPPORTED_CARD: &str = "Not supported yet";
+/// The card of a summary request for a conversation that holds no prompt.
+const NOTHING_TO_COMPACT_CARD: &str = "Nothing to compact";
 /// The card of a retry that the external agent has no unanswered prompt for.
 const NOTHING_TO_RETRY_CARD: &str = "Nothing to retry";
 /// The card of a harness turn whose endpoint accepts no connections.
@@ -194,7 +194,7 @@ fn add_endpoint(app: &mut App, pane: &Pane, url: String) {
                 name: "Local endpoint".to_owned(),
                 url,
                 api_key: String::new(),
-                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()))],
+                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()), None)],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
             ctx,
@@ -475,12 +475,14 @@ fn latest_query(id: AIConversationId, ctx: &AppContext) -> (String, bool) {
     }
 }
 
+/// Offline, a prompt sent while a command of the user's runs asks about the command where the
+/// harness answers, and reaches the external agent as a plain prompt. Without an endpoint the
+/// harness refuses the question with its card, which stays on the question's turn.
 #[test]
-fn a_prompt_sent_offline_while_a_command_runs_is_a_plain_prompt() {
+fn a_prompt_sent_offline_while_a_command_runs_asks_about_it_only_where_the_harness_answers() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let pane = Pane::new(&mut app);
-        set_engine(&mut app, AgentEngine::DirectModel);
         pane.harness.update_controller(&mut app, |controller, _| {
             controller
                 .terminal_model
@@ -488,22 +490,34 @@ fn a_prompt_sent_offline_while_a_command_runs_is_a_plain_prompt() {
                 .simulate_long_running_block("npm run dev", "listening on 3000");
         });
 
-        let id = pane.prompt_new_conversation(&mut app, "what is it doing");
+        set_engine(&mut app, AgentEngine::DirectModel);
+        let asked = pane.prompt_new_conversation(&mut app, "what is it doing");
         app.read(|ctx| {
             assert_eq!(
-                latest_query(id, ctx),
-                ("what is it doing".to_owned(), false)
+                latest_query(asked, ctx),
+                ("what is it doing".to_owned(), true)
             );
-            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
         });
-        assert_eq!(card_of_turn(&app, id, 1).await, NO_ENDPOINT_CARD);
-
-        pane.prompt(&mut app, id, "and now");
+        wait_until(&app, "the question's turn ends with a card", |ctx| {
+            conversation(asked, ctx).status() == &ConversationStatus::Error
+                && card(asked, ctx).is_some()
+        })
+        .await;
         app.read(|ctx| {
-            assert_eq!(latest_query(id, ctx), ("and now".to_owned(), false));
-            assert_eq!(task_count(id, ctx), 1, "no subtask for the command");
+            assert_eq!(
+                latest_query(asked, ctx),
+                ("what is it doing".to_owned(), true)
+            );
+            assert_eq!(card(asked, ctx).as_deref(), Some(NO_ENDPOINT_CARD));
         });
-        assert_eq!(card_of_turn(&app, id, 2).await, NO_ENDPOINT_CARD);
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        let plain = pane.prompt_new_conversation(&mut app, "and now");
+        app.read(|ctx| {
+            assert_eq!(latest_query(plain, ctx), ("and now".to_owned(), false));
+            assert_eq!(task_count(plain, ctx), 1, "no subtask for the command");
+        });
+        assert_eq!(card_of_turn(&app, plain, 1).await, EXTERNAL_AGENT_CARD);
     });
 }
 
@@ -594,7 +608,7 @@ fn held_endpoint(
 }
 
 #[test]
-fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card() {
+fn the_harness_answers_through_the_entry_points_and_has_nothing_to_compact_in_a_new_conversation() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
@@ -657,11 +671,13 @@ fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card(
         }
 
         pane.prompt(&mut app, id, "/compact");
+        // Sent this way the summary request opens a conversation of its own, which holds nothing to
+        // summarize.
         let surface = pane.harness.terminal_id();
         wait_until(&app, "the summary request ends with a card", |ctx| {
             BlocklistAIHistoryModel::as_ref(ctx)
                 .active_conversation_id(surface)
-                .is_some_and(|active| card(active, ctx).as_deref() == Some(UNSUPPORTED_CARD))
+                .is_some_and(|active| card(active, ctx).as_deref() == Some(NOTHING_TO_COMPACT_CARD))
         })
         .await;
         assert_eq!(

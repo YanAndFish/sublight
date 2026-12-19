@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
 
 use api::client_action::Action;
+use api::message::Message as Kind;
+use api::message::tool_call::Tool;
 use api::request::settings::custom_model_providers::{
     CustomEndpointSchema, CustomModel, CustomModelProvider,
 };
@@ -22,7 +24,7 @@ use prost::Message as _;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
-use crate::endpoint::{ResolvedEndpoint, take_selected};
+use crate::endpoint::{Endpoints, take_selected};
 use crate::server_data::{ModelCall, ServerData};
 use crate::{
     Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
@@ -66,6 +68,9 @@ pub(crate) const BASE_URL: &str = "http://127.0.0.1:8123/v1";
 pub(crate) const MODEL: &str = "test-model";
 pub(crate) const CONFIG_KEY: &str = "config-key-1";
 pub(crate) const PRODUCT: &str = "TestProduct";
+/// The body of a 400 that refuses an input as too long for the model's context.
+pub(crate) const OVERFLOW: &str =
+    r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#;
 
 #[derive(Clone)]
 pub(crate) enum Canned {
@@ -136,6 +141,8 @@ pub(crate) struct FakeTransport {
     requests: Mutex<Vec<HttpRequest>>,
     open_bodies: Arc<AtomicUsize>,
     dropped_bodies: Arc<AtomicUsize>,
+    /// The longest body, in bytes, that is not refused as too long for the model's context.
+    longest_body: AtomicUsize,
 }
 
 impl FakeTransport {
@@ -146,7 +153,14 @@ impl FakeTransport {
             requests: Mutex::default(),
             open_bodies: Arc::default(),
             dropped_bodies: Arc::default(),
+            longest_body: AtomicUsize::new(usize::MAX),
         })
+    }
+
+    /// From now on, answers each request whose body is longer than `bytes` with a 400 that
+    /// refuses it as too long for the model's context, without taking a canned response.
+    pub(crate) fn refuse_over(&self, bytes: usize) {
+        self.longest_body.store(bytes, Ordering::SeqCst);
     }
 
     pub(crate) fn requests(&self) -> Vec<HttpRequest> {
@@ -181,13 +195,17 @@ impl Drop for DropFlag {
 #[async_trait]
 impl Transport for FakeTransport {
     async fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let too_long = request.body.len() > self.longest_body.load(Ordering::SeqCst);
         self.requests.lock().unwrap().push(request);
-        let canned = self
-            .canned
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("the test canned a response for every request");
+        let canned = if too_long {
+            Canned::status(400, OVERFLOW)
+        } else {
+            self.canned
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the test canned a response for every request")
+        };
         match canned {
             Canned::Error(error) => Err(error),
             Canned::Hang => futures::future::pending().await,
@@ -313,6 +331,7 @@ pub(crate) struct Harness {
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) ids: Arc<CountingIds>,
     pub(crate) settings_url: Option<String>,
+    pub(crate) auto_compact_tokens: Option<u32>,
 }
 
 impl Harness {
@@ -323,6 +342,7 @@ impl Harness {
             clock,
             ids: Arc::default(),
             settings_url: Some("app://settings/models".to_owned()),
+            auto_compact_tokens: None,
         }
     }
 
@@ -335,6 +355,7 @@ impl Harness {
             user_agent: "test-agent/1.0".to_owned(),
             settings_url: self.settings_url.clone(),
             splitter: Arc::new(FakeSplitter),
+            auto_compact_tokens: self.auto_compact_tokens,
         }
     }
 
@@ -347,9 +368,9 @@ impl Harness {
     pub(crate) fn run_with(
         &self,
         request: api::Request,
-        endpoint: ResolvedEndpoint,
+        endpoints: Endpoints,
     ) -> Vec<api::ResponseEvent> {
-        collect(crate::run(request, endpoint, self.env()))
+        collect(crate::run(request, endpoints, self.env()))
     }
 }
 
@@ -438,6 +459,18 @@ pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canne
 pub(crate) fn declaring(mut request: api::Request, tools: &[api::ToolType]) -> api::Request {
     request.settings.get_or_insert_default().supported_tools =
         tools.iter().map(|tool| *tool as i32).collect();
+    request
+}
+
+/// `request` with the client declaring `tools` for the CLI agent.
+pub(crate) fn declaring_for_cli_agent(
+    mut request: api::Request,
+    tools: &[api::ToolType],
+) -> api::Request {
+    request
+        .settings
+        .get_or_insert_default()
+        .supported_cli_agent_tools = tools.iter().map(|tool| *tool as i32).collect();
     request
 }
 
@@ -826,6 +859,11 @@ impl Store {
                         task.dependencies.is_some() || self.tasks.is_empty(),
                         "a second root CreateTask deletes the root task"
                     );
+                    assert!(
+                        task.dependencies.is_none() || self.pointed_to().contains(&task.id),
+                        "a subtask is created after the Subagent call that names it, or the \
+                         client never makes it a subagent"
+                    );
                     self.checkpoint(&mut transaction, &task.id);
                     self.tasks.push(task);
                 }
@@ -896,12 +934,56 @@ impl Store {
         &self.tasks[0]
     }
 
+    /// The subtask created last.
+    pub(crate) fn subtask(&self) -> &api::Task {
+        self.tasks
+            .iter()
+            .skip(1)
+            .last()
+            .expect("a subtask was created")
+    }
+
+    /// The request the client sends with `input`: the root, and each subtask while a Subagent call
+    /// in the root that no result answers names it.
     pub(crate) fn request(&self, input: api::request::Input) -> api::Request {
-        request(
-            self.tasks.clone(),
-            self.token.as_deref().unwrap_or_default(),
-            input,
-        )
+        let open = self.pointed_to();
+        let tasks = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, task)| *index == 0 || open.contains(&task.id))
+            .map(|(_, task)| task.clone())
+            .collect();
+        request(tasks, self.token.as_deref().unwrap_or_default(), input)
+    }
+
+    /// The tasks that a Subagent call in the root names while no result answers it.
+    fn pointed_to(&self) -> Vec<String> {
+        let Some(root) = self.tasks.first() else {
+            return Vec::new();
+        };
+        let answered: Vec<_> = root
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let Some(Kind::ToolCallResult(result)) = &message.message else {
+                    return None;
+                };
+                Some(result.tool_call_id.as_str())
+            })
+            .collect();
+        root.messages
+            .iter()
+            .filter_map(|message| {
+                let Some(Kind::ToolCall(call)) = &message.message else {
+                    return None;
+                };
+                let Some(Tool::Subagent(subagent)) = &call.tool else {
+                    return None;
+                };
+                (!answered.contains(&call.tool_call_id.as_str())).then(|| subagent.task_id.clone())
+            })
+            .collect()
     }
 
     /// The store as a restart restores it: every task through its persisted encoding.

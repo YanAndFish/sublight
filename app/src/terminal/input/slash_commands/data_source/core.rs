@@ -69,6 +69,7 @@ pub struct CommonCommandGates {
     is_cloud_handoff_enabled: bool,
     has_default_host: bool,
     is_cli_agent_input: bool,
+    hidden_in_pane: Vec<&'static str>,
 }
 
 /// Subscribe a concrete surface data source to dependencies that affect both GUI and TUI command
@@ -101,6 +102,7 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
             AISettingsChangedEvent::IsAnyAIEnabled { .. }
                 | AISettingsChangedEvent::ShouldForceDisableCloudHandoff { .. }
                 | AISettingsChangedEvent::AIAutoDetectionEnabled { .. }
+                | AISettingsChangedEvent::AgentEngine { .. }
         ) {
             recompute_active_commands(me, ctx);
         }
@@ -430,6 +432,9 @@ pub trait SlashCommandDataSource {
         if command.name == commands::HOST.name && !gates.has_default_host {
             return false;
         }
+        if gates.hidden_in_pane.contains(&command.name) {
+            return false;
+        }
         // When CLI agent input is open, restrict to the explicit allowlist.
         if gates.is_cli_agent_input && !CLI_AGENT_INPUT_ALLOWED_COMMANDS.contains(&command.name) {
             return false;
@@ -453,6 +458,7 @@ pub trait SlashCommandDataSource {
             is_cloud_handoff_enabled: ai_settings.is_cloud_handoff_enabled(ctx),
             has_default_host,
             is_cli_agent_input: self.is_cli_agent_input_open(ctx),
+            hidden_in_pane: offline_ui::slash_commands_hidden_in_pane(self.terminal_view_id(), ctx),
         }
     }
 

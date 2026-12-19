@@ -9,18 +9,27 @@ use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserContent};
+use crate::command_session::PayloadOutcome;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
+const CLI_SUBAGENT_TEMPLATE: &str = include_str!("cli_subagent.md");
+const COMPACTION_PROMPT: &str = include_str!("compaction.md");
+
+/// Opens the user message that stands in for the history a summary replaced.
+const SUMMARY_HEADER: &str = "Summary of the earlier conversation\n\nThe messages before this \
+     point were replaced by the summary below. The user still sees the whole conversation, so do \
+     not mention that it was summarized.";
 
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
 /// them.
-const HARNESS_TAGS: [&str; 5] = [
+const HARNESS_TAGS: [&str; 6] = [
     "system-reminder",
     "environment",
     "attached_command",
     "selected_text",
     "attached_files",
+    "running_command",
 ];
 
 /// Follows an answer that was cut off, when the model is called again on that history.
@@ -37,11 +46,47 @@ pub(crate) struct PromptValues<'a> {
 }
 
 pub(crate) fn system_prompt(values: &PromptValues) -> String {
-    render(SYSTEM_TEMPLATE, |slot| match slot {
+    render(SYSTEM_TEMPLATE, |slot| fill(values, slot))
+}
+
+/// The system prompt of the subagent that looks after a running command.
+pub(crate) fn cli_subagent_prompt(values: &PromptValues) -> String {
+    render(CLI_SUBAGENT_TEMPLATE, |slot| fill(values, slot))
+}
+
+/// The user message that asks the model for a summary of the conversation before it, with what the
+/// user asked for in particular when `instructions` holds anything.
+pub(crate) fn compaction_prompt(instructions: &str) -> String {
+    let prompt = COMPACTION_PROMPT.trim();
+    match instructions.trim() {
+        "" => prompt.to_owned(),
+        instructions => format!(
+            "{prompt}{PART_SEPARATOR}The user asked for this in particular: {}",
+            escape_harness_tags(instructions)
+        ),
+    }
+}
+
+/// The user message that stands in for the history `summary` replaced, with the environment
+/// `context` records, as a first query carries it.
+pub(crate) fn summary_message(summary: &str, context: Option<&api::InputContext>) -> UserContent {
+    let mut message = format!(
+        "{SUMMARY_HEADER}{PART_SEPARATOR}{}",
+        escape_harness_tags(summary.trim())
+    );
+    if let Some(environment) = context.and_then(environment_message) {
+        message.push_str(PART_SEPARATOR);
+        message.push_str(&environment);
+    }
+    message.into()
+}
+
+fn fill<'a>(values: &PromptValues<'a>, slot: &str) -> Option<&'a str> {
+    match slot {
         "product_name" => Some(values.product_name),
         "model_name" => Some(values.model_name),
         _ => None,
-    })
+    }
 }
 
 /// Fills `{{slot}}` placeholders. `value` returns `None` for a slot it does not know, which stays
@@ -262,6 +307,66 @@ pub(crate) fn images_message(images: Vec<(String, Image)>) -> UserContent {
         content.push_image(image);
     }
     content
+}
+
+/// The user message with what the user said to the command's watcher while a command ran, after
+/// the result of the call that ran it. The watcher passed it on without an answer, so the model
+/// answers it now.
+pub(crate) fn said_while_running(messages: &[String]) -> UserContent {
+    let said: Vec<_> = messages
+        .iter()
+        .map(|message| escape_harness_tags(message))
+        .collect();
+    UserContent::from(format!(
+        "While that command was running, I said:\n\n{}",
+        said.join(PART_SEPARATOR)
+    ))
+}
+
+/// The user message that records the questions the user asked a helper about `command` while it
+/// ran: `asked` in order, then what the helper's subtask left as it closed with `outcome`, the
+/// command's `result` and the helper's last message `summary`, which is empty when the helper never
+/// answered, as when the questions were refused.
+pub(crate) fn asked_while_running(
+    command: &str,
+    asked: &[String],
+    result: &str,
+    summary: &str,
+    outcome: &PayloadOutcome,
+) -> UserContent {
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|message| escape_harness_tags(message))
+        .collect();
+    let mut text = format!(
+        "I was running this command in the terminal and asked a helper agent about it while it \
+         ran:\n\n<running_command>\nCommand: {}\n</running_command>\n\n\
+         What I asked the helper, in order:\n\n{}\n\n{}",
+        escape_harness_tags(command),
+        asked.join(PART_SEPARATOR),
+        escape_harness_tags(result)
+    );
+    if !summary.is_empty() {
+        let _ = write!(
+            text,
+            "\n\nThe helper's last message to me:\n\n{}",
+            escape_harness_tags(summary)
+        );
+    }
+    let closing = match outcome {
+        PayloadOutcome::Ended | PayloadOutcome::Gone => {
+            "The helper's work ended there, before it could tell me how things turned out. Tell \
+             me now, briefly."
+        }
+        PayloadOutcome::Unseen if summary.is_empty() => {
+            "The helper did not answer me. This is a record of what happened, not a request."
+        }
+        PayloadOutcome::Unseen => {
+            "The helper has already answered me. This is a record of what happened, not a request."
+        }
+    };
+    let _ = write!(text, "\n\n{closing}");
+    UserContent::from(text)
 }
 
 fn push_command(

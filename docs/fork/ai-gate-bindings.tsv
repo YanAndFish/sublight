@@ -1,5 +1,5 @@
 file	line	binding	source	verdict	note
-app/src/settings_view/agent_models_page.rs	86	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Agent engine choice (FixedBinding::empty per AgentEngine); registered only offline, each entry listed while the other engine is selected.
+app/src/settings_view/agent_models_page.rs	89	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Agent engine choice (FixedBinding::empty per AgentEngine); registered only offline, each entry listed while the other engine is selected.
 app/src/settings_view/agent_profiles_page.rs	1858	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Palette toggle; suffix 'model picker in prompt' in HIDDEN_TOGGLE_SUFFIXES. Keep: the picker lists server models.
 app/src/settings_view/agent_profiles_page.rs	1872	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
 app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
@@ -20,8 +20,8 @@ app/src/settings_view/warp_agent_page.rs	315	let ai_context	let ai_context = con
 app/src/settings_view/warp_agent_page.rs	340	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	hidden	Orchestration message display mode bindings are not registered offline (d).
 app/src/settings_view/warp_agent_page.rs	369	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Prompt submission mode (interrupt/steer/queue) works with the local agent (steering supported). The LRC submission entries in the same block are inert offline (the local agent never runs a command in the PTY) but harmless.
 app/src/settings_view/warp_agent_page.rs	471	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'voice input' in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/warp_agent_page.rs	491	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c); the footer is off offline.
-app/src/settings_view/warp_agent_page.rs	494	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c); the footer is off offline.
+app/src/settings_view/warp_agent_page.rs	491	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
+app/src/settings_view/warp_agent_page.rs	494	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
 app/src/settings_view/warp_agent_page.rs	510	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix in HIDDEN_TOGGLE_SUFFIXES (c).
 app/src/settings_view/warp_agent_page.rs	524	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
 app/src/settings_view/warp_agent_page.rs	527	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).

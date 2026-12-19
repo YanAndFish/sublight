@@ -102,6 +102,7 @@ pub enum SlashCommandKind {
     Plan,
     Orchestrate,
     Compact,
+    AutoCompact,
     CompactAnd,
     Queue,
     ForkAndCompact,

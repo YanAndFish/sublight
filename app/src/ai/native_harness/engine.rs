@@ -1,8 +1,6 @@
 //! Which engine answers an Agent conversation: the in-process harness calling the user's model
 //! endpoint, or the external agent.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use serde::{Deserialize, Serialize};
 use settings::{SupportedPlatforms, SyncToCloud};
 use strum_macros::EnumIter;
@@ -105,74 +103,6 @@ pub(crate) fn engine_for_pane(
         shown_here.then_some(conversation)
     });
     engine_for(conversation, &SessionLinks::in_app_state(), ctx)
-}
-
-/// The setting as last seen by [`mirror_engine_setting`].
-static SETTING_IS_EXTERNAL_AGENT: AtomicBool = AtomicBool::new(false);
-
-/// The engine setting, for code that has no `AppContext` to read it from.
-pub(crate) fn engine_setting() -> AgentEngine {
-    #[cfg(test)]
-    if let Some(engine) = test_override::get() {
-        return engine;
-    }
-    if SETTING_IS_EXTERNAL_AGENT.load(Ordering::Relaxed) {
-        AgentEngine::ExternalAgent
-    } else {
-        AgentEngine::DirectModel
-    }
-}
-
-/// Keeps [`engine_setting`] in step with the setting from now on.
-pub(crate) fn mirror_engine_setting(ctx: &mut AppContext) {
-    fn store(engine: AgentEngine) {
-        SETTING_IS_EXTERNAL_AGENT.store(engine == AgentEngine::ExternalAgent, Ordering::Relaxed);
-    }
-    store(AISettings::as_ref(ctx).agent_engine);
-    ctx.subscribe_to_model(&AISettings::handle(ctx), |settings, event, ctx| {
-        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
-            store(settings.as_ref(ctx).agent_engine);
-        }
-    });
-}
-
-/// Overrides [`engine_setting`] on the current thread until the returned guard is dropped.
-#[cfg(test)]
-pub(crate) fn override_engine_setting(engine: AgentEngine) -> test_override::Guard {
-    test_override::set(engine)
-}
-
-#[cfg(test)]
-pub(crate) mod test_override {
-    use std::cell::Cell;
-
-    use super::AgentEngine;
-
-    thread_local! {
-        static OVERRIDE: Cell<Option<AgentEngine>> = const { Cell::new(None) };
-    }
-
-    pub(super) fn get() -> Option<AgentEngine> {
-        OVERRIDE.get()
-    }
-
-    pub(super) fn set(engine: AgentEngine) -> Guard {
-        Guard {
-            previous: OVERRIDE.replace(Some(engine)),
-        }
-    }
-
-    /// Restores the previous override when dropped.
-    #[must_use]
-    pub(crate) struct Guard {
-        previous: Option<AgentEngine>,
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            OVERRIDE.set(self.previous);
-        }
-    }
 }
 
 #[cfg(test)]

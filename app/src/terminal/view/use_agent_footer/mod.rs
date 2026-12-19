@@ -25,7 +25,6 @@ use std::time::Duration;
 use parking_lot::FairMutex;
 use pathfinder_color::ColorU;
 use warp_core::features::FeatureFlag;
-use warp_core::offline::is_offline;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::settings::Setting;
 use warp_core::ui::appearance::Appearance;
@@ -333,7 +332,9 @@ impl TerminalView {
         }
 
         // All other footer variants require the global AI setting to be on.
-        if !ai_settings.is_any_ai_enabled(app) || is_offline() {
+        if !ai_settings.is_any_ai_enabled(app)
+            || !crate::offline_ui::offers_use_agent_footer(active_block, self.view_id, app)
+        {
             return false;
         }
 
