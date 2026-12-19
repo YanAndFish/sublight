@@ -462,6 +462,7 @@ fn offline_the_subagent_calls_the_pane_s_model_when_none_was_chosen_for_it() {
                         FIRST_MODEL.to_owned(),
                         None,
                         Some(FIRST_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
