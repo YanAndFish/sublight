@@ -259,9 +259,13 @@ impl Watched {
 
     /// As [`Self::start`], in `pane`, whose script begins with the call that runs the command.
     async fn start_in(app: &mut App, pane: HarnessPane) -> Self {
-        let launched =
-            Launched::start_in(app, pane, ("npm run dev", "listening on 3000"), |_, _, _| {})
-                .await;
+        let launched = Launched::start_in(
+            app,
+            pane,
+            ("npm run dev", "listening on 3000"),
+            |_, _, _| {},
+        )
+        .await;
         Self::watching(app, launched).await
     }
 

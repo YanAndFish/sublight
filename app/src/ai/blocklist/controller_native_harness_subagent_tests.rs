@@ -447,7 +447,10 @@ fn offline_the_subagent_calls_the_pane_s_model_when_none_was_chosen_for_it() {
             .create();
         let pane = HarnessPane::without_endpoint(
             &mut app,
-            vec![runs_the_command(SHORT_RUN_ARGUMENTS), chat_answer(&[SUMMARY])],
+            vec![
+                runs_the_command(SHORT_RUN_ARGUMENTS),
+                chat_answer(&[SUMMARY]),
+            ],
         );
         app.update(|ctx| {
             custom_endpoints::add(

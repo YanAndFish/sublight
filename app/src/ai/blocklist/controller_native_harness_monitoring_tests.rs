@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
-use crate::terminal::view::queued_prompts_panel::{QueuedPromptsPanelAction, queue_row_position_id};
+use crate::terminal::view::queued_prompts_panel::{
+    QueuedPromptsPanelAction, queue_row_position_id,
+};
 use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 
 /// A command the model expects to take two seconds, so the first read of its subtask ends at the
