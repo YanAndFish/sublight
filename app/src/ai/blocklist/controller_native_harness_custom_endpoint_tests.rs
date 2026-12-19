@@ -26,6 +26,7 @@ use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, controller_harn
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::ai::native_harness::engine::AgentEngine;
 use crate::auth::AuthStateProvider;
 use crate::settings::{AISettings, CustomEndpoints, init_and_register_user_preferences};
 use crate::workspaces::user_workspaces::{TeamlessScopeForTest, UserWorkspaces};
@@ -283,6 +284,96 @@ fn offline_a_profile_that_names_a_server_model_is_reset_when_the_endpoints_chang
         add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
         assert_eq!(profile_base_model(&app), None);
         assert_eq!(request_params(&mut app, &pane).model.as_str(), CONFIG_KEY);
+    });
+}
+
+const SECOND_URL: &str = "https://second.example.invalid/v1";
+const SECOND_CONFIG_KEY: &str = "00000000-0000-4000-8000-00000000c0d2";
+const THIRD_URL: &str = "https://third.example.invalid/v1";
+const THIRD_CONFIG_KEY: &str = "00000000-0000-4000-8000-00000000c0d3";
+
+/// A pane with two endpoints, the conversation's model on the second, and no model chosen for the
+/// CLI agent.
+fn pane_on_the_second_of_two_endpoints(app: &mut App) -> ControllerHarness {
+    let pane = logged_out_pane(app);
+    add_endpoint(app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+    add_endpoint(app, SECOND_URL, SECOND_CONFIG_KEY).expect("a valid endpoint is saved");
+    select_model(app, &pane, SECOND_CONFIG_KEY);
+    pane
+}
+
+/// Chooses `id` for the CLI agent, as the model selector's "Full Terminal Use" tab does.
+fn choose_cli_agent_model(app: &mut App, harness: &ControllerHarness, id: &str) {
+    let terminal_id = harness.terminal_id();
+    AIExecutionProfilesModel::handle(&*app).update(app, |profiles, ctx| {
+        let profile_id = profiles.active_profile(Some(terminal_id), ctx).id().clone();
+        profiles.set_cli_agent_model(&profile_id, Some(LLMId::from(id)), ctx);
+    });
+}
+
+#[test]
+fn offline_the_cli_agent_model_is_the_pane_s_base_model_when_none_was_chosen() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = pane_on_the_second_of_two_endpoints(&mut app);
+
+        let params = request_params(&mut app, &pane);
+        assert_eq!(params.model.as_str(), SECOND_CONFIG_KEY);
+        assert_eq!(params.cli_agent_model.as_str(), SECOND_CONFIG_KEY);
+    });
+}
+
+#[test]
+fn offline_a_cli_agent_model_the_user_chose_is_kept() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = pane_on_the_second_of_two_endpoints(&mut app);
+        add_endpoint(&mut app, THIRD_URL, THIRD_CONFIG_KEY).expect("a valid endpoint is saved");
+
+        choose_cli_agent_model(&mut app, &pane, THIRD_CONFIG_KEY);
+        assert_eq!(
+            request_params(&mut app, &pane).cli_agent_model.as_str(),
+            THIRD_CONFIG_KEY
+        );
+    });
+}
+
+#[test]
+fn offline_a_chosen_cli_agent_model_whose_endpoint_is_removed_gives_way_to_the_base_model() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = pane_on_the_second_of_two_endpoints(&mut app);
+        let third =
+            add_endpoint(&mut app, THIRD_URL, THIRD_CONFIG_KEY).expect("a valid endpoint is saved");
+        choose_cli_agent_model(&mut app, &pane, THIRD_CONFIG_KEY);
+
+        app.update(|ctx| custom_endpoints::remove(third, ctx))
+            .expect("the endpoint is removed");
+        assert_eq!(
+            request_params(&mut app, &pane).cli_agent_model.as_str(),
+            SECOND_CONFIG_KEY
+        );
+    });
+}
+
+/// The external agent picks its own models; the slot keeps the first model of the list, as
+/// upstream does.
+#[test]
+fn offline_a_pane_the_external_agent_answers_keeps_the_first_model_for_the_cli_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = pane_on_the_second_of_two_endpoints(&mut app);
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings
+                .agent_engine
+                .set_value(AgentEngine::ExternalAgent, ctx)
+                .expect("the setting is written");
+        });
+
+        assert_eq!(
+            request_params(&mut app, &pane).cli_agent_model.as_str(),
+            CONFIG_KEY
+        );
     });
 }
 
