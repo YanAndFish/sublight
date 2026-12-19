@@ -346,6 +346,12 @@ PR #29 合入 `main` 之后，用户对整个第 2 步做了一次复审。复�
 
 这一轮不修、保持记录的三处：代等长命令中途重启再续接之后，那一轮在界面上显示成"已取消"；上游的流钩子不认事务回滚；TUI 里新对话的待发状态可能显示成自动批准。
 
+**后两处已修（2026-12-18，分支 `fix/m4-recorded-leftovers`，合入第 3 步的步骤分支），代码完成，未实机。** 第一处随第 3 步的子任务生命周期一起处理。
+
+- **流钩子与回滚。** 被撤回的一轮（harness 用 `RollbackTransaction` 撤回的回答和思考）原先仍会触发用户配置的 `response.complete`、`reasoning.complete` 钩子，重试的那一轮再触发一次。现在：事务里开始的消息，它的完成事件留到提交时才发，回滚时丢掉；事务开始之前就在流的消息不受回滚影响；流结束或被取消时事务还开着，按提交算（客户端就是这样做的）；不用事务的流照旧。改在上游的 `hooks/stream.rs` 里（加 64 行、减 8 行）：完成事件就在这个文件里产生和发出，放到分叉文件里反而要多改。新测试 6 个，其中 3 个在修之前失败（实测）。没验的：没有在应用里配一个真的钩子跑 harness 的回合。
+- **TUI 的待发状态。** 离线时用 `--auto-approve` 启动，或在新对话还没发出第一句时切换自动批准，界面曾显示成开着，而实际开出来的对话是关着的。现在离线时默认值在构造时就归为关，切换也不会把它打开，提示与已有对话上的切换一致。改动：`crates/warp_tui/src/conversation_selection.rs` 12 行，`tui_export.rs` 导出判定函数 1 行。新测试 3 个，离线的 2 个在修之前失败，联机的 1 个前后都过（实测）。没验的：没有起一个真的离线 TUI 会话看。
+- **顺带看到、没有验也没有修的一处（读码推断）：** harness 结束一条思考消息时发的是只带 `finished_duration` 掩码、正文为空的 `UpdateTaskMessage`，而流钩子的观察器不看掩码，所以 harness 的 `reasoning.complete` 钩子拿到的正文可能是空的。
+
 ### 附加命令块后输入切到 Agent 模式（2026-12-17 至 12-18，分支 `fix/attach-switches-agent-input`）
 
 用户 2026-12-17 报告：不在 Agent 视图时，对一条失败的命令点"附加为代理上下文"，再打一句话回车，这句话被当成命令执行；上游可以直接发给代理。
@@ -432,7 +438,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - `ai::agent_sdk::driver::standby_bootstrap_tests::standby_command_bootstrap_subprocess`：等待云端 harness 超时（501）
 - `ai::agent_sdk::driver::tests::debug_window_controller_finish_of_unknown_turn_is_a_no_op`：依赖 30ms 定时器配合 80ms sleep 的时序，CI runner 负载高时偶发失败，本机单独运行通过。CI 的单元测试步骤因此加了 `--retries 2`
 - `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）。2026-12-02 复核：机器有其他编译负载时，单独运行也失败 2–4 个，每次子集不同，都是 `assert_eventually!` 超时
-- `ai::blocklist::controller::native_harness_tests::*` 里等落盘的测试（分叉自己加的契约测试）：全量并行运行时偶发失败，等写入的辅助函数按"连续几轮没有新写入"判断落盘结束，负载高时会读早。2026-12-06 全量运行失败 1 个（`message_ids_are_not_checked_and_request_ids_group_restored_exchanges`），单独运行 6 次都过
+- `ai::blocklist::controller::native_harness_tests::*` 里等落盘的测试（分叉自己加的契约测试）：全量并行运行时偶发失败，等写入的辅助函数按"连续几轮没有新写入"判断落盘结束，负载高时会读早。2026-12-06 全量运行失败 1 个（`message_ids_are_not_checked_and_request_ids_group_restored_exchanges`），单独运行 6 次都过。2026-12-18 机器上同时有两个构建时，按 `native_harness` 过滤并行跑又各失败过一次的有 `harness_answers_persist_restore_and_extend_the_same_model_input`（三个分支上各一次）、`a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled`、`a_harness_read_files_round_runs_and_its_result_reaches_the_model`，都是落盘的内容少了最后一条消息，单独运行都过
 - `terminal::view::tests::drag_drop_image_in_cli_agent_long_running_command_pastes_via_clipboard`：用系统剪贴板，全量运行时偶发失败，单独运行通过（2026-12-02）
 - `ai::blocklist::controller::local_agent::tests::pressing_stop_during_unsolicited_updates_cancels_the_agent` 和 `releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`（分叉自己加的）：分包或全量并行运行时偶发等满 30 秒超时，单独运行约 2 秒通过。2026-12-06 前超时过两次，2026-12-07 `-p warp` 全量又超时一次，同模块连跑两次都过
 
