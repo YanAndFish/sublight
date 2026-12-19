@@ -73,7 +73,9 @@ pub(crate) struct Wait {
 /// Why and since when a subtask watches a command. Times as in [`Wait`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Cli {
-    /// The protocol `tool_call_id` of the `run_shell_command` call the subtask was opened for.
+    /// The protocol `tool_call_id` of the `run_shell_command` call the subtask was opened for. For
+    /// a question, that of the call that ran the command, which the client names when the model
+    /// ran it.
     pub(crate) for_call: String,
     pub(crate) mode: CliMode,
     /// The command line that runs.
@@ -84,7 +86,8 @@ pub(crate) struct Cli {
     /// How long the model said the command would take, when it said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expected_seconds: Option<u64>,
-    /// When the command started: two seconds before its first snapshot arrived.
+    /// When the command started: two seconds before its first snapshot arrived. For a question,
+    /// when the question arrived: how long the command had run before is unknown.
     pub(crate) started_ms: u64,
     /// When the harness stops waiting for the command to end; when the subtask opened, for a
     /// command it does not wait for.
@@ -99,6 +102,8 @@ pub(crate) enum CliMode {
     /// The model ran the command to get its `task` done inside it: the subagent takes the command
     /// over at once.
     Interact,
+    /// The user asked about the command while it ran: the subagent answers at once.
+    Query,
 }
 
 impl ServerData {

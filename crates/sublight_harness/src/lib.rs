@@ -38,7 +38,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
-use command_session::{CommandSession, Decision, Opening};
+use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
 use compaction::{Compaction, SummaryWriter};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
@@ -46,7 +46,7 @@ use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::{InputUsage, ModelCall, ServerData};
+use server_data::{CliMode, InputUsage, ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
@@ -92,7 +92,8 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// came out, in the same request. Once the subagent answers without a call, the harness reads the
 /// command on, without a model call, until it ends. A command the model ran interactively goes to
 /// the subagent in the request that opens its subtask, and an answer without a call leaves it to
-/// the user. The main model is not called while the subtask is open.
+/// the user. So does a question the user asks about a command of their own, which opens a subtask
+/// for that command. The main model is not called while the subtask is open.
 ///
 /// The main model's history is compacted into a summary (see [`compaction`]) on `/compact`, which
 /// then ends the stream; before a model call whose input is projected to reach the threshold
@@ -797,7 +798,7 @@ enum Next {
 }
 
 /// Whether the harness answers a request or refuses it. A refused request only writes its inputs
-/// back.
+/// back, a question included: it still opens the subtask the client recorded it in.
 #[derive(Clone, Copy)]
 enum Reply {
     Answer,
@@ -839,15 +840,16 @@ struct DeclaredTools<'a> {
 }
 
 /// The actions that write the request's inputs back and carry out what the request does about a
-/// command that runs on (see [`command_session::decide`]), and what the stream does after them.
+/// command that runs on (see [`command_session::decide`]), and what the stream does after them. A
+/// question the client cannot have answered is refused after the same actions as a refused request.
 ///
 /// Each input goes back to the task the client recorded it under: with a subtask open, the results
-/// of its calls and the prompts the client recorded under it go to the subtask, the rest to the
-/// root. In each task a cancel result goes in first for every call that neither the history nor the
-/// new results answer, so each call has exactly one; the new results follow, and the queries go in
-/// last. The client restores an exchange whose last input is a cancel result as cancelled. A
-/// Subagent result that closes the subtask goes into the root ahead of the root's new results, so
-/// the model sees it next to its call.
+/// of its calls and the prompts the client recorded under it go to the subtask, a question about a
+/// command goes to the subtask it opens, and the rest to the root. In each task a cancel result goes
+/// in first for every call that neither the history nor the new results answer, so each call has
+/// exactly one; the new results follow, and the queries go in last. The client restores an exchange
+/// whose last input is a cancel result as cancelled. A Subagent result that closes the subtask goes
+/// into the root ahead of the root's new results, so the model sees it next to its call.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -876,9 +878,13 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    let has_query = history
-        .iter()
-        .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
+    // A question about a command reaches the main model as the user's message.
+    let has_query = history.iter().any(|message| {
+        matches!(message.message, Some(MessageKind::UserQuery(_)))
+            || ServerData::read(&message.server_message_data)
+                .cli
+                .is_some_and(|cli| cli.mode == CliMode::Query)
+    });
     // `requested` holds the instructions of `/compact`.
     let (items, context, resume, requested) = match input {
         TurnInput::New { items, context } => (items, context, false, None),
@@ -904,6 +910,21 @@ fn prepare(
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
     };
+    let asks = items
+        .iter()
+        .any(|item| matches!(item, NewInput::CommandQuestion(_)));
+    let refusal = (asks && !command_session::answers_questions(declared.main, declared.cli_agent))
+        .then(|| {
+            log::debug!(
+                "Refusing a question about a command: the client runs no subagent to answer it"
+            );
+            Refusal::UnsupportedInput("cli_agent_user_query")
+        });
+    let reply = if refusal.is_some() {
+        Reply::Refuse
+    } else {
+        reply
+    };
     let mut session = CommandSession::find(&history, subtasks);
     if requested.is_some() && session.is_some() {
         log::debug!("Refusing to compact while a command's subtask is open");
@@ -922,13 +943,13 @@ fn prepare(
             declared.main,
             declared.cli_agent,
         ),
-        Reply::Refuse => Decision::Nothing,
+        Reply::Refuse => command_session::decide_refused(&items, env.clock.now()),
     };
     let mut answered: HashSet<String> = items
         .iter()
         .filter_map(|item| match item {
             NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.clone()),
-            NewInput::UserQuery(_) => None,
+            NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => None,
         })
         .collect();
     // The user gave control back after a hand-over: its result comes with that of the read the
@@ -936,6 +957,10 @@ fn prepare(
     if resume && let Some(session) = &session {
         answered.extend(session.unanswered_hand_overs());
     }
+    // A question goes to the subtask it opens.
+    let (asked, items): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| matches!(item, NewInput::CommandQuestion(_)));
     let (to_subtask, to_root): (Vec<_>, Vec<_>) = items
         .into_iter()
         .partition(|item| session.as_ref().is_some_and(|session| session.takes(item)));
@@ -954,15 +979,21 @@ fn prepare(
         session.history.extend(written.clone());
         actions.push(events::add_messages(&stamp.task_id, written));
     }
-    let closing = if let (Decision::Close(ending), Some(session)) = (&decision, &session) {
+    let closing = session.as_ref().and_then(|session| {
+        let payload = match &decision {
+            Decision::Close(ending) => session.close(&history, ending),
+            Decision::Open(_) => session.close(&history, &SessionEnding::Unseen),
+            Decision::CallModel
+            | Decision::Read(_)
+            | Decision::HandToSubagent
+            | Decision::Nothing => return None,
+        };
         Some(events::subagent_result(
             session.call_id.clone(),
-            &session.close(&history, ending),
+            &payload,
             &stamp,
         ))
-    } else {
-        None
-    };
+    });
     let written = write_back(
         &history,
         closing,
@@ -984,7 +1015,14 @@ fn prepare(
         (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
             Next::Finish
         }
-        (Decision::Open(opening), _) => open_subtask(opening, &mut history, &stamp, &mut actions),
+        (Decision::Open(opening), _) => open_subtask(
+            opening,
+            asked,
+            context.as_deref(),
+            &mut history,
+            &stamp,
+            &mut actions,
+        ),
         (Decision::Read(hop), Some(session)) => {
             let subtask = stamp.for_task(session.subtask_id);
             actions.push(events::wait_read(
@@ -997,6 +1035,9 @@ fn prepare(
         }
         (Decision::HandToSubagent, Some(session)) => Next::CallSubagent(Box::new(session)),
     };
+    if let Some(refusal) = refusal {
+        return (actions, Err(refusal));
+    }
     let shell = session_shell(context.as_deref(), &history);
     (
         actions,
@@ -1010,9 +1051,12 @@ fn prepare(
 }
 
 /// Opens the subtask `opening` describes under the root, whose history gains the Subagent call,
-/// and either sends the subtask's first read or hands the command to the subagent at once.
+/// records the question `asked` in it, if any, and either sends the subtask's first read or hands
+/// the command to the subagent at once.
 fn open_subtask(
     opening: Opening,
+    asked: Vec<NewInput>,
+    context: Option<&api::InputContext>,
     history: &mut Vec<api::Message>,
     stamp: &Stamp,
     actions: &mut Vec<Action>,
@@ -1022,7 +1066,7 @@ fn open_subtask(
         cli,
         read,
     } = opening;
-    let session = CommandSession {
+    let mut session = CommandSession {
         call_id: stamp.ids.new_id(),
         subtask_id: stamp.ids.new_id(),
         command_id,
@@ -1033,10 +1077,17 @@ fn open_subtask(
     history.push(call.clone());
     actions.push(events::add_messages(&stamp.task_id, vec![call]));
     actions.push(create);
+    let subtask = stamp.for_task(session.subtask_id.clone());
+    if !asked.is_empty() {
+        session.history = events::written_back(asked, context, &subtask);
+        actions.push(events::add_messages(
+            &subtask.task_id,
+            session.history.clone(),
+        ));
+    }
     let Some(hop) = read else {
         return Next::CallSubagent(Box::new(session));
     };
-    let subtask = stamp.for_task(session.subtask_id);
     actions.push(events::wait_read(
         session.command_id,
         session.call_id,

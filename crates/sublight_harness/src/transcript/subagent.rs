@@ -12,16 +12,17 @@ use warp_multi_agent_api as api;
 use super::{Walk, alternate, outcome};
 use crate::chat_completions::wire::ChatMessage;
 use crate::command_session::CommandSession;
-use crate::server_data::{Cli, ServerData};
+use crate::server_data::{Cli, CliMode, ServerData};
 use crate::tools::cli::{self, CommandState, Timers};
 
 /// The subagent's model input: the system message, then a user message with its task and the
-/// command, then the subtask in order. The user's prompts are user messages; the subagent's text,
-/// reasoning and calls are assistant messages, each call followed by a `tool` message with the text
-/// of its first result. The reads the harness sent are no calls: the latest of those that came
-/// back since the subagent's last output shows the command's state in a user message before its
-/// next output, or before the model is called; with none before its first output, the snapshot
-/// that opened the subtask does. Adjacent user messages join, and so do adjacent assistant ones.
+/// command, then the subtask in order. The user's prompts are user messages, a question that
+/// opened the subtask among them; the subagent's text, reasoning and calls are assistant messages,
+/// each call followed by a `tool` message with the text of its first result. The reads the harness
+/// sent are no calls: the latest of those that came back since the subagent's last output shows
+/// the command's state in a user message before its next output, or before the model is called;
+/// with none before its first output, the snapshot that opened the subtask does. Adjacent user
+/// messages join, and so do adjacent assistant ones.
 ///
 /// Times come from the stored messages and the subtask's marker, so a later request's input repeats
 /// an earlier one's and a restored conversation rebuilds the same input.
@@ -53,13 +54,13 @@ pub(crate) fn subagent_messages(
             .get(tool_call_id)
             .is_some_and(|first| ptr::eq(*first, message))
     };
-    let opening = session.first_result(root);
+    let opening = session.opened_on(root);
     let timeline = Timeline::new(opening, history, &is_first);
     let state = |message: &api::Message, snapshot: &api::LongRunningShellCommandSnapshot| {
         cli::state_text(snapshot, &timeline.timers(message, &session.cli))
     };
     // What the subagent reads of the command before its first output when no read came back.
-    let first_state = || Some(state(opening?, opened_on(opening?)?));
+    let first_state = || opening.map(|(message, snapshot)| state(message, snapshot));
     let read_follows = read_follows(history, &reads, &is_first);
     let mut walk = Walk::new(system_prompt);
     walk.user(cli::task_text(&session.cli).into());
@@ -153,18 +154,6 @@ fn speaks(message: &api::Message) -> bool {
     }
 }
 
-/// The snapshot that the command's call returned, which opened the subtask.
-fn opened_on(opening: &api::Message) -> Option<&api::LongRunningShellCommandSnapshot> {
-    match outcome(Some(opening))? {
-        api::message::tool_call_result::Result::RunShellCommand(api::RunShellCommandResult {
-            result:
-                Some(api::run_shell_command_result::Result::LongRunningCommandSnapshot(snapshot)),
-            ..
-        }) => Some(snapshot),
-        _ => None,
-    }
-}
-
 /// The subagent's hand-overs to the user after which, before the subagent's next output, a read
 /// of the harness came back with the command's state.
 fn read_follows<'a>(
@@ -207,11 +196,10 @@ struct Timeline<'a> {
 
 impl<'a> Timeline<'a> {
     fn new(
-        opening: Option<&'a api::Message>,
+        opened: Option<(&'a api::Message, &'a api::LongRunningShellCommandSnapshot)>,
         history: &'a [api::Message],
         is_first: &impl Fn(&api::Message, &str) -> bool,
     ) -> Self {
-        let opened = opening.and_then(|message| Some((message, opened_on(message)?)));
         let later = history.iter().filter_map(|message| {
             let Some(Kind::ToolCallResult(result)) = &message.message else {
                 return None;
@@ -234,9 +222,10 @@ impl<'a> Timeline<'a> {
     }
 
     /// The timers of the snapshot `at` holds, of the command `cli` describes: how long it had run
-    /// then, and how long its output had at least stayed the same: since the earliest snapshot of
-    /// the unbroken run of snapshots, ending at this one, that show the same output. Nothing when
-    /// the run is this snapshot alone: between two looks, the output may have changed at any time.
+    /// then, unless the user asked about it, and how long its output had at least stayed the same:
+    /// since the earliest snapshot of the unbroken run of snapshots, ending at this one, that show
+    /// the same output. Nothing when the run is this snapshot alone: between two looks, the output
+    /// may have changed at any time.
     fn timers(&self, at: &api::Message, cli: &Cli) -> Timers {
         let time = |message: &api::Message| SystemTime::try_from(message.timestamp?).ok();
         let started = SystemTime::UNIX_EPOCH + Duration::from_millis(cli.started_ms);
@@ -254,8 +243,15 @@ impl<'a> Timeline<'a> {
                     .0;
                 time(at)?.duration_since(time(since)?).ok()
             });
+        // How long a command the user asked about ran before the question is unknown.
+        let running = match cli.mode {
+            CliMode::Wait | CliMode::Interact => {
+                time(at).and_then(|at| at.duration_since(started).ok())
+            }
+            CliMode::Query => None,
+        };
         Timers {
-            running: time(at).and_then(|at| at.duration_since(started).ok()),
+            running,
             expected: cli.expected_seconds.map(Duration::from_secs),
             unchanged,
         }

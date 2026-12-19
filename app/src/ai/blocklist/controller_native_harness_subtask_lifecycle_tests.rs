@@ -21,7 +21,7 @@ fn runs_the_command(arguments: &str) -> Vec<u8> {
 /// A pane whose agent runs on the harness, against a model endpoint on loopback that answers its
 /// calls with `script` in order.
 struct HarnessPane {
-    _endpoint: mockito::ServerGuard,
+    endpoint: mockito::ServerGuard,
     _chat: mockito::Mock,
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     harness: ControllerHarness,
@@ -30,6 +30,13 @@ struct HarnessPane {
 
 impl HarnessPane {
     fn new(app: &mut App, script: Vec<Vec<u8>>) -> Self {
+        let pane = Self::without_endpoint(app, script);
+        pane.use_endpoint(app);
+        pane
+    }
+
+    /// As [`Self::new`], with no model endpoint configured until [`Self::use_endpoint`].
+    fn without_endpoint(app: &mut App, script: Vec<Vec<u8>>) -> Self {
         let mut endpoint = mockito::Server::new();
         let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = bodies.clone();
@@ -46,7 +53,6 @@ impl HarnessPane {
             })
             .create();
         let harness = logged_out_pane(app);
-        use_local_endpoint(app, &harness, &endpoint.url());
         let persistence = PersistenceLog::install(app);
         register_recording_controller(app);
         // Once the command ends, the shell reports a working directory, and a request from a
@@ -55,12 +61,17 @@ impl HarnessPane {
             app.add_singleton_model(|_| ProjectContextModel::default());
         }
         Self {
-            _endpoint: endpoint,
+            endpoint,
             _chat: chat,
             bodies,
             harness,
             persistence,
         }
+    }
+
+    /// Points the pane's agent at the scripted endpoint.
+    fn use_endpoint(&self, app: &mut App) {
+        use_local_endpoint(app, &self.harness, &self.endpoint.url());
     }
 
     fn model_calls(&self) -> usize {
@@ -117,13 +128,26 @@ impl Launched {
     async fn start(
         app: &mut App,
         run_arguments: &str,
+        shown: (&str, &str),
+        later_answers: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::start_prepared(app, run_arguments, shown, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
         (command, output): (&str, &str),
         later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
     ) -> Self {
         let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
         let conversation_id = new_conversation(app, &pane.harness);
+        prepare(app, &pane.harness, conversation_id);
         let (executed_recorder, executed) = record_executed_commands(app, &pane.harness);
 
         harness_request(
@@ -200,6 +224,17 @@ impl Watched {
 
     /// As [`Self::start`], with the model running the command with `run_arguments`.
     async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+        Self::start_prepared(app, run_arguments, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start_with`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
+        later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
+    ) -> Self {
         let Launched {
             pane,
             conversation_id,
@@ -207,11 +242,12 @@ impl Watched {
             block_id,
             run,
             executed,
-        } = Launched::start(
+        } = Launched::start_prepared(
             app,
             run_arguments,
             ("npm run dev", "listening on 3000"),
             later_answers,
+            prepare,
         )
         .await;
         let harness = &pane.harness;
@@ -756,3 +792,6 @@ fn a_wait_resumed_after_a_restart_restores_only_the_interrupted_turn_as_cancelle
 
 #[path = "controller_native_harness_subagent_tests.rs"]
 mod subagent_tests;
+
+#[path = "controller_native_harness_monitoring_tests.rs"]
+mod monitoring_tests;

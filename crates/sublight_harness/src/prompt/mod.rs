@@ -9,6 +9,7 @@ use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserContent};
+use crate::command_session::PayloadOutcome;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
 const CLI_SUBAGENT_TEMPLATE: &str = include_str!("cli_subagent.md");
@@ -22,12 +23,13 @@ const SUMMARY_HEADER: &str = "Summary of the earlier conversation\n\nThe message
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
 /// them.
-const HARNESS_TAGS: [&str; 5] = [
+const HARNESS_TAGS: [&str; 6] = [
     "system-reminder",
     "environment",
     "attached_command",
     "selected_text",
     "attached_files",
+    "running_command",
 ];
 
 /// Follows an answer that was cut off, when the model is called again on that history.
@@ -319,6 +321,52 @@ pub(crate) fn said_while_running(messages: &[String]) -> UserContent {
         "While that command was running, I said:\n\n{}",
         said.join(PART_SEPARATOR)
     ))
+}
+
+/// The user message that records the questions the user asked a helper about `command` while it
+/// ran: `asked` in order, then what the helper's subtask left as it closed with `outcome`, the
+/// command's `result` and the helper's last message `summary`, which is empty when the helper never
+/// answered, as when the questions were refused.
+pub(crate) fn asked_while_running(
+    command: &str,
+    asked: &[String],
+    result: &str,
+    summary: &str,
+    outcome: &PayloadOutcome,
+) -> UserContent {
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|message| escape_harness_tags(message))
+        .collect();
+    let mut text = format!(
+        "I was running this command in the terminal and asked a helper agent about it while it \
+         ran:\n\n<running_command>\nCommand: {}\n</running_command>\n\n\
+         What I asked the helper, in order:\n\n{}\n\n{}",
+        escape_harness_tags(command),
+        asked.join(PART_SEPARATOR),
+        escape_harness_tags(result)
+    );
+    if !summary.is_empty() {
+        let _ = write!(
+            text,
+            "\n\nThe helper's last message to me:\n\n{}",
+            escape_harness_tags(summary)
+        );
+    }
+    let closing = match outcome {
+        PayloadOutcome::Ended | PayloadOutcome::Gone => {
+            "The helper's work ended there, before it could tell me how things turned out. Tell \
+             me now, briefly."
+        }
+        PayloadOutcome::Unseen if summary.is_empty() => {
+            "The helper did not answer me. This is a record of what happened, not a request."
+        }
+        PayloadOutcome::Unseen => {
+            "The helper has already answered me. This is a record of what happened, not a request."
+        }
+    };
+    let _ = write!(text, "\n\n{closing}");
+    UserContent::from(text)
 }
 
 fn push_command(

@@ -4851,10 +4851,7 @@ fn validate_tool_call_results<'a>(
 
 fn get_running_command(terminal_model: &TerminalModel) -> Option<RunningCommand> {
     let active_block = terminal_model.block_list().active_block();
-    if !active_block.is_active_and_long_running()
-        || active_block.is_agent_monitoring()
-        || !native_engine::prompts_can_ask_about_running_command()
-    {
+    if !active_block.is_active_and_long_running() || active_block.is_agent_monitoring() {
         return None;
     }
     Some(running_command_snapshot(terminal_model))

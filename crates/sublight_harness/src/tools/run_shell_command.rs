@@ -342,19 +342,29 @@ pub(crate) fn closed_text(
         ),
         Some(_) | None => String::new(),
     };
-    let text = match ending {
+    edited + &seen_text(command_id, ending, "this call")
+}
+
+/// The text of the command `command_id`, which the user asked a helper about while it ran, as the
+/// helper's subtask closed on `ending`.
+pub(crate) fn asked_text(command_id: &str, ending: &Ending) -> String {
+    seen_text(command_id, ending, "the helper")
+}
+
+/// What `watcher` saw of the command `command_id` under a subtask that closed on `ending`.
+fn seen_text(command_id: &str, ending: &Ending, watcher: &str) -> String {
+    match ending {
         Ending::Ended(finished) => command_results::finished(finished),
         Ending::Gone(error) => read_failed(error.as_ref(), &format!(" `{command_id}`")),
         Ending::Unseen => format!(
-            "The command started, but this call stopped watching it before it was seen to end, \
+            "The command started, but {watcher} stopped watching it before it was seen to end, \
              for example because the user took the command over or stopped it, or the app \
              restarted. The command `{command_id}` may have ended, or it may still be running. \
              Before you rely on either, check with `read_command_output` with `command_id` \
              `{command_id}` and `wait_seconds` 0. After a restart, that read reports that no \
              command has this id."
         ),
-    };
-    edited + &text
+    }
 }
 
 /// The text of a snapshot the call returned once its wait stopped, `waited` after it began.

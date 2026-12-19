@@ -17,7 +17,7 @@ use crate::chat_completions::wire::{
     ChatMessage, Image, PART_SEPARATOR, Reasoning, ReasoningField, ToolCall, UserContent,
 };
 use crate::command_session::Payload;
-use crate::server_data::{ModelCall, ServerData};
+use crate::server_data::{CliMode, ModelCall, ServerData};
 use crate::{compaction, prompt, tools};
 
 /// The name a rejected call goes back under when the model's own name is one that strict
@@ -32,8 +32,10 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// of their own: the command's call carries the first result of the wait's last read instead. A
 /// command that ran under a subtask carries the text its closed subtask left, and what the user
 /// said in the subtask follows the round's `tool` messages in a user message; the Subagent call
-/// and its subtask never show. Texts a request stored as separate messages join with a blank line,
-/// as the client shows them apart. The input ends with a user message or with `tool` messages.
+/// and its subtask never show. A closed subtask that answered the user's questions about a command
+/// shows, where its Subagent call sits, as a user message that records them. Texts a request stored
+/// as separate messages join with a blank line, as the client shows them apart. The input ends with
+/// a user message or with `tool` messages.
 ///
 /// The input of a request's first model call repeats that of the previous request's first model
 /// call, less a closing cut-off reminder, and may add to the end of the last message it repeats: a
@@ -83,7 +85,7 @@ fn walked(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
             if let Some(wait) = data.wait {
                 last_reads.insert(wait.for_call, &call.tool_call_id);
             }
-            if let Some(cli) = data.cli {
+            if let Some(cli) = data.cli.filter(|cli| cli.mode != CliMode::Query) {
                 subagents.insert(cli.for_call, &call.tool_call_id);
             }
         }
@@ -114,6 +116,19 @@ fn walked(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
             Kind::ToolCall(call) => {
                 let data = ServerData::read(&message.server_message_data);
                 let Some(model_call) = data.model_call else {
+                    if let Some(cli) = data.cli.as_ref().filter(|cli| cli.mode == CliMode::Query)
+                        && let Some(payload) = results
+                            .get(call.tool_call_id.as_str())
+                            .and_then(|closing| closed_payload(closing))
+                    {
+                        walk.user(prompt::asked_while_running(
+                            &cli.command,
+                            &payload.user_messages,
+                            &payload.result,
+                            &payload.summary,
+                            &payload.outcome,
+                        ));
+                    }
                     if data.wait.is_some() || data.cli.is_some() {
                         called.insert(call.tool_call_id.as_str());
                     } else {

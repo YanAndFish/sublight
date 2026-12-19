@@ -1,29 +1,32 @@
-//! The profile editor offline leaves out the rows the local agent never reads and describes the
-//! rest as the harness applies them.
+//! The profile editor offline leaves out the rows it cannot offer and describes the rest as the
+//! harness applies them.
 
 use std::collections::HashMap;
 
 use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warpui::platform::WindowStyle;
-use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
+use warpui::{App, EntityId, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::ui_helpers::{render_models_section, render_permissions_section};
 use super::{ExecutionProfileEditorView, ExecutionProfileEditorViewAction};
 use crate::ai::blocklist::BlocklistAIPermissions;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::execution_profiles::{ActionPermission, AskUserQuestionPermission};
+use crate::ai::execution_profiles::{
+    ActionPermission, AskUserQuestionPermission, WriteToPtyPermission,
+};
 use crate::ai::llms::{
     AvailableLLMs, LLMContextWindow, LLMInfo, LLMPreferences, LLMProvider, LLMUsageMetadata,
     ModelsByFeature,
 };
+use crate::settings::AISettings;
 use crate::workspace::view::tests::initialize_app;
+use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 use crate::{Appearance, offline_ui};
 
 const HIDDEN_ROWS: &[&str] = &[
     "Full terminal use model",
     "Context window",
-    "Interact with running commands",
     "Run orchestrated agents",
     "MCP",
     "Call web tools",
@@ -35,6 +38,7 @@ const KEPT_ROWS: &[&str] = &[
     "Apply code diffs",
     "Read files",
     "Execute commands",
+    "Interact with running commands",
     "Ask questions",
 ];
 
@@ -133,7 +137,7 @@ fn set_read_files(
 }
 
 #[test]
-fn offline_the_editor_leaves_out_the_rows_the_local_agent_never_reads() {
+fn offline_the_editor_leaves_out_the_rows_it_cannot_offer() {
     App::test((), |mut app| async move {
         let _web_tools = FeatureFlag::WebSearchUI.override_enabled(true);
         let _offline = override_offline(true);
@@ -195,6 +199,46 @@ fn apply(
     action: ExecutionProfileEditorViewAction,
 ) {
     editor.update(app, |editor, ctx| editor.handle_action(&action, ctx));
+}
+
+/// The permission the client checks before the agent writes into a running command in any pane.
+fn write_check(app: &App) -> WriteToPtyPermission {
+    app.read(|ctx| {
+        BlocklistAIPermissions::as_ref(ctx).get_write_to_pty_setting(
+            Some(EntityId::new()),
+            &TeamlessScopeForTest,
+            ctx,
+        )
+    })
+}
+
+/// Offline the harness's subagent writes into running commands, and the client asks this row's
+/// permission before each write, so the row offers its choices and a choice there is what the
+/// check reads.
+#[test]
+fn offline_the_running_commands_row_sets_what_the_client_checks_before_a_write() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let editor = add_editor(&mut app);
+        assert!(
+            editor.read(&app, |editor, ctx| {
+                AISettings::as_ref(ctx)
+                    .is_write_to_pty_permissions_editable(&editor.team_context(ctx), ctx)
+            }),
+            "the row's choices can be picked"
+        );
+        assert_eq!(write_check(&app), WriteToPtyPermission::AlwaysAsk);
+
+        apply(
+            &mut app,
+            &editor,
+            ExecutionProfileEditorViewAction::SetWriteToPty {
+                permission: WriteToPtyPermission::AlwaysAllow,
+            },
+        );
+
+        assert_eq!(write_check(&app), WriteToPtyPermission::AlwaysAllow);
+    })
 }
 
 fn leave_commands_and_diffs_to_the_agent(
