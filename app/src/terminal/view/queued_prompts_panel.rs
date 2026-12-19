@@ -71,7 +71,7 @@ const LOCAL_STEERING_ROW_SUFFIX: &str = "(next turn)";
 
 /// Returns the position-cache id used to look up a row's bounding rect during a drag.
 /// Indexed by the row's current visual index so swaps maintain stable lookups.
-fn queue_row_position_id(panel_view_id: EntityId, index: usize) -> String {
+pub(crate) fn queue_row_position_id(panel_view_id: EntityId, index: usize) -> String {
     format!("queued_prompts_panel:{panel_view_id:?}:row:{index}")
 }
 

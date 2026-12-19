@@ -6,6 +6,7 @@ use warp::tui_export::{
     AgentConversationListEntryState, AgentConversationListPolicy, AgentRunDisplayStatus,
     AgentViewEntryOrigin, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, ConversationSelection,
     ConversationSelectionEvent, EnterAgentViewError, Harness, PendingQueryState, TerminalModel,
+    allows_enabling_auto_approve,
 };
 use warpui::{AppContext, EntityId, ModelContext, SingletonEntity};
 
@@ -25,6 +26,12 @@ impl TuiConversationSelection {
         default_autoexecute_mode: AIConversationAutoexecuteMode,
         ctx: &mut ModelContext<Box<dyn ConversationSelection>>,
     ) -> Self {
+        // Where auto-approve may not be turned on, new conversations start with it off anyway.
+        let default_autoexecute_mode = if allows_enabling_auto_approve() {
+            default_autoexecute_mode
+        } else {
+            AIConversationAutoexecuteMode::RespectUserSettings
+        };
         let conversation_id = Self::start_new_conversation(
             terminal_surface_id,
             default_autoexecute_mode.is_autoexecute_any_action(),
@@ -304,6 +311,11 @@ impl ConversationSelection for TuiConversationSelection {
             PendingQueryState::New {
                 autoexecute_override,
             } => {
+                if !autoexecute_override.is_autoexecute_any_action()
+                    && !allows_enabling_auto_approve()
+                {
+                    return;
+                }
                 let autoexecute_override =
                     if autoexecute_override == AIConversationAutoexecuteMode::RespectUserSettings {
                         AIConversationAutoexecuteMode::RunToCompletion

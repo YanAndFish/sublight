@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
 
 use api::client_action::Action;
+use api::message::Message as Kind;
+use api::message::tool_call::Tool;
 use api::request::settings::custom_model_providers::{
     CustomEndpointSchema, CustomModel, CustomModelProvider,
 };
@@ -22,7 +24,7 @@ use prost::Message as _;
 use serde_json::Value;
 use warp_multi_agent_api as api;
 
-use crate::endpoint::{ResolvedEndpoint, take_selected};
+use crate::endpoint::{Endpoints, take_selected};
 use crate::server_data::{ModelCall, ServerData};
 use crate::{
     Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
@@ -347,9 +349,9 @@ impl Harness {
     pub(crate) fn run_with(
         &self,
         request: api::Request,
-        endpoint: ResolvedEndpoint,
+        endpoints: Endpoints,
     ) -> Vec<api::ResponseEvent> {
-        collect(crate::run(request, endpoint, self.env()))
+        collect(crate::run(request, endpoints, self.env()))
     }
 }
 
@@ -438,6 +440,18 @@ pub(crate) fn read_files_round(id: &str, before: &str, arguments: &str) -> Canne
 pub(crate) fn declaring(mut request: api::Request, tools: &[api::ToolType]) -> api::Request {
     request.settings.get_or_insert_default().supported_tools =
         tools.iter().map(|tool| *tool as i32).collect();
+    request
+}
+
+/// `request` with the client declaring `tools` for the CLI agent.
+pub(crate) fn declaring_for_cli_agent(
+    mut request: api::Request,
+    tools: &[api::ToolType],
+) -> api::Request {
+    request
+        .settings
+        .get_or_insert_default()
+        .supported_cli_agent_tools = tools.iter().map(|tool| *tool as i32).collect();
     request
 }
 
@@ -826,6 +840,11 @@ impl Store {
                         task.dependencies.is_some() || self.tasks.is_empty(),
                         "a second root CreateTask deletes the root task"
                     );
+                    assert!(
+                        task.dependencies.is_none() || self.pointed_to().contains(&task.id),
+                        "a subtask is created after the Subagent call that names it, or the \
+                         client never makes it a subagent"
+                    );
                     self.checkpoint(&mut transaction, &task.id);
                     self.tasks.push(task);
                 }
@@ -896,12 +915,56 @@ impl Store {
         &self.tasks[0]
     }
 
+    /// The subtask created last.
+    pub(crate) fn subtask(&self) -> &api::Task {
+        self.tasks
+            .iter()
+            .skip(1)
+            .last()
+            .expect("a subtask was created")
+    }
+
+    /// The request the client sends with `input`: the root, and each subtask while a Subagent call
+    /// in the root that no result answers names it.
     pub(crate) fn request(&self, input: api::request::Input) -> api::Request {
-        request(
-            self.tasks.clone(),
-            self.token.as_deref().unwrap_or_default(),
-            input,
-        )
+        let open = self.pointed_to();
+        let tasks = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, task)| *index == 0 || open.contains(&task.id))
+            .map(|(_, task)| task.clone())
+            .collect();
+        request(tasks, self.token.as_deref().unwrap_or_default(), input)
+    }
+
+    /// The tasks that a Subagent call in the root names while no result answers it.
+    fn pointed_to(&self) -> Vec<String> {
+        let Some(root) = self.tasks.first() else {
+            return Vec::new();
+        };
+        let answered: Vec<_> = root
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let Some(Kind::ToolCallResult(result)) = &message.message else {
+                    return None;
+                };
+                Some(result.tool_call_id.as_str())
+            })
+            .collect();
+        root.messages
+            .iter()
+            .filter_map(|message| {
+                let Some(Kind::ToolCall(call)) = &message.message else {
+                    return None;
+                };
+                let Some(Tool::Subagent(subagent)) = &call.tool else {
+                    return None;
+                };
+                (!answered.contains(&call.tool_call_id.as_str())).then(|| subagent.task_id.clone())
+            })
+            .collect()
     }
 
     /// The store as a restart restores it: every task through its persisted encoding.

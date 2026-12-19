@@ -10,7 +10,9 @@ use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, Vi
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
-use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
+use crate::ai::blocklist::{
+    BlocklistAIContextEvent, BlocklistAIContextModel, BlocklistAIHistoryModel,
+};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
@@ -25,6 +27,7 @@ use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::settings_view::{SettingsSection, engine_label};
 use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
+use crate::terminal::model::block::Block;
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::view_components::DismissibleToast;
 use crate::workspace::{ToastStack, WorkspaceAction};
@@ -71,7 +74,6 @@ const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
 /// Enable descriptions of the command palette toggles that do not start with "Enable ".
 const HIDDEN_TOGGLE_DESCRIPTIONS: &[&str] = &[
     "Show Agent changelog in new agent conversation view",
-    "Show \"Use Agent\" footer",
     "Allow auto-approve to bypass command denylist",
 ];
 
@@ -273,14 +275,17 @@ pub enum ProfileRow {
     PlanAutoSync,
 }
 
-/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
-/// these settings, and the external agent reads its own configuration.
+/// Whether the profile editor and its summary card leave out `row`. The external agent reads its
+/// own configuration. The harness reads two of these rows. The client checks the permission to
+/// interact with running commands before each write of the harness's subagent, so that row stays.
+/// The subagent calls the full terminal use model, but that row's list also offers the server's
+/// `auto`, for which the harness calls the base model.
 pub fn hides_profile_row(row: ProfileRow) -> bool {
     is_offline()
         && match row {
+            ProfileRow::InteractWithRunningCommands => false,
             ProfileRow::FullTerminalUseModel
             | ProfileRow::ContextWindow
-            | ProfileRow::InteractWithRunningCommands
             | ProfileRow::RunOrchestratedAgents
             | ProfileRow::CallMcpServers
             | ProfileRow::WebTools
@@ -559,6 +564,17 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
+/// Whether the model of the CLI agent in the pane `terminal_view_id`, when the user chose none or
+/// chose one that is gone, is the pane's base model rather than the first model of the list.
+/// Offline the harness answers there, and the first model of the list is whichever endpoint was
+/// added first, not one the user picked for the conversation.
+pub fn cli_agent_model_follows_base_model(
+    terminal_view_id: Option<EntityId>,
+    app: &AppContext,
+) -> bool {
+    is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::DirectModel
+}
+
 /// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
 /// staged in its input: unless the agent that answers its next prompt takes only text. A CLI agent
 /// running in the pane is the exception, since it is sent what is attached through its own input
@@ -568,6 +584,15 @@ pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool 
         || CLIAgentSessionsModel::as_ref(app)
             .session(terminal_view_id)
             .is_some()
+}
+
+/// Whether asking the agent about a block or a selection in the pane `terminal_view_id` switches
+/// its input to agent mode where the input is locked to the shell, so that Enter sends the next
+/// prompt to the agent with what was attached. The input is left unlocked, since a locked agent
+/// input is refused outside the agent view; with autodetection off it stays in agent mode until
+/// the prompt is sent or Esc is pressed. The external agent takes no attached context.
+pub fn ask_switches_input_to_agent(terminal_view_id: EntityId, app: &AppContext) -> bool {
+    is_offline() && !agent_takes_text_only(Some(terminal_view_id), app)
 }
 
 /// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
@@ -643,6 +668,30 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
     conversation.is_some_and(|conversation| {
         !(is_offline() && engine_for_conversation(conversation, app) == AgentEngine::ExternalAgent)
     })
+}
+
+/// Whether the "Use Agent" footer may show below the active `block` of the pane `terminal_view_id`.
+/// Offline it shows where the harness answers: while the user holds a command the harness
+/// monitored, to give it back to the command's conversation, and below a command the user started,
+/// to ask the agent that answers the pane's next prompt about it. The external agent neither
+/// monitors a command nor answers questions about one.
+pub fn offers_use_agent_footer(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    if !is_offline() {
+        return true;
+    }
+    if block.is_eligible_for_agent_handoff() {
+        return block
+            .ai_conversation_id()
+            .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
+            .is_some_and(|conversation| {
+                engine_for_conversation(conversation, app) == AgentEngine::DirectModel
+            });
+    }
+    engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
 }
 
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
@@ -778,6 +827,14 @@ mod cards_tests;
 #[cfg(test)]
 #[path = "offline_ui_profiles_tests.rs"]
 mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_footer_tests.rs"]
+mod footer_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_ask_tests.rs"]
+mod ask_tests;
 
 #[cfg(test)]
 #[path = "offline_ui_test_util.rs"]

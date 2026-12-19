@@ -7,6 +7,7 @@
 
 mod cards;
 mod chat_completions;
+mod command_session;
 pub mod endpoint;
 mod env;
 mod events;
@@ -31,21 +32,21 @@ use api::client_action::Action;
 use api::message::Message as MessageKind;
 use async_stream::stream;
 use cards::{Card, CardContext};
-use chat_completions::client::{self, Delta, Finished, Step};
+use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
-use endpoint::{ResolveError, ResolvedEndpoint};
+use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
+use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::{ModelCall, ServerData};
+use server_data::{CliMode, ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
-use wait::Hop;
 use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";
@@ -71,7 +72,7 @@ pub fn is_harness_conversation(token: &str) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// Answers `request` with the model at `endpoint`, offering the tools the request declares.
+/// Answers `request` with the models `endpoints` names, offering the tools the request declares.
 ///
 /// When the model calls tools, the calls go out as the stream's last messages, before
 /// `StreamFinished`, and only when every call of the round can run. A round whose calls cannot
@@ -79,12 +80,21 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// them, is withdrawn from the task, and the model is told what was wrong and called again, a
 /// bounded number of times; after the last such round, a card says why nothing ran.
 ///
-/// A request whose results say a command the model ran is still running is answered with a read
-/// of that command and no model call, while the time the model expected it to take lasts.
+/// A command the model ran that comes back still running goes on under a CLI subtask, which the
+/// client shows as monitored by an agent: the harness reads it there without a model call while the
+/// time the model expected it to take lasts. Past that time, or once the user speaks in the
+/// subtask, a subagent with a model conversation of its own looks after the command, one call per
+/// round, until the command ends; then the subtask closes and the main model hears how the command
+/// came out, in the same request. Once the subagent answers without a call, the harness reads the
+/// command on, without a model call, until it ends. A command the model ran interactively goes to
+/// the subagent in the request that opens its subtask, and an answer without a call leaves it to
+/// the user. So does a question the user asks about a command of their own, which opens a subtask
+/// for that command. The main model is not called while the subtask is open.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
-/// no images does, and no earlier model call of the request was answered, the model is called once
-/// more with a note in place of each image, and the request's later model calls keep that input.
+/// no images does, and no earlier model call of the same agent in the request was answered, the
+/// model is called once more with a note in place of each image, and that agent's later model calls
+/// in the request keep that input.
 ///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
 /// when a model call finishes after a response from the endpoint and no call without images
@@ -96,7 +106,7 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// Always ends with `StreamFinished`; failures are reported in-band, never as a missing terminator.
 pub fn run(
     request: api::Request,
-    endpoint: ResolvedEndpoint,
+    endpoints: Endpoints,
     env: HarnessEnv,
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
@@ -106,17 +116,16 @@ pub fn run(
             .as_deref()
             .is_some_and(is_harness_conversation);
         let offered = tools::offered(&turn.supported_tools);
-        let can_read_output = turn
-            .supported_tools
-            .contains(&(api::ToolType::ReadShellCommandOutput as i32));
-        let (opening, opened) = open(turn, &env);
+        let cli_offered = tools::cli::offered(&turn.cli_agent_tools);
+        let supported_tools = turn.supported_tools.clone();
+        let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
         }
         let Opened {
             stamp,
             history,
-            hop,
+            next,
             shell,
         } = match opened {
             Ok(opened) => opened,
@@ -125,43 +134,65 @@ pub fn run(
                 return;
             }
         };
-        if let Some(hop) = hop.filter(|_| can_read_output) {
-            log::debug!(
-                "Waiting up to {} s for command {} without a model call",
-                hop.wait.hop_seconds,
-                hop.command_id
-            );
-            yield events::action(events::wait_read(hop, &stamp));
-            yield events::finished(Finish::Done, Vec::new());
-            return;
-        }
+        let agent = match next {
+            Next::CallModel => Agent::Main,
+            Next::CallSubagent(session) => Agent::Subagent(session),
+            Next::Finish => {
+                yield events::finished(Finish::Done, Vec::new());
+                return;
+            }
+        };
+        let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
+        let mut taken_ids: HashSet<String> = agent
+            .subtask_history()
+            .iter()
+            .chain(&history)
+            .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
+            .map(|call| call.id)
+            .collect();
+        let endpoint = match &agent {
+            Agent::Main => &endpoints.main,
+            Agent::Subagent(_) => &endpoints.cli_agent,
+        };
+        let task_stamp = match &agent {
+            Agent::Main => stamp.clone(),
+            Agent::Subagent(session) => stamp.for_task(session.subtask_id.clone()),
+        };
         let card_context = CardContext {
             host: endpoint.host(),
             model: endpoint.model().to_owned(),
             has_key: endpoint.api_key().is_some(),
             settings_url: env.settings_url.clone(),
         };
-        let system_prompt = prompt::system_prompt(&PromptValues {
+        let values = PromptValues {
             product_name: &env.product_name,
             model_name: endpoint.model(),
-        });
-        let definitions = tools::definitions(&offered);
-        let mut messages = transcript::chat_messages(system_prompt, &history);
-        let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
-        let mut writer = OutputWriter::new(stamp.clone());
+        };
+        let (definitions, nothing_offered, mut messages) = match &agent {
+            Agent::Main => (
+                tools::definitions(&offered),
+                offered.is_empty(),
+                transcript::chat_messages(prompt::system_prompt(&values), &history),
+            ),
+            Agent::Subagent(session) => (
+                tools::cli::definitions(&cli_offered),
+                cli_offered.is_empty(),
+                transcript::subagent_messages(
+                    prompt::cli_subagent_prompt(&values),
+                    &history,
+                    session,
+                ),
+            ),
+        };
+        let mut writer = OutputWriter::new(task_stamp.clone());
         let mut usage: Option<Usage> = None;
         let mut rejected_rounds = 0;
-        // Once a model call of this request was answered, the endpoint took the images; a later
+        // Once a model call of this agent was answered, the endpoint took the images; a later
         // failure is about something else.
         let mut input_accepted = false;
-        let mut taken_ids: HashSet<String> = history
-            .iter()
-            .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
-            .map(|call| call.id)
-            .collect();
         let ending = loop {
             let http_request =
-                client::chat_request(&endpoint, &messages, &definitions, &env.user_agent);
+                client::chat_request(endpoint, &messages, &definitions, &env.user_agent);
             let mut call = pin!(model_call(
                 &env,
                 http_request,
@@ -196,8 +227,8 @@ pub fn run(
                 && let Some(without_images) = transcript::without_images(&messages)
             {
                 log::warn!(
-                    "The model endpoint refused an input that holds images ({failure:?}); calling \
-                     it again without them"
+                    "The model endpoint refused an input that holds images ({failure:?}); \
+                     calling it again without them"
                 );
                 messages = without_images;
                 continue;
@@ -226,7 +257,7 @@ pub fn run(
             if finished.calls.is_empty() {
                 break Ending::Done(Vec::new());
             }
-            if offered.is_empty() {
+            if nothing_offered {
                 log::debug!(
                     "Ignored {} tool call(s) the model streamed without being offered tools",
                     finished.calls.len()
@@ -237,8 +268,21 @@ pub fn run(
                 break Ending::Done(Vec::new());
             }
             let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
-            match tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter) {
-                Ok(actions) => break Ending::Done(calls.into_iter().zip(actions).collect()),
+            let checked = match &agent {
+                Agent::Main => {
+                    tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter)
+                        .map(|actions| Ending::Done(calls.iter().cloned().zip(actions).collect()))
+                }
+                Agent::Subagent(session) => tools::cli::check(
+                    &cli_offered,
+                    &calls,
+                    finished.finish_reason,
+                    &session.command_id,
+                )
+                .map(|action| Ending::Done(calls.iter().cloned().zip([action]).collect())),
+            };
+            match checked {
+                Ok(ending) => break ending,
                 Err(rejected) => {
                     if rejected_rounds == MAX_REJECTED_ROUNDS {
                         break Ending::Rejected(rejected.cause);
@@ -261,9 +305,10 @@ pub fn run(
                 }
             }
         };
-        // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept, its
-        // text would read as the answer above the card, and the card's Retry would ask the model
-        // to continue it. What a failed round streamed stays for its card's Retry to continue.
+        // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept,
+        // its text would read as the answer above the card, and the card's Retry would ask the
+        // model to continue it. What a failed round streamed stays for its card's Retry to
+        // continue.
         let closing = match ending {
             Ending::Done(_) | Ending::Failed(_) => writer.commit(),
             Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
@@ -271,14 +316,27 @@ pub fn run(
         for action in closing {
             yield events::action(action);
         }
-        let usage = usage
+        let usage: Vec<_> = usage
             .map(|usage| events::token_usage(endpoint.model(), usage))
             .into_iter()
             .collect();
         match ending {
             Ending::Done(calls) => {
                 if !calls.is_empty() {
-                    yield events::action(events::tool_calls(calls, &stamp));
+                    yield events::action(events::tool_calls(calls, &task_stamp));
+                } else if let Agent::Subagent(session) = &agent
+                    && let Some(hop) = command_session::read_after_stop(
+                        session,
+                        env.clock.now(),
+                        &supported_tools,
+                    )
+                {
+                    yield events::action(events::wait_read(
+                        session.command_id.clone(),
+                        session.call_id.clone(),
+                        hop,
+                        &task_stamp,
+                    ));
                 }
                 yield events::finished(Finish::Done, usage);
             }
@@ -300,7 +358,24 @@ pub fn run(
     }
 }
 
-/// How a request's model calls ended.
+/// Whose model a stream calls: the main agent's, on the root task, or the subagent's of the open
+/// subtask, on the subtask.
+enum Agent {
+    Main,
+    Subagent(Box<CommandSession>),
+}
+
+impl Agent {
+    /// The subtask's messages, for the subagent.
+    fn subtask_history(&self) -> &[api::Message] {
+        match self {
+            Self::Main => &[],
+            Self::Subagent(session) => &session.history,
+        }
+    }
+}
+
+/// How a model's calls in a request ended.
 enum Ending {
     /// With the calls to run, which may be none.
     Done(Vec<(ModelCall, api::message::tool_call::Tool)>),
@@ -370,13 +445,13 @@ fn model_call(
             let mut outcome = Err(Failure::Incomplete);
             while let Some(step) = steps.next().await {
                 match step {
-                    Step::Responded => responded = true,
-                    Step::Delta(delta) => {
+                    CallStep::Responded => responded = true,
+                    CallStep::Delta(delta) => {
                         wrote_output = true;
                         yield CallEvent::Delta(delta);
                     }
-                    Step::Finished(finished) => outcome = Ok(finished),
-                    Step::Failed(failure) => outcome = Err(failure),
+                    CallStep::Finished(finished) => outcome = Ok(finished),
+                    CallStep::Failed(failure) => outcome = Err(failure),
                 }
             }
             let elapsed = clock.instant().duration_since(started);
@@ -414,7 +489,7 @@ pub fn refuse(
 ) -> impl Stream<Item = api::ResponseEvent> + Send + 'static {
     stream! {
         log::debug!("Refusing a request: {error}");
-        let (opening, opened) = open(Turn::from_request(request), &env);
+        let (opening, opened) = open(Turn::from_request(request), &env, Reply::Refuse);
         for event in opening {
             yield event;
         }
@@ -448,21 +523,47 @@ struct Opened {
     stamp: Stamp,
     /// The root task's messages, the written-back inputs included.
     history: Vec<api::Message>,
-    /// The read to send in place of a model call, while a command is waited for.
-    hop: Option<Hop>,
+    next: Next,
     shell: ShellKind,
 }
 
-/// Builds the opening events for `turn` and either the context for the model call or a refusal.
-fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
+/// What the stream does once its opening actions are out.
+enum Next {
+    /// Calls the main model on the root task's history.
+    CallModel,
+    /// Calls the model of the subagent that looks after the command of this subtask.
+    CallSubagent(Box<CommandSession>),
+    /// Finishes without a model call.
+    Finish,
+}
+
+/// Whether the harness answers a request or refuses it. A refused request only writes its inputs
+/// back, a question included: it still opens the subtask the client recorded it in.
+#[derive(Clone, Copy)]
+enum Reply {
+    Answer,
+    Refuse,
+}
+
+/// Builds the opening events for `turn` and either what the stream does next or a refusal.
+fn open(
+    turn: Turn,
+    env: &HarnessEnv,
+    reply: Reply,
+) -> (Vec<api::ResponseEvent>, Result<Opened, Refusal>) {
     let Turn {
         conversation_token,
         root,
         input,
-        supported_tools: _,
+        supported_tools,
+        cli_agent_tools,
     } = turn;
     let request_id = env.ids.new_id();
-    let (actions, opened) = prepare(root, input, &request_id, env);
+    let declared = DeclaredTools {
+        main: &supported_tools,
+        cli_agent: &cli_agent_tools,
+    };
+    let (actions, opened) = prepare(root, input, declared, reply, &request_id, env);
     let conversation_id = conversation_token.unwrap_or_else(|| env.ids.new_id());
     let opening = iter::once(events::stream_init(conversation_id, request_id))
         .chain(actions.into_iter().map(events::action))
@@ -470,24 +571,45 @@ fn open(turn: Turn, env: &HarnessEnv) -> (Vec<api::ResponseEvent>, Result<Opened
     (opening, opened)
 }
 
-/// The actions that set up the root task for the model call, or for the read that replaces it. A
-/// cancel result goes in first for every call that neither the history nor the new results answer,
-/// so each call has exactly one; the new results follow, and the queries go in last. The client
-/// restores an exchange whose last input is a cancel result as cancelled.
+/// The tools a client declared, as `ToolType` values.
+#[derive(Clone, Copy)]
+struct DeclaredTools<'a> {
+    main: &'a [i32],
+    /// Those of the CLI agent, the subagent of a running command.
+    cli_agent: &'a [i32],
+}
+
+/// The actions that write the request's inputs back and carry out what the request does about a
+/// command that runs on (see [`command_session::decide`]), and what the stream does after them. A
+/// question the client cannot have answered is refused after the same actions as a refused request.
+///
+/// Each input goes back to the task the client recorded it under: with a subtask open, the results
+/// of its calls and the prompts the client recorded under it go to the subtask, a question about a
+/// command goes to the subtask it opens, and the rest to the root. In each task a cancel result goes
+/// in first for every call that neither the history nor the new results answer, so each call has
+/// exactly one; the new results follow, and the queries go in last. The client restores an exchange
+/// whose last input is a cancel result as cancelled. A Subagent result that closes the subtask goes
+/// into the root ahead of the root's new results, so the model sees it next to its call.
 fn prepare(
     root: Root,
     input: TurnInput,
+    declared: DeclaredTools,
+    reply: Reply,
     request_id: &str,
     env: &HarnessEnv,
 ) -> (Vec<Action>, Result<Opened, Refusal>) {
     let mut actions = Vec::new();
-    let (task_id, mut history) = match root {
+    let (task_id, mut history, subtasks) = match root {
         Root::New => {
             let task_id = env.ids.new_id();
             actions.push(events::create_root_task(&task_id));
-            (task_id, Vec::new())
+            (task_id, Vec::new(), Vec::new())
         }
-        Root::Existing { id, history } => (id, history),
+        Root::Existing {
+            id,
+            history,
+            subtasks,
+        } => (id, history, subtasks),
         Root::Missing => return (actions, Err(Refusal::MissingRootTask)),
     };
     let stamp = Stamp {
@@ -496,63 +618,230 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    let mut hop = None;
-    let context = match input {
-        TurnInput::New { items, context } => {
-            let (results, queries): (Vec<_>, Vec<_>) = items
-                .into_iter()
-                .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
-            let answered: HashSet<&str> = results
-                .iter()
-                .filter_map(|item| match item {
-                    NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
-                    NewInput::UserQuery(_) => None,
-                })
-                .collect();
-            let unanswered = tool_results::unanswered(&history)
-                .into_iter()
-                .filter(|id| !answered.contains(id.as_str()))
-                .collect();
-            let start = history.len();
-            history.extend(events::cancelled(unanswered, &stamp));
-            history.extend(events::written_back(results, context.as_deref(), &stamp));
-            history.extend(events::written_back(queries, context.as_deref(), &stamp));
-            let written = history[start..].to_vec();
-            log_ignored_context(&written);
-            hop = wait::next_hop(&history[..start], &written, env.clock.now());
-            actions.push(events::add_messages(&stamp.task_id, written));
-            context
-        }
+    let (items, context, resume) = match input {
+        TurnInput::New { items, context } => (items, context, false),
         TurnInput::Resume { context } => {
-            let has_query = history
-                .iter()
-                .any(|message| matches!(message.message, Some(MessageKind::UserQuery(_))));
+            // A question about a command reaches the main model as the user's message.
+            let has_query = history.iter().any(|message| {
+                matches!(message.message, Some(MessageKind::UserQuery(_)))
+                    || ServerData::read(&message.server_message_data)
+                        .cli
+                        .is_some_and(|cli| cli.mode == CliMode::Query)
+            });
             if !has_query {
                 log::debug!("Refusing to resume a conversation that holds no query");
                 return (actions, Err(Refusal::NothingToResume));
             }
-            let cancels = events::cancelled(tool_results::unanswered(&history), &stamp);
-            if !cancels.is_empty() {
-                actions.push(events::add_messages(&stamp.task_id, cancels.clone()));
-                history.extend(cancels);
-            }
-            context
+            (Vec::new(), context, true)
         }
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
     };
+    let asks = items
+        .iter()
+        .any(|item| matches!(item, NewInput::CommandQuestion(_)));
+    let refusal = (asks && !command_session::answers_questions(declared.main, declared.cli_agent))
+        .then(|| {
+            log::debug!(
+                "Refusing a question about a command: the client runs no subagent to answer it"
+            );
+            Refusal::UnsupportedInput("cli_agent_user_query")
+        });
+    let reply = if refusal.is_some() {
+        Reply::Refuse
+    } else {
+        reply
+    };
+    let mut session = CommandSession::find(&history, subtasks);
+    let decision = match reply {
+        Reply::Answer => command_session::decide(
+            &history,
+            session.as_ref(),
+            if resume {
+                command_session::Input::Resume
+            } else {
+                command_session::Input::New(&items)
+            },
+            env.clock.now(),
+            declared.main,
+            declared.cli_agent,
+        ),
+        Reply::Refuse => command_session::decide_refused(&items, env.clock.now()),
+    };
+    let mut answered: HashSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            NewInput::ToolCallResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => None,
+        })
+        .collect();
+    // The user gave control back after a hand-over: its result comes with that of the read the
+    // resume sends.
+    if resume && let Some(session) = &session {
+        answered.extend(session.unanswered_hand_overs());
+    }
+    // A question goes to the subtask it opens.
+    let (asked, items): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| matches!(item, NewInput::CommandQuestion(_)));
+    let (to_subtask, to_root): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| session.as_ref().is_some_and(|session| session.takes(item)));
+    if let Some(session) = &mut session
+        && (!to_subtask.is_empty() || matches!(decision, Decision::Read(_)))
+    {
+        let stamp = stamp.for_task(session.subtask_id.clone());
+        let written = write_back(
+            &session.history,
+            None,
+            to_subtask,
+            &answered,
+            context.as_deref(),
+            &stamp,
+        );
+        session.history.extend(written.clone());
+        actions.push(events::add_messages(&stamp.task_id, written));
+    }
+    let closing = session.as_ref().and_then(|session| {
+        let payload = match &decision {
+            Decision::Close(ending) => session.close(&history, ending),
+            Decision::Open(_) => session.close(&history, &SessionEnding::Unseen),
+            Decision::CallModel
+            | Decision::Read(_)
+            | Decision::HandToSubagent
+            | Decision::Nothing => return None,
+        };
+        Some(events::subagent_result(
+            session.call_id.clone(),
+            &payload,
+            &stamp,
+        ))
+    });
+    let written = write_back(
+        &history,
+        closing,
+        to_root,
+        &answered,
+        context.as_deref(),
+        &stamp,
+    );
+    if !written.is_empty() {
+        history.extend(written.clone());
+        actions.push(events::add_messages(&stamp.task_id, written));
+    }
+    // `decide` reads and hands over only with a subtask open.
+    let next = match (decision, session) {
+        (Decision::CallModel | Decision::Close(_), _) => Next::CallModel,
+        (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
+            Next::Finish
+        }
+        (Decision::Open(opening), _) => open_subtask(
+            opening,
+            asked,
+            context.as_deref(),
+            &mut history,
+            &stamp,
+            &mut actions,
+        ),
+        (Decision::Read(hop), Some(session)) => {
+            let subtask = stamp.for_task(session.subtask_id);
+            actions.push(events::wait_read(
+                session.command_id,
+                session.call_id,
+                hop,
+                &subtask,
+            ));
+            Next::Finish
+        }
+        (Decision::HandToSubagent, Some(session)) => Next::CallSubagent(Box::new(session)),
+    };
+    if let Some(refusal) = refusal {
+        return (actions, Err(refusal));
+    }
     let shell = session_shell(context.as_deref(), &history);
     (
         actions,
         Ok(Opened {
             stamp,
             history,
-            hop,
+            next,
             shell,
         }),
     )
+}
+
+/// Opens the subtask `opening` describes under the root, whose history gains the Subagent call,
+/// records the question `asked` in it, if any, and either sends the subtask's first read or hands
+/// the command to the subagent at once.
+fn open_subtask(
+    opening: Opening,
+    asked: Vec<NewInput>,
+    context: Option<&api::InputContext>,
+    history: &mut Vec<api::Message>,
+    stamp: &Stamp,
+    actions: &mut Vec<Action>,
+) -> Next {
+    let Opening {
+        command_id,
+        cli,
+        read,
+    } = opening;
+    let mut session = CommandSession {
+        call_id: stamp.ids.new_id(),
+        subtask_id: stamp.ids.new_id(),
+        command_id,
+        cli,
+        history: Vec::new(),
+    };
+    let (call, create) = events::open_subtask(&session, stamp);
+    history.push(call.clone());
+    actions.push(events::add_messages(&stamp.task_id, vec![call]));
+    actions.push(create);
+    let subtask = stamp.for_task(session.subtask_id.clone());
+    if !asked.is_empty() {
+        session.history = events::written_back(asked, context, &subtask);
+        actions.push(events::add_messages(
+            &subtask.task_id,
+            session.history.clone(),
+        ));
+    }
+    let Some(hop) = read else {
+        return Next::CallSubagent(Box::new(session));
+    };
+    actions.push(events::wait_read(
+        session.command_id,
+        session.call_id,
+        hop,
+        &subtask,
+    ));
+    Next::Finish
+}
+
+/// The messages that record `items` in a task with `history`: a cancel result for each call that
+/// neither `history` nor `answered` answers, then `closing`, then the results, then the queries.
+fn write_back(
+    history: &[api::Message],
+    closing: Option<api::Message>,
+    items: Vec<NewInput>,
+    answered: &HashSet<String>,
+    context: Option<&api::InputContext>,
+    stamp: &Stamp,
+) -> Vec<api::Message> {
+    let (results, queries): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| matches!(item, NewInput::ToolCallResult { .. }));
+    let unanswered = tool_results::unanswered(history)
+        .into_iter()
+        .filter(|call| !answered.contains(&call.tool_call_id))
+        .collect();
+    let mut written = events::cancelled(unanswered, stamp);
+    written.extend(closing);
+    written.extend(events::written_back(results, context, stamp));
+    written.extend(events::written_back(queries, context, stamp));
+    log_ignored_context(&written);
+    written
 }
 
 /// The shell the session runs: the one the request's `context` names, or else the one named by the
