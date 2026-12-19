@@ -122,14 +122,14 @@ fn every_definition_names_its_tool_and_requires_what_the_tool_requires() {
 }
 
 #[test]
-fn a_line_is_written_in_line_mode_and_a_text_in_block_mode() {
+fn a_line_is_typed_with_enter_as_raw_bytes_and_a_text_is_pasted_in_block_mode() {
     assert_eq!(
         written("write_line", r#"{"text": "yes"}"#),
-        (b"yes".to_vec(), WriteMode::Line(()))
+        (b"yes\r".to_vec(), WriteMode::Raw(()))
     );
     assert_eq!(
         written("write_line", r#"{"text": ""}"#),
-        (Vec::new(), WriteMode::Line(())),
+        (b"\r".to_vec(), WriteMode::Raw(())),
         "an empty line presses Enter alone"
     );
     assert_eq!(

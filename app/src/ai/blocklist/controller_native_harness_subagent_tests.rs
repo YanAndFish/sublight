@@ -1,6 +1,8 @@
 //! The subagent the harness calls for a command it stopped waiting on, driven through the
 //! controller: its calls run as actions of the command's subtask, and the command's end closes it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::ai::agent::AIAgentPtyWriteMode;
 
@@ -91,8 +93,8 @@ fn past_its_time_the_subagent_writes_to_the_command_and_the_command_s_end_closes
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == watched.block_id
-                        && input.as_ref() == b"y"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"y\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
@@ -318,8 +320,8 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == launched.block_id
-                        && input.as_ref() == b"print(2 + 2)"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"print(2 + 2)\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
@@ -420,5 +422,69 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
             task_lines(next_request_tasks(&app, conversation_id)),
             "the restored conversation sends the same history"
         );
+    });
+}
+
+const FIRST_MODEL: &str = "first-model";
+const FIRST_MODEL_ID: &str = "00000000-0000-4000-8000-00000000f125";
+
+/// Offline, with no model chosen for the subagent, it calls the model the pane's agent uses, not
+/// the first model of the list.
+#[test]
+fn offline_the_subagent_calls_the_pane_s_model_when_none_was_chosen_for_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let mut first = mockito::Server::new();
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let counted = first_calls.clone();
+        let _first_chat = first
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                chat_answer(&["The first endpoint answers."])
+            })
+            .create();
+        let pane = HarnessPane::without_endpoint(
+            &mut app,
+            vec![
+                runs_the_command(SHORT_RUN_ARGUMENTS),
+                chat_answer(&[SUMMARY]),
+            ],
+        );
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "First endpoint".to_owned(),
+                    url: format!("{}/v1", first.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        FIRST_MODEL.to_owned(),
+                        None,
+                        Some(FIRST_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        pane.use_endpoint(&mut app);
+        let watched = Watched::start_in(&mut app, pane).await;
+
+        settle_slowly(&mut app, |_| {
+            watched.pane.model_calls() + first_calls.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert_eq!(first_calls.load(Ordering::SeqCst), 0);
+        let models: Vec<_> = watched
+            .pane
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| body["model"].clone())
+            .collect();
+        assert_eq!(models, [LOCAL_MODEL, LOCAL_MODEL]);
     });
 }

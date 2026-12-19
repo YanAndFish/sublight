@@ -51,7 +51,6 @@ The result of a call that ran shows the command's latest output, with the cursor
 
 Choosing how to write:
 - Use `write_line` only when you are sure the program reads whole lines, the way a shell prompt, `python`, `node`, `psql`, `sqlite3` or a yes/no question does. It types the text and presses Enter.
-- If control characters such as `^A` show up in the output after a `write_line`, the program does not read lines that way: switch to `press_keys` and do not use `write_line` on this command again.
 - Use `write_text` for input of several lines or input whose indentation must survive. It pastes the text and does not press Enter.
 - Use `press_keys` for single keys: Enter, arrows, Ctrl-C, Escape, a one-letter answer, and everything in a full-screen program.
 - Write as few times as the task needs.

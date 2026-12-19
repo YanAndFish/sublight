@@ -1201,7 +1201,13 @@ impl LLMPreferences {
                     .info_for_id(&id)
                     .or_else(|| self.custom_llm_info_for_id_if_enabled(&id, app))
             })
-            .unwrap_or_else(|| self.fallback_llm_info(available, app))
+            .unwrap_or_else(|| {
+                if crate::offline_ui::cli_agent_model_follows_base_model(terminal_view_id, app) {
+                    self.get_active_base_model_for_team_uid(team_uid, app, terminal_view_id)
+                } else {
+                    self.fallback_llm_info(available, app)
+                }
+            })
     }
 
     /// Returns the effective default CLI agent model as a fallback

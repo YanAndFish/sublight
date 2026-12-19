@@ -151,12 +151,13 @@ fn subagent_call(events: &[api::ResponseEvent], store: &Store) -> (String, Tool)
     call.clone()
 }
 
-fn line_written(input: &str) -> Tool {
+/// The write of `line` followed by Enter, as `write_line` sends it.
+fn line_written(line: &str) -> Tool {
     Tool::WriteToLongRunningShellCommand(api::message::tool_call::WriteToLongRunningShellCommand {
-        input: input.as_bytes().to_vec(),
+        input: format!("{line}\r").into_bytes(),
         mode: Some(
             api::message::tool_call::write_to_long_running_shell_command::Mode {
-                mode: Some(WriteMode::Line(())),
+                mode: Some(WriteMode::Raw(())),
             },
         ),
         command_id: "blk-1".to_owned(),

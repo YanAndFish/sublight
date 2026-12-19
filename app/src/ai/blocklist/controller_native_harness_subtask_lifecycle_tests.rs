@@ -146,6 +146,17 @@ impl Launched {
         let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
+        Self::start_in(app, pane, (command, output), prepare).await
+    }
+
+    /// As [`Self::start_prepared`], in `pane`, whose script begins with the call that runs the
+    /// command.
+    async fn start_in(
+        app: &mut App,
+        pane: HarnessPane,
+        (command, output): (&str, &str),
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
+    ) -> Self {
         let conversation_id = new_conversation(app, &pane.harness);
         prepare(app, &pane.harness, conversation_id);
         let (executed_recorder, executed) = record_executed_commands(app, &pane.harness);
@@ -235,14 +246,7 @@ impl Watched {
         later_answers: Vec<Vec<u8>>,
         prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
     ) -> Self {
-        let Launched {
-            pane,
-            conversation_id,
-            terminal_model,
-            block_id,
-            run,
-            executed,
-        } = Launched::start_prepared(
+        let launched = Launched::start_prepared(
             app,
             run_arguments,
             ("npm run dev", "listening on 3000"),
@@ -250,6 +254,31 @@ impl Watched {
             prepare,
         )
         .await;
+        Self::watching(app, launched).await
+    }
+
+    /// As [`Self::start`], in `pane`, whose script begins with the call that runs the command.
+    async fn start_in(app: &mut App, pane: HarnessPane) -> Self {
+        let launched = Launched::start_in(
+            app,
+            pane,
+            ("npm run dev", "listening on 3000"),
+            |_, _, _| {},
+        )
+        .await;
+        Self::watching(app, launched).await
+    }
+
+    /// Waits for the subtask's first read of the `launched` command.
+    async fn watching(app: &mut App, launched: Launched) -> Self {
+        let Launched {
+            pane,
+            conversation_id,
+            terminal_model,
+            block_id,
+            run,
+            executed,
+        } = launched;
         let harness = &pane.harness;
         settle_slowly(app, |app| {
             subtask_read(app, conversation_id).is_some_and(|(_, read)| {

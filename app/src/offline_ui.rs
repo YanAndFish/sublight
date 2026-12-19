@@ -583,6 +583,17 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
+/// Whether the model of the CLI agent in the pane `terminal_view_id`, when the user chose none or
+/// chose one that is gone, is the pane's base model rather than the first model of the list.
+/// Offline the harness answers there, and the first model of the list is whichever endpoint was
+/// added first, not one the user picked for the conversation.
+pub fn cli_agent_model_follows_base_model(
+    terminal_view_id: Option<EntityId>,
+    app: &AppContext,
+) -> bool {
+    is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::DirectModel
+}
+
 /// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
 /// staged in its input: unless the agent that answers its next prompt takes only text. A CLI agent
 /// running in the pane is the exception, since it is sent what is attached through its own input

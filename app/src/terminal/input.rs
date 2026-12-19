@@ -3690,6 +3690,15 @@ impl Input {
             if affects_hint {
                 me.set_zero_state_hint_text(ctx);
                 ctx.notify();
+            } else if matches!(
+                event,
+                QueuedQueryEvent::Appended { .. }
+                    | QueuedQueryEvent::Removed { .. }
+                    | QueuedQueryEvent::Cleared { .. }
+            ) {
+                // This view adds the queued-prompts panel only while its queue has rows. Without
+                // another reason to re-render, a prompt queued while nothing streams stays undrawn.
+                ctx.notify();
             }
         });
 

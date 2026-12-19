@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
-use crate::terminal::view::queued_prompts_panel::QueuedPromptsPanelAction;
+use crate::terminal::view::queued_prompts_panel::{
+    QueuedPromptsPanelAction, queue_row_position_id,
+};
 use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 
 /// A command the model expects to take two seconds, so the first read of its subtask ends at the
@@ -338,12 +340,19 @@ fn queued(app: &App, conversation_id: AIConversationId) -> Vec<(String, QueuedQu
     })
 }
 
+/// Whether the last frame drawn in the pane's window holds the first row of the queued-prompts
+/// panel.
 fn queued_prompts_panel_shows(app: &App, harness: &ControllerHarness) -> bool {
-    harness.terminal.read(app, |view, ctx| {
+    let window_id = app.read(|ctx| harness.terminal.window_id(ctx));
+    let first_row = harness.terminal.read(app, |view, ctx| {
         view.input()
             .as_ref(ctx)
             .queued_prompts_panel()
-            .is_some_and(|panel| panel.as_ref(ctx).should_render(ctx))
+            .map(|panel| queue_row_position_id(panel.id(), 0))
+    });
+    first_row.is_some_and(|first_row| {
+        app.read(|ctx| ctx.element_position_by_id_at_last_frame(window_id, first_row))
+            .is_some()
     })
 }
 
