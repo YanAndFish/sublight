@@ -500,7 +500,7 @@ debug 版从第 4 步栈顶加第 3 步三处修复构建（`m4-step4-usage-and-
 | 密钥不出现在日志里 | 【实机】按样式搜（`bearer `、`authorization`、`sk-` 加长串、`api_key`），只有启动配置那一行命中且值是空串。不是逐字比对，见"第 3 步"第 7 项 |
 | 除用户配置的端点外没有新的网络出口 | 【实机】`check_egress --allow-peer` 下跑了一个真实端点的回合：应用进程自己只连了端点；脚本整体判失败，原因是上游代码审查功能起的 `gh` 子进程有一条外连（"待决事项"里的那一条）。本机开着 TUN 代理，对端都是 Fake-IP，只能说明到了代理。见"第 3 步"第 7 项 |
 
-栈顶的全量测试（2026-12-19，`cargo nextest run --workspace -E "not package(integration)"`，`m4-step4-usage-and-compaction` 的 `a9751fc1`）：15,101 个里 15,080 个通过，20 个失败，1 个超时。这一次误把两个全量运行同时起了，机器负载很高。失败的分两类：测试基线里列着的（`declarations_writer_*` 5 个、`remote_server` 的 `file_operations::remote_*` 若干、`standby_command_bootstrap_subprocess`）；其余 18 个（含 `local_child_restoration`、`native_harness_tests` 里等落盘的两个、外部代理的两个、`test_random_concurrent_operations` 超时等）在没有别的负载时单独重跑全部通过。没有在无负载下重跑一次完整的全量。
+栈顶的全量测试（2026-12-19，`cargo nextest run --workspace -E "not package(integration)"`，`m4-step4-usage-and-compaction` 的 `a9751fc1`）：15,101 个里 15,080 个通过，20 个失败，1 个超时。这一次误把两个全量运行同时起了，机器负载很高，两次的输出写进了同一份日志，上面的数字是其中一次的汇总。失败的分两类：测试基线里列着的（`declarations_writer_*` 5 个、`remote_server` 的 `file_operations::remote_*` 若干、`standby_command_bootstrap_subprocess`）；其余的（`local_child_restoration` 若干、`native_harness_tests` 里等落盘的两个、外部代理的两个、`delayed_shared_session_report_preserves_occurrence_time`、`test_history_data_source_reflects_live_exit_status_update`、`submit_with_plugin_but_auto_toggle_off_respects_auto_dismiss`、`test_loading_all_cloud_objects_after_switching_from_offline`、`initial_global_scan_and_readiness_share_one_bounded_timeout_budget`，以及超时的 `test_random_concurrent_operations`）在没有别的负载时单独重跑，连同同模块的共 18 个，全部通过。没有在无负载下重跑一次完整的全量。
 
 留给用户的：
 
