@@ -4,12 +4,14 @@
 use std::mem;
 use std::sync::Arc;
 
+use api::attachment::Value as AttachmentValue;
 use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
     CreateTask, RollbackTransaction, UpdateTaskMessage,
 };
 use api::message::Message as Kind;
-use api::message::tool_call::{ReadShellCommandOutput, Tool};
+use api::message::tool_call::subagent::{CliSubagent, Metadata};
+use api::message::tool_call::{ReadShellCommandOutput, Subagent, Tool};
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::{
     Kind as ActionKind, OpenUrl, Retry,
 };
@@ -24,8 +26,10 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
+use crate::command_session::{ASKED_ABOUT, CommandSession, Payload};
 use crate::server_data::{ModelCall, ServerData};
-use crate::turn::NewInput;
+use crate::tool_results::Unanswered;
+use crate::turn::{CommandQuestion, NewInput};
 use crate::wait::Hop;
 use crate::{Clock, IdSource};
 
@@ -134,6 +138,14 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    /// This stamp for the messages the request adds to the task `task_id`.
+    pub(crate) fn for_task(&self, task_id: String) -> Self {
+        Self {
+            task_id,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn message(&self, kind: Kind) -> api::Message {
         api::Message {
             id: self.ids.new_id(),
@@ -158,7 +170,8 @@ impl Stamp {
 }
 
 /// The messages that record the new inputs, each sharing the request's input context. Only the last
-/// query keeps the context's images.
+/// query keeps the context's images. A question about a command holds the command as the client
+/// saw it among its attachments, under [`ASKED_ABOUT`].
 pub(crate) fn written_back(
     items: Vec<NewInput>,
     context: Option<&api::InputContext>,
@@ -166,40 +179,71 @@ pub(crate) fn written_back(
 ) -> Vec<api::Message> {
     let last_query = items
         .iter()
-        .rposition(|item| matches!(item, NewInput::UserQuery(_)));
+        .rposition(|item| matches!(item, NewInput::UserQuery(_) | NewInput::CommandQuestion(_)));
     items
         .into_iter()
         .enumerate()
-        .map(|(index, item)| match item {
-            NewInput::UserQuery(query) => {
-                let query = *query;
-                stamp.message(Kind::UserQuery(api::message::UserQuery {
-                    query: query.query,
-                    context: context.map(|context| {
-                        if Some(index) == last_query {
-                            query_context(context)
-                        } else {
-                            without_images(context)
-                        }
-                    }),
-                    referenced_attachments: query.referenced_attachments,
-                    mode: query.mode,
-                    intended_agent: query.intended_agent,
-                    origin: query.origin,
-                    author: query.author,
-                    source_message: query.source_message,
-                }))
+        .map(|(index, item)| {
+            let stored_context = || {
+                context.map(|context| {
+                    if Some(index) == last_query {
+                        query_context(context)
+                    } else {
+                        without_images(context)
+                    }
+                })
+            };
+            match item {
+                NewInput::UserQuery(query) => {
+                    stamp.message(Kind::UserQuery(user_query(*query, stored_context())))
+                }
+                NewInput::CommandQuestion(question) => {
+                    let CommandQuestion {
+                        mut query,
+                        command,
+                        snapshot,
+                        ..
+                    } = *question;
+                    query.referenced_attachments.insert(
+                        ASKED_ABOUT.to_owned(),
+                        api::Attachment {
+                            value: Some(AttachmentValue::RunningShellCommand(
+                                api::RunningShellCommand {
+                                    command,
+                                    snapshot: Some(snapshot),
+                                },
+                            )),
+                        },
+                    );
+                    stamp.message(Kind::UserQuery(user_query(query, stored_context())))
+                }
+                NewInput::ToolCallResult {
+                    tool_call_id,
+                    result,
+                } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                    tool_call_id,
+                    context: context.map(without_images),
+                    result: Some(*result),
+                })),
             }
-            NewInput::ToolCallResult {
-                tool_call_id,
-                result,
-            } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
-                tool_call_id,
-                context: context.map(without_images),
-                result: Some(*result),
-            })),
         })
         .collect()
+}
+
+fn user_query(
+    query: api::request::input::UserQuery,
+    context: Option<api::InputContext>,
+) -> api::message::UserQuery {
+    api::message::UserQuery {
+        query: query.query,
+        context,
+        referenced_attachments: query.referenced_attachments,
+        mode: query.mode,
+        intended_agent: query.intended_agent,
+        origin: query.origin,
+        author: query.author,
+        source_message: query.source_message,
+    }
 }
 
 /// `context` with each image stored as its bytes: the client sends an image as its base64 text, and
@@ -222,15 +266,22 @@ fn without_images(context: &api::InputContext) -> api::InputContext {
     }
 }
 
-pub(crate) fn cancelled(tool_call_ids: Vec<String>, stamp: &Stamp) -> Vec<api::Message> {
-    tool_call_ids
+/// Cancel results for `calls`. A cancel for a read the harness sent itself joins the exchange that
+/// sent the read, the turn the cancel cut short: the client restores an exchange whose last input
+/// is a cancel result as cancelled, and the turn that fills the cancel goes on to answer.
+pub(crate) fn cancelled(calls: Vec<Unanswered>, stamp: &Stamp) -> Vec<api::Message> {
+    calls
         .into_iter()
-        .map(|tool_call_id| {
-            stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
-                tool_call_id,
+        .map(|call| {
+            let mut message = stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                tool_call_id: call.tool_call_id,
                 context: None,
                 result: Some(api::message::tool_call_result::Result::Cancel(())),
-            }))
+            }));
+            if let Some(request_id) = call.wait_request_id {
+                message.request_id = request_id;
+            }
+            message
         })
         .collect()
 }
@@ -255,21 +306,67 @@ pub(crate) fn tool_calls(calls: Vec<(ModelCall, Tool)>, stamp: &Stamp) -> Action
     add_messages(&stamp.task_id, messages)
 }
 
-/// Adds the read that goes on waiting for a command, marked as the harness's own.
-pub(crate) fn wait_read(hop: Hop, stamp: &Stamp) -> Action {
+/// Adds a read of the command `command_id` for the wait that `for_call` stands for, marked as the
+/// harness's own.
+pub(crate) fn wait_read(command_id: String, for_call: String, hop: Hop, stamp: &Stamp) -> Action {
+    let wait = hop.marker(for_call);
     let mut message = stamp.message(Kind::ToolCall(api::message::ToolCall {
         tool_call_id: stamp.ids.new_id(),
         tool: Some(Tool::ReadShellCommandOutput(ReadShellCommandOutput {
-            command_id: hop.command_id,
+            command_id,
             delay: Some(hop.delay),
         })),
     }));
     message.server_message_data = ServerData {
-        wait: Some(hop.wait),
+        wait: Some(wait),
         ..Default::default()
     }
     .encode();
     add_messages(&stamp.task_id, vec![message])
+}
+
+/// The Subagent call in the root that opens `session`'s subtask for a running command, and the
+/// subtask's creation, to send in that order: the client makes a subtask a CLI subagent only when a
+/// Subagent call names it as it is created.
+pub(crate) fn open_subtask(session: &CommandSession, stamp: &Stamp) -> (api::Message, Action) {
+    let mut call = stamp.message(Kind::ToolCall(api::message::ToolCall {
+        tool_call_id: session.call_id.clone(),
+        tool: Some(Tool::Subagent(Subagent {
+            task_id: session.subtask_id.clone(),
+            payload: String::new(),
+            metadata: Some(Metadata::Cli(CliSubagent {
+                command_id: session.command_id.clone(),
+            })),
+        })),
+    }));
+    call.server_message_data = ServerData {
+        cli: Some(session.cli.clone()),
+        ..Default::default()
+    }
+    .encode();
+    let create = Action::CreateTask(CreateTask {
+        task: Some(api::Task {
+            id: session.subtask_id.clone(),
+            dependencies: Some(api::task::Dependencies {
+                parent_task_id: stamp.task_id.clone(),
+            }),
+            ..Default::default()
+        }),
+    });
+    (call, create)
+}
+
+/// The result of the Subagent call `call_id`, which closes its subtask.
+pub(crate) fn subagent_result(call_id: String, payload: &Payload, stamp: &Stamp) -> api::Message {
+    stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+        tool_call_id: call_id,
+        context: None,
+        result: Some(api::message::tool_call_result::Result::Subagent(
+            api::message::tool_call_result::SubagentResult {
+                payload: payload.encode(),
+            },
+        )),
+    }))
 }
 
 /// Turns streamed deltas into messages: the first delta of a run of text or reasoning adds a
