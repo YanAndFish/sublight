@@ -86,6 +86,9 @@ const ENDED_THERE: &str = "The helper's work ended there, before it could tell m
 const ALREADY_ANSWERED: &str = "The helper has already answered me. This is a record of what \
                                 happened, not a request.";
 
+const NOT_ANSWERED: &str =
+    "The helper did not answer me. This is a record of what happened, not a request.";
+
 /// How many user messages of `input` hold the record of a question.
 fn records_in(input: &[Value]) -> usize {
     input
@@ -508,22 +511,246 @@ fn a_question_while_a_subtask_watches_another_command_closes_that_subtask_first(
 }
 
 /// A client that lets the CLI agent not read the command cannot have a question answered: the
-/// request ends with a card and records nothing.
+/// question still opens its subtask, where the client recorded it and keeps the card, and the
+/// request ends with that card without a model call. The next prompt about the command has the
+/// harness read it until it ends, as for any subtask such a client opens; the main model then
+/// answers.
 #[test]
-fn without_a_read_for_the_cli_agent_a_question_is_refused_with_a_card() {
-    let harness = Harness::new(vec![answer(&["Hi."])]);
+fn without_a_read_for_the_cli_agent_a_question_opens_its_subtask_and_ends_with_a_card() {
+    let harness = Harness::new(vec![answer(&["Hi."]), answer(&["It stopped."])]);
     let mut store = after_a_text_turn(&harness);
+    let send = |store: &mut Store, items| {
+        let events = harness.run(declaring_for_cli_agent(
+            with_commands(store.request(inputs(items, None))),
+            &[api::ToolType::WriteToLongRunningShellCommand],
+        ));
+        store.apply(&events);
+        events
+    };
 
-    let events = harness.run(declaring_for_cli_agent(
-        with_commands(store.request(inputs(vec![asked(QUESTION)], None))),
-        &[api::ToolType::WriteToLongRunningShellCommand],
-    ));
-    store.apply(&events);
+    let events = send(&mut store, vec![asked(QUESTION)]);
+    let asked_again = send(
+        &mut store,
+        vec![prompt_for(api::AgentType::Cli, "and now?")],
+    );
+    let (read, _, _) = wait_read(&asked_again);
+    let ended = send(
+        &mut store,
+        vec![read_finished(
+            &read,
+            "blk-1",
+            "listening on 3000\nstopped",
+            0,
+        )],
+    );
 
     assert_eq!(card(&events).code, "unsupported_input.cli_agent_user_query");
-    assert_eq!(model_calls_made(&harness), 1);
-    assert!(added_messages(&events).is_empty());
-    assert!(!shape(&events).contains(&"create_task"));
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            "root: subagent call".to_owned(),
+            "create subtask under root".to_owned(),
+            format!("subtask: query {QUESTION}"),
+        ]
+    );
+    assert_eq!(
+        writes(&asked_again, &store.root().id),
+        ["subtask: query and now?", "subtask: read"]
+    );
+    assert_eq!(
+        writes(&ended, &store.root().id),
+        [
+            format!("subtask: result {read}"),
+            "root: subagent result".to_owned(),
+            "root: output".to_owned(),
+        ]
+    );
+    assert_eq!(model_calls_made(&harness), 2, "only the main model answers");
+    assert_eq!(records_in(&chat_messages_sent(&harness, 1)), 1);
+    assert_eq!(carried(&store), ["root"]);
+}
+
+/// The ways the endpoints keep the harness from answering a request, with the card each ends with.
+fn unanswerable() -> [(ResolveError, &'static str); 3] {
+    [
+        (ResolveError::NoEndpointConfigured, "no_endpoint"),
+        (
+            ResolveError::ModelNotConfigured {
+                config_key: "gone".to_owned(),
+            },
+            "model_not_configured",
+        ),
+        (
+            ResolveError::UnsupportedProtocol {
+                protocol: endpoint::UnsupportedProtocol::AnthropicMessages,
+                host: None,
+                model: "claude".to_owned(),
+            },
+            "unsupported_protocol",
+        ),
+    ]
+}
+
+/// `store` after the harness refused [`QUESTION`] in it for want of an endpoint.
+fn refused_question(harness: &Harness, store: &mut Store) -> Vec<api::ResponseEvent> {
+    let events = collect(refuse(
+        with_commands(store.request(inputs(vec![asked(QUESTION)], None))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    store.apply(&events);
+    events
+}
+
+/// A question the endpoints keep the harness from answering still opens its subtask, where the
+/// client recorded it and keeps the card, before the card; a new conversation gets its root first
+/// and stays unpinned.
+#[test]
+fn a_question_refused_for_its_endpoints_opens_its_subtask_before_the_card() {
+    for (error, code) in unanswerable() {
+        let harness = Harness::new(Vec::new());
+        let mut store = Store::default();
+
+        let events = collect(refuse(
+            with_commands(request(vec![], "", inputs(vec![asked(QUESTION)], None))),
+            error,
+            harness.env(),
+        ));
+        store.apply(&events);
+
+        assert_eq!(card(&events).code, code);
+        assert_eq!(
+            writes(&events, &store.root().id),
+            [
+                "create root under ".to_owned(),
+                "root: subagent call".to_owned(),
+                "create subtask under root".to_owned(),
+                format!("subtask: query {QUESTION}"),
+            ],
+            "{code}"
+        );
+        let marker = store
+            .root()
+            .messages
+            .iter()
+            .find_map(|message| ServerData::read(&message.server_message_data).cli)
+            .expect("the Subagent call carries its marker");
+        assert_eq!(marker.mode, server_data::CliMode::Query, "{code}");
+        assert!(!is_harness_conversation(store.token.as_deref().unwrap()));
+        assert_eq!(carried(&store), ["root", "subtask"], "{code}");
+        assert_eq!(model_calls_made(&harness), 0);
+    }
+}
+
+/// Once the harness can answer, the next prompt about the command goes to the refused question's
+/// subtask: the harness reads the command, and the subagent answers in an input that holds both
+/// questions and that a restored conversation rebuilds.
+#[test]
+fn after_a_refused_question_the_next_one_reaches_the_subagent_with_both() {
+    const SECOND: &str = "and the port?";
+    let harness = Harness::new(vec![answer(&["Hi."]), answer(&[ANSWER])]);
+    let mut store = after_a_text_turn(&harness);
+    refused_question(&harness, &mut store);
+    harness.clock.advance(secs(20));
+
+    let looking = send(
+        &harness,
+        &mut store,
+        vec![prompt_for(api::AgentType::Cli, SECOND)],
+    );
+    let (read, command_id, delay) = wait_read(&looking);
+    harness.clock.advance(secs(1));
+    let restored = store.restored();
+    let looked = vec![read_snapshot(&read, "blk-1", LISTENING)];
+    let answered = send(&harness, &mut store, looked.clone());
+    let after_restore = Harness::new(vec![answer(&[ANSWER])]);
+    after_restore.clock.advance(
+        harness
+            .clock
+            .now()
+            .duration_since(after_restore.clock.now())
+            .unwrap(),
+    );
+    after_restore.run(with_commands(restored.request(inputs(looked, None))));
+
+    assert_eq!(
+        writes(&looking, &store.root().id),
+        [format!("subtask: query {SECOND}"), "subtask: read".to_owned()]
+    );
+    assert_eq!(command_id, "blk-1");
+    assert_eq!(
+        delay,
+        Delay::Duration(prost_types::Duration {
+            seconds: 0,
+            nanos: 0
+        })
+    );
+    assert_eq!(model_calls_made(&harness), 2);
+    let input = chat_messages_sent(&harness, 1);
+    assert_eq!(
+        input,
+        [
+            json!({ "role": "system", "content": subagent_prompt() }),
+            json!({
+                "role": "user",
+                "content": format!(
+                    "Task: Answer the user's question below about this running command.\n\n\
+                     Command:\nnpm run dev\n\n{QUESTION}\n\n{SECOND}\n\n\
+                     The command is still running.\n\
+                     Output unchanged for at least: 21 s\n\
+                     Output so far, with `<|cursor|>` where the cursor is:\n\
+                     listening on 3000\n<|cursor|>"
+                )
+            }),
+        ]
+    );
+    assert_eq!(
+        chat_messages_sent(&after_restore, 0),
+        input,
+        "a restored conversation rebuilds the same input"
+    );
+    assert_eq!(texts(store.subtask()), [ANSWER]);
+    assert!(is_done(&answered));
+    assert_eq!(carried(&store), ["root", "subtask"]);
+}
+
+/// A prompt the client records under the root after a refused question closes the question's
+/// subtask unseen. The main model reads the question, and that the helper did not answer it; a
+/// restored conversation reads the same.
+#[test]
+fn a_refused_question_s_subtask_closes_unseen_and_the_record_says_it_went_unanswered() {
+    let harness = Harness::new(vec![answer(&["Hi."]), answer(&["It was serving."])]);
+    let mut store = after_a_text_turn(&harness);
+    refused_question(&harness, &mut store);
+    let restored = store.restored();
+    let after = || vec![prompt_for(api::AgentType::Primary, "what was it?")];
+
+    let closing = send(&harness, &mut store, after());
+    let after_restore = Harness::new(vec![answer(&["It was serving."])]);
+    after_restore.run(with_commands(restored.request(inputs(after(), None))));
+
+    assert_eq!(
+        writes(&closing, &store.root().id),
+        ["root: subagent result, query what was it?", "root: output"]
+    );
+    let result = UNSEEN.replace("this call", "the helper");
+    let payload = closing_payload(&closing);
+    assert_eq!(payload["outcome"], "unseen");
+    assert_eq!(payload["summary"], "");
+    assert_eq!(payload["user_messages"], json!([QUESTION]));
+    let main = chat_messages_sent(&harness, 1);
+    assert_extends(&chat_messages_sent(&harness, 0), &main);
+    assert_eq!(
+        main.last(),
+        Some(&json!({
+            "role": "user",
+            "content": format!(
+                "{}\n\nwhat was it?",
+                record(&[QUESTION], &result, "", NOT_ANSWERED)
+            )
+        }))
+    );
+    assert_eq!(chat_messages_sent(&after_restore, 0), main);
     assert_eq!(carried(&store), ["root"]);
 }
 

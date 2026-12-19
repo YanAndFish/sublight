@@ -64,13 +64,14 @@ use crate::ai::agent::{
     AskUserQuestionAnswerItem, AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType,
     CancellationReason, FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput,
     GrepFileMatch, GrepLineMatch, GrepResult, ImageContext, PassiveSuggestionTrigger,
-    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
-    RequestFileEditsResult, RunningCommand, ShellCommandDelay, UserQueryMode,
+    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RenderableAIError,
+    RequestCommandOutputResult, RequestFileEditsResult, RunningCommand, ShellCommandDelay,
+    UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
-    ControllerHarness, controller_harness, conversation_status, exchange_count,
+    ControllerHarness, controller_harness, conversation_status,
     has_unfinished_actions, let_background_work_settle, record_statuses, settle,
 };
 use crate::ai::blocklist::{
@@ -4559,10 +4560,10 @@ fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
     });
 }
 
-/// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and no
-/// request answers the read's call in the root. As online, the follow-up asks about the running
-/// command, in a CLI subtask; the harness refuses it for want of an endpoint, and the client keeps
-/// no exchange for it.
+/// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and the
+/// follow-up's request does not answer the read's call. As online, the follow-up asks about the
+/// running command, in a CLI subtask; the harness refuses it for want of an endpoint, and the card
+/// stays on the follow-up's turn in that subtask.
 #[test]
 fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
     App::test((), |mut app| async move {
@@ -4599,18 +4600,41 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
             !statuses.contains(&ConversationStatus::Cancelled),
             "{statuses:?}"
         );
-        assert_eq!(
-            exchange_count(&app, conversation_id),
-            1,
-            "no request answers the read in the root"
-        );
         with_conversation(&app, conversation_id, |conversation| {
+            let follow_up = conversation.latest_exchange().expect("the follow-up's exchange");
+            assert!(
+                matches!(
+                    follow_up.input.as_slice(),
+                    [AIAgentInput::UserQuery { query, running_command: Some(_), .. }]
+                        if query == "never mind"
+                ),
+                "{:?}",
+                follow_up.input
+            );
+            assert!(
+                matches!(
+                    &follow_up.output_status,
+                    AIAgentOutputStatus::Finished {
+                        finished_output: FinishedAIAgentOutput::Error {
+                            error: RenderableAIError::ChatGPTSubscriptionError { title, .. },
+                            ..
+                        },
+                    } if title == "No model endpoint"
+                ),
+                "{:?}",
+                follow_up.output_status
+            );
             let tasks: Vec<_> = conversation
                 .all_exchanges_by_task()
                 .into_iter()
-                .map(|(task_id, exchanges)| (task_id, exchanges.len()))
+                .map(|(task_id, exchanges)| {
+                    let is_cli = conversation
+                        .get_task(&task_id)
+                        .is_some_and(|task| task.is_cli_subagent());
+                    (task_id == *conversation.get_root_task_id(), is_cli, exchanges.len())
+                })
                 .collect();
-            assert_eq!(tasks, [(conversation.get_root_task_id().clone(), 1)]);
+            assert_eq!(tasks, [(true, false, 2), (false, true, 1)]);
         });
     });
 }

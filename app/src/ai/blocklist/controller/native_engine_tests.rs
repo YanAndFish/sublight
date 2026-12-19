@@ -236,24 +236,6 @@ fn card(id: AIConversationId, ctx: &AppContext) -> Option<String> {
     }
 }
 
-/// The card each exchange of the conversation `id` ended with, in any of its tasks.
-fn cards(id: AIConversationId, ctx: &AppContext) -> Vec<String> {
-    conversation(id, ctx)
-        .all_exchanges()
-        .into_iter()
-        .filter_map(|exchange| match &exchange.output_status {
-            AIAgentOutputStatus::Finished {
-                finished_output:
-                    FinishedAIAgentOutput::Error {
-                        error: RenderableAIError::ChatGPTSubscriptionError { title, .. },
-                        ..
-                    },
-            } => Some(title.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Waits for the turn on `id` that `exchanges` brings the conversation to, and returns the card it
 /// ended with.
 async fn card_of_turn(app: &App, id: AIConversationId, exchanges: usize) -> String {
@@ -494,9 +476,8 @@ fn latest_query(id: AIConversationId, ctx: &AppContext) -> (String, bool) {
 }
 
 /// Offline, a prompt sent while a command of the user's runs asks about the command where the
-/// harness answers, and reaches the external agent as a plain prompt. Measured: the harness refuses
-/// the question for want of an endpoint, and the client keeps no exchange for it, so the refusal's
-/// card is not kept either.
+/// harness answers, and reaches the external agent as a plain prompt. Without an endpoint the
+/// harness refuses the question with its card, which stays on the question's turn.
 #[test]
 fn a_prompt_sent_offline_while_a_command_runs_asks_about_it_only_where_the_harness_answers() {
     App::test((), |mut app| async move {
@@ -517,13 +498,17 @@ fn a_prompt_sent_offline_while_a_command_runs_asks_about_it_only_where_the_harne
                 ("what is it doing".to_owned(), true)
             );
         });
-        wait_until(&app, "the question's turn ends in an error", |ctx| {
+        wait_until(&app, "the question's turn ends with a card", |ctx| {
             conversation(asked, ctx).status() == &ConversationStatus::Error
+                && card(asked, ctx).is_some()
         })
         .await;
         app.read(|ctx| {
-            assert_eq!(conversation(asked, ctx).all_exchanges().len(), 0);
-            assert_eq!(cards(asked, ctx), Vec::<String>::new());
+            assert_eq!(
+                latest_query(asked, ctx),
+                ("what is it doing".to_owned(), true)
+            );
+            assert_eq!(card(asked, ctx).as_deref(), Some(NO_ENDPOINT_CARD));
         });
 
         set_engine(&mut app, AgentEngine::ExternalAgent);

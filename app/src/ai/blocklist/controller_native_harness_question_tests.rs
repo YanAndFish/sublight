@@ -82,6 +82,10 @@ struct UserCommand {
 impl UserCommand {
     fn start(app: &mut App, script: Vec<Vec<u8>>) -> Self {
         let pane = HarnessPane::new(app, script);
+        Self::in_pane(app, pane)
+    }
+
+    fn in_pane(app: &mut App, pane: HarnessPane) -> Self {
         let toasts = record_toasts(app);
         bootstrap(app, &pane.harness);
         let terminal_model = pane
@@ -735,3 +739,6 @@ fn stop_after_the_subagent_answered_a_question() {
         );
     });
 }
+
+#[path = "controller_native_harness_question_failure_tests.rs"]
+mod failure_tests;
