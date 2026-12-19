@@ -11749,7 +11749,14 @@ impl TerminalView {
             }
         };
 
-        if let Some(conversation_id) = conversation_id_to_resume {
+        // A request still in flight tells the agent the command ended, as the result of the call
+        // that handed it to the user; a resume beside it would be refused as a second request.
+        if let Some(conversation_id) = conversation_id_to_resume
+            && !self
+                .ai_controller
+                .as_ref(ctx)
+                .has_active_stream_for_conversation(conversation_id, ctx)
+        {
             // Include the context of the block that just completed in the resume context.
             // This is so that we correctly exit from LRC subagents attached to completed commands.
             let resume_context = {
@@ -20566,12 +20573,17 @@ impl TerminalView {
             return;
         }
 
+        let switches_input_to_agent =
+            crate::offline_ui::ask_switches_input_to_agent(self.view_id, ctx);
         self.ai_input_model.update(ctx, |ai_input, ctx| {
             ai_input.set_input_type(
                 InputType::AI,
                 Some(InputTypeAutoDetectionSource::AskAi),
                 ctx,
             );
+            if switches_input_to_agent && !ai_input.is_ai_input_enabled() {
+                ai_input.enable_autodetection(InputType::AI, ctx);
+            }
         });
 
         if !context_block_indices.is_empty() {

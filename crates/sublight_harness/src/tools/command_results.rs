@@ -9,7 +9,7 @@ use warp_multi_agent_api as api;
 pub(super) const COMMAND_ID_LINE: &str = "Command id: ";
 
 /// What the client marks the cursor with in a snapshot, should the snapshot not say.
-const CURSOR_MARKER: &str = "<|cursor|>";
+pub(super) const CURSOR_MARKER: &str = "<|cursor|>";
 
 /// The most bytes of output one result shows: about as much as a long compiler error, while a run
 /// of noisy commands still leaves room in the context.
@@ -74,7 +74,7 @@ pub(super) fn still_running(snapshot: &LongRunningShellCommandSnapshot) -> Strin
 /// `output` whole when it fits in [`MAX_OUTPUT_BYTES`]; otherwise its start and its end, with a
 /// note on what was left out in between. Each end is cut at a line break when that keeps at least
 /// half of its share, and inside a line otherwise.
-fn capped(output: &str) -> String {
+pub(super) fn capped(output: &str) -> String {
     if output.len() <= MAX_OUTPUT_BYTES {
         return output.to_owned();
     }

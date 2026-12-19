@@ -1,7 +1,7 @@
 //! Reads what one request asks for: which conversation, which root task, and which input.
 
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
-use api::request::input::{ToolCallResult, Type as InputType};
+use api::request::input::{CliAgentUserQuery, ToolCallResult, Type as InputType};
 use warp_multi_agent_api as api;
 
 use crate::tool_results;
@@ -12,6 +12,8 @@ pub(crate) struct Turn {
     pub(crate) input: TurnInput,
     /// The tools the client declared, as `ToolType` values.
     pub(crate) supported_tools: Vec<i32>,
+    /// The tools the client declared for the CLI agent, the subagent of a running command.
+    pub(crate) cli_agent_tools: Vec<i32>,
 }
 
 pub(crate) enum Root {
@@ -21,6 +23,9 @@ pub(crate) enum Root {
     Existing {
         id: String,
         history: Vec<api::Message>,
+        /// The other tasks the request carries: the client sends a subtask while a Subagent call
+        /// that no result answers names it.
+        subtasks: Vec<api::Task>,
     },
     /// The request carries tasks but none of them is a root.
     Missing,
@@ -44,10 +49,23 @@ pub(crate) enum TurnInput {
 
 pub(crate) enum NewInput {
     UserQuery(Box<api::request::input::UserQuery>),
+    /// A question about the command that runs in the terminal, which the client asks while no
+    /// subtask watches the command.
+    CommandQuestion(Box<CommandQuestion>),
     ToolCallResult {
         tool_call_id: String,
         result: Box<api::message::tool_call_result::Result>,
     },
+}
+
+pub(crate) struct CommandQuestion {
+    pub(crate) query: api::request::input::UserQuery,
+    /// The command line that runs.
+    pub(crate) command: String,
+    /// The command as the client saw it when the user asked; it names the command.
+    pub(crate) snapshot: api::LongRunningShellCommandSnapshot,
+    /// The `run_shell_command` call that ran the command, when the model ran it; empty otherwise.
+    pub(crate) for_call: String,
 }
 
 impl Turn {
@@ -56,9 +74,9 @@ impl Turn {
             .metadata
             .map(|metadata| metadata.conversation_id)
             .filter(|token| !token.is_empty());
-        let supported_tools = request
+        let (supported_tools, cli_agent_tools) = request
             .settings
-            .map(|settings| settings.supported_tools)
+            .map(|settings| (settings.supported_tools, settings.supported_cli_agent_tools))
             .unwrap_or_default();
         let tasks = request
             .task_context
@@ -73,6 +91,7 @@ impl Turn {
             root: root(tasks),
             input: turn_input(input_type, context),
             supported_tools,
+            cli_agent_tools,
         }
     }
 }
@@ -81,23 +100,18 @@ fn root(tasks: Vec<api::Task>) -> Root {
     if tasks.is_empty() {
         return Root::New;
     }
-    let task_count = tasks.len();
-    let Some(root) = tasks.into_iter().find(|task| {
+    let (roots, subtasks): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|task| {
         task.dependencies
             .as_ref()
             .is_none_or(|dependencies| dependencies.parent_task_id.is_empty())
-    }) else {
+    });
+    let Some(root) = roots.into_iter().next() else {
         return Root::Missing;
     };
-    if task_count > 1 {
-        log::debug!(
-            "Ignoring {} subtask(s); only the root task feeds the model",
-            task_count - 1
-        );
-    }
     Root::Existing {
         id: root.id,
         history: root.messages,
+        subtasks,
     }
 }
 
@@ -155,9 +169,10 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
             Some(UserInputKind::ToolCallResult(ToolCallResult { result: None, .. })) => {
                 return TurnInput::Unsupported("empty_tool_call_result");
             }
-            Some(UserInputKind::CliAgentUserQuery(_)) => {
-                return TurnInput::Unsupported("cli_agent_user_query");
-            }
+            Some(UserInputKind::CliAgentUserQuery(asked)) => match command_question(asked) {
+                Some(question) => NewInput::CommandQuestion(Box::new(question)),
+                None => return TurnInput::Unsupported("cli_agent_user_query"),
+            },
             Some(UserInputKind::MessagesReceivedFromAgents(_)) => {
                 return TurnInput::Unsupported("messages_received_from_agents");
             }
@@ -182,4 +197,16 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
         items,
         context: context.map(Box::new),
     }
+}
+
+/// The question `asked` carries, or `None` when it carries no question or names no command.
+fn command_question(asked: CliAgentUserQuery) -> Option<CommandQuestion> {
+    let api::RunningShellCommand { command, snapshot } = asked.running_command?;
+    let snapshot = snapshot.filter(|snapshot| !snapshot.command_id.is_empty())?;
+    Some(CommandQuestion {
+        query: asked.user_query?,
+        command,
+        snapshot,
+        for_call: asked.run_shell_command_tool_call_id,
+    })
 }
