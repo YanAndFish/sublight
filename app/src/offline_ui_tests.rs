@@ -184,18 +184,16 @@ fn toggles_are_hidden_by_their_full_enable_description_offline() {
     assert!(!hides_toggle_setting("Hide \"Use Agent\" footer"));
 }
 
-/// The footer's offer on commands the user started shows only where the harness answers, and so
-/// does its toggle, which turns the offer back on after "Don't show again".
+/// The toggle turns the footer's offer back on after "Don't show again". Offline it shows under
+/// either engine setting.
 #[test]
-fn the_use_agent_footer_toggle_is_hidden_offline_only_under_the_external_agent() {
+fn the_use_agent_footer_toggle_shows_offline_under_either_engine_setting() {
     const TOGGLE: &str = "Show \"Use Agent\" footer";
     let _offline = override_offline(true);
-    {
-        let _engine = override_engine_setting(AgentEngine::DirectModel);
-        assert!(!hides_toggle_setting(TOGGLE));
+    for engine in [AgentEngine::DirectModel, AgentEngine::ExternalAgent] {
+        let _engine = override_engine_setting(engine);
+        assert!(!hides_toggle_setting(TOGGLE), "{engine:?}");
     }
-    let _engine = override_engine_setting(AgentEngine::ExternalAgent);
-    assert!(hides_toggle_setting(TOGGLE));
 }
 
 #[test]

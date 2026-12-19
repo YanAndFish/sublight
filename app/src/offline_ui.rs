@@ -77,10 +77,6 @@ const HIDDEN_TOGGLE_DESCRIPTIONS: &[&str] = &[
     "Allow auto-approve to bypass command denylist",
 ];
 
-/// The enable description of the command palette toggle for the "Use Agent" footer's offer on
-/// commands the user started, which only the harness answers.
-const USE_AGENT_FOOTER_TOGGLE: &str = "Show \"Use Agent\" footer";
-
 /// Shown instead of a hidden settings section.
 const FALLBACK_SETTINGS_SECTION: SettingsSection = SettingsSection::Appearance;
 
@@ -542,8 +538,6 @@ fn strip_menu_items<A: Action + Clone>(
 pub fn hides_toggle_setting(enable_description: &str) -> bool {
     is_offline()
         && (HIDDEN_TOGGLE_DESCRIPTIONS.contains(&enable_description)
-            || (enable_description == USE_AGENT_FOOTER_TOGGLE
-                && engine_setting() == AgentEngine::ExternalAgent)
             || enable_description
                 .strip_prefix("Enable ")
                 .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
