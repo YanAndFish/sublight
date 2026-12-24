@@ -1771,6 +1771,63 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
     });
 }
 
+/// Only the harness records usage in the history. A conversation another agent answers keeps what
+/// that agent last reported when an answer is stopped.
+#[test]
+fn stopping_an_answer_of_another_agent_keeps_the_usage_it_reported() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        first_turn(&mut app, &harness, conversation_id).await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-2",
+            "more",
+            "More",
+            done_with_usage(0.85, false),
+        )
+        .await;
+
+        let stream = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(root(), vec![user_query_input("again")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-3"),
+                actions(vec![add(vec![
+                    message("m-uq-3", "req-3", user_query("again")),
+                    message("m-out-3", "req-3", output("Ag")),
+                ])]),
+            ],
+        );
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            );
+        });
+        settle(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+
+        assert_eq!(
+            with_conversation(&app, conversation_id, |conversation| {
+                conversation.context_window_usage()
+            }),
+            0.85
+        );
+    });
+}
+
 /// Rewinding takes back responses whose figures the conversation still shows, and no response reports
 /// the shorter history: how much of the context window it takes is unknown, and it counts as
 /// summarized only while a finished summary is left in it. The rewound conversation is stored that
