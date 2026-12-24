@@ -112,10 +112,12 @@ impl<'a> SincePoint<'a> {
         visible(&self.messages[..start.unwrap_or(0)])
     }
 
-    /// What the input of the latest main-model call answered since the point held: the messages
-    /// before the first one that call's round stored.
-    pub(crate) fn last_answered_input(&self) -> &[&'a api::Message] {
-        let recorded_at = self.messages.iter().rposition(|message| {
+    /// What a summary covers when the call on the [`coverable`](Self::coverable) messages is itself
+    /// too long: those that the input of the latest answered main-model call among them held, which
+    /// are the ones before the first message that call's round stored.
+    pub(crate) fn narrower(&self) -> &[&'a api::Message] {
+        let coverable = self.coverable();
+        let recorded_at = coverable.iter().rposition(|message| {
             ServerData::read(&message.server_message_data)
                 .usage
                 .is_some()
@@ -125,17 +127,17 @@ impl<'a> SincePoint<'a> {
         };
         // The record sits on the round's last text or reasoning message, or on its first call when
         // it stored neither, so the round's messages before it are its text and reasoning.
-        let start = self.messages[..recorded_at]
+        let start = coverable[..recorded_at]
             .iter()
             .rposition(|message| {
-                message.request_id != self.messages[recorded_at].request_id
+                message.request_id != coverable[recorded_at].request_id
                     || !matches!(
                         message.message,
                         Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_))
                     )
             })
             .map_or(0, |before| before + 1);
-        visible(&self.messages[..start])
+        visible(&coverable[..start])
     }
 }
 

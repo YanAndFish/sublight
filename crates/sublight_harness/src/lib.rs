@@ -236,7 +236,7 @@ pub fn run(
                 let asked = prompt::compaction_prompt(instructions);
                 let since = SincePoint::of(&history);
                 let mut covered = since.coverable();
-                let mut narrower = Some(since.last_answered_input()).filter(|it| !it.is_empty());
+                let mut narrower = Some(since.narrower()).filter(|range| !range.is_empty());
                 let mut input = as_accepted(
                     transcript::compaction_messages(
                         system_prompt.clone(),

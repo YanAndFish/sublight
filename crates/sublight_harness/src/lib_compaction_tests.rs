@@ -1633,6 +1633,37 @@ fn an_unfinished_summary_does_not_make_a_narrower_compaction() {
     assert_eq!(transaction_actions(&events), ["begin", "rollback"]);
 }
 
+/// A turn in which the model only thought shows it nothing later, so its prompt still waits.
+#[test]
+fn neither_range_of_a_compaction_covers_a_prompt_that_only_got_thoughts() {
+    let overflow = || Canned::status(400, OVERFLOW);
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        Canned::sse(&[
+            reasoning("reasoning", "hmm"),
+            finish("stop"),
+            usage(64_100, 5),
+        ]),
+        overflow(),
+        overflow(),
+        summary_answer(),
+        answer_using("A logo.", 3_000),
+    ]);
+    let mut store = greeted(&harness);
+    store.apply(&harness.run(store.request(later_query(FOLLOW_UP))));
+
+    let events = harness.run(store.request(later_query("well?")));
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    for compaction in [3, 4] {
+        assert!(!text_of(&chat_messages_sent(&harness, compaction)).contains(FOLLOW_UP));
+    }
+    let answered = chat_messages_sent(&harness, 5);
+    let prompts = content(answered.last().unwrap());
+    assert!(prompts.contains(FOLLOW_UP));
+    assert!(prompts.ends_with("well?"));
+}
+
 /// The user stops a prompt while the conversation is compacted for it. The request wrote what it
 /// brought before the summary, so the task keeps it, and the model gets the prompt whole with the
 /// next one.
