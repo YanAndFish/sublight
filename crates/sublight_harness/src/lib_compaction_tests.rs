@@ -210,6 +210,40 @@ fn a_stream_that_calls_no_model_reports_what_the_history_holds() {
     assert_eq!(harness.transport.requests().len(), 1);
 }
 
+/// The client asks for the usage of a history no stream has reported, such as a rewound one: it is
+/// what a stream that calls no model reports of the same history.
+#[test]
+fn the_usage_of_a_history_is_what_a_stream_reports_of_it() {
+    let harness = Harness::new(vec![answer_using("Hello", 64_000), summary_answer()]);
+    let greeted = greeted(&harness);
+    let mut unrecorded = greeted.restored();
+    for message in &mut unrecorded.tasks[0].messages {
+        message.server_message_data = String::new();
+    }
+    let mut compacted = greeted.restored();
+    compacted.apply(&harness.run(compacted.request(summarize_input(""))));
+    let left = records(compacted.root()).last().unwrap().tokens;
+    assert!(left < 64_000);
+
+    for (case, store, share_and_summarized) in [
+        ("no usage recorded", unrecorded, (0.0, false)),
+        ("a turn", greeted, (0.25, false)),
+        ("a compaction", compacted, (share(left), true)),
+    ] {
+        let usage = conversation_usage(
+            &store.root().messages,
+            endpoint::DEFAULT_CONTEXT_WINDOW_TOKENS,
+        );
+        assert_eq!(
+            (usage.context_window_usage, usage.summarized),
+            share_and_summarized,
+            "{case}"
+        );
+        let events = harness.run(store.request(code_review_input()));
+        assert_eq!(&usage, reported(&events), "{case}");
+    }
+}
+
 /// The first turn ran a command that is still running, and the main call that sent it took
 /// 240,000 input tokens, past 90% of the window.
 fn command_running_past_the_threshold(later: Vec<Canned>) -> (Harness, Store, String) {

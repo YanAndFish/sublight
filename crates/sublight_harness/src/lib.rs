@@ -51,6 +51,7 @@ use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
+pub use usage::conversation_usage;
 use warp_multi_agent_api as api;
 
 const HARNESS_CONVERSATION_PREFIX: &str = "native-harness:";

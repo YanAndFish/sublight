@@ -137,6 +137,16 @@ pub(crate) fn metadata(
     }
 }
 
+/// What a stream would report, against a context `window`, of the conversation whose root task holds
+/// `history`.
+pub fn conversation_usage(history: &[api::Message], window: u32) -> ConversationUsageMetadata {
+    metadata(
+        latest(history),
+        compaction::point(history).is_some(),
+        window,
+    )
+}
+
 #[cfg(test)]
 #[path = "usage_tests.rs"]
 mod tests;
