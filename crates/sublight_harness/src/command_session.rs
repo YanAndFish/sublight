@@ -5,6 +5,8 @@
 //! such a subtask too. The harness keeps nothing between requests: whether a subtask is open, and
 //! what a request does about it, follow from the history the request carries.
 
+mod standing;
+
 use std::time::SystemTime;
 
 use api::LongRunningShellCommandSnapshot;
@@ -15,14 +17,15 @@ use api::message::tool_call::subagent::Metadata;
 use api::message::tool_call_result::Result as Outcome;
 use api::run_shell_command_result::Result as Ran;
 use serde::{Deserialize, Serialize};
+use standing::{News, Standing, Turn};
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::PART_SEPARATOR;
 use crate::server_data::{self, Cli, CliMode, ServerData};
-use crate::tools::cli::{self, CommandState};
+use crate::tools::cli;
 use crate::turn::{CommandQuestion, NewInput};
 use crate::wait::{self, Hop};
-use crate::{tool_results, tools};
+use crate::{prompt, tool_results, tools};
 
 /// How long the client lets a command run before it returns a snapshot instead of the result.
 const SNAPSHOT_AFTER_MS: u64 = 2_000;
@@ -84,16 +87,23 @@ impl CommandSession {
         })
     }
 
-    /// Whether `item` goes to the subtask: a result of one of its calls, or a prompt the client
-    /// recorded under it.
+    /// Whether `item` goes to the subtask: a result of one of its calls, or a prompt to it.
     pub(crate) fn takes(&self, item: &NewInput) -> bool {
         match item {
-            NewInput::UserQuery(query) => is_for_cli(query),
-            // A question opens a subtask of its own.
-            NewInput::CommandQuestion(_) => false,
+            NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => self.is_prompted_by(item),
             NewInput::ToolCallResult { tool_call_id, .. } => {
                 call_message(&self.history, tool_call_id).is_some()
             }
+        }
+    }
+
+    /// Whether `item` is a prompt to the subtask: one the client recorded under it, or a question
+    /// about the command it watches.
+    fn is_prompted_by(&self, item: &NewInput) -> bool {
+        match item {
+            NewInput::UserQuery(query) => is_for_cli(query),
+            NewInput::CommandQuestion(question) => question.snapshot.command_id == self.command_id,
+            NewInput::ToolCallResult { .. } => false,
         }
     }
 
@@ -161,15 +171,12 @@ impl CommandSession {
         }
     }
 
-    /// Whether the subagent has produced any output in the subtask: text, reasoning or a call.
-    pub(crate) fn subagent_spoke(&self) -> bool {
-        self.history.iter().any(|message| match &message.message {
-            Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_)) => true,
-            Some(Kind::ToolCall(_)) => ServerData::read(&message.server_message_data)
-                .model_call
-                .is_some(),
-            _ => false,
-        })
+    /// Whether `root` holds a prompt from after the subtask opened. A request that brings one closes
+    /// the subtask, unless it is refused: it stores the prompt then, and the next request closes it.
+    fn root_was_prompted(&self, root: &[api::Message]) -> bool {
+        root.iter()
+            .skip_while(|message| !is_call(message, &self.call_id))
+            .any(|message| matches!(message.message, Some(Kind::UserQuery(_))))
     }
 
     /// The protocol ids of the subtask's hand-overs to the user that no result answers yet.
@@ -211,7 +218,8 @@ impl CommandSession {
         said.join(PART_SEPARATOR)
     }
 
-    /// What the user said in the subtask, in order.
+    /// What the user said in the subtask, in order, with what they attached, without the prompts
+    /// that hold nothing.
     fn user_messages(&self) -> Vec<String> {
         self.history
             .iter()
@@ -219,7 +227,7 @@ impl CommandSession {
                 let Some(Kind::UserQuery(query)) = &message.message else {
                     return None;
                 };
-                Some(query.query.clone())
+                Some(prompt::said_to_subagent(query)).filter(|said| !said.trim().is_empty())
             })
             .collect()
     }
@@ -227,8 +235,12 @@ impl CommandSession {
 
 /// What a request brings, as the decision reads it.
 pub(crate) enum Input<'a> {
+    /// The new inputs, without the [strays](drop_strays); none are left when the request brought
+    /// nothing else.
     New(&'a [NewInput]),
-    Resume,
+    /// `after_an_end` when the client resumed by itself because a command the user held ended,
+    /// rather than for the user.
+    Resume { after_an_end: bool },
 }
 
 /// What one request does about a command that runs on.
@@ -236,8 +248,12 @@ pub(crate) enum Decision {
     /// Call the main model on the root's history.
     CallModel,
     /// Open a subtask for the command a `run_shell_command` call left running, or for the command a
-    /// question asks about. A subtask still open closes first, as not having seen its command end.
-    Open(Opening),
+    /// question asks about.
+    Open {
+        opening: Opening,
+        /// How the command of the subtask still open came out, which closes that one first.
+        closes: Option<Ending>,
+    },
     /// Send a read of the command in the open subtask.
     Read(Hop),
     /// Close the subtask, then call the main model. The root's inputs follow the close.
@@ -315,22 +331,33 @@ impl Payload {
 /// What the request does, given the root's history, the subtask open in it, the new input, and the
 /// tools the client declared for the main agent and for the CLI agent. A subtask opens only where
 /// the client can run its read, and one that the subagent takes over at once only where the client
-/// lets the subagent read the command too. A question about a command opens a subtask that the
-/// subagent answers at once. The caller refuses a question that the client
-/// [cannot have answered](answers_questions); [`decide_refused`] says what a refused request does.
+/// lets the subagent read the command too. A question about a command that no open subtask watches
+/// opens one that the subagent answers at once, on what the question shows of the command, and
+/// closes the one still open. The caller refuses such a question where the client
+/// [cannot watch](can_watch) a command; [`decide_refused`] says what a refused request does.
 ///
-/// With a subtask open: a result that saw the command end, or found it gone, closes the subtask. A
-/// prompt the client recorded under the root means the command is no longer watched, and closes
-/// it. Nothing else closes it while the command may still run. A read that comes back still running
-/// waits on while the wait lasts; once it is up, or after the user spoke in the subtask, the
-/// subagent takes over, and from its first output on, every result in the subtask goes to it. A read
-/// that followed its stop (see [`read_after_stop`]) and comes back still running is followed by the
-/// next such read instead, unless the user spoke in the subtask in the same request. Where the
-/// client gives the subagent no read, the harness reads on until the command ends instead. A read
-/// that comes back still running long before its time, a read whose result is no read, and a client
-/// that no longer declares the read stop the reading, and the subtask stays open. A prompt to the
-/// subtask asks for a fresh look at the command, and so does a resume, which waits on if the wait is
-/// not up and the subagent has not spoken.
+/// With no subtask open, news of a command whose subtask has closed calls the main model only when
+/// it has yet to answer what the root holds: the close told it how the command came out.
+///
+/// With a subtask open, the request does what its [`Standing`] calls for, whether this request or an
+/// earlier one that failed or was refused brought it there. A command that is over closes the
+/// subtask. So does a prompt the client recorded under the root, which means that the command is no
+/// longer watched. Nothing else closes it while the command may still run.
+///
+/// The command's state then goes to the one whose turn it is. The harness waits on while the wait
+/// lasts, and reads the command on after the subagent stopped. The subagent takes over once the wait
+/// is up, and as soon as the user asks for it, with a prompt to the subtask or by checking the
+/// command before the read's time. It is nobody's once the subagent answered a question, until the
+/// next prompt. Without a state to act on, a prompt to the subtask and a resume ask for one: at
+/// once, or by waiting on when it is still the harness's turn and the wait is not up. So does a
+/// [late](News::Late) result, since the subagent's model input shows only the first result of a
+/// call, and since every call still out got its cancel when it came.
+///
+/// A client that gives the subagent no read has it called only for a prompt to the subtask, and the
+/// harness reads on otherwise. Three things stop the reading with the subtask left open: a read that
+/// comes back long before its time for no reason, while it is not the subagent's turn; a read whose
+/// result is no read; and a client that no longer declares the read. The subagent then answers a
+/// prompt on the state it last saw.
 pub(crate) fn decide(
     root: &[api::Message],
     session: Option<&CommandSession>,
@@ -343,95 +370,122 @@ pub(crate) fn decide(
     let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
     let can_read = declares(api::ToolType::ReadShellCommandOutput);
     if let Input::New(items) = &input
-        && let Some(question) = question(items)
+        && let Some(open) = open_for_a_question(items, session, now_ms)
     {
-        return Decision::Open(asked(question, now_ms));
+        return open;
     }
     let Some(session) = session else {
-        let Input::New(items) = input else {
-            return Decision::CallModel;
+        let items = match input {
+            Input::New(items) => items,
+            Input::Resume { after_an_end: true } => &[],
+            Input::Resume {
+                after_an_end: false,
+            } => return Decision::CallModel,
         };
+        if items.is_empty() {
+            return if awaits_the_main_model(root) {
+                Decision::CallModel
+            } else {
+                Decision::Nothing
+            };
+        }
         return match opening(root, items, now_ms) {
             Some(opening)
                 if can_read
                     && declares(api::ToolType::Subagent)
                     && (opening.read.is_some() || cli::can_read(cli_agent_tools)) =>
             {
-                Decision::Open(opening)
+                Decision::Open {
+                    opening,
+                    closes: None,
+                }
             }
             Some(_) | None => Decision::CallModel,
         };
     };
-    let read = |hop: Hop| {
-        if can_read {
-            Decision::Read(hop)
-        } else {
-            log::debug!("Stopped reading a command: the client no longer declares its read");
-            Decision::Nothing
-        }
+    let (items, resumes) = match input {
+        Input::New(items) => (items, false),
+        Input::Resume { .. } => (&[][..], true),
     };
-    let deadline_ms = session.cli.deadline_ms;
-    let spoke = session.subagent_spoke();
-    let items = match input {
-        Input::Resume => {
-            let hop = wait::next(deadline_ms, now_ms).filter(|_| !spoke);
-            return read(hop.unwrap_or_else(|| wait::at_once(deadline_ms, now_ms)));
-        }
-        Input::New(items) => items,
-    };
-    let to_subtask = items.iter().any(|item| match item {
-        NewInput::UserQuery(query) => is_for_cli(query),
-        NewInput::CommandQuestion(_) | NewInput::ToolCallResult { .. } => false,
-    });
-    let to_root = items.iter().any(|item| match item {
-        NewInput::UserQuery(query) => !is_for_cli(query),
-        NewInput::CommandQuestion(_) | NewInput::ToolCallResult { .. } => false,
-    });
-    let mut running = None;
-    for (call, outcome) in first_results(&session.history, items) {
-        match seen(call, outcome) {
-            Some(Seen::Over(ending)) => return Decision::Close(ending),
-            Some(Seen::Running) => {
-                running.get_or_insert(call);
-            }
-            None => {}
-        }
+    let is_prompted = items.iter().any(|item| session.is_prompted_by(item));
+    let prompts_the_root = items
+        .iter()
+        .any(|item| matches!(item, NewInput::UserQuery(query) if !is_for_cli(query)));
+    let standing = Standing::of(session, items, now_ms);
+    if let Some(ending) = standing.over {
+        return Decision::Close(ending);
     }
-    if to_root {
+    if prompts_the_root || session.root_was_prompted(root) {
         log::debug!("Closing a command's subtask on a prompt the client recorded under the root");
         return Decision::Close(Ending::Unseen);
     }
-    if let Some(call) = running {
-        // A result of the subagent's own call carries no wait.
-        let wait = ServerData::read(&call.server_message_data).wait;
-        if !cli::can_read(cli_agent_tools) {
-            if wait.is_some_and(|wait| wait::came_back_early(&wait, now_ms)) {
-                return Decision::Nothing;
-            }
-            return read(
-                wait::next(deadline_ms, now_ms)
-                    .unwrap_or_else(|| wait::past_deadline(deadline_ms, now_ms)),
-            );
+    let deadline_ms = session.cli.deadline_ms;
+    let hop = match (standing.news, standing.turn) {
+        (None, _) if !resumes && !is_prompted => return Decision::Nothing,
+        (Some(News::Late | News::Early | News::Fresh), Turn::Answered) => return Decision::Nothing,
+        (Some(News::Late | News::Fresh), Turn::Stopped) => {
+            wait::after_subagent_stopped(deadline_ms, now_ms)
         }
-        if let Some(wait) = wait
-            .as_ref()
-            .filter(|wait| wait.subagent_stopped && !to_subtask)
-        {
-            if wait::came_back_early(wait, now_ms) {
-                return Decision::Nothing;
-            }
-            return read(wait::after_subagent_stopped(deadline_ms, now_ms));
+        (None | Some(News::Late), Turn::Harness) => {
+            wait::next(deadline_ms, now_ms).unwrap_or_else(|| wait::at_once(deadline_ms, now_ms))
         }
-        let wait = wait.filter(|_| !to_subtask && !spoke && session.user_messages().is_empty());
-        let hop = wait
-            .filter(|wait| !wait::came_back_early(wait, now_ms))
-            .and_then(|wait| wait::next(wait.deadline_ms, now_ms));
-        return hop.map_or(Decision::HandToSubagent, read);
+        (None | Some(News::Late), Turn::Due | Turn::Subagent | Turn::Stopped)
+        | (None, Turn::Answered) => wait::at_once(deadline_ms, now_ms),
+        (Some(News::Early | News::Fresh), Turn::Subagent) => return Decision::HandToSubagent,
+        (Some(News::Early | News::Fresh), Turn::Due) if cli::can_read(cli_agent_tools) => {
+            return Decision::HandToSubagent;
+        }
+        (Some(News::Early), Turn::Harness | Turn::Due | Turn::Stopped) => {
+            log::debug!("Stopped reading a command: a read came back long before its time");
+            return Decision::Nothing;
+        }
+        (Some(News::Fresh), Turn::Harness | Turn::Due) => wait::next(deadline_ms, now_ms)
+            .unwrap_or_else(|| wait::past_deadline(deadline_ms, now_ms)),
+    };
+    if !can_read && is_prompted {
+        return Decision::HandToSubagent;
     }
-    if to_subtask {
-        return read(wait::at_once(deadline_ms, now_ms));
+    if !can_read {
+        log::debug!("Stopped reading a command: the client no longer declares its read");
+        return Decision::Nothing;
     }
-    Decision::Nothing
+    Decision::Read(hop)
+}
+
+/// `items` without the results of calls that neither `root` nor the open subtask holds. Such a call
+/// was made in a subtask that closed since, and a closed subtask no longer travels with the
+/// requests: its Subagent result says all the main model hears of the command, and no model input
+/// could show a result without its call.
+pub(crate) fn drop_strays(
+    mut items: Vec<NewInput>,
+    root: &[api::Message],
+    session: Option<&CommandSession>,
+) -> Vec<NewInput> {
+    items.retain(|item| {
+        let NewInput::ToolCallResult { tool_call_id, .. } = item else {
+            return true;
+        };
+        let is_known = call_message(root, tool_call_id).is_some()
+            || session.is_some_and(|session| session.takes(item));
+        if !is_known {
+            log::debug!("Dropped the result of a call of a subtask that has closed");
+        }
+        is_known
+    });
+    items
+}
+
+/// Whether `root` ends in something the main model has yet to answer, rather than in its answer or
+/// in a call it sent.
+fn awaits_the_main_model(root: &[api::Message]) -> bool {
+    root.iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(Kind::UserQuery(_) | Kind::ToolCallResult(_)) => Some(true),
+            Some(Kind::AgentOutput(_) | Kind::ToolCall(_)) => Some(false),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The read the harness sends at `now`, as the stream ends, after the subagent of `session` stopped
@@ -455,30 +509,61 @@ pub(crate) fn read_after_stop(
     }
 }
 
-/// Whether a client that declared `supported_tools` for the main agent and `cli_agent_tools` for
-/// the CLI agent can have a question about a command answered: the subtask needs the Subagent call
-/// and the harness's reads, and the subagent needs to read the command.
-pub(crate) fn answers_questions(supported_tools: &[i32], cli_agent_tools: &[i32]) -> bool {
-    let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
-    declares(api::ToolType::Subagent)
-        && declares(api::ToolType::ReadShellCommandOutput)
-        && cli::can_read(cli_agent_tools)
+/// Whether a client that declared `supported_tools` for the main agent can hold a command under a
+/// subtask: that takes the Subagent call and the harness's reads.
+pub(crate) fn can_watch(supported_tools: &[i32]) -> bool {
+    [
+        api::ToolType::Subagent,
+        api::ToolType::ReadShellCommandOutput,
+    ]
+    .iter()
+    .all(|tool| supported_tools.contains(&(*tool as i32)))
 }
 
 /// What a request the harness refuses at `now`, with the new inputs `items`, does about a command.
-/// A question still opens its subtask, where the client recorded it and keeps the card, so the
-/// command stays watched and the next prompt about it reaches that subtask. Any other refused
-/// request does nothing about a command.
-pub(crate) fn decide_refused(items: &[NewInput], now: SystemTime) -> Decision {
-    question(items).map_or(Decision::Nothing, |question| {
-        Decision::Open(asked(question, server_data::to_millis(now)))
+/// A question that needs a subtask still opens it, where the client recorded it and keeps the card,
+/// so the command stays watched and the next prompt about it reaches that subtask. Any other
+/// refused request does nothing about a command.
+pub(crate) fn decide_refused(
+    items: &[NewInput],
+    session: Option<&CommandSession>,
+    now: SystemTime,
+) -> Decision {
+    open_for_a_question(items, session, server_data::to_millis(now)).unwrap_or(Decision::Nothing)
+}
+
+/// The question among `items` about a command that `session`, the open subtask, does not watch.
+pub(crate) fn question_without_a_subtask<'a>(
+    items: &'a [NewInput],
+    session: Option<&CommandSession>,
+) -> Option<&'a CommandQuestion> {
+    items.iter().find_map(|item| match item {
+        NewInput::CommandQuestion(question)
+            if !session.is_some_and(|session| session.is_prompted_by(item)) =>
+        {
+            Some(question.as_ref())
+        }
+        NewInput::CommandQuestion(_) | NewInput::UserQuery(_) | NewInput::ToolCallResult { .. } => {
+            None
+        }
     })
 }
 
-fn question(items: &[NewInput]) -> Option<&CommandQuestion> {
-    items.iter().find_map(|item| match item {
-        NewInput::CommandQuestion(question) => Some(question.as_ref()),
-        NewInput::UserQuery(_) | NewInput::ToolCallResult { .. } => None,
+/// The subtask to open at `now_ms` for a [question without one](question_without_a_subtask). The
+/// client asks about the command that runs in its terminal, so the one `session` watches is over.
+fn open_for_a_question(
+    items: &[NewInput],
+    session: Option<&CommandSession>,
+    now_ms: u64,
+) -> Option<Decision> {
+    let question = question_without_a_subtask(items, session)?;
+    Some(Decision::Open {
+        opening: asked(question, now_ms),
+        closes: session.map(|session| {
+            Standing::of(session, items, now_ms)
+                .over
+                .unwrap_or(Ending::Unseen)
+        }),
     })
 }
 
@@ -577,36 +662,6 @@ fn opening(root: &[api::Message], items: &[NewInput], now_ms: u64) -> Option<Ope
         })
 }
 
-/// What a result of one of the subtask's calls says of the command.
-enum Seen {
-    /// The command runs on, or the result of a call of the subagent says nothing of it.
-    Running,
-    Over(Ending),
-}
-
-/// What `outcome`, the result of `call`, says; `None` for a call the client cancelled, and for a read
-/// of the harness whose result is no read, which saw nothing: what comes with it decides.
-fn seen(call: &api::Message, outcome: &Outcome) -> Option<Seen> {
-    if let Outcome::Cancel(()) = outcome {
-        return None;
-    }
-    Some(match cli::command_state(outcome) {
-        Some(CommandState::Running(_)) => Seen::Running,
-        Some(CommandState::Ended(finished)) => Seen::Over(Ending::Ended(finished.clone())),
-        Some(CommandState::Gone(error)) => Seen::Over(Ending::Gone(error.copied())),
-        None if ServerData::read(&call.server_message_data)
-            .model_call
-            .is_some() =>
-        {
-            Seen::Running
-        }
-        None => {
-            log::debug!("A read of a command's subtask has a result that is no read");
-            return None;
-        }
-    })
-}
-
 /// The results among `items` that answer a call in `history` that nothing answered before, each
 /// with the message of its call. A later result of a call moves nothing: only the first one is ever
 /// read.
@@ -634,9 +689,13 @@ fn first_results<'a>(
 }
 
 fn call_message<'a>(history: &'a [api::Message], tool_call_id: &str) -> Option<&'a api::Message> {
-    history.iter().find(|message| {
-        matches!(&message.message, Some(Kind::ToolCall(call)) if call.tool_call_id == tool_call_id)
-    })
+    history
+        .iter()
+        .find(|message| is_call(message, tool_call_id))
+}
+
+fn is_call(message: &api::Message, tool_call_id: &str) -> bool {
+    matches!(&message.message, Some(Kind::ToolCall(call)) if call.tool_call_id == tool_call_id)
 }
 
 fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {

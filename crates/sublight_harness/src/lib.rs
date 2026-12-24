@@ -35,7 +35,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
-use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
+use command_session::{CommandSession, Decision, Opening};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
@@ -309,7 +309,10 @@ pub fn run(
         // its text would read as the answer above the card, and the card's Retry would ask the
         // model to continue it. What a failed round streamed stays for its card's Retry to
         // continue.
-        let closing = match ending {
+        let closing = match &ending {
+            Ending::Done(calls) if calls.is_empty() && agent.answers_a_question() => {
+                writer.commit_answer()
+            }
             Ending::Done(_) | Ending::Failed(_) => writer.commit(),
             Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
         };
@@ -371,6 +374,14 @@ impl Agent {
         match self {
             Self::Main => &[],
             Self::Subagent(session) => &session.history,
+        }
+    }
+
+    /// Whether an answer without a call is all that is asked of it.
+    fn answers_a_question(&self) -> bool {
+        match self {
+            Self::Main => false,
+            Self::Subagent(session) => session.cli.mode == CliMode::Query,
         }
     }
 }
@@ -538,7 +549,8 @@ enum Next {
 }
 
 /// Whether the harness answers a request or refuses it. A refused request only writes its inputs
-/// back, a question included: it still opens the subtask the client recorded it in.
+/// back, a question included: it still opens the subtask the client recorded it in, unless its
+/// command has one.
 #[derive(Clone, Copy)]
 enum Reply {
     Answer,
@@ -581,15 +593,17 @@ struct DeclaredTools<'a> {
 
 /// The actions that write the request's inputs back and carry out what the request does about a
 /// command that runs on (see [`command_session::decide`]), and what the stream does after them. A
-/// question the client cannot have answered is refused after the same actions as a refused request.
+/// question that needs a subtask the client cannot hold is refused with nothing written back: what
+/// it opened, the harness could not serve.
 ///
 /// Each input goes back to the task the client recorded it under: with a subtask open, the results
-/// of its calls and the prompts the client recorded under it go to the subtask, a question about a
-/// command goes to the subtask it opens, and the rest to the root. In each task a cancel result goes
-/// in first for every call that neither the history nor the new results answer, so each call has
-/// exactly one; the new results follow, and the queries go in last. The client restores an exchange
-/// whose last input is a cancel result as cancelled. A Subagent result that closes the subtask goes
-/// into the root ahead of the root's new results, so the model sees it next to its call.
+/// of its calls and the prompts to it go to the subtask, a question about another command goes to
+/// the subtask it opens, and the rest to the root, except for
+/// [strays](command_session::drop_strays). In each task a cancel result goes in first for every
+/// call that neither the history nor the new results answer, so each call has exactly one; the new
+/// results follow, and the queries go in last. The client restores an exchange whose last input is
+/// a cancel result as cancelled. A Subagent result that closes the subtask goes into the root ahead
+/// of the root's new results, so the model sees it next to its call.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -639,28 +653,25 @@ fn prepare(
             return (actions, Err(Refusal::UnsupportedInput(kind)));
         }
     };
-    let asks = items
-        .iter()
-        .any(|item| matches!(item, NewInput::CommandQuestion(_)));
-    let refusal = (asks && !command_session::answers_questions(declared.main, declared.cli_agent))
-        .then(|| {
-            log::debug!(
-                "Refusing a question about a command: the client runs no subagent to answer it"
-            );
-            Refusal::UnsupportedInput("cli_agent_user_query")
-        });
-    let reply = if refusal.is_some() {
-        Reply::Refuse
-    } else {
-        reply
-    };
     let mut session = CommandSession::find(&history, subtasks);
+    let items = command_session::drop_strays(items, &history, session.as_ref());
+    if command_session::question_without_a_subtask(&items, session.as_ref()).is_some()
+        && !command_session::can_watch(declared.main)
+    {
+        log::debug!("Refusing a question about a command: the client runs no subtask to answer it");
+        return (
+            actions,
+            Err(Refusal::UnsupportedInput("cli_agent_user_query")),
+        );
+    }
     let decision = match reply {
         Reply::Answer => command_session::decide(
             &history,
             session.as_ref(),
             if resume {
-                command_session::Input::Resume
+                command_session::Input::Resume {
+                    after_an_end: context.as_deref().is_some_and(names_an_ended_command),
+                }
             } else {
                 command_session::Input::New(&items)
             },
@@ -668,8 +679,20 @@ fn prepare(
             declared.main,
             declared.cli_agent,
         ),
-        Reply::Refuse => command_session::decide_refused(&items, env.clock.now()),
+        Reply::Refuse => command_session::decide_refused(&items, session.as_ref(), env.clock.now()),
     };
+    // With nothing to store, a call still out is the client's to finish.
+    if items.is_empty() && matches!(decision, Decision::Nothing) {
+        return (
+            actions,
+            Ok(Opened {
+                stamp,
+                history,
+                next: Next::Finish,
+                shell: ShellKind::Unknown,
+            }),
+        );
+    }
     let mut answered: HashSet<String> = items
         .iter()
         .filter_map(|item| match item {
@@ -682,13 +705,12 @@ fn prepare(
     if resume && let Some(session) = &session {
         answered.extend(session.unanswered_hand_overs());
     }
-    // A question goes to the subtask it opens.
-    let (asked, items): (Vec<_>, Vec<_>) = items
-        .into_iter()
-        .partition(|item| matches!(item, NewInput::CommandQuestion(_)));
-    let (to_subtask, to_root): (Vec<_>, Vec<_>) = items
+    let (to_subtask, items): (Vec<_>, Vec<_>) = items
         .into_iter()
         .partition(|item| session.as_ref().is_some_and(|session| session.takes(item)));
+    let (asked, to_root): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| matches!(item, NewInput::CommandQuestion(_)));
     if let Some(session) = &mut session
         && (!to_subtask.is_empty() || matches!(decision, Decision::Read(_)))
     {
@@ -705,17 +727,21 @@ fn prepare(
         actions.push(events::add_messages(&stamp.task_id, written));
     }
     let closing = session.as_ref().and_then(|session| {
-        let payload = match &decision {
-            Decision::Close(ending) => session.close(&history, ending),
-            Decision::Open(_) => session.close(&history, &SessionEnding::Unseen),
-            Decision::CallModel
+        let ending = match &decision {
+            Decision::Close(ending)
+            | Decision::Open {
+                closes: Some(ending),
+                ..
+            } => ending,
+            Decision::Open { closes: None, .. }
+            | Decision::CallModel
             | Decision::Read(_)
             | Decision::HandToSubagent
             | Decision::Nothing => return None,
         };
         Some(events::subagent_result(
             session.call_id.clone(),
-            &payload,
+            &session.close(&history, ending),
             &stamp,
         ))
     });
@@ -737,7 +763,7 @@ fn prepare(
         (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
             Next::Finish
         }
-        (Decision::Open(opening), _) => open_subtask(
+        (Decision::Open { opening, .. }, _) => open_subtask(
             opening,
             asked,
             context.as_deref(),
@@ -757,9 +783,6 @@ fn prepare(
         }
         (Decision::HandToSubagent, Some(session)) => Next::CallSubagent(Box::new(session)),
     };
-    if let Some(refusal) = refusal {
-        return (actions, Err(refusal));
-    }
     let shell = session_shell(context.as_deref(), &history);
     (
         actions,
@@ -842,6 +865,16 @@ fn write_back(
     written.extend(events::written_back(queries, context, stamp));
     log_ignored_context(&written);
     written
+}
+
+/// Whether the context of a resume names a command that ended. The client names one only when it
+/// resumes by itself, on the end of a command the user held.
+#[allow(deprecated)]
+fn names_an_ended_command(context: &api::InputContext) -> bool {
+    context
+        .executed_shell_commands
+        .iter()
+        .any(|command| command.finished_ts.is_some())
 }
 
 /// The shell the session runs: the one the request's `context` names, or else the one named by the
