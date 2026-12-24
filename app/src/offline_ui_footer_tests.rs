@@ -20,6 +20,7 @@ use crate::terminal::model::ansi::{
     PrecmdValue, PromptMetadata,
 };
 use crate::terminal::view::TerminalAction;
+use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A token the harness gives the conversations it answers.
@@ -240,5 +241,39 @@ fn offline_the_shortcut_gives_no_command_back_to_the_external_agent() {
             let model = view.model.lock();
             assert!(!model.block_list().active_block().is_agent_in_control());
         });
+    })
+}
+
+/// Whether the footer is in the block list of `pane`, the only pane of its window.
+fn shows_footer(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
+    let window_id = app.read(|ctx| pane.window_id(ctx));
+    let footers = app
+        .views_of_type::<UseAgentToolbar>(window_id)
+        .unwrap_or_default();
+    pane.read(app, |view, _| {
+        let model = view.model.lock();
+        footers.iter().any(|footer| {
+            model
+                .block_list()
+                .rich_content_row_range(footer.id())
+                .is_some()
+        })
+    })
+}
+
+#[test]
+fn offline_the_footer_follows_the_engine_setting_while_a_command_of_the_user_runs() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = pane_running_a_command_of_the_user(&mut app);
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(!shows_footer(&app, &pane));
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(shows_footer(&app, &pane));
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(!shows_footer(&app, &pane));
     })
 }
