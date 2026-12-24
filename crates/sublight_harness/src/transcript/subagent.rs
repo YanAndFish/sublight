@@ -12,17 +12,18 @@ use warp_multi_agent_api as api;
 use super::{Walk, alternate, outcome};
 use crate::chat_completions::wire::ChatMessage;
 use crate::command_session::CommandSession;
+use crate::prompt;
 use crate::server_data::{Cli, CliMode, ServerData};
 use crate::tools::cli::{self, CommandState, Timers};
 
 /// The subagent's model input: the system message, then a user message with its task and the
-/// command, then the subtask in order. The user's prompts are user messages, a question that
-/// opened the subtask among them; the subagent's text, reasoning and calls are assistant messages,
-/// each call followed by a `tool` message with the text of its first result. The reads the harness
-/// sent are no calls: the latest of those that came back since the subagent's last output shows
-/// the command's state in a user message before its next output, or before the model is called;
-/// with none before its first output, the snapshot that opened the subtask does. Adjacent user
-/// messages join, and so do adjacent assistant ones.
+/// command, then the subtask in order. The user's prompts are user messages, with what the user
+/// attached to them, a question that opened the subtask among them; the subagent's text, reasoning
+/// and calls are assistant messages, each call followed by a `tool` message with the text of its
+/// first result. The reads the harness sent are no calls: the latest of those that came back since
+/// the subagent's last output shows the command's state in a user message before its next output,
+/// or before the model is called; with none before its first output, the snapshot that opened the
+/// subtask does. Adjacent user messages join, and so do adjacent assistant ones.
 ///
 /// Times come from the stored messages and the subtask's marker, so a later request's input repeats
 /// an earlier one's and a restored conversation rebuilds the same input.
@@ -83,8 +84,12 @@ pub(crate) fn subagent_messages(
             spoke = true;
         }
         match kind {
-            Kind::UserQuery(query) if query.query.trim().is_empty() => {}
-            Kind::UserQuery(query) => walk.user(query.query.clone().into()),
+            Kind::UserQuery(query) => {
+                let said = prompt::subagent_query_message(query);
+                if said.has_images() || !said.text().trim().is_empty() {
+                    walk.user(said);
+                }
+            }
             Kind::AgentOutput(output) if output.text.is_empty() => {}
             Kind::AgentOutput(output) => walk.output(message, &output.text),
             Kind::AgentReasoning(reasoning) => walk.reasoning(message, &reasoning.reasoning),

@@ -25,7 +25,7 @@ use crate::server_data::{self, Cli, CliMode, ServerData};
 use crate::tools::cli;
 use crate::turn::{CommandQuestion, NewInput};
 use crate::wait::{self, Hop};
-use crate::{tool_results, tools};
+use crate::{prompt, tool_results, tools};
 
 /// How long the client lets a command run before it returns a snapshot instead of the result.
 const SNAPSHOT_AFTER_MS: u64 = 2_000;
@@ -211,7 +211,8 @@ impl CommandSession {
         said.join(PART_SEPARATOR)
     }
 
-    /// What the user said in the subtask, in order, without the prompts that hold no text.
+    /// What the user said in the subtask, in order, with what they attached, without the prompts
+    /// that hold nothing.
     fn user_messages(&self) -> Vec<String> {
         self.history
             .iter()
@@ -219,7 +220,7 @@ impl CommandSession {
                 let Some(Kind::UserQuery(query)) = &message.message else {
                     return None;
                 };
-                (!query.query.trim().is_empty()).then(|| query.query.clone())
+                Some(prompt::said_to_subagent(query)).filter(|said| !said.trim().is_empty())
             })
             .collect()
     }
