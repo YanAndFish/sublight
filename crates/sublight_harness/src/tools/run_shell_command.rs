@@ -46,19 +46,25 @@ do not send your original again.
 - The terminal runs one command at a time. Send one `run_shell_command` call per response, with \
 commands that belong together in one command line. A second call in the same response does not \
 run when the first is still running after two seconds.
-- Never run a command that waits for input while it runs: password prompts, confirmation prompts, \
-REPLs, editors or any other interactive program. You cannot write to a running command, so it \
-would sit waiting. Pass the flags that make a command non-interactive, such as `--yes`.
+- Prefer commands that need no input while they run: pass the flags that make a command \
+non-interactive, such as `--yes`. When a command has to be answered or driven while it runs, such \
+as a prompt you can answer, a REPL, a debugger, an editor or any program with a text interface, \
+set `interactive` to true and say in `task` what is to be done inside it. The command then runs \
+with an agent at its side that reads its output and types into it for that task, and the call \
+returns when the command has ended. A password or any other secret is entered by the user: the \
+command is handed to them at that point.
 - Avoid pagers: pass the flag that turns them off, such as `git --no-pager log`, or pipe the output \
 to `cat`. Set `uses_pager` only for a command that would open a pager all the same. Its output is \
 then piped through `cat`, and the exit code you get back is that of the pipe, not of the command.
 - Give `expected_duration_seconds` for a command you expect to take longer than a few seconds, such \
 as a build or a test run.
-- The call returns when the command ends. A command that runs longer than \
-`expected_duration_seconds` comes back with its output so far and a command id instead, so the \
-expected duration is also how long the call may take. While the command runs the terminal is busy \
-and will not run another command: wait for it with `read_command_output` rather than sending it \
-again.
+- The call returns when the command ends. A command still running after \
+`expected_duration_seconds` is looked at more closely: while it makes progress the wait goes on, \
+and when it is stuck it is cancelled. The result then lists the input that was sent to the command.
+- A command that keeps running, such as a server or a watcher, holds the terminal, and this call \
+does not return while it runs. When you need such a program running while you go on working, start \
+it in the background with its output sent to a file, such as `npm run dev > dev.log 2>&1 &`, and \
+read the file.
 - For reading and searching files, prefer the dedicated tools you have over commands such as \
 `cat`, `grep` or `find`. For changing files, prefer `edit_files` and `create_file` when you have \
 them, since the user reviews those changes. Edit with a command only where a command is the better \
@@ -73,7 +79,13 @@ change its options: no `exit`, `logout`, `exec` or killing the shell, and no `se
 other option that makes the shell exit when a later command fails. Put such a command in a \
 subshell instead, such as `( set -e; … )`. A command that breaks this rule is not run.";
 
-const ARGUMENTS: [&str; 3] = ["command", "uses_pager", "expected_duration_seconds"];
+const ARGUMENTS: [&str; 5] = [
+    "command",
+    "uses_pager",
+    "expected_duration_seconds",
+    "interactive",
+    "task",
+];
 
 /// How long a command that does not say is expected to take, in seconds.
 const DEFAULT_DURATION_SECONDS: u64 = 600;
@@ -95,7 +107,8 @@ fn parameters() -> Value {
             "uses_pager": {
                 "type": "boolean",
                 "description": "True only for a command that would open a pager such as `less` \
-                                even with the flags you give it. Defaults to false."
+                                even with the flags you give it. Defaults to false. Ignored with \
+                                `interactive`."
             },
             "expected_duration_seconds": {
                 "type": "integer",
@@ -103,6 +116,18 @@ fn parameters() -> Value {
                 "maximum": MAX_DURATION_SECONDS,
                 "description": "How long you expect the command to take, in seconds. Defaults \
                                 to 600."
+            },
+            "interactive": {
+                "type": "boolean",
+                "description": "Set to true for a command that must be answered or driven while \
+                                it runs. Needs `task`."
+            },
+            "task": {
+                "type": "string",
+                "description": "With `interactive`: what is to be done inside the running command \
+                                and when that counts as done. The command is ended once the task \
+                                is done, unless you say that it is to stay open for the user; the \
+                                call then does not return until the user ends it."
             }
         },
         "required": ["command"]
@@ -122,9 +147,11 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         Some(_) => return Err("`uses_pager` must be true or false".to_owned()),
     };
     expected_duration_seconds(arguments)?;
+    // A command piped through `cat` has no terminal to drive.
+    let interactive = interaction(arguments)?.is_some();
     Ok(Action::RunShellCommand(RunShellCommand {
         command,
-        uses_pager,
+        uses_pager: uses_pager && !interactive,
         // The model's own word on risk is never sent: with a command marked safe, a profile that
         // lets the agent decide runs everything outside the denylist without asking.
         is_risky: true,
@@ -165,6 +192,34 @@ fn expected_duration_seconds(arguments: &Map<String, Value>) -> Result<u64, Stri
             .filter(|seconds| (1..=MAX_DURATION_SECONDS).contains(seconds))
             .ok_or_else(invalid),
         Some(_) => Err(invalid()),
+    }
+}
+
+/// What a call with these stored arguments asked to get done inside its command, when it ran the
+/// command interactively.
+pub(crate) fn interactive_task(arguments: &str) -> Option<String> {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
+        return None;
+    };
+    interaction(&arguments).ok().flatten()
+}
+
+/// The task to get done inside the command when `interactive` is true, `None` when it is not: a
+/// `task` without it counts for nothing.
+fn interaction(arguments: &Map<String, Value>) -> Result<Option<String>, String> {
+    match arguments.get("interactive") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err("`interactive` must be true or false".to_owned()),
+    }
+    match arguments.get("task") {
+        Some(Value::String(task)) if !task.trim().is_empty() => Ok(Some(task.clone())),
+        Some(_) => Err("`task` must be a non-empty string".to_owned()),
+        None => Err(
+            "`task` is missing: with `interactive` true, say in `task` what is to be done inside \
+             the command"
+                .to_owned(),
+        ),
     }
 }
 
@@ -273,14 +328,12 @@ pub(crate) fn waited_text(
 
 /// The text of a call whose command ran under a subtask, as the subtask closed on `ending`: what the
 /// subtask saw of the command `command_id`, after what the call's own first result says about what
-/// ran. `arguments` are the call's stored ones, and `waited` is how long the subtask watched the
-/// command, when the stored times tell.
+/// ran. `arguments` are the call's stored ones.
 pub(crate) fn closed_text(
     arguments: &str,
     first: Option<&Outcome>,
     command_id: &str,
     ending: &Ending,
-    waited: Option<Duration>,
 ) -> String {
     let edited = match first {
         Some(Outcome::RunShellCommand(result)) => edited(
@@ -292,14 +345,13 @@ pub(crate) fn closed_text(
     let text = match ending {
         Ending::Ended(finished) => command_results::finished(finished),
         Ending::Gone(error) => read_failed(error.as_ref(), &format!(" `{command_id}`")),
-        Ending::LeftRunning(snapshot) => still_running_after(snapshot, waited),
         Ending::Unseen => format!(
-            "The command started and this call waited for it, but the wait stopped before the \
-             command was seen to end, for example because the user took the command over or \
-             stopped it, or the app restarted. The command `{command_id}` may have ended, or it may \
-             still be running. Before you rely on either, check with `read_command_output` with \
-             `command_id` `{command_id}` and `wait_seconds` 0. After a restart, that read reports \
-             that no command has this id."
+            "The command started, but this call stopped watching it before it was seen to end, \
+             for example because the user took the command over or stopped it, or the app \
+             restarted. The command `{command_id}` may have ended, or it may still be running. \
+             Before you rely on either, check with `read_command_output` with `command_id` \
+             `{command_id}` and `wait_seconds` 0. After a restart, that read reports that no \
+             command has this id."
         ),
     };
     edited + &text
@@ -319,22 +371,20 @@ fn still_running_after(
     waited + &command_results::still_running(snapshot)
 }
 
-/// The text of a wait whose read could not tell how the command ended: `error` is what the read
-/// returned, `None` for no result, and `id` names the command after a space, or is empty.
+/// The text of a command whose read could not tell how it ended: `error` is what the read returned,
+/// `None` for no result, and `id` names the command after a space, or is empty.
 fn read_failed(error: Option<&ShellCommandError>, id: &str) -> String {
     let unknown_end = "Whether and how it ended is unknown.";
     match error.map(|error| &error.r#type) {
         Some(Some(ReadError::CommandNotFound(()))) => format!(
-            "Error: this call waited for the command to end, and then the terminal no longer had \
-             a command with the id{id}. {unknown_end} Do not read this id again."
+            "Error: the command started, and then the terminal no longer had a command with the \
+             id{id}. {unknown_end} Do not read this id again."
         ),
         Some(None) => format!(
-            "Error: this call waited for the command to end, and then its output could not be \
-             read. {unknown_end}"
+            "Error: the command started, and then its output could not be read. {unknown_end}"
         ),
         None => format!(
-            "Error: this call waited for the command to end, and then the read returned no \
-             result. {unknown_end}"
+            "Error: the command started, and then a read of it returned no result. {unknown_end}"
         ),
     }
 }

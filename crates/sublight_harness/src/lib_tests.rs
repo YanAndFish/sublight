@@ -3855,10 +3855,10 @@ fn only_tool_text(harness: &Harness) -> String {
     result["content"].as_str().unwrap().to_owned()
 }
 
-const UNSEEN: &str = "The command started and this call waited for it, but the wait stopped before \
-                      the command was seen to end, for example because the user took the command \
-                      over or stopped it, or the app restarted. The command `blk-1` may have \
-                      ended, or it may still be running. Before you rely on either, check with \
+const UNSEEN: &str = "The command started, but this call stopped watching it before it was seen to \
+                      end, for example because the user took the command over or stopped it, or \
+                      the app restarted. The command `blk-1` may have ended, or it may still be \
+                      running. Before you rely on either, check with \
                       `read_command_output` with `command_id` `blk-1` and `wait_seconds` 0. After \
                       a restart, that read reports that no command has this id.";
 
@@ -4138,14 +4138,18 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
         ],
         "five minutes from the first snapshot, the last read cut to what is left"
     );
-    assert!(added_calls(&events).is_empty());
     assert_eq!(
         writes(&events, &store.root().id),
         [
-            format!("subtask: result {}", subtask_reads(&store).last().unwrap()),
+            format!(
+                "subtask: result {}",
+                subtask_reads(&store).iter().rev().nth(1).unwrap()
+            ),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ],
-        "once the wait is up, the subagent takes the command over in the subtask"
+        "once the wait is up, the subagent takes the command over in the subtask, and its answer \
+         without a call is followed by a read"
     );
     assert_eq!(carried(&store), ["root", "subtask"]);
     let sent = chat_messages_sent(&harness, 1);
@@ -4153,7 +4157,7 @@ fn the_wait_starts_at_the_first_snapshot_and_its_last_read_ends_at_the_deadline(
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
             "The command is still running.\nRunning for: 5 min 2 s\nExpected to take: 5 min\n\
-             Output unchanged for: 5 min\nOutput so far:\nstill listening"
+             Output unchanged for at least: 3 min\nOutput so far:\nstill listening"
         ),
         "{}",
         sent[1]
@@ -4230,21 +4234,21 @@ fn a_read_that_comes_back_still_running_long_before_its_time_ends_the_wait() {
     );
 
     assert_eq!(model_calls_made(&harness), 2);
-    assert!(added_calls(&events).is_empty());
     assert_eq!(
         writes(&events, &store.root().id),
         [
             format!("subtask: result {read}"),
-            "subtask: output".to_owned()
+            "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ],
-        "the subagent takes the command over rather than the harness reading again"
+        "the subagent takes the command over, and the harness reads again only once it stopped"
     );
     let sent = chat_messages_sent(&harness, 1);
     assert_eq!(sent[0]["content"], subagent_prompt_for(MODEL));
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
             "The command is still running.\nRunning for: 12 s\nExpected to take: 5 min\n\
-             Output unchanged for: 10 s\nOutput so far:\nstill listening"
+             Output so far:\nstill listening"
         ),
         "{}",
         sent[1]
@@ -4264,14 +4268,13 @@ fn a_read_that_comes_back_after_the_wall_clock_was_set_back_ends_the_wait_withou
     let (read, _, _) = wait_read(&hop);
     harness.clock.set_back_wall_clock(secs(60));
 
-    let events = send(
+    send(
         &harness,
         &mut store,
         vec![read_snapshot(&read, "blk-1", "still listening")],
     );
 
     assert_eq!(model_calls_made(&harness), 2);
-    assert!(added_calls(&events).is_empty());
     let sent = chat_messages_sent(&harness, 1);
     assert!(
         sent[1]["content"].as_str().unwrap().ends_with(
@@ -4356,9 +4359,8 @@ fn a_command_gone_from_the_terminal_closes_its_subtask_and_reaches_the_model_as_
     assert_eq!(closing_payload(&events)["outcome"], "gone");
     assert_eq!(
         only_tool_text(&harness),
-        "Error: this call waited for the command to end, and then the terminal no longer had a \
-         command with the id `blk-1`. Whether and how it ended is unknown. Do not read this id \
-         again."
+        "Error: the command started, and then the terminal no longer had a command with the id \
+         `blk-1`. Whether and how it ended is unknown. Do not read this id again."
     );
 }
 
@@ -4478,6 +4480,93 @@ fn a_read_the_client_declares_no_tool_for_is_never_sent() {
 
     assert_eq!(model_calls_made(&harness), 2);
     assert!(added_calls(&events).is_empty());
+}
+
+/// A read of the harness that a hook denied saw nothing of the command: the reading stops and the
+/// subtask stays open, and a resume reads again.
+#[test]
+fn a_read_a_hook_denied_stops_the_reading_and_leaves_the_subtask_open() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(20));
+    store.may_stop_watching = true;
+
+    let denied = send(
+        &harness,
+        &mut store,
+        vec![UserInputKind::ToolCallResult(
+            api::request::input::ToolCallResult {
+                tool_call_id: read.clone(),
+                result: Some(api::request::input::tool_call_result::Result::DeniedByHook(
+                    api::DeniedByHook {
+                        reason: "no polling".to_owned(),
+                    },
+                )),
+            },
+        )],
+    );
+    let open = carried(&store);
+    let resumed = harness.run(with_commands(store.request(resume_input())));
+
+    assert_eq!(
+        writes(&denied, &store.root().id),
+        [format!("subtask: result {read}")]
+    );
+    assert!(added_calls(&denied).is_empty());
+    assert!(is_done(&denied));
+    assert_eq!(model_calls_made(&harness), 1);
+    assert_eq!(open, ["root", "subtask"]);
+    let (_, command_id, delay) = wait_read(&resumed);
+    assert_eq!(
+        (command_id.as_str(), delay),
+        ("blk-1", Delay::OnCompletion(())),
+        "the wait goes on to its deadline"
+    );
+}
+
+/// A client that stops declaring the read while the subtask reads gets no further read; the subtask
+/// stays open, and no model is called.
+#[test]
+fn a_client_that_no_longer_declares_the_read_leaves_the_subtask_open_unread() {
+    let harness = Harness::new(vec![running(RUN_ARGS)]);
+    let (mut store, run_id) = command_started(&harness);
+    let hop = send(
+        &harness,
+        &mut store,
+        vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+    );
+    let (read, _, _) = wait_read(&hop);
+    harness.clock.advance(secs(120));
+    let without_read = |request| {
+        declaring(
+            with_commands(request),
+            &[api::ToolType::RunShellCommand, api::ToolType::Subagent],
+        )
+    };
+
+    store.may_stop_watching = true;
+    let events = harness.run(without_read(store.request(inputs(
+        vec![read_snapshot(&read, "blk-1", "still listening")],
+        None,
+    ))));
+    store.apply(&events);
+    let resumed = harness.run(without_read(store.request(resume_input())));
+
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [format!("subtask: result {read}")]
+    );
+    assert!(added_calls(&events).is_empty());
+    assert!(is_done(&events));
+    assert_eq!(shape(&resumed), ["init", "finished"]);
+    assert_eq!(model_calls_made(&harness), 1);
+    assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
 /// Prompts the client records under the root, the primary agent's or with no agent named, both
@@ -4605,6 +4694,7 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_subagent_wi
         [
             format!("subtask: result {fresh_read}"),
             "subtask: output".to_owned(),
+            "subtask: read".to_owned(),
         ]
     );
     let answers: Vec<_> = store
@@ -4631,7 +4721,7 @@ fn a_prompt_to_the_subtask_reads_the_command_at_once_and_goes_to_the_subagent_wi
                 "content": "Task: Wait for this command to end.\n\nCommand:\nnpm run dev\n\n\
                             Expected to take: 5 min\n\nis it up?\n\n\
                             The command is still running.\nRunning for: 22 s\n\
-                            Expected to take: 5 min\nOutput unchanged for: 20 s\n\
+                            Expected to take: 5 min\nOutput unchanged for at least: 20 s\n\
                             Output so far:\nlistening on 3000"
             }),
         ]
@@ -4765,6 +4855,7 @@ fn a_wait_in_the_root_from_before_subtasks_still_folds_into_its_command_call() {
                 deadline_ms: sent_ms + 300_000,
                 sent_ms,
                 hop_seconds: 120,
+                subagent_stopped: false,
             }),
             ..Default::default()
         }

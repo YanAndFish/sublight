@@ -1055,6 +1055,60 @@ fn the_command_exiting_under_user_control_after_a_transfer() {
     });
 }
 
+/// A prompt typed while the user holds control after a transfer withdraws the transfer: the prompt
+/// goes out alone, and the command ending later resumes the conversation without a result for the
+/// transfer, then or afterwards.
+#[test]
+fn a_prompt_under_user_control_after_a_transfer_withdraws_the_transfer_for_good() {
+    App::test((), |mut app| async move {
+        let monitored = transferred(&mut app).await;
+
+        monitored
+            .harness
+            .send_prompt_in(&mut app, monitored.conversation_id, "which password?");
+
+        let prompt = monitored.server.request(&mut app, 2).await;
+        assert_eq!(sent_inputs(&prompt), ["user_query:which password?"]);
+        assert_eq!(sent_task_ids(&prompt), [CLI, ROOT]);
+        assert_eq!(
+            task_of_exchange(&app, monitored.conversation_id, |inputs| has_query(
+                inputs,
+                "which password?"
+            )),
+            Some(task_id(CLI))
+        );
+        assert_eq!(
+            monitored.result_of(&mut app, TRANSFER).await,
+            AIAgentActionResultType::TransferShellCommandControlToUser(
+                TransferShellCommandControlToUserResult::Cancelled
+            )
+        );
+        monitored
+            .server
+            .answer(vec![init("req-3"), actions(vec![]), done()]);
+        let_requests_arrive(&mut app).await;
+        assert!(
+            matches!(
+                monitored.control_state(),
+                Some(LongRunningCommandControlState::User { .. })
+            ),
+            "the user keeps control: {:?}",
+            monitored.control_state()
+        );
+
+        monitored.finish_command(&mut app);
+
+        let resume = monitored.server.request(&mut app, 3).await;
+        assert_eq!(sent_inputs(&resume), ["resume_conversation"]);
+        assert_eq!(sent_task_ids(&resume), [CLI, ROOT]);
+        monitored
+            .server
+            .answer(vec![init("req-4"), actions(vec![]), done()]);
+        let_requests_arrive(&mut app).await;
+        assert_eq!(monitored.server.inputs_from(4), Vec::<Vec<String>>::new());
+    });
+}
+
 /// The command ending on its own while the subtask's read waits sends the read's result as a call
 /// result the client records under the subtask.
 #[test]

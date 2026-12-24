@@ -1,16 +1,17 @@
 //! `press_keys`: sends keys to the running command as raw bytes through the client's
 //! `WriteToLongRunningShellCommand` action.
 
+use api::message::tool_call::Tool as Action;
 use api::message::tool_call::write_to_long_running_shell_command::mode;
 use serde_json::{Map, Value, json};
 use warp_multi_agent_api as api;
 
-use super::{CliTool, Step, write};
+use super::{CliTool, write};
 use crate::tools::{non_empty_strings, only_arguments};
 
 pub(super) const TOOL: CliTool = CliTool {
     name: "press_keys",
-    declared_as: Some(api::ToolType::WriteToLongRunningShellCommand),
+    declared_as: api::ToolType::WriteToLongRunningShellCommand,
     description: "Presses keys in the running command, in order. Each item of `keys` is a key \
 name or literal text. The key names, in any case: enter, tab, esc, space, backspace, delete, up, \
 down, left, right, home, end, pageup, pagedown, and ctrl-a to ctrl-z. Any other item is typed as \
@@ -59,7 +60,7 @@ fn parameters() -> Value {
     })
 }
 
-fn parse(arguments: &Map<String, Value>, command_id: &str) -> Result<Step, String> {
+fn parse(arguments: &Map<String, Value>, command_id: &str) -> Result<Action, String> {
     only_arguments(arguments, &["keys"])?;
     let keys = non_empty_strings(arguments, "keys")?;
     if keys.len() > MAX_KEYS {

@@ -19,7 +19,9 @@ use std::collections::HashSet;
 use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
 pub(crate) use command_guard::Refusal;
-pub(crate) use run_shell_command::{closed_text, expected_duration, expected_seconds, waited_text};
+pub(crate) use run_shell_command::{
+    closed_text, expected_duration, expected_seconds, interactive_task, waited_text,
+};
 use serde_json::{Map, Value};
 use warp_multi_agent_api as api;
 

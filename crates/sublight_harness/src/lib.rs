@@ -35,7 +35,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
-use command_session::{CommandSession, Decision};
+use command_session::{CommandSession, Decision, Opening};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
@@ -45,7 +45,6 @@ pub use secret::Secret;
 use server_data::{ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
-use tools::cli::Step;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
 use turn::{NewInput, Root, Turn, TurnInput};
 use warp_multi_agent_api as api;
@@ -85,9 +84,11 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// client shows as monitored by an agent: the harness reads it there without a model call while the
 /// time the model expected it to take lasts. Past that time, or once the user speaks in the
 /// subtask, a subagent with a model conversation of its own looks after the command, one call per
-/// round, until the command ends or the subagent finishes; then the subtask closes and the main
-/// model hears how the command came out, in the same request. The main model is not called while
-/// the subtask is open.
+/// round, until the command ends; then the subtask closes and the main model hears how the command
+/// came out, in the same request. Once the subagent answers without a call, the harness reads the
+/// command on, without a model call, until it ends. A command the model ran interactively goes to
+/// the subagent in the request that opens its subtask, and an answer without a call leaves it to
+/// the user. The main model is not called while the subtask is open.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
@@ -115,13 +116,14 @@ pub fn run(
             .is_some_and(is_harness_conversation);
         let offered = tools::offered(&turn.supported_tools);
         let cli_offered = tools::cli::offered(&turn.cli_agent_tools);
+        let supported_tools = turn.supported_tools.clone();
         let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
         }
         let Opened {
             stamp,
-            mut history,
+            history,
             next,
             shell,
         } = match opened {
@@ -131,7 +133,7 @@ pub fn run(
                 return;
             }
         };
-        let mut agent = match next {
+        let agent = match next {
             Next::CallModel => Agent::Main,
             Next::CallSubagent(session) => Agent::Subagent(session),
             Next::Finish => {
@@ -140,7 +142,6 @@ pub fn run(
             }
         };
         let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
-        let mut spent: Vec<(String, Usage)> = Vec::new();
         let mut taken_ids: HashSet<String> = agent
             .subtask_history()
             .iter()
@@ -148,201 +149,193 @@ pub fn run(
             .filter_map(|message| ServerData::read(&message.server_message_data).model_call)
             .map(|call| call.id)
             .collect();
-        let (ending, task_stamp, card_context) = loop {
-            let endpoint = match &agent {
-                Agent::Main => &endpoints.main,
-                Agent::Subagent(_) => &endpoints.cli_agent,
-            };
-            let task_stamp = match &agent {
-                Agent::Main => stamp.clone(),
-                Agent::Subagent(session) => stamp.for_task(session.subtask_id.clone()),
-            };
-            let card_context = CardContext {
-                host: endpoint.host(),
-                model: endpoint.model().to_owned(),
-                has_key: endpoint.api_key().is_some(),
-                settings_url: env.settings_url.clone(),
-            };
-            let values = PromptValues {
-                product_name: &env.product_name,
-                model_name: endpoint.model(),
-            };
-            let (definitions, nothing_offered, mut messages) = match &agent {
-                Agent::Main => (
-                    tools::definitions(&offered),
-                    offered.is_empty(),
-                    transcript::chat_messages(prompt::system_prompt(&values), &history),
+        let endpoint = match &agent {
+            Agent::Main => &endpoints.main,
+            Agent::Subagent(_) => &endpoints.cli_agent,
+        };
+        let task_stamp = match &agent {
+            Agent::Main => stamp.clone(),
+            Agent::Subagent(session) => stamp.for_task(session.subtask_id.clone()),
+        };
+        let card_context = CardContext {
+            host: endpoint.host(),
+            model: endpoint.model().to_owned(),
+            has_key: endpoint.api_key().is_some(),
+            settings_url: env.settings_url.clone(),
+        };
+        let values = PromptValues {
+            product_name: &env.product_name,
+            model_name: endpoint.model(),
+        };
+        let (definitions, nothing_offered, mut messages) = match &agent {
+            Agent::Main => (
+                tools::definitions(&offered),
+                offered.is_empty(),
+                transcript::chat_messages(prompt::system_prompt(&values), &history),
+            ),
+            Agent::Subagent(session) => (
+                tools::cli::definitions(&cli_offered),
+                cli_offered.is_empty(),
+                transcript::subagent_messages(
+                    prompt::cli_subagent_prompt(&values),
+                    &history,
+                    session,
                 ),
-                Agent::Subagent(session) => (
-                    tools::cli::definitions(&cli_offered),
-                    cli_offered.is_empty(),
-                    transcript::subagent_messages(
-                        prompt::cli_subagent_prompt(&values),
-                        &history,
-                        session,
-                    ),
-                ),
-            };
-            let mut writer = OutputWriter::new(task_stamp.clone());
-            let mut usage: Option<Usage> = None;
-            let mut rejected_rounds = 0;
-            // Once a model call of this agent was answered, the endpoint took the images; a later
-            // failure is about something else.
-            let mut input_accepted = false;
-            let ending = loop {
-                let http_request =
-                    client::chat_request(endpoint, &messages, &definitions, &env.user_agent);
-                let mut call = pin!(model_call(
-                    &env,
-                    http_request,
-                    endpoint.api_key().cloned(),
-                    card_context.host.clone(),
-                ));
-                let mut round = RoundOutput::default();
-                let mut streamed = false;
-                let mut end = None;
-                while let Some(event) = call.next().await {
-                    match event {
-                        CallEvent::Delta(delta) => {
-                            streamed = true;
-                            if let Some(request_id) = pending_pin.take() {
-                                let token =
-                                    format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
-                                yield events::stream_init(token, request_id);
-                            }
-                            round.record(&delta);
-                            for action in writer.write(delta) {
-                                yield events::action(action);
-                            }
+            ),
+        };
+        let mut writer = OutputWriter::new(task_stamp.clone());
+        let mut usage: Option<Usage> = None;
+        let mut rejected_rounds = 0;
+        // Once a model call of this agent was answered, the endpoint took the images; a later
+        // failure is about something else.
+        let mut input_accepted = false;
+        let ending = loop {
+            let http_request =
+                client::chat_request(endpoint, &messages, &definitions, &env.user_agent);
+            let mut call = pin!(model_call(
+                &env,
+                http_request,
+                endpoint.api_key().cloned(),
+                card_context.host.clone(),
+            ));
+            let mut round = RoundOutput::default();
+            let mut streamed = false;
+            let mut end = None;
+            while let Some(event) = call.next().await {
+                match event {
+                    CallEvent::Delta(delta) => {
+                        streamed = true;
+                        if let Some(request_id) = pending_pin.take() {
+                            let token =
+                                format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+                            yield events::stream_init(token, request_id);
                         }
-                        CallEvent::End { outcome, responded } => end = Some((outcome, responded)),
-                    }
-                }
-                let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
-                if let Err(failure) = &outcome
-                    && !streamed
-                    && !input_accepted
-                    && failure.may_refuse_input()
-                    && let Some(without_images) = transcript::without_images(&messages)
-                {
-                    log::warn!(
-                        "The model endpoint refused an input that holds images ({failure:?}); \
-                         calling it again without them"
-                    );
-                    messages = without_images;
-                    continue;
-                }
-                if responded && let Some(request_id) = pending_pin.take() {
-                    let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
-                    yield events::stream_init(token, request_id);
-                }
-                let finished = match outcome {
-                    Ok(finished) => finished,
-                    Err(failure) => break Ending::Failed(failure),
-                };
-                input_accepted = true;
-                if let Some(used) = finished.usage {
-                    log::info!(
-                        "A model call to {} used {} prompt and {} completion tokens",
-                        endpoint.model(),
-                        used.input,
-                        used.output
-                    );
-                }
-                usage = match (usage, finished.usage) {
-                    (Some(total), Some(more)) => Some(total + more),
-                    (total, more) => total.or(more),
-                };
-                if finished.calls.is_empty() {
-                    break Ending::Done(Vec::new());
-                }
-                if nothing_offered {
-                    log::debug!(
-                        "Ignored {} tool call(s) the model streamed without being offered tools",
-                        finished.calls.len()
-                    );
-                    if round.text.trim().is_empty() {
-                        break Ending::ToolNotOffered;
-                    }
-                    break Ending::Done(Vec::new());
-                }
-                let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
-                let checked = match &agent {
-                    Agent::Main => {
-                        tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter)
-                            .map(|actions| Ending::Done(calls.iter().cloned().zip(actions).collect()))
-                    }
-                    Agent::Subagent(session) => tools::cli::check(
-                        &cli_offered,
-                        &calls,
-                        finished.finish_reason,
-                        &session.command_id,
-                    )
-                    .map(|step| match step {
-                        Step::Act(action) => {
-                            Ending::Done(calls.iter().cloned().zip([*action]).collect())
-                        }
-                        Step::Finish(summary) => Ending::Finish(summary),
-                    }),
-                };
-                match checked {
-                    Ok(ending) => break ending,
-                    Err(rejected) => {
-                        if rejected_rounds == MAX_REJECTED_ROUNDS {
-                            break Ending::Rejected(rejected.cause);
-                        }
-                        rejected_rounds += 1;
-                        log::debug!(
-                            "Calling the model again: a round of {} tool call(s) was rejected ({})",
-                            calls.len(),
-                            rejected.cause.kind()
-                        );
-                        for action in writer.withdraw() {
+                        round.record(&delta);
+                        for action in writer.write(delta) {
                             yield events::action(action);
                         }
-                        messages.extend(transcript::rejected_round(
-                            round.text,
-                            round.reasoning,
-                            &calls,
-                            rejected.texts,
-                        ));
                     }
+                    CallEvent::End { outcome, responded } => end = Some((outcome, responded)),
                 }
-            };
-            // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept,
-            // its text would read as the answer above the card, and the card's Retry would ask the
-            // model to continue it. What a failed round streamed stays for its card's Retry to
-            // continue.
-            let closing = match ending {
-                Ending::Done(_) | Ending::Failed(_) | Ending::Finish(_) => writer.commit(),
-                Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
-            };
-            for action in closing {
-                yield events::action(action);
             }
-            if let Some(usage) = usage {
-                spent.push((endpoint.model().to_owned(), usage));
+            let (outcome, responded) = end.unwrap_or((Err(Failure::Incomplete), false));
+            if let Err(failure) = &outcome
+                && !streamed
+                && !input_accepted
+                && failure.may_refuse_input()
+                && let Some(without_images) = transcript::without_images(&messages)
+            {
+                log::warn!(
+                    "The model endpoint refused an input that holds images ({failure:?}); \
+                     calling it again without them"
+                );
+                messages = without_images;
+                continue;
             }
-            match (ending, agent) {
-                (Ending::Finish(summary), Agent::Subagent(session)) => {
-                    let ending = session
-                        .latest_snapshot(&history)
-                        .map_or(command_session::Ending::Unseen, command_session::Ending::LeftRunning);
-                    let mut payload = session.close(&history, &ending);
-                    payload.summary = summary;
-                    let result = events::subagent_result(session.call_id.clone(), &payload, &stamp);
-                    history.push(result.clone());
-                    yield events::action(events::add_messages(&stamp.task_id, vec![result]));
-                    agent = Agent::Main;
+            if responded && let Some(request_id) = pending_pin.take() {
+                let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", env.ids.new_id());
+                yield events::stream_init(token, request_id);
+            }
+            let finished = match outcome {
+                Ok(finished) => finished,
+                Err(failure) => break Ending::Failed(failure),
+            };
+            input_accepted = true;
+            if let Some(used) = finished.usage {
+                log::info!(
+                    "A model call to {} used {} prompt and {} completion tokens",
+                    endpoint.model(),
+                    used.input,
+                    used.output
+                );
+            }
+            usage = match (usage, finished.usage) {
+                (Some(total), Some(more)) => Some(total + more),
+                (total, more) => total.or(more),
+            };
+            if finished.calls.is_empty() {
+                break Ending::Done(Vec::new());
+            }
+            if nothing_offered {
+                log::debug!(
+                    "Ignored {} tool call(s) the model streamed without being offered tools",
+                    finished.calls.len()
+                );
+                if round.text.trim().is_empty() {
+                    break Ending::ToolNotOffered;
                 }
-                (ending, _) => break (ending, task_stamp, card_context),
+                break Ending::Done(Vec::new());
+            }
+            let calls = tools::model_calls(finished.calls, &mut taken_ids, &*env.ids);
+            let checked = match &agent {
+                Agent::Main => {
+                    tools::check(&offered, &calls, finished.finish_reason, shell, &*env.splitter)
+                        .map(|actions| Ending::Done(calls.iter().cloned().zip(actions).collect()))
+                }
+                Agent::Subagent(session) => tools::cli::check(
+                    &cli_offered,
+                    &calls,
+                    finished.finish_reason,
+                    &session.command_id,
+                )
+                .map(|action| Ending::Done(calls.iter().cloned().zip([action]).collect())),
+            };
+            match checked {
+                Ok(ending) => break ending,
+                Err(rejected) => {
+                    if rejected_rounds == MAX_REJECTED_ROUNDS {
+                        break Ending::Rejected(rejected.cause);
+                    }
+                    rejected_rounds += 1;
+                    log::debug!(
+                        "Calling the model again: a round of {} tool call(s) was rejected ({})",
+                        calls.len(),
+                        rejected.cause.kind()
+                    );
+                    for action in writer.withdraw() {
+                        yield events::action(action);
+                    }
+                    messages.extend(transcript::rejected_round(
+                        round.text,
+                        round.reasoning,
+                        &calls,
+                        rejected.texts,
+                    ));
+                }
             }
         };
-        let usage = token_usage(spent);
+        // A rejected round, or one of only calls while no tool was offered, ran nothing. Kept,
+        // its text would read as the answer above the card, and the card's Retry would ask the
+        // model to continue it. What a failed round streamed stays for its card's Retry to
+        // continue.
+        let closing = match ending {
+            Ending::Done(_) | Ending::Failed(_) => writer.commit(),
+            Ending::Rejected(_) | Ending::ToolNotOffered => writer.withdraw(),
+        };
+        for action in closing {
+            yield events::action(action);
+        }
+        let usage: Vec<_> = usage
+            .map(|usage| events::token_usage(endpoint.model(), usage))
+            .into_iter()
+            .collect();
         match ending {
             Ending::Done(calls) => {
                 if !calls.is_empty() {
                     yield events::action(events::tool_calls(calls, &task_stamp));
+                } else if let Agent::Subagent(session) = &agent
+                    && let Some(hop) = command_session::read_after_stop(
+                        session,
+                        env.clock.now(),
+                        &supported_tools,
+                    )
+                {
+                    yield events::action(events::wait_read(
+                        session.command_id.clone(),
+                        session.call_id.clone(),
+                        hop,
+                        &task_stamp,
+                    ));
                 }
                 yield events::finished(Finish::Done, usage);
             }
@@ -360,17 +353,15 @@ pub fn run(
                 let card = cards::tool_not_offered(&card_context);
                 yield events::finished(Finish::Card(card), usage);
             }
-            Ending::Finish(_) => unreachable!("only the subagent finishes, and it hands over"),
         }
     }
 }
 
 /// Whose model a stream calls: the main agent's, on the root task, or the subagent's of the open
-/// subtask, on the subtask. A stream may move from the subagent to the main agent, once the
-/// subagent finished, and never back.
+/// subtask, on the subtask.
 enum Agent {
     Main,
-    Subagent(CommandSession),
+    Subagent(Box<CommandSession>),
 }
 
 impl Agent {
@@ -383,23 +374,6 @@ impl Agent {
     }
 }
 
-/// The token usage of each model the stream called, summed per model, in the order first called.
-fn token_usage(
-    spent: Vec<(String, Usage)>,
-) -> Vec<api::response_event::stream_finished::TokenUsage> {
-    let mut summed: Vec<(String, Usage)> = Vec::new();
-    for (model, usage) in spent {
-        match summed.iter_mut().find(|(seen, _)| *seen == model) {
-            Some((_, total)) => *total = *total + usage,
-            None => summed.push((model, usage)),
-        }
-    }
-    summed
-        .into_iter()
-        .map(|(model, usage)| events::token_usage(&model, usage))
-        .collect()
-}
-
 /// How a model's calls in a request ended.
 enum Ending {
     /// With the calls to run, which may be none.
@@ -409,8 +383,6 @@ enum Ending {
     Rejected(Cause),
     /// The model answered only with calls while no tool was offered.
     ToolNotOffered,
-    /// The subagent stopped looking after its command, which runs on, with this summary.
-    Finish(String),
 }
 
 /// What one model call streamed, for the model input of a round that is called again.
@@ -559,7 +531,7 @@ enum Next {
     /// Calls the main model on the root task's history.
     CallModel,
     /// Calls the model of the subagent that looks after the command of this subtask.
-    CallSubagent(CommandSession),
+    CallSubagent(Box<CommandSession>),
     /// Finishes without a model call.
     Finish,
 }
@@ -673,6 +645,7 @@ fn prepare(
             },
             env.clock.now(),
             declared.main,
+            declared.cli_agent,
         ),
         Reply::Refuse => Decision::Nothing,
     };
@@ -733,10 +706,7 @@ fn prepare(
         (Decision::Nothing, _) | (Decision::Read(_) | Decision::HandToSubagent, None) => {
             Next::Finish
         }
-        (Decision::Open(opening), _) => {
-            actions.extend(events::open_subtask(opening, &stamp));
-            Next::Finish
-        }
+        (Decision::Open(opening), _) => open_subtask(opening, &mut history, &stamp, &mut actions),
         (Decision::Read(hop), Some(session)) => {
             let subtask = stamp.for_task(session.subtask_id);
             actions.push(events::wait_read(
@@ -747,15 +717,7 @@ fn prepare(
             ));
             Next::Finish
         }
-        (Decision::HandToSubagent, Some(session)) if tools::cli::can_read(declared.cli_agent) => {
-            Next::CallSubagent(session)
-        }
-        (Decision::HandToSubagent, Some(session)) => {
-            log::debug!(
-                "Closing a command's subtask: the client declares no read for its subagent"
-            );
-            close_left_running(&session, &mut history, &stamp, &mut actions)
-        }
+        (Decision::HandToSubagent, Some(session)) => Next::CallSubagent(Box::new(session)),
     };
     let shell = session_shell(context.as_deref(), &history);
     (
@@ -769,23 +731,41 @@ fn prepare(
     )
 }
 
-/// Closes the subtask with its command left running, as its latest snapshot shows, for the main
-/// model to answer: what the subagent would have done, the client gives it no way to do.
-fn close_left_running(
-    session: &CommandSession,
+/// Opens the subtask `opening` describes under the root, whose history gains the Subagent call,
+/// and either sends the subtask's first read or hands the command to the subagent at once.
+fn open_subtask(
+    opening: Opening,
     history: &mut Vec<api::Message>,
     stamp: &Stamp,
     actions: &mut Vec<Action>,
 ) -> Next {
-    let ending = session.latest_snapshot(history).map_or(
-        command_session::Ending::Unseen,
-        command_session::Ending::LeftRunning,
-    );
-    let payload = session.close(history, &ending);
-    let result = events::subagent_result(session.call_id.clone(), &payload, stamp);
-    history.push(result.clone());
-    actions.push(events::add_messages(&stamp.task_id, vec![result]));
-    Next::CallModel
+    let Opening {
+        command_id,
+        cli,
+        read,
+    } = opening;
+    let session = CommandSession {
+        call_id: stamp.ids.new_id(),
+        subtask_id: stamp.ids.new_id(),
+        command_id,
+        cli,
+        history: Vec::new(),
+    };
+    let (call, create) = events::open_subtask(&session, stamp);
+    history.push(call.clone());
+    actions.push(events::add_messages(&stamp.task_id, vec![call]));
+    actions.push(create);
+    let Some(hop) = read else {
+        return Next::CallSubagent(Box::new(session));
+    };
+    let subtask = stamp.for_task(session.subtask_id);
+    actions.push(events::wait_read(
+        session.command_id,
+        session.call_id,
+        hop,
+        &subtask,
+    ));
+    Next::Finish
 }
 
 /// The messages that record `items` in a task with `history`: a cancel result for each call that
