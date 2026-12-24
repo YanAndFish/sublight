@@ -7,7 +7,9 @@
 //! queued prompt, `/compact` typed as a prompt), it goes offline and the harness answers that
 //! request from a scripted endpoint on loopback.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -597,6 +599,37 @@ fn count_redraws(app: &mut App) -> (ModelHandle<RedrawCounter>, Arc<Mutex<usize>
         }
     });
     (counter, count)
+}
+
+/// Counts the reports that the usage of `conversation_id` changed, which its views redraw on.
+fn count_usage_updates(
+    app: &mut App,
+    conversation_id: AIConversationId,
+) -> (ModelHandle<UsageUpdates>, Rc<Cell<usize>>) {
+    let count = Rc::new(Cell::new(0));
+    let counted = count.clone();
+    let updates = app.add_model(|ctx: &mut ModelContext<UsageUpdates>| {
+        ctx.subscribe_to_model(
+            &BlocklistAIHistoryModel::handle(ctx),
+            move |_, _, event, _| {
+                if matches!(
+                    event,
+                    BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated { conversation_id: id }
+                        if *id == conversation_id
+                ) {
+                    counted.set(counted.get() + 1);
+                }
+            },
+        );
+        UsageUpdates
+    });
+    (updates, count)
+}
+
+struct UsageUpdates;
+
+impl Entity for UsageUpdates {
+    type Event = ();
 }
 
 /// The first turn, which creates the root task: the user asks, the harness echoes the query and
@@ -1811,6 +1844,66 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
             (restored.context_window_usage(), restored.was_summarized()),
             (0.2, true)
         );
+    });
+}
+
+/// Rewinding takes back responses whose figures the conversation still shows, and no response reports
+/// the shorter history: how much of the context window it takes is unknown, and it counts as
+/// summarized only while a finished summary is left in it. The rewound conversation is stored that
+/// way, and views of its usage are told.
+#[test]
+fn rewinding_leaves_the_usage_unknown_and_summarized_only_while_a_summary_is_left() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let usage = |conversation: &AIConversation| {
+            (
+                conversation.context_window_usage(),
+                conversation.was_summarized(),
+            )
+        };
+        first_turn(&mut app, &harness, conversation_id).await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-2",
+            "more",
+            "More",
+            done_with_usage(0.85, false),
+        )
+        .await;
+        compact_turn(&mut app, &harness, conversation_id, "req-3").await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-4",
+            "again",
+            "Again",
+            done_with_usage(0.12, true),
+        )
+        .await;
+        assert_eq!(
+            with_conversation(&app, conversation_id, usage),
+            (0.12, true)
+        );
+
+        let exchanges = exchange_ids(&app, conversation_id);
+        let (_updates, updated) = count_usage_updates(&mut app, conversation_id);
+        for (from, expected) in [(3, (0.0, true)), (2, (0.0, false)), (0, (0.0, false))] {
+            updated.set(0);
+            rewind(&mut app, conversation_id, exchanges[from]);
+            assert_eq!(
+                with_conversation(&app, conversation_id, usage),
+                expected,
+                "after rewinding to before exchange {from}"
+            );
+            assert_eq!(updated.get(), 1);
+            let restored = persistence.restored(&mut app, conversation_id).await;
+            assert_eq!(usage(&restored), expected);
+        }
     });
 }
 
