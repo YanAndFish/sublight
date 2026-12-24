@@ -367,6 +367,7 @@ fn an_update_to_an_earlier_tool_call_does_not_end_the_streaming_text() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 StreamObservation::OtherMessage {
                     message_id: "call".to_owned(),
                 },
@@ -451,7 +452,9 @@ fn a_server_tool_call_does_not_end_the_text_streaming_beside_it() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Set("The".to_owned())),
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Append(" answer".to_owned())),
             ],
             "the server tool call is not observed"
@@ -542,6 +545,7 @@ fn collect_observations_reads_text_reasoning_and_splits_from_client_actions() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Set("Hi".to_owned())),
                 reasoning(
                     "r1",

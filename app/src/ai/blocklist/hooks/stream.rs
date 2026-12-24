@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use prost_types::FieldMask;
 use warp_multi_agent_api::client_action::Action;
 use warp_multi_agent_api::message::Message;
 use warp_multi_agent_api::{self as api};
@@ -40,6 +41,9 @@ pub(crate) enum StreamObservation {
     /// Messages after this point belong to a conversation created by the split.
     ConversationSplit,
     BeginTransaction,
+    /// The conversation saves the task before this action changes it. A rollback goes back to the
+    /// task the open transaction saved first.
+    TaskCheckpoint,
     CommitTransaction,
     RollbackTransaction,
 }
@@ -69,11 +73,11 @@ struct StreamingText {
 
 /// A transaction the stream has begun and not yet committed or rolled back.
 #[derive(Debug)]
-struct Transaction {
-    /// Messages already streaming when it began, which a rollback leaves alone.
-    earlier: HashSet<String>,
-    /// Completions of the messages it began, held until it commits.
-    held: Vec<CompletedMessage>,
+enum Transaction {
+    /// No task was saved, so a rollback changes nothing.
+    Begun,
+    /// What the stream showed since a task was saved. It counts once the transaction commits.
+    Checkpointed(Vec<StreamObservation>),
 }
 
 #[derive(Debug, Default)]
@@ -88,30 +92,30 @@ struct StreamState {
 }
 
 impl StreamState {
-    /// A message the open transaction began is held, since a rollback would withdraw it.
-    fn complete(&mut self, message: CompletedMessage, completed: &mut Vec<CompletedMessage>) {
-        match &mut self.transaction {
-            Some(transaction) if !transaction.earlier.contains(&message.message_id) => {
-                transaction.held.push(message)
-            }
-            Some(_) | None => completed.push(message),
-        }
-    }
-
     fn complete_current_text(&mut self, completed: &mut Vec<CompletedMessage>) {
         if let Some(StreamingText { message_id, text }) = self.current_text.take() {
             self.emitted_text.insert(message_id.clone());
-            let message = CompletedMessage {
+            completed.push(CompletedMessage {
                 conversation_id: self.conversation_id,
                 kind: CompletedKind::Text,
                 message_id,
                 text,
-            };
-            self.complete(message, completed);
+            });
         }
     }
 
     fn apply(&mut self, observation: StreamObservation, completed: &mut Vec<CompletedMessage>) {
+        if let Some(Transaction::Checkpointed(held)) = &mut self.transaction
+            && matches!(
+                observation,
+                StreamObservation::Text { .. }
+                    | StreamObservation::Reasoning { .. }
+                    | StreamObservation::OtherMessage { .. }
+            )
+        {
+            held.push(observation);
+            return;
+        }
         match observation {
             StreamObservation::Text { message_id, update } => {
                 // A late update to a message that was already treated as final is not a new
@@ -156,15 +160,14 @@ impl StreamState {
                         .remove(&message_id)
                         .unwrap_or_default();
                     self.emitted_reasoning.insert(message_id.clone());
-                    let message = CompletedMessage {
+                    completed.push(CompletedMessage {
                         conversation_id: self.conversation_id,
                         kind: CompletedKind::Reasoning {
                             duration: Some(duration),
                         },
                         message_id,
                         text,
-                    };
-                    self.complete(message, completed);
+                    });
                 }
             }
             StreamObservation::OtherMessage { message_id } => {
@@ -177,34 +180,28 @@ impl StreamState {
                 }
             }
             StreamObservation::ConversationSplit => {
+                // The transaction stays behind with the old conversation, out of a rollback's reach.
+                self.apply(StreamObservation::CommitTransaction, completed);
                 self.complete_current_text(completed);
                 self.conversation_id = None;
             }
             // Like the conversation, a nested begin changes nothing.
             StreamObservation::BeginTransaction => {
-                self.transaction.get_or_insert_with(|| Transaction {
-                    earlier: self
-                        .current_text
-                        .iter()
-                        .map(|text| &text.message_id)
-                        .chain(self.partial_reasoning.keys())
-                        .cloned()
-                        .collect(),
-                    held: Vec::new(),
-                });
+                self.transaction.get_or_insert(Transaction::Begun);
+            }
+            StreamObservation::TaskCheckpoint => {
+                if let Some(transaction @ Transaction::Begun) = &mut self.transaction {
+                    *transaction = Transaction::Checkpointed(Vec::new());
+                }
             }
             StreamObservation::CommitTransaction => {
-                if let Some(transaction) = self.transaction.take() {
-                    completed.extend(transaction.held);
+                if let Some(Transaction::Checkpointed(held)) = self.transaction.take() {
+                    for observation in held {
+                        self.apply(observation, completed);
+                    }
                 }
             }
-            StreamObservation::RollbackTransaction => {
-                if let Some(Transaction { earlier, .. }) = self.transaction.take() {
-                    self.current_text
-                        .take_if(|text| !earlier.contains(&text.message_id));
-                    self.partial_reasoning.retain(|id, _| earlier.contains(id));
-                }
-            }
+            StreamObservation::RollbackTransaction => self.transaction = None,
         }
     }
 }
@@ -246,7 +243,7 @@ impl StreamObserverState {
             return Vec::new();
         };
         let mut completed = Vec::new();
-        // The client commits a transaction the stream leaves open.
+        // The user keeps what an open transaction holds when the stream ends.
         state.apply(StreamObservation::CommitTransaction, &mut completed);
         if !cancelled {
             state.complete_current_text(&mut completed);
@@ -272,9 +269,21 @@ enum MessageDelivery {
     Appended,
 }
 
+/// Whether an action with this field mask changes `field` of the message the conversation holds.
+fn changes(mask: Option<&FieldMask>, field: &str) -> bool {
+    mask.is_none_or(|mask| {
+        mask.paths.iter().any(|path| {
+            field
+                .strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+    })
+}
+
 fn observe_message(
     message: &api::Message,
     delivery: MessageDelivery,
+    mask: Option<&FieldMask>,
     out: &mut Vec<StreamObservation>,
 ) {
     let update = |text: &str| match delivery {
@@ -282,18 +291,28 @@ fn observe_message(
         MessageDelivery::Appended => TextUpdate::Append(text.to_owned()),
     };
     match &message.message {
-        Some(Message::AgentOutput(output)) => out.push(StreamObservation::Text {
-            message_id: message.id.clone(),
-            update: update(&output.text),
-        }),
-        Some(Message::AgentReasoning(reasoning)) => out.push(StreamObservation::Reasoning {
-            message_id: message.id.clone(),
-            update: update(&reasoning.reasoning),
-            finished_duration: reasoning
+        Some(Message::AgentOutput(output)) if changes(mask, "agent_output.text") => {
+            out.push(StreamObservation::Text {
+                message_id: message.id.clone(),
+                update: update(&output.text),
+            })
+        }
+        Some(Message::AgentReasoning(reasoning)) => {
+            let text =
+                changes(mask, "agent_reasoning.reasoning").then(|| update(&reasoning.reasoning));
+            let finished_duration = reasoning
                 .finished_duration
                 .as_ref()
-                .and_then(proto_duration),
-        }),
+                .filter(|_| changes(mask, "agent_reasoning.finished_duration"))
+                .and_then(proto_duration);
+            if text.is_some() || finished_duration.is_some() {
+                out.push(StreamObservation::Reasoning {
+                    message_id: message.id.clone(),
+                    update: text.unwrap_or_else(|| TextUpdate::Append(String::new())),
+                    finished_duration,
+                });
+            }
+        }
         // A server tool call is not shown and can stream beside the text it belongs to: an Oz
         // run's final answer is the `finish_task` call's summary, which the server also sends
         // as a text message that grows while the call does, so the call must not end it.
@@ -327,18 +346,21 @@ pub(crate) fn collect_observations(
     for action in actions {
         match &action.action {
             Some(Action::AddMessagesToTask(add)) => {
+                out.push(StreamObservation::TaskCheckpoint);
                 for message in &add.messages {
-                    observe_message(message, MessageDelivery::Added, &mut out);
+                    observe_message(message, MessageDelivery::Added, None, &mut out);
                 }
             }
             Some(Action::UpdateTaskMessage(update)) => {
                 if let Some(message) = &update.message {
-                    observe_message(message, MessageDelivery::Replaced, &mut out);
+                    let mask = update.mask.as_ref();
+                    observe_message(message, MessageDelivery::Replaced, mask, &mut out);
                 }
             }
             Some(Action::AppendToMessageContent(append)) => {
                 if let Some(message) = &append.message {
-                    observe_message(message, MessageDelivery::Appended, &mut out);
+                    let mask = append.mask.as_ref();
+                    observe_message(message, MessageDelivery::Appended, mask, &mut out);
                 }
             }
             Some(Action::StartNewConversation(_)) => out.push(StreamObservation::ConversationSplit),
@@ -349,11 +371,13 @@ pub(crate) fn collect_observations(
             }
             Some(
                 Action::CreateTask(_)
-                | Action::ShowSuggestions(_)
-                | Action::UpdateTaskSummary(_)
                 | Action::UpdateTaskDescription(_)
-                | Action::UpdateTaskServerData(_)
                 | Action::MoveMessagesToNewTask(_),
+            ) => out.push(StreamObservation::TaskCheckpoint),
+            Some(
+                Action::ShowSuggestions(_)
+                | Action::UpdateTaskSummary(_)
+                | Action::UpdateTaskServerData(_),
             )
             | None => {}
         }
