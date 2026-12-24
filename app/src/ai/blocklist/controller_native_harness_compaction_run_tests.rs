@@ -2,6 +2,9 @@
 //! sends go to the in-process harness, which calls a scripted endpoint on loopback. Compaction
 //! requests are told apart by the compaction prompt that ends them.
 
+use std::io::Write as _;
+use std::sync::mpsc::{Sender, channel};
+
 use settings::Setting as _;
 
 use super::*;
@@ -349,5 +352,147 @@ fn compact_and_sends_its_follow_up_after_the_summary() {
             shown_outputs(&app, conversation_id, 1),
             [format!("summary:{SUMMARY}:finished")]
         );
+    });
+}
+
+/// From now on `endpoint` begins an answer with "Do" and leaves it open until the returned sender
+/// is dropped. Compaction requests are answered as before.
+fn hold_answers(endpoint: &mut mockito::Server) -> (Sender<()>, mockito::Mock) {
+    let (release, held) = channel();
+    let held = Mutex::new(held);
+    let mock = endpoint
+        .mock("POST", "/v1/chat/completions")
+        .match_request(|request| {
+            !is_compaction(&serde_json::from_slice(request.body().unwrap()).unwrap())
+        })
+        .with_header("content-type", "text/event-stream")
+        .with_chunked_body(move |body| {
+            let opening =
+                serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": "Do" } }] });
+            body.write_all(format!("data: {opening}\n\n").as_bytes())?;
+            // Returns an error once the sender is dropped, which is the release.
+            let _ = held.lock().unwrap().recv();
+            Ok(())
+        })
+        .create();
+    (release, mock)
+}
+
+/// Stopping an answer that a compaction came before ends the stream without a report, so the usage
+/// is that of the history the stop leaves: the summary, and not the input it replaced. The stopped
+/// conversation is stored that way.
+#[test]
+fn stopping_an_answer_after_a_compaction_leaves_the_usage_of_the_summary() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
+        let mut endpoint = mockito::Server::new();
+        let (harness, bodies, _chat, conversation_id) =
+            scripted_pane_with_first_turn(&mut app, &mut endpoint).await;
+        let mut persistence = PersistenceLog::install(&mut app);
+        prompt_and_wait(&mut app, &harness, conversation_id, "first", &bodies, 1).await;
+        assert_eq!(usage(&app, conversation_id), (0.25, false));
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings
+                .auto_compact_tokens
+                .set_value(Some(50_000), ctx)
+                .expect("the count is stored");
+        });
+
+        let (_release, _held) = hold_answers(&mut endpoint);
+        harness.send_prompt_in(&mut app, conversation_id, "and the zebras?");
+        settle_slowly(&mut app, |app| {
+            shown_outputs(app, conversation_id, 2)
+                == [format!("summary:{SUMMARY}:finished"), "text:Do".to_owned()]
+        })
+        .await;
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            );
+        });
+        settle(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+
+        let stopped = usage(&app, conversation_id);
+        assert!(stopped.1, "the summary was written");
+        assert!(
+            stopped.0 > 0.0 && stopped.0 < 0.25,
+            "less than the input the summary replaced: {}",
+            stopped.0
+        );
+        let restored = persistence.restored(&mut app, conversation_id).await;
+        assert_eq!(
+            (restored.context_window_usage(), restored.was_summarized()),
+            stopped
+        );
+    });
+}
+
+/// Selects a model of the endpoint at `url` for which the user set a context window of `tokens`.
+fn use_model_with_window(app: &mut App, harness: &ControllerHarness, url: &str, tokens: u32) {
+    const MODEL_ID: &str = "model-with-a-window";
+    app.update(|ctx| {
+        custom_endpoints::add(
+            CustomEndpointParams {
+                name: "Endpoint with a window".to_owned(),
+                url: format!("{url}/v1"),
+                api_key: String::new(),
+                models: vec![(
+                    LOCAL_MODEL.to_owned(),
+                    None,
+                    Some(MODEL_ID.to_owned()),
+                    Some(tokens),
+                )],
+                schema: CustomEndpointSchema::OpenaiChatCompletions,
+            },
+            ctx,
+        )
+    })
+    .expect("a local endpoint without a key is saved");
+    select_model(app, harness, MODEL_ID);
+}
+
+/// A rewind shows the usage of the history it leaves, against the window of the selected model as
+/// a response would: what the last call still in it took, and summarized only while the summary is
+/// in it.
+#[test]
+fn rewinding_shows_the_usage_the_rest_of_the_history_holds() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
+        let mut endpoint = mockito::Server::new();
+        let (harness, bodies, _chat, conversation_id) =
+            scripted_pane_with_first_turn(&mut app, &mut endpoint).await;
+        use_model_with_window(&mut app, &harness, &endpoint.url(), 128_000);
+        let mut persistence = PersistenceLog::install(&mut app);
+        prompt_and_wait(&mut app, &harness, conversation_id, "first", &bodies, 1).await;
+        prompt_and_wait(&mut app, &harness, conversation_id, "/compact", &bodies, 2).await;
+        let compacted = usage(&app, conversation_id);
+        assert!(
+            compacted.0 > 0.0 && compacted.0 < 0.5 && compacted.1,
+            "{compacted:?}"
+        );
+        prompt_and_wait(&mut app, &harness, conversation_id, "go on", &bodies, 3).await;
+        assert_eq!(usage(&app, conversation_id), (0.5, true));
+
+        let exchanges = exchange_ids(&app, conversation_id);
+        for (from, expected) in [(3, compacted), (2, (0.5, false)), (1, (0.0, false))] {
+            rewind(&mut app, conversation_id, exchanges[from]);
+            assert_eq!(
+                usage(&app, conversation_id),
+                expected,
+                "after rewinding to before exchange {from}"
+            );
+            let restored = persistence.restored(&mut app, conversation_id).await;
+            assert_eq!(
+                (restored.context_window_usage(), restored.was_summarized()),
+                expected
+            );
+        }
     });
 }

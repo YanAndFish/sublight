@@ -335,6 +335,59 @@ fn agent_footer_usage_tooltip_updates_on_usage_events() {
     });
 }
 
+/// The context chip follows an event that changes only the conversation's usage, which a rewind
+/// sends and nothing follows.
+#[test]
+fn agent_footer_context_tooltip_updates_on_usage_events() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let terminal = add_window_with_terminal(&mut app, None);
+        let conversation_id = app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |model, ctx| {
+                let conversation_id =
+                    model.start_new_conversation(terminal.id(), false, false, false, ctx);
+                model.set_active_conversation_id(conversation_id, terminal.id(), ctx);
+                conversation_id
+            })
+        });
+        let context_tooltip = |app: &App| {
+            terminal.read(app, |view, ctx| {
+                let footer = view.input().as_ref(ctx).agent_input_footer().as_ref(ctx);
+                let button = footer.context_window_button.as_ref(ctx);
+                button.tooltip_for_test().map(str::to_owned)
+            })
+        };
+        assert_eq!(
+            context_tooltip(&app).as_deref(),
+            Some("100% context remaining")
+        );
+
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |model, ctx| {
+                model.update_conversation_cost_and_usage_for_request(
+                    conversation_id,
+                    None,
+                    None,
+                    vec![],
+                    Some(
+                        api::response_event::stream_finished::ConversationUsageMetadata {
+                            context_window_usage: 0.25,
+                            ..Default::default()
+                        },
+                    ),
+                    false,
+                    ctx,
+                );
+            });
+        });
+
+        assert_eq!(
+            context_tooltip(&app).as_deref(),
+            Some("75% context remaining")
+        );
+    });
+}
+
 /// A viewer who prefers dollars sees the tooltip's figure in dollars only once their tier charges
 /// in cents, and the tooltip follows a workspaces-metadata refresh that flips the charge unit.
 #[test]
