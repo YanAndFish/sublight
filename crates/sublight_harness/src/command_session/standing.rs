@@ -9,7 +9,7 @@ use api::message::Message as Kind;
 use api::message::tool_call_result::Result as Outcome;
 use warp_multi_agent_api as api;
 
-use super::{CommandSession, Ending, call_message, is_for_cli};
+use super::{CommandSession, Ending, call_message};
 use crate::server_data::{self, CliMode, ServerData, Wait};
 use crate::tools::cli::{self, CommandState};
 use crate::turn::NewInput;
@@ -35,6 +35,9 @@ pub(super) enum Turn {
     Subagent,
     /// The harness, which reads the command on after the subagent stopped.
     Stopped,
+    /// Nobody, since the subagent answered the user's question about the command. Only the
+    /// command's end still matters.
+    Answered,
 }
 
 /// Results of the subtask's calls in one request, by what the most telling one is worth.
@@ -70,6 +73,11 @@ impl Standing {
                         standing.result(call, outcome, stored_ms(message).unwrap_or(now_ms));
                     }
                 }
+                Some(Kind::AgentOutput(_))
+                    if ServerData::read(&message.server_message_data).answered =>
+                {
+                    standing.turn = Turn::Answered;
+                }
                 Some(Kind::UserQuery(_) | Kind::AgentOutput(_) | Kind::AgentReasoning(_)) => {
                     standing.turn = Turn::Subagent;
                 }
@@ -78,8 +86,11 @@ impl Standing {
         }
         for item in items {
             match item {
-                NewInput::UserQuery(query) if is_for_cli(query) => standing.turn = Turn::Subagent,
-                NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => {}
+                NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => {
+                    if session.is_prompted_by(item) {
+                        standing.turn = Turn::Subagent;
+                    }
+                }
                 NewInput::ToolCallResult {
                     tool_call_id,
                     result,
@@ -127,7 +138,11 @@ impl Standing {
         };
         // A result of the subagent's own call carries no wait.
         let Some(read) = ServerData::read(&call.server_message_data).wait else {
-            self.turn = Turn::Subagent;
+            self.turn = match self.turn {
+                // Every call had its result or its cancel before the answer: this one is late.
+                Turn::Answered => Turn::Answered,
+                Turn::Harness | Turn::Due | Turn::Subagent | Turn::Stopped => Turn::Subagent,
+            };
             return Some(News::Fresh);
         };
         let checked = checked && wait::came_back_before_its_time(&read, at_ms);
@@ -144,7 +159,7 @@ impl Turn {
         match self {
             Self::Harness if checked || early || wait::is_up(read.deadline_ms, at_ms) => Self::Due,
             Self::Stopped if checked => Self::Subagent,
-            Self::Harness | Self::Due | Self::Subagent | Self::Stopped => self,
+            Self::Harness | Self::Due | Self::Subagent | Self::Stopped | Self::Answered => self,
         }
     }
 }

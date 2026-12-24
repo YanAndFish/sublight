@@ -512,14 +512,17 @@ fn a_question_while_a_subtask_watches_another_command_closes_that_subtask_first(
     assert_eq!(carried(&store), ["root", "subtask"]);
 }
 
-/// A client that lets the CLI agent not read the command cannot have a question answered: the
-/// question still opens its subtask, where the client recorded it and keeps the card, and the
-/// request ends with that card without a model call. The next prompt about the command has the
-/// harness read it until it ends, as for any subtask such a client opens; the main model then
-/// answers.
+/// A client that lets the CLI agent not read the command gets its questions answered all the same:
+/// the first on what it shows of the command, a later one on the harness's read. The command's end
+/// goes to the main model.
 #[test]
-fn without_a_read_for_the_cli_agent_a_question_opens_its_subtask_and_ends_with_a_card() {
-    let harness = Harness::new(vec![answer(&["Hi."]), answer(&["It stopped."])]);
+fn without_a_read_for_the_cli_agent_the_subagent_answers_on_what_the_harness_shows_it() {
+    let harness = Harness::new(vec![
+        answer(&["Hi."]),
+        answer(&[ANSWER]),
+        answer(&["Still serving."]),
+        answer(&["It stopped."]),
+    ]);
     let mut store = after_a_text_turn(&harness);
     let send = |store: &mut Store, items| {
         let events = harness.run(declaring_for_cli_agent(
@@ -530,12 +533,19 @@ fn without_a_read_for_the_cli_agent_a_question_opens_its_subtask_and_ends_with_a
         events
     };
 
-    let events = send(&mut store, vec![asked(QUESTION)]);
+    let first = send(&mut store, vec![asked(QUESTION)]);
     let asked_again = send(
         &mut store,
         vec![prompt_for(api::AgentType::Cli, "and now?")],
     );
     let (read, _, _) = wait_read(&asked_again);
+    let looked = send(&mut store, vec![read_snapshot(&read, "blk-1", LISTENING)]);
+    let answers = texts(store.subtask());
+    let asked_at_the_end = send(
+        &mut store,
+        vec![prompt_for(api::AgentType::Cli, "and now?")],
+    );
+    let (read, _, _) = wait_read(&asked_at_the_end);
     let ended = send(
         &mut store,
         vec![read_finished(
@@ -546,15 +556,17 @@ fn without_a_read_for_the_cli_agent_a_question_opens_its_subtask_and_ends_with_a
         )],
     );
 
-    assert_eq!(card(&events).code, "unsupported_input.cli_agent_user_query");
     assert_eq!(
-        writes(&events, &store.root().id),
+        writes(&first, &store.root().id),
         [
             "root: subagent call".to_owned(),
             "create subtask under root".to_owned(),
             format!("subtask: query {QUESTION}"),
+            "subtask: output".to_owned(),
         ]
     );
+    assert!(is_done(&first) && is_done(&looked));
+    assert_eq!(answers, [ANSWER, "Still serving."]);
     assert_eq!(
         writes(&asked_again, &store.root().id),
         ["subtask: query and now?", "subtask: read"]
@@ -567,8 +579,8 @@ fn without_a_read_for_the_cli_agent_a_question_opens_its_subtask_and_ends_with_a
             "root: output".to_owned(),
         ]
     );
-    assert_eq!(model_calls_made(&harness), 2, "only the main model answers");
-    assert_eq!(records_in(&chat_messages_sent(&harness, 1)), 1);
+    assert_eq!(model_calls_made(&harness), 4);
+    assert_eq!(records_in(&chat_messages_sent(&harness, 3)), 1);
     assert_eq!(carried(&store), ["root"]);
 }
 
@@ -875,7 +887,7 @@ fn what_the_user_attaches_to_a_question_or_to_a_prompt_reaches_the_subagent() {
         );
     }
     assert_eq!(image_urls(&second).len(), 2);
-    assert_extends(&first, &second);
+    assert_eq!(second[..first.len()], first);
 }
 
 /// The main model answers what the subagent left, so it reads what came with it.
@@ -946,6 +958,44 @@ fn a_resume_after_the_answer_looks_at_the_command_and_calls_no_model() {
     assert_eq!(calls_while_it_ran, 1, "only the question called a model");
     assert_eq!(closing_payload(&ended)["outcome"], "ended");
     assert_eq!(closing_payload(&ended)["summary"], ANSWER);
+    assert_eq!(model_calls_made(&harness), 2);
+}
+
+/// A prompt cuts the subagent's read short, and the read's result comes after the subagent answered
+/// the prompt: it says nothing new, so it calls no model.
+#[test]
+fn a_late_result_after_the_answer_calls_no_model() {
+    let harness = Harness::new(vec![
+        calling(
+            &[("r1", "read_output", r#"{"wait_seconds": 30}"#)],
+            "tool_calls",
+        ),
+        answer(&[ANSWER]),
+    ]);
+    let (mut store, events) = asked_first(&harness);
+    let (cut_short, _) = subagent_call(&events, &store);
+    let prompt = send(
+        &harness,
+        &mut store,
+        vec![prompt_for(api::AgentType::Cli, "well?")],
+    );
+    let (read, _, _) = wait_read(&prompt);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    let late = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&cut_short, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(
+        writes(&late, &store.root().id),
+        [format!("subtask: result {cut_short}")]
+    );
     assert_eq!(model_calls_made(&harness), 2);
 }
 
