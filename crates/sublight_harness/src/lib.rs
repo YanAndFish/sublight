@@ -105,9 +105,9 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// before the latest request's. A compaction call the endpoint refuses as too long before any
 /// output is made once more on what the input of the main model's last answered call held, when that
 /// holds more than the compaction point; the messages its round stored and everything after them
-/// follow the summary as they are. Each main
-/// model call that a round keeps records the size of its input on the round's last message, and
-/// every stream finishes with the share of the window the latest record takes.
+/// follow the summary as they are. Each main model call that a round keeps records the size of its
+/// input on the round's last message, and every stream finishes with the share of the window the
+/// latest record takes.
 ///
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
@@ -138,6 +138,7 @@ pub fn run(
         let supported_tools = turn.supported_tools.clone();
         let window = endpoints.main.context_window();
         let reported_before = reported(&turn.root, window);
+        let only_summarizes = turn.wants_only_a_summary();
         let (opening, opened) = open(turn, &env, Reply::Answer);
         for event in opening {
             yield event;
@@ -163,7 +164,6 @@ pub fn run(
                 return;
             }
         };
-        let requested = pending.is_some();
         let mut pending_pin = (!pinned).then(|| stamp.request_id.clone());
         let mut taken_ids: HashSet<String> = agent
             .subtask_history()
@@ -548,10 +548,9 @@ pub fn run(
             }
             Ending::ToolNotOffered => Finish::Card(cards::tool_not_offered(&card_context)),
         };
-        // The card's Retry resumes the conversation, which answers it rather than compacting it.
         let finish = match finish {
-            Finish::Card(card) if requested => Finish::Card(card.without_retry()),
-            finish => finish,
+            Finish::Card(card) => Finish::Card(with_fitting_retry(card, only_summarizes)),
+            Finish::Done => Finish::Done,
         };
         yield events::finished(finish, token_usage, report(&history, record, window));
     }
@@ -751,15 +750,29 @@ pub fn refuse(
         let window = endpoint::requested_context_window(&request);
         let turn = Turn::from_request(request);
         let reported = reported(&turn.root, window);
+        let only_summarizes = turn.wants_only_a_summary();
         let (opening, opened) = open(turn, &env, Reply::Refuse);
         for event in opening {
             yield event;
         }
         let card = match opened {
-            Ok(_) => cards::for_resolve_error(&error, env.settings_url.as_ref()),
+            Ok(_) => with_fitting_retry(
+                cards::for_resolve_error(&error, env.settings_url.as_ref()),
+                only_summarizes,
+            ),
             Err(refusal) => refusal.card(),
         };
         yield events::finished(Finish::Card(card), Vec::new(), reported);
+    }
+}
+
+/// `card` with a Retry only where one repeats the request: it resumes the conversation, which
+/// answers it and would not compact it again for a request that `only_summarizes`.
+fn with_fitting_retry(card: Card, only_summarizes: bool) -> Card {
+    if only_summarizes {
+        card.without_retry()
+    } else {
+        card
     }
 }
 
