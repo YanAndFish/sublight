@@ -39,8 +39,9 @@ pub(crate) enum TurnInput {
     },
     /// Call the model on the history as it stands.
     Resume {
-        /// Read only for the shell the session runs now. Neither written back nor shown to the
-        /// model, so a retry sends the model input of the request it retries.
+        /// Read only for the shell the session runs now, and for the command whose end made the
+        /// client resume. Neither written back nor shown to the model, so a retry sends the model
+        /// input of the request it retries.
         context: Option<Box<api::InputContext>>,
     },
     /// Anything the harness cannot answer; the name identifies the kind in logs and card codes.

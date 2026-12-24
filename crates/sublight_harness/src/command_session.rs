@@ -188,8 +188,12 @@ impl CommandSession {
 
 /// What a request brings, as the decision reads it.
 pub(crate) enum Input<'a> {
+    /// The new inputs, without the [strays](drop_strays); none are left when the request brought
+    /// nothing else.
     New(&'a [NewInput]),
-    Resume,
+    /// `after_an_end` when the client resumed by itself because a command the user held ended,
+    /// rather than for the user.
+    Resume { after_an_end: bool },
 }
 
 /// What one request does about a command that runs on.
@@ -277,6 +281,9 @@ impl Payload {
 /// the client can run its read, and one that the subagent takes over at once only where the client
 /// lets the subagent read the command too.
 ///
+/// With no subtask open, news of a command whose subtask has closed calls the main model only when
+/// it has yet to answer what the root holds: the close told it how the command came out.
+///
 /// With a subtask open, the request does what its [`Standing`] calls for, whether this request or an
 /// earlier one that failed or was refused brought it there. A command that is over closes the
 /// subtask. So does a prompt the client recorded under the root, which means that the command is no
@@ -306,9 +313,20 @@ pub(crate) fn decide(
     let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
     let can_read = declares(api::ToolType::ReadShellCommandOutput);
     let Some(session) = session else {
-        let Input::New(items) = input else {
-            return Decision::CallModel;
+        let items = match input {
+            Input::New(items) => items,
+            Input::Resume { after_an_end: true } => &[],
+            Input::Resume {
+                after_an_end: false,
+            } => return Decision::CallModel,
         };
+        if items.is_empty() {
+            return if awaits_the_main_model(root) {
+                Decision::CallModel
+            } else {
+                Decision::Nothing
+            };
+        }
         return match opening(root, items, now_ms) {
             Some(opening)
                 if can_read
@@ -322,7 +340,7 @@ pub(crate) fn decide(
     };
     let (items, resumes) = match input {
         Input::New(items) => (items, false),
-        Input::Resume => (&[][..], true),
+        Input::Resume { .. } => (&[][..], true),
     };
     let prompts = |to_subtask: bool| {
         items.iter().any(|item| match item {
@@ -366,6 +384,42 @@ pub(crate) fn decide(
         return Decision::Nothing;
     }
     Decision::Read(hop)
+}
+
+/// `items` without the results of calls that neither `root` nor the open subtask holds. Such a call
+/// was made in a subtask that closed since, and a closed subtask no longer travels with the
+/// requests: its Subagent result says all the main model hears of the command, and no model input
+/// could show a result without its call.
+pub(crate) fn drop_strays(
+    mut items: Vec<NewInput>,
+    root: &[api::Message],
+    session: Option<&CommandSession>,
+) -> Vec<NewInput> {
+    items.retain(|item| {
+        let NewInput::ToolCallResult { tool_call_id, .. } = item else {
+            return true;
+        };
+        let is_known = call_message(root, tool_call_id).is_some()
+            || session.is_some_and(|session| session.takes(item));
+        if !is_known {
+            log::debug!("Dropped the result of a call of a subtask that has closed");
+        }
+        is_known
+    });
+    items
+}
+
+/// Whether `root` ends in something the main model has yet to answer, rather than in its answer or
+/// in a call it sent.
+fn awaits_the_main_model(root: &[api::Message]) -> bool {
+    root.iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(Kind::UserQuery(_) | Kind::ToolCallResult(_)) => Some(true),
+            Some(Kind::AgentOutput(_) | Kind::ToolCall(_)) => Some(false),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The read the harness sends at `now`, as the stream ends, after the subagent of `session` stopped
