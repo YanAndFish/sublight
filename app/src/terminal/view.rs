@@ -20402,6 +20402,9 @@ impl TerminalView {
     /// Handle AI entrypoints, routing to AI in blocklist when possible and falling back to the AI
     /// Assistant panel.
     fn ask_ai(&mut self, ask_source: &AskAISource, ctx: &mut ViewContext<Self>) {
+        if crate::offline_ui::agent_takes_text_only(Some(self.view_id), ctx) {
+            return;
+        }
         let semantic_selection = SemanticSelection::as_ref(ctx);
         let selection_string = self.model.lock().selection_to_string(
             semantic_selection,
