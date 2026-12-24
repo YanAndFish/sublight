@@ -321,10 +321,7 @@ async fn stopped_and_ended(app: &mut App) -> Monitored {
     monitored
 }
 
-/// A monitored command that ended while the inline agent view showed its conversation; the
-/// caller turns the `AgentView` flag on.
-async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
-    let monitored = Monitored::reading(app).await;
+fn enter_the_inline_view(app: &mut App, monitored: &Monitored) {
     let conversation_id = monitored.conversation_id;
     monitored.harness.terminal.update(app, |view, ctx| {
         view.agent_view_controller().update(ctx, |controller, ctx| {
@@ -337,6 +334,13 @@ async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
                 .expect("the inline agent view opens")
         })
     });
+}
+
+/// A monitored command that ended while the inline agent view showed its conversation; the
+/// caller turns the `AgentView` flag on.
+async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
+    let monitored = Monitored::reading(app).await;
+    enter_the_inline_view(app, &monitored);
     monitored.finish_command(app);
     monitored.result_of(app, READ).await;
     let_requests_arrive(app).await;
@@ -1268,3 +1272,6 @@ fn asking_by_reading_after_the_inline_view_ended_the_read() {
         );
     });
 }
+
+#[path = "controller_native_harness_subtask_queue_tests.rs"]
+mod queue_tests;
