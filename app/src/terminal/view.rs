@@ -11749,14 +11749,7 @@ impl TerminalView {
             }
         };
 
-        // A request still in flight tells the agent the command ended, as the result of the call
-        // that handed it to the user; a resume beside it would be refused as a second request.
-        if let Some(conversation_id) = conversation_id_to_resume
-            && !self
-                .ai_controller
-                .as_ref(ctx)
-                .has_active_stream_for_conversation(conversation_id, ctx)
-        {
+        if let Some(conversation_id) = conversation_id_to_resume {
             // Include the context of the block that just completed in the resume context.
             // This is so that we correctly exit from LRC subagents attached to completed commands.
             let resume_context = {
@@ -11769,7 +11762,7 @@ impl TerminalView {
             };
 
             self.ai_controller.update(ctx, |controller, ctx| {
-                controller.resume_conversation(conversation_id, resume_context, ctx);
+                controller.resume_once_idle(conversation_id, resume_context, ctx);
             });
         }
 
@@ -28315,6 +28308,13 @@ impl TypedActionView for TerminalView {
                     .session(self.view_id)
                     .is_some()
                 {
+                    return;
+                }
+                if crate::offline_ui::refuses_agent_for_running_command(
+                    self.model.lock().block_list().active_block(),
+                    self.view_id,
+                    ctx,
+                ) {
                     return;
                 }
                 if self

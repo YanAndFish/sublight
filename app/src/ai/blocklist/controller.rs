@@ -382,6 +382,8 @@ pub struct BlocklistAIController {
     /// Pending auto-resume tasks that are waiting for network connectivity.
     /// These should be cancelled when a new request is sent for the same conversation.
     pending_auto_resume_handles: HashMap<AIConversationId, SpawnedFutureHandle>,
+    /// The context of each resume that [`Self::resume_once_idle`] holds.
+    held_resumes: HashMap<AIConversationId, Vec<AIAgentContext>>,
     /// Pending dormant Claude wake preparations for success-idle child conversations.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pending_local_claude_wakes: HashMap<AIConversationId, SpawnedFutureHandle>,
@@ -806,6 +808,7 @@ impl BlocklistAIController {
             ambient_agent_task_id: None,
             attachments_download_dir: None,
             pending_auto_resume_handles: HashMap::new(),
+            held_resumes: HashMap::new(),
             pending_local_claude_wakes: HashMap::new(),
             pending_passive_follow_ups: HashSet::new(),
             commands_interrupted_for_injection: HashMap::new(),
@@ -4337,6 +4340,7 @@ impl BlocklistAIController {
                     }
                 }
 
+                let turn_ended = cancellation.is_none() && actions_to_queue.is_empty();
                 if let Some(stream_cancellation) = &cancellation {
                     // If this is a shared session, send a synthetic StreamFinished event to notify viewers
                     // of any user-initiated cancellation. We skip internal cancellations that preserve
@@ -4443,6 +4447,7 @@ impl BlocklistAIController {
                 });
 
                 self.maybe_refresh_ai_overages(ctx);
+                self.send_held_resume(conversation_id, turn_ended, ctx);
             }
         }
     }

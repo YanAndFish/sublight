@@ -694,6 +694,18 @@ pub fn offers_use_agent_footer(
     engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
 }
 
+/// Whether the agent may not be brought into the command the pane's active `block` runs, by giving
+/// the command back or by asking about it: wherever the "Use Agent" footer that offers it does not
+/// show.
+pub fn refuses_agent_for_running_command(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    (block.is_eligible_for_agent_handoff() || block.is_eligible_to_tag_in_agent())
+        && !offers_use_agent_footer(block, terminal_view_id, app)
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
 /// usage belongs to Warp's agent. The model list shows the models the external agent offers the
 /// pane's conversation, or the model endpoints the harness calls.

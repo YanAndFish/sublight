@@ -2,6 +2,8 @@
 //! through the controller: every request the controller sends goes, offline, to the harness, which
 //! calls a scripted model endpoint on loopback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::ai::agent::AIAgentAction;
 
@@ -24,8 +26,18 @@ struct HarnessPane {
     endpoint: mockito::ServerGuard,
     _chat: mockito::Mock,
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    answers_held: Arc<AtomicBool>,
     harness: ControllerHarness,
     persistence: PersistenceLog,
+}
+
+/// Keeps the model endpoint from answering the calls it receives until dropped.
+struct HeldAnswers(Arc<AtomicBool>);
+
+impl Drop for HeldAnswers {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl HarnessPane {
@@ -40,14 +52,22 @@ impl HarnessPane {
         let mut endpoint = mockito::Server::new();
         let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = bodies.clone();
+        let answers_held = Arc::new(AtomicBool::new(false));
+        let held = answers_held.clone();
         let chat = endpoint
             .mock("POST", "/v1/chat/completions")
             .with_header("content-type", "text/event-stream")
             .with_body_from_request(move |request| {
-                let mut bodies = recorded.lock().unwrap();
-                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                let call = {
+                    let mut bodies = recorded.lock().unwrap();
+                    bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                    bodies.len() - 1
+                };
+                while held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 script
-                    .get(bodies.len() - 1)
+                    .get(call)
                     .cloned()
                     .unwrap_or_else(|| chat_answer(&["Nothing more."]))
             })
@@ -64,6 +84,7 @@ impl HarnessPane {
             endpoint,
             _chat: chat,
             bodies,
+            answers_held,
             harness,
             persistence,
         }
@@ -72,6 +93,11 @@ impl HarnessPane {
     /// Points the pane's agent at the scripted endpoint.
     fn use_endpoint(&self, app: &mut App) {
         use_local_endpoint(app, &self.harness, &self.endpoint.url());
+    }
+
+    fn hold_answers(&self) -> HeldAnswers {
+        self.answers_held.store(true, Ordering::SeqCst);
+        HeldAnswers(self.answers_held.clone())
     }
 
     fn model_calls(&self) -> usize {
