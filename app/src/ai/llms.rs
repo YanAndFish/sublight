@@ -1171,6 +1171,7 @@ impl LLMPreferences {
             .iter()
             .filter(|llm| !matches!(llm.disable_reason, Some(DisableReason::AdminDisabled)))
             .chain(self.custom_llm_choices(app))
+            .filter(|llm| crate::offline_ui::offers_cli_agent_model(&llm.id, app))
     }
 
     /// Returns the `LLMInfo` for the CLI agent model.
@@ -1189,6 +1190,9 @@ impl LLMPreferences {
         app: &'a AppContext,
         terminal_view_id: Option<EntityId>,
     ) -> &'a LLMInfo {
+        if crate::offline_ui::cli_agent_model_follows_base_model(terminal_view_id, app) {
+            return self.harness_cli_agent_model(team_uid, app, terminal_view_id);
+        }
         let profile = AIExecutionProfilesModel::as_ref(app).active_profile(terminal_view_id, app);
 
         let available = self.get_cli_agent_available(team_uid, app);
@@ -1201,13 +1205,7 @@ impl LLMPreferences {
                     .info_for_id(&id)
                     .or_else(|| self.custom_llm_info_for_id_if_enabled(&id, app))
             })
-            .unwrap_or_else(|| {
-                if crate::offline_ui::cli_agent_model_follows_base_model(terminal_view_id, app) {
-                    self.get_active_base_model_for_team_uid(team_uid, app, terminal_view_id)
-                } else {
-                    self.fallback_llm_info(available, app)
-                }
-            })
+            .unwrap_or_else(|| self.fallback_llm_info(available, app))
     }
 
     /// Returns the effective default CLI agent model as a fallback

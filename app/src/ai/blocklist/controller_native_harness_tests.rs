@@ -22,6 +22,8 @@ use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::diff_validation::{
     AIRequestedCodeDiff, DiffType, ParsedDiff, SearchAndReplace, parse_line_numbers,
 };
+use ai::hooks::test_util::{test_binding, test_source_id};
+use ai::hooks::{HookBoundary, HookPayload};
 use ai::project_context::model::ProjectContextModel;
 use ai::skills::SkillPathOrigin;
 use base64::Engine as _;
@@ -6187,6 +6189,86 @@ fn a_refused_round_is_withdrawn_and_only_the_next_rounds_command_waits_for_appro
         };
         assert_eq!(live["messages"], after_restore["messages"]);
         assert!(!live.to_string().contains("WITHDRAWN"), "{live:#}");
+    });
+}
+
+/// The start of a Chat Completions stream that thinks `parts` before what follows it.
+fn chat_reasoning(parts: &[&str]) -> Vec<u8> {
+    parts
+        .iter()
+        .map(|part| {
+            serde_json::json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": part } }] })
+        })
+        .map(|payload| format!("data: {payload}\n\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// The completion hooks get the reasoning and the text the user keeps, whole, and nothing of the
+/// round the harness withdrew.
+#[test]
+fn the_completion_hooks_report_the_kept_round_and_not_the_withdrawn_one() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let refused = serde_json::json!({ "command": "exit" }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let calls = Arc::new(Mutex::new(0));
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                let mut calls = calls.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => [
+                        chat_reasoning(&["WITHDRAWN plan"]),
+                        chat_call("WITHDRAWN text", "call_exit", "run_shell_command", &refused),
+                    ],
+                    _ => [
+                        chat_reasoning(&["Say", " so."]),
+                        chat_answer(&["All ", "done."]),
+                    ],
+                }
+                .concat()
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let source = test_source_id("hooks");
+        app.update(|ctx| {
+            harness.hooks.install_bindings(
+                [
+                    HookBoundary::ReasoningComplete,
+                    HookBoundary::ResponseComplete,
+                ]
+                .into_iter()
+                .map(|boundary| test_binding(source.clone(), boundary, 0, None))
+                .collect(),
+                ctx,
+            )
+        });
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "are we done?").await;
+        settle(&mut app, |_| harness.hooks.adapter.encoded_count() >= 2).await;
+        let_background_work_settle(&mut app).await;
+
+        let envelopes = harness.hooks.adapter.encoded_envelopes();
+        let mut reported = envelopes
+            .iter()
+            .map(|envelope| match &envelope.payload {
+                HookPayload::ResponseComplete { text, .. } => format!("response:{text}"),
+                HookPayload::ReasoningComplete {
+                    text,
+                    duration: Some(_),
+                    ..
+                } => format!("reasoning:{text}"),
+                other => panic!("unexpected completion {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        reported.sort();
+        assert_eq!(reported, ["reasoning:Say so.", "response:All done."]);
     });
 }
 

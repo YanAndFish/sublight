@@ -46,8 +46,9 @@ pub(crate) enum TurnInput {
     },
     /// Call the model on the history as it stands.
     Resume {
-        /// Read only for the shell the session runs now. Neither written back nor shown to the
-        /// model, so a retry sends the model input of the request it retries.
+        /// Read only for the shell the session runs now, and for the command whose end made the
+        /// client resume. Neither written back nor shown to the model, so a retry sends the model
+        /// input of the request it retries.
         context: Option<Box<api::InputContext>>,
     },
     /// Replace the history with a summary, focused by what the user asked for in particular, if
@@ -209,6 +210,16 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
             None => return TurnInput::Unsupported("unknown_user_input"),
         };
         items.push(item);
+    }
+    let prompts = items
+        .iter()
+        .filter(|item| !matches!(item, NewInput::ToolCallResult { .. }));
+    let asks = items
+        .iter()
+        .any(|item| matches!(item, NewInput::CommandQuestion(_)));
+    // Two agents would have to answer in one stream. The client sends one prompt a request.
+    if asks && prompts.count() > 1 {
+        return TurnInput::Unsupported("cli_agent_user_query_with_another_prompt");
     }
     TurnInput::New {
         items,

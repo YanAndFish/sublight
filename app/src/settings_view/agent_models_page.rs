@@ -485,6 +485,9 @@ impl TypedActionView for AgentModelsPageView {
                 self.open_endpoint_modal(Some(*index), ctx)
             }
             AgentModelsPageAction::ToggleAgentPromptAutodetection => {
+                if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+                    return;
+                }
                 AISettings::handle(ctx).update(ctx, |settings, ctx| {
                     report_if_error!(
                         settings

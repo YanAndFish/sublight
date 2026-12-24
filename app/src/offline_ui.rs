@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use ai::api_keys::CustomEndpointSchema;
+use ai::api_keys::{ApiKeyManager, CustomEndpointSchema};
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
@@ -16,8 +16,10 @@ use crate::ai::blocklist::{
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
-use crate::ai::llms::LLMPreferences;
-use crate::ai::native_harness::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
+use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::ai::native_harness::engine::{
+    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
+};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
@@ -442,6 +444,27 @@ pub fn offered_endpoint_schemas(current: CustomEndpointSchema) -> Vec<CustomEndp
     .collect()
 }
 
+/// Whether the harness can call the model `id`: a model of the user's, on an endpoint that speaks
+/// Chat Completions.
+pub fn harness_can_call(id: &LLMId, app: &AppContext) -> bool {
+    ApiKeyManager::as_ref(app)
+        .custom_endpoints()
+        .iter()
+        .any(|endpoint| {
+            endpoint.schema == CustomEndpointSchema::OpenaiChatCompletions
+                && endpoint
+                    .models
+                    .iter()
+                    .any(|model| model.config_key == id.as_str())
+        })
+}
+
+/// Whether the model `id` is offered for the CLI agent. Offline only the harness calls it, and one
+/// the harness cannot call would give way to the base model without a word.
+pub fn offers_cli_agent_model(id: &LLMId, app: &AppContext) -> bool {
+    !is_offline() || harness_can_call(id, app)
+}
+
 fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {
     matches!(
         action,
@@ -583,10 +606,10 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
-/// Whether the model of the CLI agent in the pane `terminal_view_id`, when the user chose none or
-/// chose one that is gone, is the pane's base model rather than the first model of the list.
-/// Offline the harness answers there, and the first model of the list is whichever endpoint was
-/// added first, not one the user picked for the conversation.
+/// Whether the model of the CLI agent in the pane `terminal_view_id`, unless the user chose one the
+/// harness [can call](harness_can_call), is the pane's base model rather than the first model of
+/// the list. Offline the harness answers there, and the first model of the list is whichever
+/// endpoint was added first, not one the user picked for the conversation.
 pub fn cli_agent_model_follows_base_model(
     terminal_view_id: Option<EntityId>,
     app: &AppContext,
@@ -603,15 +626,6 @@ pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool 
         || CLIAgentSessionsModel::as_ref(app)
             .session(terminal_view_id)
             .is_some()
-}
-
-/// Whether asking the agent about a block or a selection in the pane `terminal_view_id` switches
-/// its input to agent mode where the input is locked to the shell, so that Enter sends the next
-/// prompt to the agent with what was attached. The input is left unlocked, since a locked agent
-/// input is refused outside the agent view; with autodetection off it stays in agent mode until
-/// the prompt is sent or Esc is pressed. The external agent takes no attached context.
-pub fn ask_switches_input_to_agent(terminal_view_id: EntityId, app: &AppContext) -> bool {
-    is_offline() && !agent_takes_text_only(Some(terminal_view_id), app)
 }
 
 /// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
@@ -711,6 +725,18 @@ pub fn offers_use_agent_footer(
             });
     }
     engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
+}
+
+/// Whether the agent may not be brought into the command the pane's active `block` runs, by giving
+/// the command back or by asking about it: wherever the "Use Agent" footer that offers it does not
+/// show.
+pub fn refuses_agent_for_running_command(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    (block.is_eligible_for_agent_handoff() || block.is_eligible_to_tag_in_agent())
+        && !offers_use_agent_footer(block, terminal_view_id, app)
 }
 
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window

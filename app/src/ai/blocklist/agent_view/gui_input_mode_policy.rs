@@ -10,6 +10,7 @@ use super::super::{BlocklistAIContextModel, ConversationSelectionHandle};
 use super::AgentViewEntryOrigin;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
+use crate::terminal::input::asking::outlasts_autodetection_toggle;
 
 /// GUI input-mode policy. The surface is either a fullscreen agent view or a
 /// top-level terminal (when `FeatureFlag::AgentView` is enabled), each with its
@@ -187,7 +188,13 @@ impl InputModePolicy for GuiInputModePolicy {
                     && !self
                         .conversation_selection
                         .as_ref(app)
-                        .is_conversation_active(app) =>
+                        .is_conversation_active(app)
+                    && !outlasts_autodetection_toggle(
+                        current,
+                        self.terminal_surface_id,
+                        &self.ai_context_model,
+                        app,
+                    ) =>
             {
                 let is_nld_enabled = AISettings::as_ref(app).is_nld_in_terminal_enabled(app);
                 Some(PolicyConfigUpdate::new(InputConfig {

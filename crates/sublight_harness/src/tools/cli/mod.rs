@@ -15,7 +15,7 @@ use api::message::tool_call::Tool as Action;
 use api::message::tool_call_result::Result as Outcome;
 use api::{LongRunningShellCommandSnapshot, ShellCommandError, ShellCommandFinished};
 use serde_json::{Map, Value};
-use state::HANDED_BACK;
+use state::{HANDED_BACK, NO_WORD};
 pub(crate) use state::{Timers, state_text, task_text, unmarked_output};
 use warp_multi_agent_api as api;
 
@@ -166,6 +166,9 @@ pub(crate) fn result_text(
     read_follows: bool,
 ) -> String {
     let outcome = match outcome {
+        None | Some(Outcome::Cancel(())) if call.name == hand_over_to_user::TOOL.name => {
+            return NO_WORD.to_owned();
+        }
         None | Some(Outcome::Cancel(())) => return CANCELLED.to_owned(),
         Some(Outcome::DeniedByHook(denied)) => {
             return format!(

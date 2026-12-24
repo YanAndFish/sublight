@@ -15,6 +15,12 @@ use crate::tools::command_results::{CURSOR_MARKER, capped};
 /// read, and the text must not change once the subagent has read it.
 pub(crate) const HANDED_BACK: &str = "The user has given control of the command back to you.";
 
+/// What a hand-over returned when it was cut short: the user wrote instead of giving control back, or
+/// declined to take it. The client does not say which.
+pub(crate) const NO_WORD: &str = "The call ended without word from the user. They may still have \
+                                  control of the command, may have given it back, or may have \
+                                  declined to take it.";
+
 /// The task of a subagent whose subtask waits for its command to end.
 const WAIT_TASK: &str = "Wait for this command to end.";
 

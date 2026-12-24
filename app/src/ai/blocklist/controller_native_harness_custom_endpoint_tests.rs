@@ -350,6 +350,16 @@ fn pane_on_the_second_of_two_endpoints(app: &mut App) -> ControllerHarness {
     pane
 }
 
+/// Adds an endpoint of the only protocol the harness speaks.
+fn add_callable_endpoint(app: &mut App, url: &str, config_key: &str) {
+    let params = CustomEndpointParams {
+        schema: CustomEndpointSchema::OpenaiChatCompletions,
+        ..endpoint_params(url, config_key)
+    };
+    app.update(|ctx| custom_endpoints::add(params, ctx))
+        .expect("a valid endpoint is saved");
+}
+
 /// Chooses `id` for the CLI agent, as the model selector's "Full Terminal Use" tab does.
 fn choose_cli_agent_model(app: &mut App, harness: &ControllerHarness, id: &str) {
     let terminal_id = harness.terminal_id();
@@ -376,7 +386,7 @@ fn offline_a_cli_agent_model_the_user_chose_is_kept() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         let pane = pane_on_the_second_of_two_endpoints(&mut app);
-        add_endpoint(&mut app, THIRD_URL, THIRD_CONFIG_KEY).expect("a valid endpoint is saved");
+        add_callable_endpoint(&mut app, THIRD_URL, THIRD_CONFIG_KEY);
 
         choose_cli_agent_model(&mut app, &pane, THIRD_CONFIG_KEY);
         assert_eq!(
@@ -401,6 +411,53 @@ fn offline_a_chosen_cli_agent_model_whose_endpoint_is_removed_gives_way_to_the_b
             request_params(&mut app, &pane).cli_agent_model.as_str(),
             SECOND_CONFIG_KEY
         );
+    });
+}
+
+/// The harness calls the base model in place of a choice it cannot call, so the request and the
+/// monitoring chip name the base model too.
+#[test]
+fn offline_a_chosen_cli_agent_model_the_harness_cannot_call_gives_way_to_the_base_model() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = pane_on_the_second_of_two_endpoints(&mut app);
+        add_endpoint(&mut app, THIRD_URL, THIRD_CONFIG_KEY).expect("a valid endpoint is saved");
+
+        for chosen in ["auto", "cli-agent-auto", THIRD_CONFIG_KEY] {
+            choose_cli_agent_model(&mut app, &pane, chosen);
+
+            assert_eq!(
+                request_params(&mut app, &pane).cli_agent_model.as_str(),
+                SECOND_CONFIG_KEY,
+                "{chosen} in the request"
+            );
+            app.read(|ctx| {
+                let shown = LLMPreferences::as_ref(ctx).get_active_cli_agent_model(
+                    &TeamlessScopeForTest,
+                    ctx,
+                    Some(pane.terminal_id()),
+                );
+                assert_eq!(shown.id.as_str(), SECOND_CONFIG_KEY, "{chosen} on the chip");
+            });
+        }
+    });
+}
+
+#[test]
+fn offline_the_cli_agent_is_offered_only_the_models_the_harness_can_call() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        logged_out_pane(&mut app);
+        add_endpoint(&mut app, ENDPOINT_URL, CONFIG_KEY).expect("a valid endpoint is saved");
+        add_callable_endpoint(&mut app, SECOND_URL, SECOND_CONFIG_KEY);
+
+        let offered: Vec<_> = app.read(|ctx| {
+            LLMPreferences::as_ref(ctx)
+                .get_cli_agent_llm_choices(&TeamlessScopeForTest, ctx)
+                .map(|llm| llm.id.to_string())
+                .collect()
+        });
+        assert_eq!(offered, [SECOND_CONFIG_KEY]);
     });
 }
 

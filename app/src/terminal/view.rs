@@ -31,6 +31,7 @@ use warp_util::standardized_path::StandardizedPath;
 use crate::ai::block_context::BlockContext;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
 pub(crate) mod docker_sandbox;
+mod harness_queue;
 mod link_detection;
 mod open_in_warp;
 mod pane_impl;
@@ -5837,10 +5838,15 @@ impl TerminalView {
             });
         }
 
+        let sent_together = self
+            .ai_controller
+            .as_ref(ctx)
+            .queued_prompts_sent_together(conversation_id, ctx);
         let rows: Vec<(QueuedQueryId, String)> = QueuedQueryModel::as_ref(ctx)
             .queue(conversation_id)
             .iter()
             .take_while(|row| row.origin() == QueuedQueryOrigin::LrcAutoQueue)
+            .take(sent_together)
             .map(|row| (row.id(), row.text().to_owned()))
             .collect();
         for (query_id, text) in rows {
@@ -7101,6 +7107,7 @@ impl TerminalView {
             CLISubagentEvent::FinishedSubagent {
                 block_id,
                 conversation_id,
+                closes_inline_agent_view,
                 ..
             } => {
                 self.cli_subagent_views.remove(block_id);
@@ -7113,6 +7120,11 @@ impl TerminalView {
                         model.clear_queue_next_lrc_prompt_override(*conversation_id, ctx);
                     });
                     self.send_lrc_queued_prompts(*conversation_id, ctx);
+                    self.release_queue_behind_open_subtask(
+                        *conversation_id,
+                        *closes_inline_agent_view,
+                        ctx,
+                    );
                 }
 
                 if FeatureFlag::AgentView.is_enabled() {
@@ -11749,14 +11761,7 @@ impl TerminalView {
             }
         };
 
-        // A request still in flight tells the agent the command ended, as the result of the call
-        // that handed it to the user; a resume beside it would be refused as a second request.
-        if let Some(conversation_id) = conversation_id_to_resume
-            && !self
-                .ai_controller
-                .as_ref(ctx)
-                .has_active_stream_for_conversation(conversation_id, ctx)
-        {
+        if let Some(conversation_id) = conversation_id_to_resume {
             // Include the context of the block that just completed in the resume context.
             // This is so that we correctly exit from LRC subagents attached to completed commands.
             let resume_context = {
@@ -11769,7 +11774,7 @@ impl TerminalView {
             };
 
             self.ai_controller.update(ctx, |controller, ctx| {
-                controller.resume_conversation(conversation_id, resume_context, ctx);
+                controller.resume_once_idle(conversation_id, resume_context, ctx);
             });
         }
 
@@ -20409,6 +20414,9 @@ impl TerminalView {
     /// Handle AI entrypoints, routing to AI in blocklist when possible and falling back to the AI
     /// Assistant panel.
     fn ask_ai(&mut self, ask_source: &AskAISource, ctx: &mut ViewContext<Self>) {
+        if crate::offline_ui::agent_takes_text_only(Some(self.view_id), ctx) {
+            return;
+        }
         let semantic_selection = SemanticSelection::as_ref(ctx);
         let selection_string = self.model.lock().selection_to_string(
             semantic_selection,
@@ -20573,18 +20581,14 @@ impl TerminalView {
             return;
         }
 
-        let switches_input_to_agent =
-            crate::offline_ui::ask_switches_input_to_agent(self.view_id, ctx);
         self.ai_input_model.update(ctx, |ai_input, ctx| {
             ai_input.set_input_type(
                 InputType::AI,
                 Some(InputTypeAutoDetectionSource::AskAi),
                 ctx,
             );
-            if switches_input_to_agent && !ai_input.is_ai_input_enabled() {
-                ai_input.enable_autodetection(InputType::AI, ctx);
-            }
         });
+        super::input::asking::start_asking(self.view_id, &self.ai_input_model, ctx);
 
         if !context_block_indices.is_empty() {
             self.change_block_selections(
@@ -28315,6 +28319,13 @@ impl TypedActionView for TerminalView {
                     .session(self.view_id)
                     .is_some()
                 {
+                    return;
+                }
+                if crate::offline_ui::refuses_agent_for_running_command(
+                    self.model.lock().block_list().active_block(),
+                    self.view_id,
+                    ctx,
+                ) {
                     return;
                 }
                 if self

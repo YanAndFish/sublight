@@ -28,6 +28,10 @@ pub(crate) struct ServerData {
     /// On the root's Subagent call that opened a subtask for a running command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cli: Option<Cli>,
+    /// On the text that ends the subagent's answer to a question about a command. An answer that
+    /// broke off has no such mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) answered: bool,
 }
 
 /// A tool call as the model sent it, except that empty arguments become `{}`, and an empty id, or

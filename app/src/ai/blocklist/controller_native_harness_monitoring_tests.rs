@@ -146,8 +146,24 @@ async fn handed_over(app: &mut App) -> (Watched, AIAgentActionId) {
         ],
     )
     .await;
-    let conversation_id = watched.conversation_id;
-    let harness = &watched.pane.harness;
+    let hand_over = hand_over_offered(app, &watched.pane.harness, watched.conversation_id).await;
+    take_hand_over(
+        app,
+        &watched.pane.harness,
+        watched.conversation_id,
+        &watched.terminal_model,
+        &hand_over,
+    )
+    .await;
+    (watched, hand_over)
+}
+
+/// Waits for the subagent's hand-over to ask for the user's approval.
+async fn hand_over_offered(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+) -> AIAgentActionId {
     settle_slowly(app, |app| {
         subtask_read(app, conversation_id).is_some_and(|(_, action)| {
             matches!(
@@ -161,11 +177,21 @@ async fn handed_over(app: &mut App) -> (Watched, AIAgentActionId) {
     })
     .await;
     let (_, hand_over) = subtask_read(app, conversation_id).expect("the hand-over");
-    approve(app, harness, conversation_id, &hand_over.id);
+    hand_over.id
+}
+
+/// Approves the `hand_over` and waits until the user holds the command.
+async fn take_hand_over(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    terminal_model: &FairMutex<TerminalModel>,
+    hand_over: &AIAgentActionId,
+) {
+    approve(app, harness, conversation_id, hand_over);
     settle_slowly(app, |_| {
         matches!(
-            watched
-                .terminal_model
+            terminal_model
                 .lock()
                 .block_list()
                 .active_block()
@@ -176,7 +202,6 @@ async fn handed_over(app: &mut App) -> (Watched, AIAgentActionId) {
         )
     })
     .await;
-    (watched, hand_over.id)
 }
 
 /// How the harness heard that a handed-over command ended, and how it answered.
@@ -378,6 +403,20 @@ fn intended_agent_of(
     })
 }
 
+/// Presses "Send now" on the conversation's first queued prompt.
+fn send_now(app: &mut App, harness: &ControllerHarness, conversation_id: AIConversationId) {
+    let query_id = app.read(|ctx| QueuedQueryModel::as_ref(ctx).queue(conversation_id)[0].id());
+    let panel = harness
+        .terminal
+        .read(app, |view, ctx| {
+            view.input().as_ref(ctx).queued_prompts_panel().cloned()
+        })
+        .expect("the input has the panel");
+    panel.update(app, |panel, ctx| {
+        panel.handle_action(&QueuedPromptsPanelAction::SendNow(query_id), ctx)
+    });
+}
+
 /// Types a prompt while the harness watches its command in the agent view, which the input queues.
 async fn typed_while_watched(app: &mut App, later_answers: Vec<Vec<u8>>) -> Watched {
     let watched = watched_in_the_agent_view(app, later_answers).await;
@@ -496,17 +535,8 @@ fn send_now_sends_a_prompt_queued_while_the_harness_watches_to_the_subagent() {
             typed_while_watched(&mut app, vec![chat_answer(&["It listens on 3000."])]).await;
         let conversation_id = watched.conversation_id;
         let harness = &watched.pane.harness;
-        let query_id = app.read(|ctx| QueuedQueryModel::as_ref(ctx).queue(conversation_id)[0].id());
-        let panel = harness
-            .terminal
-            .read(&app, |view, ctx| {
-                view.input().as_ref(ctx).queued_prompts_panel().cloned()
-            })
-            .expect("the input has the panel");
 
-        panel.update(&mut app, |panel, ctx| {
-            panel.handle_action(&QueuedPromptsPanelAction::SendNow(query_id), ctx)
-        });
+        send_now(&mut app, harness, conversation_id);
         // The subagent answers with text alone, and the harness goes on reading the command.
         settle_slowly(&mut app, |app| {
             watched.pane.model_calls() == 2
@@ -565,6 +595,393 @@ fn send_now_sends_a_prompt_queued_while_the_harness_watches_to_the_subagent() {
             "the command keeps running in the agent's hands"
         );
     });
+}
+
+/// A command the model runs for its subagent to interact with, whose answer without a call leaves
+/// the command to the user.
+const INTERACTIVE_RUN_ARGUMENTS: &str =
+    r#"{"command": "npm run dev", "interactive": true, "task": "Start the server."}"#;
+
+const COMMAND_ENDED: &str = "The command ended.";
+
+/// A command the user holds after the subagent handed it over, while the subagent answers the
+/// prompt the user had queued and then sent with "Send now". The third model call is the one that
+/// answers the prompt, held until the returned guard is dropped; `then` answers the fourth.
+async fn prompted_while_the_user_holds(
+    app: &mut App,
+    run_arguments: &str,
+    then: &str,
+) -> (Watched, HeldAnswers) {
+    let Launched {
+        pane,
+        conversation_id,
+        terminal_model,
+        block_id,
+        run,
+        executed,
+    } = Launched::start(
+        app,
+        run_arguments,
+        ("npm run dev", "Password:"),
+        vec![
+            chat_call(
+                "It asks for a password.",
+                "call_hand",
+                "hand_over_to_user",
+                r#"{"reason": "Enter your password."}"#,
+            ),
+            chat_answer(&["It waits for your password."]),
+            chat_answer(&[then]),
+        ],
+    )
+    .await;
+    let harness = &pane.harness;
+    let hand_over = hand_over_offered(app, harness, conversation_id).await;
+    app.update(|ctx| {
+        QueuedQueryModel::handle(ctx).update(ctx, |queue, ctx| {
+            queue.append(
+                conversation_id,
+                QueuedQuery::new(TYPED.to_owned(), QueuedQueryOrigin::LrcAutoQueue),
+                ctx,
+            )
+        })
+    });
+    take_hand_over(app, harness, conversation_id, &terminal_model, &hand_over).await;
+    assert_eq!(pane.model_calls(), 2);
+    let held = pane.hold_answers();
+    send_now(app, harness, conversation_id);
+    settle_slowly(app, |_| pane.model_calls() == 3).await;
+    let (subtask, _) = subtask_read(app, conversation_id).expect("the subtask");
+    assert_eq!(
+        task_of_exchange(app, conversation_id, |inputs| has_query(inputs, TYPED)),
+        Some(subtask.clone())
+    );
+    let watched = Watched {
+        pane,
+        conversation_id,
+        terminal_model,
+        block_id,
+        run,
+        subtask,
+        read: hand_over,
+        _executed: executed,
+    };
+    (watched, held)
+}
+
+fn resumed_in(app: &App, conversation_id: AIConversationId) -> Option<TaskId> {
+    task_of_exchange(app, conversation_id, |inputs| {
+        inputs
+            .iter()
+            .any(|input| matches!(input, AIAgentInput::ResumeConversation { .. }))
+    })
+}
+
+/// The main model heard of the command's end once, after the subagent answered the prompt, and the
+/// subtask closed.
+async fn assert_the_end_is_told_once(watched: &Watched, app: &mut App) {
+    let conversation_id = watched.conversation_id;
+    let root = optimistic_root_id(app, conversation_id);
+    watched.until_status(app, ConversationStatus::Success).await;
+    let_requests_arrive(app).await;
+    let_requests_arrive(app).await;
+    watched.until_status(app, ConversationStatus::Success).await;
+    assert_eq!(
+        next_request_task_ids(app, conversation_id),
+        [root.to_string()],
+        "the subtask closed"
+    );
+    assert_eq!(watched.pane.model_calls(), 4);
+    assert_eq!(
+        lines(&next_request_task(app, conversation_id, &root.to_string()))
+            .last()
+            .map(String::as_str),
+        Some(format!("output:{COMMAND_ENDED}").as_str())
+    );
+}
+
+/// The command ends while the subagent answers a prompt, and the answer leaves nothing that would
+/// report the end: the client's resume waits for the answer and then reports it.
+#[test]
+fn a_held_command_ending_while_a_prompt_is_answered_is_reported_after_the_answer() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _hand_over = HandOverOffered::on();
+        let (watched, answer) =
+            prompted_while_the_user_holds(&mut app, INTERACTIVE_RUN_ARGUMENTS, COMMAND_ENDED).await;
+        let panics = PanicLog::install();
+
+        watched.finish_command(&mut app);
+        let_requests_arrive(&mut app).await;
+        assert_eq!(
+            resumed_in(&app, watched.conversation_id),
+            None,
+            "one request at a time"
+        );
+        drop(answer);
+
+        assert_the_end_is_told_once(&watched, &mut app).await;
+        assert_eq!(
+            resumed_in(&app, watched.conversation_id),
+            Some(optimistic_root_id(&app, watched.conversation_id))
+        );
+        assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
+    });
+}
+
+/// As above, with a command the subagent only waits for: the harness reads it again after the
+/// answer, and that read reports the end without a resume.
+#[test]
+fn a_read_that_follows_the_answer_reports_the_end_in_place_of_the_resume() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _hand_over = HandOverOffered::on();
+        let (watched, answer) =
+            prompted_while_the_user_holds(&mut app, SHORT_RUN_ARGUMENTS, COMMAND_ENDED).await;
+
+        watched.finish_command(&mut app);
+        drop(answer);
+
+        assert_the_end_is_told_once(&watched, &mut app).await;
+        assert_eq!(resumed_in(&app, watched.conversation_id), None);
+    });
+}
+
+/// Stopping the answer the resume waits for stops the turn: nothing is sent after it.
+#[test]
+fn stopping_the_answer_a_resume_waits_for_sends_no_resume() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _hand_over = HandOverOffered::on();
+        let (watched, answer) =
+            prompted_while_the_user_holds(&mut app, INTERACTIVE_RUN_ARGUMENTS, COMMAND_ENDED).await;
+        let conversation_id = watched.conversation_id;
+
+        watched.finish_command(&mut app);
+        let_requests_arrive(&mut app).await;
+        watched
+            .pane
+            .harness
+            .update_controller(&mut app, |controller, ctx| {
+                controller.cancel_conversation_progress(
+                    conversation_id,
+                    CancellationReason::ManuallyCancelled,
+                    ctx,
+                )
+            });
+        drop(answer);
+        let_requests_arrive(&mut app).await;
+
+        assert_eq!(resumed_in(&app, conversation_id), None);
+        assert_eq!(watched.pane.model_calls(), 3);
+        assert_eq!(
+            conversation_status(&app, conversation_id),
+            Some(ConversationStatus::Cancelled)
+        );
+    });
+}
+
+/// Giving the command back while the subagent answers a prompt takes effect at once, and the
+/// subagent hears of it once it has answered.
+#[test]
+fn giving_a_command_back_while_a_prompt_is_answered_resumes_after_the_answer() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _hand_over = HandOverOffered::on();
+        let (watched, answer) =
+            prompted_while_the_user_holds(&mut app, INTERACTIVE_RUN_ARGUMENTS, "I see the prompt.")
+                .await;
+        let conversation_id = watched.conversation_id;
+        let panics = PanicLog::install();
+
+        watched.pane.harness.terminal.update(&mut app, |view, ctx| {
+            view.handle_action(&TerminalAction::SetInputModeAgent, ctx)
+        });
+
+        let agent_in_control = || {
+            watched
+                .terminal_model
+                .lock()
+                .block_list()
+                .active_block()
+                .is_agent_in_control()
+        };
+        assert!(agent_in_control());
+        let_requests_arrive(&mut app).await;
+        assert_eq!(
+            resumed_in(&app, conversation_id),
+            None,
+            "one request at a time"
+        );
+        drop(answer);
+        settle_slowly(&mut app, |app| {
+            watched.pane.model_calls() == 4
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        let_requests_arrive(&mut app).await;
+
+        assert_eq!(
+            resumed_in(&app, conversation_id),
+            Some(watched.subtask.clone())
+        );
+        assert_eq!(watched.pane.model_calls(), 4);
+        assert!(agent_in_control());
+        assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
+    });
+}
+
+/// The conversation once the prompt typed while the harness watched its command has gone out on
+/// its own: the harness closed the subtask in the prompt's answer, without having seen how the
+/// command ended, and the main model read the prompt.
+async fn assert_the_typed_prompt_closed_the_subtask(app: &mut App, watched: &Watched) {
+    let conversation_id = watched.conversation_id;
+    settle_slowly(app, |app| {
+        queue_len(app, conversation_id) == 0
+            && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+            && watched.pane.model_calls() == 2
+    })
+    .await;
+    let_requests_arrive(app).await;
+
+    let root = optimistic_root_id(app, conversation_id);
+    assert_eq!(
+        task_of_exchange(app, conversation_id, |inputs| has_query(inputs, TYPED)),
+        Some(root.clone())
+    );
+    assert_eq!(
+        intended_agent_of(app, conversation_id, TYPED),
+        Some(api::AgentType::Primary)
+    );
+    assert_eq!(
+        next_request_task_ids(app, conversation_id),
+        [root.to_string()],
+        "the subtask closed"
+    );
+    assert_eq!(watched.pane.model_calls(), 2, "one call answers the prompt");
+    let (result, after) = tool_result_and_after(&watched.pane.model_input(1));
+    assert!(
+        result.contains("may have ended, or it may still be running"),
+        "{result}"
+    );
+    assert!(
+        matches!(after.as_slice(), [prompt] if prompt.ends_with(TYPED)),
+        "{after:?}"
+    );
+}
+
+async fn stop_twice(app: &mut App, watched: &Watched) {
+    watched.stop(app);
+    watched.result_of(app, &watched.read).await;
+    watched.stop(app);
+    let_requests_arrive(app).await;
+}
+
+/// After two Stops nothing more reaches the harness on its own, so the command's end sends the
+/// queued prompt.
+#[test]
+fn a_prompt_queued_while_the_harness_watches_goes_out_when_the_command_ends_after_two_stops() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = typed_while_watched(&mut app, vec![chat_answer(&["Running them."])]).await;
+        stop_twice(&mut app, &watched).await;
+        assert_eq!(queue_len(&app, watched.conversation_id), 1);
+        assert_eq!(watched.pane.model_calls(), 1, "nothing is sent");
+
+        watched.finish_command(&mut app);
+
+        assert_the_typed_prompt_closed_the_subtask(&mut app, &watched).await;
+    });
+}
+
+/// The inline agent view cancels the subtask's read when the command ends, so there too only the
+/// command's end can send the queued prompt.
+#[test]
+fn a_prompt_queued_while_the_harness_watches_goes_out_when_the_command_ends_in_the_inline_view() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = Watched::start(&mut app, vec![chat_answer(&["Running them."])]).await;
+        let conversation_id = watched.conversation_id;
+        watched.pane.harness.terminal.update(&mut app, |view, ctx| {
+            view.agent_view_controller().update(ctx, |controller, ctx| {
+                controller
+                    .try_enter_inline_agent_view(
+                        Some(conversation_id),
+                        AgentViewEntryOrigin::LongRunningCommand,
+                        ctx,
+                    )
+                    .expect("the inline agent view opens")
+            })
+        });
+        type_prompt(&mut app, &watched.pane.harness, TYPED);
+        assert_eq!(
+            queued(&app, conversation_id),
+            [(TYPED.to_owned(), QueuedQueryOrigin::LrcAutoQueue)]
+        );
+
+        watched.finish_command(&mut app);
+
+        assert_the_typed_prompt_closed_the_subtask(&mut app, &watched).await;
+    });
+}
+
+/// Every prompt queued behind the command reaches the model, however the command ended.
+fn both_queued_prompts_reach_the_model(stopped: bool) {
+    const SECOND: &str = "and commit the result";
+    App::test((), move |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = typed_while_watched(&mut app, vec![]).await;
+        let conversation_id = watched.conversation_id;
+        type_prompt(&mut app, &watched.pane.harness, SECOND);
+        assert_eq!(queue_len(&app, conversation_id), 2);
+        if stopped {
+            stop_twice(&mut app, &watched).await;
+        }
+
+        watched.finish_command(&mut app);
+        settle_slowly(&mut app, |app| {
+            queue_len(app, conversation_id) == 0
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        let_requests_arrive(&mut app).await;
+
+        let last = watched.pane.model_calls() - 1;
+        let asked = watched
+            .pane
+            .model_input(last)
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first = asked.find(TYPED);
+        assert!(first.is_some(), "the model never reads {TYPED:?}: {asked}");
+        assert!(
+            first < asked.find(SECOND),
+            "the model never reads {SECOND:?} after {TYPED:?}: {asked}"
+        );
+    });
+}
+
+#[test]
+fn both_prompts_queued_while_the_harness_watches_reach_the_model_once_the_subtask_closes() {
+    both_queued_prompts_reach_the_model(false);
+}
+
+#[test]
+fn both_prompts_queued_while_the_harness_watches_reach_the_model_after_two_stops() {
+    both_queued_prompts_reach_the_model(true);
 }
 
 #[path = "controller_native_harness_question_tests.rs"]

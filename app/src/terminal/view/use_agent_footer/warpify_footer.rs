@@ -5,7 +5,9 @@ use warpui::elements::{
     ChildView, Container, CrossAxisAlignment, Expanded, Flex, MainAxisSize, ParentElement,
 };
 use warpui::prelude::Empty;
-use warpui::{AppContext, Element, Entity, TypedActionView, View, ViewContext, ViewHandle};
+use warpui::{
+    AppContext, Element, Entity, EntityId, TypedActionView, View, ViewContext, ViewHandle,
+};
 
 use super::{AgentFooterButtonTheme, USE_AGENT_KEYSTROKE};
 use crate::terminal::view::{PADDING_LEFT, TerminalModel};
@@ -17,6 +19,7 @@ use crate::view_components::action_button::{
 /// Footer view rendered for detected subshell commands, offering both
 /// "Warpify" and "Use agent" buttons in a horizontal row.
 pub(super) struct WarpifyFooterView {
+    terminal_view_id: EntityId,
     terminal_model: Arc<FairMutex<TerminalModel>>,
     warpify_button: ViewHandle<ActionButton>,
     use_agent_button: ViewHandle<ActionButton>,
@@ -26,7 +29,11 @@ pub(super) struct WarpifyFooterView {
 }
 
 impl WarpifyFooterView {
-    pub fn new(terminal_model: Arc<FairMutex<TerminalModel>>, ctx: &mut ViewContext<Self>) -> Self {
+    pub fn new(
+        terminal_view_id: EntityId,
+        terminal_model: Arc<FairMutex<TerminalModel>>,
+        ctx: &mut ViewContext<Self>,
+    ) -> Self {
         let button_size = ButtonSize::XSmall;
 
         let warpify_button = ctx.add_typed_action_view(|_ctx| {
@@ -64,6 +71,7 @@ impl WarpifyFooterView {
         });
 
         Self {
+            terminal_view_id,
             terminal_model,
             warpify_button,
             use_agent_button,
@@ -121,15 +129,20 @@ impl View for WarpifyFooterView {
         "WarpifyFooterView"
     }
 
-    fn render(&self, _app: &AppContext) -> Box<dyn Element> {
+    fn render(&self, app: &AppContext) -> Box<dyn Element> {
         let terminal_model = self.terminal_model.lock();
+        let offers_agent = !crate::offline_ui::refuses_agent_for_running_command(
+            terminal_model.block_list().active_block(),
+            self.terminal_view_id,
+            app,
+        );
 
         let button_row = Flex::row()
             .with_spacing(4.)
             .with_main_axis_size(MainAxisSize::Max)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(ChildView::new(&self.warpify_button).finish())
-            .with_child(ChildView::new(&self.use_agent_button).finish())
+            .with_children(offers_agent.then(|| ChildView::new(&self.use_agent_button).finish()))
             .with_child(Expanded::new(1., Empty::new().finish()).finish())
             .with_child(ChildView::new(&self.dismiss_button).finish());
 
