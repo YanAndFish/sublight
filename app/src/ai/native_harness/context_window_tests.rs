@@ -66,6 +66,8 @@ fn after_a_suffix_a_fraction_is_read_when_the_count_comes_out_whole() {
         ("1.25M", 1_250_000),
         ("0.5k", 500),
         ("2.000k", 2_000),
+        ("1.500000000000000000000000000000000m", 1_500_000),
+        ("1.0000000000000000000000000000000000000000k", 1_000),
     ] {
         assert_eq!(parse_token_count(text), Some(expected), "{text:?}");
     }
