@@ -1,4 +1,5 @@
 mod agent;
+pub(crate) mod asking;
 pub mod buffer_model;
 mod classic;
 mod cli_agent;
@@ -4249,6 +4250,7 @@ impl Input {
         if let Some(ambient_agent_view_model) = ambient_agent_view_model {
             input.attach_ambient_agent_view_model(ambient_agent_view_model, ctx);
         }
+        input.observe_asking(ctx);
         input
     }
 
@@ -11508,6 +11510,10 @@ impl Input {
                     cleared_buffer_len: *cleared_buffer_len,
                 });
             }
+            EditorEvent::DeleteAllLeft
+            | EditorEvent::BackspaceOnEmptyBuffer
+            | EditorEvent::BackspaceAtBeginningOfBuffer
+                if self.keeps_asking(ctx) => {}
             EditorEvent::DeleteAllLeft => {
                 if self.ai_input_model.as_ref(ctx).is_ai_input_enabled() {
                     self.ai_input_model.update(ctx, |ai_input_model, ctx| {
