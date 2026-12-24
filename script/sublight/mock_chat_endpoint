@@ -9,6 +9,9 @@ chunk) is distinguishable from a clean end of body.
 One line per request goes to stderr: time, model, message count, whether an Authorization header
 was present (never its value), and whether the client disconnected early.
 
+The scenarios that call tools answer a request to go on with a cut-off answer as they answer the
+request that answer was for.
+
 Examples:
   script/sublight/mock_chat_endpoint --port 8765
   script/sublight/mock_chat_endpoint --dump-dir /tmp/requests
@@ -27,6 +30,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 
 CHUNK_DELAY = 0.05
 TOKENS_PER_CHUNK = 3
@@ -84,13 +88,15 @@ SCENARIOS = {
     "overflow": "400 context_length_exceeded",
     "markdown": "a canned answer with a path=/start= code block, a table and a file:line path",
     "read-files": "a short text and a read_files call, its arguments in several pieces, on the last "
-                  "absolute path in the user's last query (default /etc/hosts); when the input ends "
-                  "with a tool message, a final text about that result",
+                  "absolute path in the user's last query (default: the last file attached to it, or "
+                  "else /etc/hosts); when the input ends with a tool message, a final text about "
+                  "that result",
     "search": "three rounds from the user's last query: a grep call with one query per pair of "
               "backticks in it (default TODO); when the input ends with the grep result, a file_glob "
               "call for its words that contain * (default *.md); when it ends with any other result, "
               "a final text quoting the first line of each result. Both calls search the last "
-              "absolute path in the query, or the working directory when it has none",
+              "absolute path in the query, or else the last file attached to it, or else the "
+              "working directory",
     "run-command": "from the user's last query: a run_shell_command call with the text of the first "
                    "pair of backticks in it (default `echo mock`), with expected_duration_seconds when "
                    "the query has a number followed by s, like 30s, outside the backticks; when the "
@@ -100,13 +106,25 @@ SCENARIOS = {
                    "any other result, a final text quoting the result's first lines. When the query "
                    "says insist outside the backticks, that other result is answered with the same "
                    "command again instead, so a command the harness refuses ends the request with "
-                   "its card (and a command that runs is sent again after each result)",
-    "edit-files": "from the user's last query, on the last absolute path outside backticks: with two "
-                  "or more pairs of backticks, an edit_files call that replaces the text of the first "
-                  "with the text of the second, with search_start_line_number when the query says "
-                  "line N; with one pair, a create_file call with its text as the contents, with "
-                  "allow_overwrite when the query says overwrite; when the input ends with a tool "
-                  "message, a final text quoting the result's first lines",
+                   "its card (and a command that runs is sent again after each result). When the "
+                   "query says interactive outside the backticks, the call also sets interactive, "
+                   "with the query's words outside the backticks as its task. A request that "
+                   "offers the command helper's tools is answered as the helper, with one call at "
+                   "most: when the input ends with a user message, the first directive in the "
+                   "task or in what the user said, but not in the command or its state, picks the "
+                   "call (type:WORD a write_line of WORD, keys:KEY a press_keys of KEY, handover "
+                   "a hand_over_to_user; brackets, quotes and punctuation around one are left "
+                   "out), and with none, a final text quotes the message's last lines; when the "
+                   "input ends with the result of a read_output call, a final text quotes that "
+                   "result's last lines; when it ends with any other result, a read_output call "
+                   "waits 2 seconds",
+    "edit-files": "from the user's last query, on the last absolute path outside backticks, or else "
+                  "the last file attached to it: with two or more pairs of backticks, an edit_files "
+                  "call that replaces the text of the first with the text of the second, with "
+                  "search_start_line_number when the query says line N; with one pair, a create_file "
+                  "call with its text as the contents, with allow_overwrite when the query says "
+                  "overwrite; when the input ends with a tool message, a final text quoting the "
+                  "result's first lines",
     "ask-user": "an ask_user_question call with two questions from the user's last query: a "
                 "single-select one about the query's words outside backticks, its options the text "
                 "of each pair of backticks when there are two or more (default: Go ahead, Explain "
@@ -122,6 +140,21 @@ BACKTICKED = re.compile(r"`([^`]+)`")
 RUN_COMMAND_DEFAULT = "echo mock"
 DURATION = re.compile(r"\b(\d+)s\b")
 INSIST = re.compile(r"\binsist\b")
+INTERACTIVE = re.compile(r"\binteractive\b")
+# The tools of the subagent that looks after a command; see TOOLS in
+# crates/sublight_harness/src/tools/cli/mod.rs.
+HELPER_TOOLS = ["write_line", "write_text", "press_keys", "read_output", "hand_over_to_user"]
+# The directives of the helper that take an argument, and the one that takes none.
+ARGUMENT_DIRECTIVES = ["type", "keys"]
+HAND_OVER_DIRECTIVE = "handover"
+CLOSING = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`"}
+SENTENCE_MARKS = ".,;!?"
+# The parts of the helper's user message, in order: its task and the command, only in the first one,
+# then what the user said, then the command's state; see task_text and state_text in
+# crates/sublight_harness/src/tools/cli/state.rs. Nothing marks where the command ends, so one with a
+# blank line in it is taken to end there.
+HELPER_COMMAND = re.compile(r"\A(Task: .*?)\n\nCommand:\n.*?(?=\n\n|\Z)", re.DOTALL)
+COMMAND_STATE = re.compile(r"(?:\A|\n\n)The command is still running\.")
 START_LINE = re.compile(r"\bline (\d+)\b")
 OVERWRITE = re.compile(r"\boverwrite\b")
 ASK_DEFAULT_OPTIONS = ["Go ahead", "Explain first", "Stop here"]
@@ -173,58 +206,141 @@ def offers_tool(request, name):
                for tool in tools)
 
 
-ENVIRONMENT_BLOCKS = re.compile(r"<environment>.*?</environment>|<system-reminder>.*?</system-reminder>",
-                                re.DOTALL)
+# The harness writes each query into a user message as the environment facts with their reminder, the
+# user's words, then the attachments, each part after a blank line; see environment_message and
+# query_message in crates/sublight_harness/src/prompt/mod.rs. A query after a failed turn joins that
+# turn's message. The harness escapes these tags in the user's words, so a tag is always its own.
+ENVIRONMENT_BLOCKS = re.compile(r"<environment>.*?</environment>\s*"
+                                r"(?:<system-reminder>.*?</system-reminder>)?", re.DOTALL)
+ADDED_BLOCKS = re.compile(r"<(attached_command|selected_text|attached_files|system-reminder)\b.*?</\1>",
+                          re.DOTALL)
+# One path a line, after a line that says what they are.
+ATTACHED_FILES = re.compile(r"<attached_files>\n[^\n]*\n(.*?)\n</attached_files>", re.DOTALL)
+# Opens the user message that alone follows an answer that was cut off.
+CUT_OFF_REMINDER = "<system-reminder>Your previous response was cut off."
 
 
-def last_absolute_path(text):
-    """The last absolute path in the user's query, leaving out the environment facts and reminders
-    the client puts in the same message, whose tags and working directory are no answer."""
-    for word in reversed(ENVIRONMENT_BLOCKS.sub(" ", text).split()):
+class Query(NamedTuple):
+    """The last query in a user message."""
+    words: str
+    attached_files: list
+
+
+def read_query(text):
+    asked = ENVIRONMENT_BLOCKS.split(text)[-1]
+    files = [path for paths in ATTACHED_FILES.findall(asked) for path in paths.splitlines()]
+    return Query(ADDED_BLOCKS.sub(" ", asked), files)
+
+
+def before_cut_off(messages):
+    """`messages` without an answer that was cut off and the reminder the harness sends after it, so
+    that what the answer was for is answered again."""
+    if len(messages) >= 2 and last_user_text(messages[-1:]).startswith(CUT_OFF_REMINDER):
+        return messages[:-2]
+    return messages
+
+
+def last_absolute_path(query):
+    """The last absolute path in the query's words, or else the last file attached to it, or None."""
+    for word in reversed(query.words.split()):
         word = word.strip("`'\"()[],;.:!?")
         if word.startswith("/"):
             return word
+    return query.attached_files[-1] if query.attached_files else None
+
+
+def search_inputs(query):
+    """The grep queries, the directory and the file name patterns the query asks for."""
+    queries = BACKTICKED.findall(query.words) or [SEARCH_DEFAULT_QUERY]
+    words = (word.strip("'\"()[],;:!?") for word in BACKTICKED.sub(" ", query.words).split())
+    patterns = [word for word in words if "*" in word] or [SEARCH_DEFAULT_PATTERN]
+    return queries, last_absolute_path(query), patterns
+
+
+def command_inputs(query):
+    """The command, the expected duration in seconds (or None), whether to insist on the command
+    and the task to do inside it when it is to run interactively (or None), from the query. The
+    task is the query's words outside the backticks."""
+    spans = BACKTICKED.findall(query.words)
+    outside = BACKTICKED.sub(" ", query.words)
+    duration = DURATION.search(outside)
+    task = " ".join(outside.split()) if INTERACTIVE.search(outside) else None
+    return ((spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None),
+            bool(INSIST.search(outside)), task)
+
+
+def last_lines(text, count=3):
+    """The last `count` non-blank lines of `text`, each quoted."""
+    lines = [line for line in text.splitlines() if line.strip()][-count:]
+    return "\n".join(f"> {line}" for line in lines)
+
+
+def without_sentence(word, awaited):
+    """`word` without the marks the sentence around it puts at its end: punctuation, and the closing
+    brackets and quotes in `awaited`, which are taken off that list. A word of punctuation alone
+    keeps its first mark."""
+    while word and (word[-1] in awaited or (len(word) > 1 and word[-1] in SENTENCE_MARKS)):
+        if word[-1] in awaited:
+            awaited.remove(word[-1])
+        word = word[:-1]
+    return word
+
+
+def directive_in(text):
+    """The first directive in the helper's user message and its argument (or None), or None when
+    neither its task nor the user gives one."""
+    # The command's output stays on its screen, so a directive in it would fire at every later read.
+    said = HELPER_COMMAND.sub(r"\1", COMMAND_STATE.split(text, maxsplit=1)[0])
+    # The closing marks of the brackets and quotes opened so far.
+    awaited = []
+    for word in said.split():
+        bare = word.lstrip("".join(CLOSING))
+        awaited += [CLOSING[mark] for mark in word[:len(word) - len(bare)]]
+        kind, _, argument = bare.partition(":")
+        if kind in ARGUMENT_DIRECTIVES:
+            argument = without_sentence(argument, awaited)
+            if argument:
+                return kind, argument
+        elif without_sentence(bare, awaited) == HAND_OVER_DIRECTIVE:
+            return HAND_OVER_DIRECTIVE, None
     return None
 
 
-def search_inputs(text):
-    """The grep queries, the directory and the file name patterns the user's query asks for."""
-    text = ENVIRONMENT_BLOCKS.sub(" ", text)
-    queries = BACKTICKED.findall(text) or [SEARCH_DEFAULT_QUERY]
-    words = (word.strip("'\"()[],;:!?") for word in BACKTICKED.sub(" ", text).split())
-    patterns = [word for word in words if "*" in word] or [SEARCH_DEFAULT_PATTERN]
-    return queries, last_absolute_path(text), patterns
+def helper_step(messages):
+    """The command helper's call (or None), its arguments and its text, from how its input ends."""
+    last = messages[-1] if messages else None
+    if isinstance(last, dict) and last.get("role") == "tool":
+        answered, result = results_since_last_user(messages)[-1]
+        if answered == "read_output":
+            return None, None, f"The helper is done. Its last read ended with:\n{last_lines(result)}"
+        return "read_output", {"wait_seconds": 2}, "Let me see what that did."
+    text = last_user_text(messages)
+    directive = directive_in(text)
+    if directive is None:
+        return None, None, f"The helper has nothing to do. Its input ends with:\n{last_lines(text)}"
+    kind, word = directive
+    if kind == "type":
+        return "write_line", {"text": word}, "Typing that."
+    if kind == "keys":
+        return "press_keys", {"keys": [word]}, "Pressing that."
+    reason = "The mock helper was told to hand over. Do what the command needs, then hand it back."
+    return "hand_over_to_user", {"reason": reason}, "Over to you."
 
 
-def command_inputs(text):
-    """The command, the expected duration in seconds (or None) and whether to insist on the
-    command, from the user's query."""
-    text = ENVIRONMENT_BLOCKS.sub(" ", text)
-    spans = BACKTICKED.findall(text)
-    outside = BACKTICKED.sub(" ", text)
-    duration = DURATION.search(outside)
-    return ((spans[0] if spans else RUN_COMMAND_DEFAULT), (int(duration.group(1)) if duration else None),
-            bool(INSIST.search(outside)))
-
-
-def edit_inputs(text):
+def edit_inputs(query):
     """The path, the backtick spans, the start line (or None) and whether to overwrite, from the
-    user's query. The path and the words are looked for outside the spans."""
-    text = ENVIRONMENT_BLOCKS.sub(" ", text)
-    outside = BACKTICKED.sub(" ", text)
+    query. The path and the words are looked for outside the spans."""
+    outside = BACKTICKED.sub(" ", query.words)
     start = START_LINE.search(outside)
-    return (last_absolute_path(outside), BACKTICKED.findall(text),
+    return (last_absolute_path(query._replace(words=outside)), BACKTICKED.findall(query.words),
             int(start.group(1)) if start else None, bool(OVERWRITE.search(outside)))
 
 
-def ask_inputs(text):
-    """The subject of the first question and its options, from the user's query: the words outside
-    the backticks, and the text of each pair of backticks when there are two or more. The query is
-    what follows the environment facts and reminders the client puts first in the same message,
-    whose introducing sentence is no subject."""
-    text = ENVIRONMENT_BLOCKS.split(text)[-1]
-    spans = BACKTICKED.findall(text)
-    subject = " ".join(BACKTICKED.sub(" ", text).split())[:80] or "this"
+def ask_inputs(query):
+    """The subject of the first question and its options, from the query: the words outside the
+    backticks, and the text of each pair of backticks when there are two or more."""
+    spans = BACKTICKED.findall(query.words)
+    subject = " ".join(BACKTICKED.sub(" ", query.words).split())[:80] or "this"
     return subject, (spans if len(spans) >= 2 else ASK_DEFAULT_OPTIONS)
 
 
@@ -245,6 +361,10 @@ def results_since_last_user(messages):
         elif message.get("role") == "tool":
             results.append((names.get(message.get("tool_call_id")), text_of(message.get("content"))))
     return results
+
+
+def messages_digest(messages):
+    return hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
 
 
 def pieces(text, count):
@@ -275,7 +395,7 @@ class Server(ThreadingHTTPServer):
             return self.sequence
 
     def attempt(self, model, messages):
-        digest = hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
+        digest = messages_digest(messages)
         with self.lock:
             count = self.attempts.get((model, digest), 0)
             self.attempts[(model, digest)] = count + 1
@@ -403,8 +523,11 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({field: "".join(pieces[start:start + per_chunk])})
                 time.sleep(delay)
 
-        def call_tool(call_id, name, arguments):
+        def call_tool(name, arguments):
             """Streams one call, its arguments in several pieces."""
+            # A conversation's input differs from round to round, so an id taken from it does not
+            # repeat there, even across a restart of this server, which a counter would not survive.
+            call_id = f"call_mock_{name}_{messages_digest(messages)[:12]}"
             chunk({"tool_calls": [{"index": 0, "id": call_id, "type": "function",
                                    "function": {"name": name, "arguments": ""}}]})
             for piece in pieces(json.dumps(arguments), 4):
@@ -416,6 +539,8 @@ class Handler(BaseHTTPRequestHandler):
         include_usage = (request.get("stream_options") or {}).get("include_usage")
         finish_reason = "stop"
         chunk({"role": "assistant", "content": ""})
+        asked = before_cut_off(messages)
+        query = read_query(last_user_text(asked))
 
         if model == "slow":
             for n in range(1, 601):
@@ -442,9 +567,9 @@ class Handler(BaseHTTPRequestHandler):
             return "200 streamed an error object"
         elif model == "read-files":
             # Only a result that closes the input is answered, so a later query calls the tool again.
-            last = messages[-1] if messages else None
+            last = asked[-1] if asked else None
             closes_with_result = isinstance(last, dict) and last.get("role") == "tool"
-            tool_text = last_tool_text(messages) if closes_with_result else None
+            tool_text = last_tool_text(asked) if closes_with_result else None
             if tool_text is not None:
                 first_line = next((line for line in tool_text.splitlines() if line.strip()), "")
                 reply = (f"I read it. The result was {len(tool_text)} characters long and began with: "
@@ -456,16 +581,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 reply = "Let me read that file."
                 stream_tokens(tokens(reply))
-                path = last_absolute_path(user) or READ_FILES_DEFAULT_PATH
-                call_tool("call_mock_read", "read_files", {"files": [{"path": path}]})
+                path = last_absolute_path(query) or READ_FILES_DEFAULT_PATH
+                call_tool("read_files", {"files": [{"path": path}]})
                 finish_reason = "tool_calls"
         elif model == "search":
             # Only a result that closes the input moves the scenario on, so a later query starts over.
-            last = messages[-1] if messages else None
-            results = (results_since_last_user(messages)
+            last = asked[-1] if asked else None
+            results = (results_since_last_user(asked)
                        if isinstance(last, dict) and last.get("role") == "tool" else [])
             answered = results[-1][0] if results else None
-            queries, path, patterns = search_inputs(user)
+            queries, path, patterns = search_inputs(query)
             where = {"path": path} if path else {}
             if not results:
                 tool, reply, arguments = "grep", "Let me search for that.", {"queries": queries, **where}
@@ -485,19 +610,23 @@ class Handler(BaseHTTPRequestHandler):
                 tool = None
             stream_tokens(tokens(reply))
             if tool:
-                call_tool(f"call_mock_{tool}", tool, arguments)
+                call_tool(tool, arguments)
                 finish_reason = "tool_calls"
         elif model == "run-command":
             # Only a result that closes the input moves the scenario on, so a later query starts over.
-            last = messages[-1] if messages else None
+            last = asked[-1] if asked else None
             tool_text = (text_of(last.get("content"))
                          if isinstance(last, dict) and last.get("role") == "tool" else None)
             running = COMMAND_ID.search(tool_text) if tool_text and STILL_RUNNING in tool_text else None
-            command, duration, insist = command_inputs(user)
-            if tool_text is None or (insist and not running):
+            command, duration, insist, task = command_inputs(query)
+            if any(offers_tool(request, name) for name in HELPER_TOOLS):
+                tool, arguments, reply = helper_step(asked)
+            elif tool_text is None or (insist and not running):
                 tool, reply = "run_shell_command", "Let me run that." if tool_text is None else "Again."
                 arguments = {"command": command,
                              **({"expected_duration_seconds": duration} if duration is not None else {})}
+                if task:
+                    arguments.update(interactive=True, task=task)
             elif running:
                 tool, reply = "read_command_output", "It is still running, so I will wait for it."
                 arguments = {"command_id": running.group(1)}
@@ -510,14 +639,14 @@ class Handler(BaseHTTPRequestHandler):
                 tool = None
             stream_tokens(tokens(reply))
             if tool:
-                call_tool(f"call_mock_{tool}", tool, arguments)
+                call_tool(tool, arguments)
                 finish_reason = "tool_calls"
         elif model == "edit-files":
             # Only a result that closes the input is answered, so a later query calls a tool again.
-            last = messages[-1] if messages else None
+            last = asked[-1] if asked else None
             tool_text = (text_of(last.get("content"))
                          if isinstance(last, dict) and last.get("role") == "tool" else None)
-            path, spans, start, overwrite = edit_inputs(user)
+            path, spans, start, overwrite = edit_inputs(query)
             tool = None
             if tool_text is not None:
                 first_lines = [line for line in tool_text.splitlines() if line.strip()][:4]
@@ -539,11 +668,11 @@ class Handler(BaseHTTPRequestHandler):
                 tool = None
             stream_tokens(tokens(reply))
             if tool:
-                call_tool(f"call_mock_{tool}", tool, arguments)
+                call_tool(tool, arguments)
                 finish_reason = "tool_calls"
         elif model == "ask-user":
             # Only a result that closes the input is answered, so a later query asks again.
-            last = messages[-1] if messages else None
+            last = asked[-1] if asked else None
             tool_text = (text_of(last.get("content"))
                          if isinstance(last, dict) and last.get("role") == "tool" else None)
             tool = "ask_user_question"
@@ -555,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = f"This request offers no {tool} tool, so there is nothing to call."
                 tool = None
             else:
-                subject, options = ask_inputs(user)
+                subject, options = ask_inputs(query)
                 reply = "Before I start, two questions."
                 arguments = {"questions": [
                     {"question": f"How should I handle: {subject}?", "options": options,
@@ -565,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                 ]}
             stream_tokens(tokens(reply))
             if tool:
-                call_tool(f"call_mock_{tool}", tool, arguments)
+                call_tool(tool, arguments)
                 finish_reason = "tool_calls"
         else:
             if model == "reasoning":
