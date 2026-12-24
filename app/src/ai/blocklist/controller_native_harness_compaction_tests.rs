@@ -7,7 +7,9 @@
 //! queued prompt, `/compact` typed as a prompt), it goes offline and the harness answers that
 //! request from a scripted endpoint on loopback.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -62,6 +64,8 @@ use crate::persistence::model::{
     AgentConversation, AgentConversationData, AgentConversationRecord,
 };
 use crate::terminal::model::block::BlockId;
+use crate::workspaces::user_workspaces::UserWorkspaces;
+use crate::workspaces::workspace::ChargeUnit;
 
 const SERVER_CONVERSATION: &str = "harness-conversation";
 const ROOT: &str = "root-1";
@@ -595,6 +599,37 @@ fn count_redraws(app: &mut App) -> (ModelHandle<RedrawCounter>, Arc<Mutex<usize>
         }
     });
     (counter, count)
+}
+
+/// Counts the reports that the usage of `conversation_id` changed, which its views redraw on.
+fn count_usage_updates(
+    app: &mut App,
+    conversation_id: AIConversationId,
+) -> (ModelHandle<UsageUpdates>, Rc<Cell<usize>>) {
+    let count = Rc::new(Cell::new(0));
+    let counted = count.clone();
+    let updates = app.add_model(|ctx: &mut ModelContext<UsageUpdates>| {
+        ctx.subscribe_to_model(
+            &BlocklistAIHistoryModel::handle(ctx),
+            move |_, _, event, _| {
+                if matches!(
+                    event,
+                    BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated { conversation_id: id }
+                        if *id == conversation_id
+                ) {
+                    counted.set(counted.get() + 1);
+                }
+            },
+        );
+        UsageUpdates
+    });
+    (updates, count)
+}
+
+struct UsageUpdates;
+
+impl Entity for UsageUpdates {
+    type Event = ();
 }
 
 /// The first turn, which creates the root task: the user asks, the harness echoes the query and
@@ -1264,6 +1299,178 @@ async fn offline_pane_with_first_turn(
     (harness, bodies, mock, conversation_id)
 }
 
+/// Opens `conversation_id` in the pane's agent view, as the user does by entering it.
+fn show_in_agent_view(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+) {
+    let controller = harness
+        .terminal
+        .read(app, |view, _| view.agent_view_controller().clone());
+    controller.update(app, |controller, ctx| {
+        controller
+            .try_enter_agent_view(
+                Some(conversation_id),
+                AgentViewEntryOrigin::ConversationSelector,
+                ctx,
+            )
+            .expect("the agent view opens");
+    });
+}
+
+fn input_text(app: &App, harness: &ControllerHarness) -> String {
+    let input = harness.terminal.read(app, |view, _| view.input().clone());
+    input.read(app, |input, ctx| input.buffer_text(ctx))
+}
+
+/// What the workspace does for `/compact-and now fix it`, up to a summary that has begun to stream.
+fn compact_and_mid_summary(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+) -> ModelHandle<ResponseStream> {
+    let stream = start_request(
+        app,
+        harness,
+        conversation_id,
+        vec![(root(), vec![summarize_input()])],
+    );
+    harness.terminal.update(app, |view, ctx| {
+        view.enqueue_followup_prompt(
+            "now fix it".to_owned(),
+            QueuedQueryOrigin::CompactAndSlashCommand,
+            conversation_id,
+            ctx,
+        );
+    });
+    emit(
+        app,
+        &stream,
+        vec![
+            init("req-2"),
+            actions(vec![add(vec![opening_summary("m-sum", "req-2")])]),
+            actions(vec![append_summary("m-sum", "Partial")]),
+        ],
+    );
+    stream
+}
+
+/// How a summary ends without being written.
+#[derive(Clone, Copy, Debug)]
+enum Unfinished {
+    Failed,
+    Stopped,
+}
+
+async fn end_unfinished(
+    app: &mut App,
+    harness: &ControllerHarness,
+    conversation_id: AIConversationId,
+    stream: &ModelHandle<ResponseStream>,
+    how: Unfinished,
+) {
+    let ended = match how {
+        Unfinished::Failed => {
+            emit(app, stream, vec![failure_card()]);
+            end_stream(app, stream);
+            ConversationStatus::Error
+        }
+        Unfinished::Stopped => {
+            harness.update_controller(app, |controller, ctx| {
+                controller.cancel_conversation_progress(
+                    conversation_id,
+                    CancellationReason::ManuallyCancelled,
+                    ctx,
+                )
+            });
+            ConversationStatus::Cancelled
+        }
+    };
+    settle(app, |app| {
+        status(app, conversation_id) == Some(ended.clone())
+    })
+    .await;
+    let_background_work_settle(app).await;
+}
+
+/// The follow-up of a `/compact-and` whose summary fails or is stopped goes back into the input of
+/// the pane that shows the conversation, for the user to send or drop. Nothing is left to go out
+/// after a later turn.
+#[test]
+fn the_follow_up_of_a_summary_that_is_not_written_goes_back_into_the_input() {
+    App::test((), |mut app| async move {
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _queued_prompts_v2 = FeatureFlag::QueuedPromptsV2.override_enabled(true);
+        let harness = controller_harness(&mut app);
+        for how in [Unfinished::Failed, Unfinished::Stopped] {
+            let conversation_id = new_conversation(&mut app, &harness);
+            show_in_agent_view(&mut app, &harness, conversation_id);
+            first_turn(&mut app, &harness, conversation_id).await;
+
+            let stream = compact_and_mid_summary(&mut app, &harness, conversation_id);
+            assert_eq!(queue(&app, conversation_id).len(), 1);
+            end_unfinished(&mut app, &harness, conversation_id, &stream, how).await;
+
+            assert_eq!(input_text(&app, &harness), "now fix it", "{how:?}");
+            assert!(queue(&app, conversation_id).is_empty(), "{how:?}");
+
+            harness.terminal.update(&mut app, |view, ctx| {
+                view.input()
+                    .clone()
+                    .update(ctx, |input, ctx| input.replace_buffer_content("", ctx));
+            });
+        }
+    });
+}
+
+/// A draft in the input is not overwritten: the follow-up of a summary that is not written stays
+/// queued, like any queued prompt behind a turn that failed, and the queue above the input shows it.
+#[test]
+fn a_draft_keeps_the_follow_up_of_a_summary_that_is_not_written_in_the_shown_queue() {
+    App::test((), |mut app| async move {
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let _queued_prompts_v2 = FeatureFlag::QueuedPromptsV2.override_enabled(true);
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        show_in_agent_view(&mut app, &harness, conversation_id);
+        first_turn(&mut app, &harness, conversation_id).await;
+
+        let stream = compact_and_mid_summary(&mut app, &harness, conversation_id);
+        harness.terminal.update(&mut app, |view, ctx| {
+            view.input().clone().update(ctx, |input, ctx| {
+                input.replace_buffer_content("a draft", ctx)
+            });
+        });
+        end_unfinished(
+            &mut app,
+            &harness,
+            conversation_id,
+            &stream,
+            Unfinished::Failed,
+        )
+        .await;
+
+        assert_eq!(input_text(&app, &harness), "a draft");
+        assert_eq!(
+            queue(&app, conversation_id),
+            [(
+                "now fix it".to_owned(),
+                QueuedQueryOrigin::CompactAndSlashCommand
+            )]
+        );
+        let queue_shown = harness.terminal.read(&app, |view, ctx| {
+            view.input()
+                .as_ref(ctx)
+                .queued_prompts_panel()
+                .is_some_and(|panel| panel.as_ref(ctx).should_render(ctx))
+        });
+        assert!(queue_shown);
+    });
+}
+
 /// During a `/compact` stream the `/compact-and` follow-up waits in the queue, and a prompt the user
 /// types while the summary is in progress is queued behind it rather than sent. Finishing the
 /// summary releases neither; the end of the stream does. The follow-up then goes out as a plain
@@ -1564,6 +1771,66 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
     });
 }
 
+/// Rewinding takes back responses whose figures the conversation still shows, and no response reports
+/// the shorter history: how much of the context window it takes is unknown, and it counts as
+/// summarized only while a finished summary is left in it. The rewound conversation is stored that
+/// way, and views of its usage are told.
+#[test]
+fn rewinding_leaves_the_usage_unknown_and_summarized_only_while_a_summary_is_left() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        let usage = |conversation: &AIConversation| {
+            (
+                conversation.context_window_usage(),
+                conversation.was_summarized(),
+            )
+        };
+        first_turn(&mut app, &harness, conversation_id).await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-2",
+            "more",
+            "More",
+            done_with_usage(0.85, false),
+        )
+        .await;
+        compact_turn(&mut app, &harness, conversation_id, "req-3").await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-4",
+            "again",
+            "Again",
+            done_with_usage(0.12, true),
+        )
+        .await;
+        assert_eq!(
+            with_conversation(&app, conversation_id, usage),
+            (0.12, true)
+        );
+
+        let exchanges = exchange_ids(&app, conversation_id);
+        let (_updates, updated) = count_usage_updates(&mut app, conversation_id);
+        for (from, expected) in [(3, (0.0, true)), (2, (0.0, false)), (0, (0.0, false))] {
+            updated.set(0);
+            rewind(&mut app, conversation_id, exchanges[from]);
+            assert_eq!(
+                with_conversation(&app, conversation_id, usage),
+                expected,
+                "after rewinding to before exchange {from}"
+            );
+            assert_eq!(updated.get(), 1);
+            let restored = persistence.restored(&mut app, conversation_id).await;
+            assert_eq!(usage(&restored), expected);
+        }
+    });
+}
+
 /// A custom endpoint's model has the default context window, which is not configurable, so the
 /// request's context window limit stays unset (sent as 0) even when the profile holds one.
 #[test]
@@ -1615,6 +1882,33 @@ fn rewind(app: &mut App, conversation_id: AIConversationId, from: AIAgentExchang
             history.truncate_conversation_from_exchange(conversation_id, from, ctx)
         })
         .expect("the conversation rewinds");
+}
+
+/// As in the server's own `/compact`, the exchange that wrote a summary asks nothing and so belongs to
+/// the turn before it, whose end moves to it. The usage panel that a turn's last exchange offers is
+/// the only thing drawn from that, and it needs an account billed by cost, which a user who is
+/// logged out has not.
+#[test]
+fn a_compact_exchange_ends_the_turn_before_it_and_no_panel_shows_turns() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let harness = logged_out_pane(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        first_turn(&mut app, &harness, conversation_id).await;
+        compact_turn(&mut app, &harness, conversation_id, "req-2").await;
+
+        let exchanges = exchange_ids(&app, conversation_id);
+        with_conversation(&app, conversation_id, |conversation| {
+            assert_eq!(conversation.turn_exchange_ids(exchanges[0]), exchanges);
+            assert!(conversation.is_last_exchange_in_turn(exchanges[1]));
+        });
+        app.read(|ctx| {
+            assert_eq!(
+                UserWorkspaces::as_ref(ctx).charge_unit(),
+                ChargeUnit::Credits
+            );
+        });
+    });
 }
 
 /// Rewinding removes a summary together with the exchange that wrote it: a `/compact` exchange and a

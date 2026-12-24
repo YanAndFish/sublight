@@ -1,6 +1,7 @@
 //! Glue between the Agent request path and the in-process harness (`sublight_harness`).
 
 pub(crate) mod auto_compact;
+pub(crate) mod context_usage;
 pub(crate) mod context_window;
 pub mod engine;
 mod splitter;
