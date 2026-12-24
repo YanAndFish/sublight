@@ -12,17 +12,18 @@ use warp_multi_agent_api as api;
 use super::{Walk, alternate, outcome};
 use crate::chat_completions::wire::ChatMessage;
 use crate::command_session::CommandSession;
+use crate::prompt;
 use crate::server_data::{Cli, CliMode, ServerData};
 use crate::tools::cli::{self, CommandState, Timers};
 
 /// The subagent's model input: the system message, then a user message with its task and the
-/// command, then the subtask in order. The user's prompts are user messages, a question that
-/// opened the subtask among them; the subagent's text, reasoning and calls are assistant messages,
-/// each call followed by a `tool` message with the text of its first result. The reads the harness
-/// sent are no calls: the latest of those that came back since the subagent's last output shows
-/// the command's state in a user message before its next output, or before the model is called;
-/// with none before its first output, the snapshot that opened the subtask does. Adjacent user
-/// messages join, and so do adjacent assistant ones.
+/// command, then the subtask in order. The user's prompts are user messages, with what the user
+/// attached to them, a question that opened the subtask among them; the subagent's text, reasoning
+/// and calls are assistant messages, each call followed by a `tool` message with the text of its
+/// first result. The reads the harness sent are no calls: the latest of those that came back since
+/// the subagent's last output shows the command's state in a user message before its next output,
+/// or before the model is called; with none before its first output, the snapshot that opened the
+/// subtask does. Adjacent user messages join, and so do adjacent assistant ones.
 ///
 /// Times come from the stored messages and the subtask's marker, so a later request's input repeats
 /// an earlier one's and a restored conversation rebuilds the same input.
@@ -83,7 +84,12 @@ pub(crate) fn subagent_messages(
             spoke = true;
         }
         match kind {
-            Kind::UserQuery(query) => walk.user(query.query.clone().into()),
+            Kind::UserQuery(query) => {
+                let said = prompt::subagent_query_message(query);
+                if said.has_images() || !said.text().trim().is_empty() {
+                    walk.user(said);
+                }
+            }
             Kind::AgentOutput(output) if output.text.is_empty() => {}
             Kind::AgentOutput(output) => walk.output(message, &output.text),
             Kind::AgentReasoning(reasoning) => walk.reasoning(message, &reasoning.reasoning),
@@ -226,6 +232,7 @@ impl<'a> Timeline<'a> {
     /// since the earliest snapshot of the unbroken run of snapshots, ending at this one, that show
     /// the same output. Nothing when the run is this snapshot alone: between two looks, the output
     /// may have changed at any time.
+    /// Snapshots that one request brought are one look, whatever their order.
     fn timers(&self, at: &api::Message, cli: &Cli) -> Timers {
         let time = |message: &api::Message| SystemTime::try_from(message.timestamp?).ok();
         let started = SystemTime::UNIX_EPOCH + Duration::from_millis(cli.started_ms);
@@ -235,9 +242,18 @@ impl<'a> Timeline<'a> {
             .position(|(message, _)| ptr::eq(*message, at))
             .and_then(|index| {
                 let screen = &self.points[index].1;
+                let same_look = |message: &api::Message| message.request_id == at.request_id;
+                if self
+                    .points
+                    .iter()
+                    .any(|(message, shown)| same_look(message) && shown != screen)
+                {
+                    return None;
+                }
                 let since = self.points[..index]
                     .iter()
                     .rev()
+                    .skip_while(|(message, _)| same_look(message))
                     .take_while(|(_, earlier)| earlier == screen)
                     .last()?
                     .0;
