@@ -1,6 +1,7 @@
-//! The "Use Agent" footer offline: it gives back a command the harness monitored and the user took
-//! over, and offers nothing else.
+//! The "Use Agent" footer offline: where the harness answers, it gives back a command the harness
+//! monitored and the user took over, and offers the agent for a command the user started.
 
+use settings::Setting as _;
 use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
 use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
@@ -11,12 +12,15 @@ use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
 use crate::ai::agent::task::TaskId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::block::cli_controller::UserTakeOverReason;
+use crate::ai::native_harness::engine::AgentEngine;
+use crate::settings::AISettings;
 use crate::terminal::TerminalView;
 use crate::terminal::model::ansi::{
     BootstrappedValue, CommandFinishedValue, CompletionMetadata, Handler as _, InitShellValue,
     PrecmdValue, PromptMetadata,
 };
 use crate::terminal::view::TerminalAction;
+use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A token the harness gives the conversations it answers.
@@ -122,8 +126,21 @@ fn pane_running_a_command_of_the_user(app: &mut App) -> ViewHandle<TerminalView>
 /// Whether the footer may show below the command `pane` runs.
 fn offers_footer(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
     pane.read(app, |view, ctx| {
-        offers_use_agent_footer(view.model.lock().block_list().active_block(), ctx)
+        offers_use_agent_footer(
+            view.model.lock().block_list().active_block(),
+            pane.id(),
+            ctx,
+        )
     })
+}
+
+fn set_engine(app: &mut App, engine: AgentEngine) {
+    AISettings::handle(&*app).update(app, |settings, ctx| {
+        settings
+            .agent_engine
+            .set_value(engine, ctx)
+            .expect("the setting is written");
+    });
 }
 
 #[test]
@@ -139,13 +156,18 @@ fn offline_the_footer_gives_back_a_command_the_harness_monitored_but_not_the_ext
     })
 }
 
+/// A pane with no conversation is judged by the engine setting, which answers its next prompt.
 #[test]
-fn offline_the_footer_offers_no_agent_for_a_command_the_user_started() {
+fn offline_the_footer_offers_the_agent_for_a_command_the_user_started_only_where_the_harness_answers()
+ {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         initialize_app_for_terminal_view(&mut app);
         let pane = pane_running_a_command_of_the_user(&mut app);
 
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(offers_footer(&app, &pane));
+        set_engine(&mut app, AgentEngine::ExternalAgent);
         assert!(!offers_footer(&app, &pane));
     })
 }
@@ -175,22 +197,34 @@ fn press_use_agent(app: &mut App, pane: &ViewHandle<TerminalView>) {
     });
 }
 
+/// Whether the pane's agent was brought into the command the user started: the command's block says
+/// so, and the agent view is open for the question.
+fn agent_brought_in(app: &App, pane: &ViewHandle<TerminalView>) -> (bool, bool) {
+    pane.read(app, |view, ctx| {
+        let model = view.model.lock();
+        (
+            model.block_list().active_block().is_agent_tagged_in(),
+            view.agent_view_controller().as_ref(ctx).is_active(),
+        )
+    })
+}
+
 #[test]
-fn offline_the_shortcut_brings_no_agent_into_a_command_whose_footer_does_not_show() {
+fn offline_the_shortcut_brings_the_agent_into_a_command_of_the_user_only_where_the_harness_answers()
+{
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
         let _agent_view = FeatureFlag::AgentView.override_enabled(true);
         initialize_app_for_terminal_view(&mut app);
         let pane = pane_running_a_command_of_the_user(&mut app);
-        assert!(!offers_footer(&app, &pane));
 
+        set_engine(&mut app, AgentEngine::ExternalAgent);
         press_use_agent(&mut app, &pane);
+        assert_eq!(agent_brought_in(&app, &pane), (false, false));
 
-        pane.read(&app, |view, ctx| {
-            let model = view.model.lock();
-            assert!(!model.block_list().active_block().is_agent_tagged_in());
-            assert!(!view.agent_view_controller().as_ref(ctx).is_active());
-        });
+        set_engine(&mut app, AgentEngine::DirectModel);
+        press_use_agent(&mut app, &pane);
+        assert_eq!(agent_brought_in(&app, &pane), (true, true));
     })
 }
 
@@ -207,5 +241,39 @@ fn offline_the_shortcut_gives_no_command_back_to_the_external_agent() {
             let model = view.model.lock();
             assert!(!model.block_list().active_block().is_agent_in_control());
         });
+    })
+}
+
+/// Whether the footer is in the block list of `pane`, the only pane of its window.
+fn shows_footer(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
+    let window_id = app.read(|ctx| pane.window_id(ctx));
+    let footers = app
+        .views_of_type::<UseAgentToolbar>(window_id)
+        .unwrap_or_default();
+    pane.read(app, |view, _| {
+        let model = view.model.lock();
+        footers.iter().any(|footer| {
+            model
+                .block_list()
+                .rich_content_row_range(footer.id())
+                .is_some()
+        })
+    })
+}
+
+#[test]
+fn offline_the_footer_follows_the_engine_setting_while_a_command_of_the_user_runs() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = pane_running_a_command_of_the_user(&mut app);
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(!shows_footer(&app, &pane));
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        assert!(shows_footer(&app, &pane));
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        assert!(!shows_footer(&app, &pane));
     })
 }

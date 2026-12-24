@@ -20,7 +20,7 @@ fn waiting_on(arguments: &str, later: Vec<Canned>) -> (Harness, Store, String, D
     (harness, store, read, delay)
 }
 
-fn waiting(later: Vec<Canned>) -> (Harness, Store, String) {
+pub(super) fn waiting(later: Vec<Canned>) -> (Harness, Store, String) {
     let (harness, store, read, _) = waiting_on(RUN_ARGS, later);
     (harness, store, read)
 }
@@ -44,7 +44,7 @@ fn handed_over(later: Vec<Canned>) -> (Harness, Store, String) {
     (harness, store, hand_over_id)
 }
 
-fn resume(harness: &Harness, store: &mut Store) -> Vec<api::ResponseEvent> {
+pub(super) fn resume(harness: &Harness, store: &mut Store) -> Vec<api::ResponseEvent> {
     let events = harness.run(with_commands(store.request(resume_input())));
     store.apply(&events);
     events
@@ -61,7 +61,7 @@ fn refused(harness: &Harness, store: &mut Store, items: Vec<UserInputKind>) {
     store.apply(&events);
 }
 
-const AT_ONCE: Delay = Delay::Duration(prost_types::Duration {
+pub(super) const AT_ONCE: Delay = Delay::Duration(prost_types::Duration {
     seconds: 0,
     nanos: 0,
 });

@@ -34,9 +34,14 @@ pub(crate) enum StreamObservation {
         finished_duration: Option<Duration>,
     },
     /// A message of another kind started, which ends any text message before it.
-    OtherMessage { message_id: String },
+    OtherMessage {
+        message_id: String,
+    },
     /// Messages after this point belong to a conversation created by the split.
     ConversationSplit,
+    BeginTransaction,
+    CommitTransaction,
+    RollbackTransaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +67,15 @@ struct StreamingText {
     text: String,
 }
 
+/// A transaction the stream has begun and not yet committed or rolled back.
+#[derive(Debug)]
+struct Transaction {
+    /// Messages already streaming when it began, which a rollback leaves alone.
+    earlier: HashSet<String>,
+    /// Completions of the messages it began, held until it commits.
+    held: Vec<CompletedMessage>,
+}
+
 #[derive(Debug, Default)]
 struct StreamState {
     conversation_id: Option<AIConversationId>,
@@ -70,18 +84,30 @@ struct StreamState {
     partial_reasoning: HashMap<String, String>,
     emitted_text: HashSet<String>,
     emitted_reasoning: HashSet<String>,
+    transaction: Option<Transaction>,
 }
 
 impl StreamState {
+    /// A message the open transaction began is held, since a rollback would withdraw it.
+    fn complete(&mut self, message: CompletedMessage, completed: &mut Vec<CompletedMessage>) {
+        match &mut self.transaction {
+            Some(transaction) if !transaction.earlier.contains(&message.message_id) => {
+                transaction.held.push(message)
+            }
+            Some(_) | None => completed.push(message),
+        }
+    }
+
     fn complete_current_text(&mut self, completed: &mut Vec<CompletedMessage>) {
         if let Some(StreamingText { message_id, text }) = self.current_text.take() {
             self.emitted_text.insert(message_id.clone());
-            completed.push(CompletedMessage {
+            let message = CompletedMessage {
                 conversation_id: self.conversation_id,
                 kind: CompletedKind::Text,
                 message_id,
                 text,
-            });
+            };
+            self.complete(message, completed);
         }
     }
 
@@ -130,14 +156,15 @@ impl StreamState {
                         .remove(&message_id)
                         .unwrap_or_default();
                     self.emitted_reasoning.insert(message_id.clone());
-                    completed.push(CompletedMessage {
+                    let message = CompletedMessage {
                         conversation_id: self.conversation_id,
                         kind: CompletedKind::Reasoning {
                             duration: Some(duration),
                         },
                         message_id,
                         text,
-                    });
+                    };
+                    self.complete(message, completed);
                 }
             }
             StreamObservation::OtherMessage { message_id } => {
@@ -152,6 +179,31 @@ impl StreamState {
             StreamObservation::ConversationSplit => {
                 self.complete_current_text(completed);
                 self.conversation_id = None;
+            }
+            // Like the conversation, a nested begin changes nothing.
+            StreamObservation::BeginTransaction => {
+                self.transaction.get_or_insert_with(|| Transaction {
+                    earlier: self
+                        .current_text
+                        .iter()
+                        .map(|text| &text.message_id)
+                        .chain(self.partial_reasoning.keys())
+                        .cloned()
+                        .collect(),
+                    held: Vec::new(),
+                });
+            }
+            StreamObservation::CommitTransaction => {
+                if let Some(transaction) = self.transaction.take() {
+                    completed.extend(transaction.held);
+                }
+            }
+            StreamObservation::RollbackTransaction => {
+                if let Some(Transaction { earlier, .. }) = self.transaction.take() {
+                    self.current_text
+                        .take_if(|text| !earlier.contains(&text.message_id));
+                    self.partial_reasoning.retain(|id, _| earlier.contains(id));
+                }
             }
         }
     }
@@ -194,6 +246,8 @@ impl StreamObserverState {
             return Vec::new();
         };
         let mut completed = Vec::new();
+        // The client commits a transaction the stream leaves open.
+        state.apply(StreamObservation::CommitTransaction, &mut completed);
         if !cancelled {
             state.complete_current_text(&mut completed);
         }
@@ -288,14 +342,16 @@ pub(crate) fn collect_observations(
                 }
             }
             Some(Action::StartNewConversation(_)) => out.push(StreamObservation::ConversationSplit),
+            Some(Action::BeginTransaction(_)) => out.push(StreamObservation::BeginTransaction),
+            Some(Action::CommitTransaction(_)) => out.push(StreamObservation::CommitTransaction),
+            Some(Action::RollbackTransaction(_)) => {
+                out.push(StreamObservation::RollbackTransaction)
+            }
             Some(
                 Action::CreateTask(_)
                 | Action::ShowSuggestions(_)
                 | Action::UpdateTaskSummary(_)
                 | Action::UpdateTaskDescription(_)
-                | Action::BeginTransaction(_)
-                | Action::CommitTransaction(_)
-                | Action::RollbackTransaction(_)
                 | Action::UpdateTaskServerData(_)
                 | Action::MoveMessagesToNewTask(_),
             )

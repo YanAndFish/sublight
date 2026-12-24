@@ -4,6 +4,7 @@
 use std::mem;
 use std::sync::Arc;
 
+use api::attachment::Value as AttachmentValue;
 use api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
     CreateTask, RollbackTransaction, UpdateTaskMessage,
@@ -25,16 +26,17 @@ use warp_multi_agent_api as api;
 use crate::cards::{Card, CardAction};
 use crate::chat_completions::client::Delta;
 use crate::chat_completions::wire::Usage;
-use crate::command_session::{CommandSession, Payload};
+use crate::command_session::{ASKED_ABOUT, CommandSession, Payload};
 use crate::server_data::{ModelCall, ServerData};
 use crate::tool_results::Unanswered;
-use crate::turn::NewInput;
+use crate::turn::{CommandQuestion, NewInput};
 use crate::wait::Hop;
 use crate::{Clock, IdSource};
 
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
 const REASONING_TEXT_PATH: &str = "agent_reasoning.reasoning";
 const REASONING_DURATION_PATH: &str = "agent_reasoning.finished_duration";
+const SERVER_DATA_PATH: &str = "server_message_data";
 
 pub(crate) enum Finish {
     Done,
@@ -169,7 +171,8 @@ impl Stamp {
 }
 
 /// The messages that record the new inputs, each sharing the request's input context. Only the last
-/// query keeps the context's images.
+/// query keeps the context's images. A question about a command holds the command as the client
+/// saw it among its attachments, under [`ASKED_ABOUT`].
 pub(crate) fn written_back(
     items: Vec<NewInput>,
     context: Option<&api::InputContext>,
@@ -177,40 +180,71 @@ pub(crate) fn written_back(
 ) -> Vec<api::Message> {
     let last_query = items
         .iter()
-        .rposition(|item| matches!(item, NewInput::UserQuery(_)));
+        .rposition(|item| matches!(item, NewInput::UserQuery(_) | NewInput::CommandQuestion(_)));
     items
         .into_iter()
         .enumerate()
-        .map(|(index, item)| match item {
-            NewInput::UserQuery(query) => {
-                let query = *query;
-                stamp.message(Kind::UserQuery(api::message::UserQuery {
-                    query: query.query,
-                    context: context.map(|context| {
-                        if Some(index) == last_query {
-                            query_context(context)
-                        } else {
-                            without_images(context)
-                        }
-                    }),
-                    referenced_attachments: query.referenced_attachments,
-                    mode: query.mode,
-                    intended_agent: query.intended_agent,
-                    origin: query.origin,
-                    author: query.author,
-                    source_message: query.source_message,
-                }))
+        .map(|(index, item)| {
+            let stored_context = || {
+                context.map(|context| {
+                    if Some(index) == last_query {
+                        query_context(context)
+                    } else {
+                        without_images(context)
+                    }
+                })
+            };
+            match item {
+                NewInput::UserQuery(query) => {
+                    stamp.message(Kind::UserQuery(user_query(*query, stored_context())))
+                }
+                NewInput::CommandQuestion(question) => {
+                    let CommandQuestion {
+                        mut query,
+                        command,
+                        snapshot,
+                        ..
+                    } = *question;
+                    query.referenced_attachments.insert(
+                        ASKED_ABOUT.to_owned(),
+                        api::Attachment {
+                            value: Some(AttachmentValue::RunningShellCommand(
+                                api::RunningShellCommand {
+                                    command,
+                                    snapshot: Some(snapshot),
+                                },
+                            )),
+                        },
+                    );
+                    stamp.message(Kind::UserQuery(user_query(query, stored_context())))
+                }
+                NewInput::ToolCallResult {
+                    tool_call_id,
+                    result,
+                } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
+                    tool_call_id,
+                    context: context.map(without_images),
+                    result: Some(*result),
+                })),
             }
-            NewInput::ToolCallResult {
-                tool_call_id,
-                result,
-            } => stamp.message(Kind::ToolCallResult(api::message::ToolCallResult {
-                tool_call_id,
-                context: context.map(without_images),
-                result: Some(*result),
-            })),
         })
         .collect()
+}
+
+fn user_query(
+    query: api::request::input::UserQuery,
+    context: Option<api::InputContext>,
+) -> api::message::UserQuery {
+    api::message::UserQuery {
+        query: query.query,
+        context,
+        referenced_attachments: query.referenced_attachments,
+        mode: query.mode,
+        intended_agent: query.intended_agent,
+        origin: query.origin,
+        author: query.author,
+        source_message: query.source_message,
+    }
 }
 
 /// `context` with each image stored as its bytes: the client sends an image as its base64 text, and
@@ -422,6 +456,35 @@ impl OutputWriter {
             actions.push(Action::CommitTransaction(CommitTransaction {}));
         }
         actions
+    }
+
+    /// [`commit`](Self::commit) for the round that ends the answer to a question, which its text
+    /// records.
+    pub(crate) fn commit_answer(&mut self) -> Vec<Action> {
+        let mark = match &self.open {
+            Some(OpenMessage {
+                id,
+                kind: OpenKind::Text,
+            }) => Some(Action::UpdateTaskMessage(UpdateTaskMessage {
+                task_id: self.stamp.task_id.clone(),
+                message: Some(api::Message {
+                    id: id.clone(),
+                    server_message_data: ServerData {
+                        answered: true,
+                        ..Default::default()
+                    }
+                    .encode(),
+                    ..Default::default()
+                }),
+                mask: Some(mask(SERVER_DATA_PATH)),
+            })),
+            Some(OpenMessage {
+                kind: OpenKind::Reasoning { .. },
+                ..
+            })
+            | None => None,
+        };
+        mark.into_iter().chain(self.commit()).collect()
     }
 
     /// Takes the round written so far out of the task and ends it.

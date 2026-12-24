@@ -23,7 +23,7 @@ fn runs_the_command(arguments: &str) -> Vec<u8> {
 /// A pane whose agent runs on the harness, against a model endpoint on loopback that answers its
 /// calls with `script` in order.
 struct HarnessPane {
-    _endpoint: mockito::ServerGuard,
+    endpoint: mockito::ServerGuard,
     _chat: mockito::Mock,
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     answers_held: Arc<AtomicBool>,
@@ -42,6 +42,13 @@ impl Drop for HeldAnswers {
 
 impl HarnessPane {
     fn new(app: &mut App, script: Vec<Vec<u8>>) -> Self {
+        let pane = Self::without_endpoint(app, script);
+        pane.use_endpoint(app);
+        pane
+    }
+
+    /// As [`Self::new`], with no model endpoint configured until [`Self::use_endpoint`].
+    fn without_endpoint(app: &mut App, script: Vec<Vec<u8>>) -> Self {
         let mut endpoint = mockito::Server::new();
         let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = bodies.clone();
@@ -66,7 +73,6 @@ impl HarnessPane {
             })
             .create();
         let harness = logged_out_pane(app);
-        use_local_endpoint(app, &harness, &endpoint.url());
         let persistence = PersistenceLog::install(app);
         register_recording_controller(app);
         // Once the command ends, the shell reports a working directory, and a request from a
@@ -75,13 +81,18 @@ impl HarnessPane {
             app.add_singleton_model(|_| ProjectContextModel::default());
         }
         Self {
-            _endpoint: endpoint,
+            endpoint,
             _chat: chat,
             bodies,
             answers_held,
             harness,
             persistence,
         }
+    }
+
+    /// Points the pane's agent at the scripted endpoint.
+    fn use_endpoint(&self, app: &mut App) {
+        use_local_endpoint(app, &self.harness, &self.endpoint.url());
     }
 
     fn hold_answers(&self) -> HeldAnswers {

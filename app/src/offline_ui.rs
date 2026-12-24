@@ -74,7 +74,6 @@ const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
 /// Enable descriptions of the command palette toggles that do not start with "Enable ".
 const HIDDEN_TOGGLE_DESCRIPTIONS: &[&str] = &[
     "Show Agent changelog in new agent conversation view",
-    "Show \"Use Agent\" footer",
     "Allow auto-approve to bypass command denylist",
 ];
 
@@ -576,6 +575,15 @@ pub fn offers_attachments(terminal_view_id: EntityId, app: &AppContext) -> bool 
             .is_some()
 }
 
+/// Whether asking the agent about a block or a selection in the pane `terminal_view_id` switches
+/// its input to agent mode where the input is locked to the shell, so that Enter sends the next
+/// prompt to the agent with what was attached. The input is left unlocked, since a locked agent
+/// input is refused outside the agent view; with autodetection off it stays in agent mode until
+/// the prompt is sent or Esc is pressed. The external agent takes no attached context.
+pub fn ask_switches_input_to_agent(terminal_view_id: EntityId, app: &AppContext) -> bool {
+    is_offline() && !agent_takes_text_only(Some(terminal_view_id), app)
+}
+
 /// Clears the images and files staged in the input of the pane `terminal_view_id` whenever the
 /// pane stops [offering attachments](offers_attachments), and says so in a toast. Otherwise they
 /// would stay in the input and be dropped from the next prompt without a word.
@@ -651,28 +659,40 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
     })
 }
 
-/// Whether the "Use Agent" footer may show below the pane's active `block`. Offline it shows only
-/// while the user holds a command the harness monitored, to give it back: its button resumes the
-/// command's conversation, which the harness answers from the command's subtask. Its offer to bring
-/// the agent into a command the user started sends a question the harness does not answer, and the
-/// external agent never monitors a command.
-pub fn offers_use_agent_footer(block: &Block, app: &AppContext) -> bool {
-    !is_offline()
-        || (block.is_eligible_for_agent_handoff()
-            && block
-                .ai_conversation_id()
-                .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
-                .is_some_and(|conversation| {
-                    engine_for_conversation(conversation, app) == AgentEngine::DirectModel
-                }))
+/// Whether the "Use Agent" footer may show below the active `block` of the pane `terminal_view_id`.
+/// Offline it shows where the harness answers: while the user holds a command the harness
+/// monitored, to give it back to the command's conversation, and below a command the user started,
+/// to ask the agent that answers the pane's next prompt about it. The external agent neither
+/// monitors a command nor answers questions about one.
+pub fn offers_use_agent_footer(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    if !is_offline() {
+        return true;
+    }
+    if block.is_eligible_for_agent_handoff() {
+        return block
+            .ai_conversation_id()
+            .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
+            .is_some_and(|conversation| {
+                engine_for_conversation(conversation, app) == AgentEngine::DirectModel
+            });
+    }
+    engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
 }
 
 /// Whether the agent may not be brought into the command the pane's active `block` runs, by giving
 /// the command back or by asking about it: wherever the "Use Agent" footer that offers it does not
 /// show.
-pub fn refuses_agent_for_running_command(block: &Block, app: &AppContext) -> bool {
+pub fn refuses_agent_for_running_command(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
     (block.is_eligible_for_agent_handoff() || block.is_eligible_to_tag_in_agent())
-        && !offers_use_agent_footer(block, app)
+        && !offers_use_agent_footer(block, terminal_view_id, app)
 }
 
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
@@ -812,6 +832,10 @@ mod profiles_tests;
 #[cfg(test)]
 #[path = "offline_ui_footer_tests.rs"]
 mod footer_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_ask_tests.rs"]
+mod ask_tests;
 
 #[cfg(test)]
 #[path = "offline_ui_test_util.rs"]

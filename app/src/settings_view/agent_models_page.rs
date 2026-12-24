@@ -4,9 +4,10 @@ use ai::api_keys::{
     ApiKeyManager, ApiKeyManagerEvent, CustomEndpoint, CustomEndpointId, CustomEndpointParams,
     custom_endpoint_allows_empty_key,
 };
-use settings::Setting as _;
+use settings::{Setting as _, ToggleableSetting as _};
 use strum::IntoEnumIterator as _;
 use url::Url;
+use warp_core::features::FeatureFlag;
 use warp_core::offline::is_offline;
 use warp_core::ui::theme::color::internal_colors;
 use warp_errors::report_if_error;
@@ -17,11 +18,13 @@ use warpui::elements::{
 use warpui::fonts::{Properties, Weight};
 use warpui::keymap::{ContextPredicate, FixedBinding, Keystroke};
 use warpui::ui_components::components::{Coords, UiComponentStyles};
+use warpui::ui_components::switch::SwitchStateHandle;
 use warpui::{
     Action, AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext,
     ViewHandle, id,
 };
 
+use super::ai_shared::render_ai_feature_switch;
 use super::custom_inference_modal::{
     CustomEndpointModal, CustomEndpointModalEvent, CustomEndpointModalViewState,
 };
@@ -104,6 +107,7 @@ pub enum AgentModelsPageAction {
     SetEngine(AgentEngine),
     OpenAddEndpointModal,
     OpenEditEndpointModal(usize),
+    ToggleAgentPromptAutodetection,
 }
 
 pub enum AgentModelsPageEvent {
@@ -150,6 +154,13 @@ impl AgentModelsPageView {
         ctx.subscribe_to_model(&AISettings::handle(ctx), |me, _, event, ctx| {
             if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
                 select_current_engine(&me.engine_dropdown, ctx);
+                ctx.notify();
+            }
+            if matches!(
+                event,
+                AISettingsChangedEvent::NLDInTerminalEnabled { .. }
+                    | AISettingsChangedEvent::IsAnyAIEnabled { .. }
+            ) {
                 ctx.notify();
             }
         });
@@ -215,8 +226,12 @@ impl AgentModelsPageView {
             me.handle_remove_dialog_event(event, ctx);
         });
 
-        let widgets: Vec<Box<dyn SettingsWidget<View = Self>>> =
+        let mut widgets: Vec<Box<dyn SettingsWidget<View = Self>>> =
             vec![Box::new(EngineWidget), Box::new(EndpointsWidget)];
+        // The setting decides the terminal input only alongside the agent view.
+        if FeatureFlag::AgentView.is_enabled() {
+            widgets.push(Box::new(AgentPromptAutodetectionWidget::default()));
+        }
         let mut me = Self {
             page: PageType::new_uncategorized(widgets, Some(PageTitle::new(PAGE_TITLE))),
             engine_dropdown,
@@ -469,6 +484,15 @@ impl TypedActionView for AgentModelsPageView {
             AgentModelsPageAction::OpenEditEndpointModal(index) => {
                 self.open_endpoint_modal(Some(*index), ctx)
             }
+            AgentModelsPageAction::ToggleAgentPromptAutodetection => {
+                AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(
+                        settings
+                            .nld_in_terminal_enabled_internal
+                            .toggle_and_save_value(ctx)
+                    );
+                });
+            }
         }
     }
 }
@@ -602,6 +626,48 @@ impl SettingsWidget for EndpointsWidget {
                 .finish(),
         );
         column.finish()
+    }
+}
+
+#[derive(Default)]
+struct AgentPromptAutodetectionWidget {
+    toggle: SwitchStateHandle,
+}
+
+impl SettingsWidget for AgentPromptAutodetectionWidget {
+    type View = AgentModelsPageView;
+
+    fn search_terms(&self) -> &str {
+        "autodetect agent prompts terminal input natural language detection autodetection"
+    }
+
+    fn render(
+        &self,
+        _view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ai_settings = AISettings::as_ref(app);
+        let is_toggleable = ai_settings.is_any_ai_enabled(app);
+        render_body_item::<AgentModelsPageAction>(
+            "Autodetect agent prompts in terminal input".into(),
+            None,
+            LocalOnlyIconState::Hidden,
+            is_toggleable.into(),
+            appearance,
+            render_ai_feature_switch(
+                self.toggle.clone(),
+                ai_settings.is_nld_in_terminal_enabled(app),
+                is_toggleable,
+                AgentModelsPageAction::ToggleAgentPromptAutodetection,
+                app,
+            ),
+            Some(
+                "Text typed in the terminal that reads as a prompt goes to the agent instead of \
+                 running as a command."
+                    .to_owned(),
+            ),
+        )
     }
 }
 

@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use ai::hooks::test_util::{test_binding, test_source_id};
 use ai::hooks::{HookBoundary, HookPayload};
+use prost_types::FieldMask;
 use warp_multi_agent_api::client_action::{
-    AddMessagesToTask, AppendToMessageContent, UpdateTaskMessage,
+    AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
+    RollbackTransaction, UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::tool_call::{Server, Tool};
 use warp_multi_agent_api::message::{AgentOutput, AgentReasoning, ToolCall};
@@ -11,8 +13,11 @@ use warp_multi_agent_api::response_event;
 use warpui::App;
 
 use super::*;
+use crate::ai::agent::CancellationReason;
+use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::hooks::test_utils::{
-    controller_harness, hook_test_app, root_task_id, settle, stream_init_event, text_message,
+    controller_harness, create_task_with_messages, done_event, hook_test_app,
+    let_background_work_settle, root_task_id, settle, stream_init_event, text_message,
 };
 use crate::server::server_api::AIApiError;
 
@@ -586,5 +591,313 @@ fn collect_observations_reads_text_reasoning_and_splits_from_client_actions() {
             HashSet::from(["text:t1:Hi".to_owned(), "reasoning:r1:hm".to_owned()])
         );
         assert!(encoded.iter().all(|e| e.conversation_id == conversation_id));
+    });
+}
+
+fn begin() -> Action {
+    Action::BeginTransaction(BeginTransaction {})
+}
+
+fn commit() -> Action {
+    Action::CommitTransaction(CommitTransaction {})
+}
+
+fn rollback() -> Action {
+    Action::RollbackTransaction(RollbackTransaction {})
+}
+
+fn add(task_id: &str, messages: Vec<api::Message>) -> Action {
+    Action::AddMessagesToTask(AddMessagesToTask {
+        task_id: task_id.to_owned(),
+        messages,
+    })
+}
+
+fn output(task_id: &str, id: &str, text: &str) -> api::Message {
+    api::Message {
+        id: id.to_owned(),
+        ..text_message(task_id, text)
+    }
+}
+
+/// A reasoning message that arrives already finished, after a second of thought.
+fn finished_reasoning(task_id: &str, id: &str, text: &str) -> api::Message {
+    api::Message {
+        message: Some(Message::AgentReasoning(AgentReasoning {
+            reasoning: text.to_owned(),
+            finished_duration: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+        })),
+        ..output(task_id, id, "")
+    }
+}
+
+fn append_text(task_id: &str, id: &str, text: &str) -> Action {
+    Action::AppendToMessageContent(AppendToMessageContent {
+        task_id: task_id.to_owned(),
+        message: Some(output(task_id, id, text)),
+        mask: Some(FieldMask {
+            paths: vec!["agent_output.text".to_owned()],
+        }),
+    })
+}
+
+enum StreamEnd {
+    Finished,
+    Cancelled,
+}
+
+/// Streams the batches `batches` builds for the root task into a new conversation whose
+/// completion hooks are bound, ends the stream, and checks the completions the hooks saw against
+/// `expected`, as `kind:message_id:text` in any order, since detached dispatches finish in any
+/// order. Returns the conversation.
+async fn assert_completions_reported(
+    app: &mut App,
+    batches: impl FnOnce(&str) -> Vec<Vec<Action>>,
+    end: StreamEnd,
+    expected: &[&str],
+) -> AIConversationId {
+    let harness = controller_harness(app);
+    let source = test_source_id("s");
+    app.update(|ctx| {
+        harness.hooks.install_bindings(
+            vec![
+                test_binding(source.clone(), HookBoundary::ResponseComplete, 0, None),
+                test_binding(source.clone(), HookBoundary::ReasoningComplete, 0, None),
+            ],
+            ctx,
+        )
+    });
+    let (conversation_id, stream) = harness.mock_stream(app);
+    let task_id = root_task_id(app, conversation_id);
+    stream.update(app, |stream, ctx| {
+        stream.emit_response_event_for_test(stream_init_event(), ctx);
+        stream.emit_response_event_for_test(create_task_with_messages(&task_id, Vec::new()), ctx);
+        for actions in batches(&task_id) {
+            stream.emit_response_event_for_test(
+                api::ResponseEvent {
+                    r#type: Some(response_event::Type::ClientActions(
+                        response_event::ClientActions {
+                            actions: actions
+                                .into_iter()
+                                .map(|action| api::ClientAction {
+                                    action: Some(action),
+                                })
+                                .collect(),
+                        },
+                    )),
+                },
+                ctx,
+            );
+        }
+    });
+    match end {
+        StreamEnd::Finished => stream.update(app, |stream, ctx| {
+            stream.emit_response_event_for_test(done_event(), ctx);
+            stream.emit_after_stream_finished_for_test(ctx);
+        }),
+        StreamEnd::Cancelled => harness.update_controller(app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        }),
+    }
+    settle(app, |_| {
+        harness.hooks.adapter.encoded_count() >= expected.len()
+    })
+    .await;
+    let_background_work_settle(app).await;
+
+    let envelopes = harness.hooks.adapter.encoded_envelopes();
+    assert!(
+        envelopes
+            .iter()
+            .all(|e| e.conversation_id == conversation_id)
+    );
+    let mut reported = envelopes
+        .iter()
+        .map(|envelope| match &envelope.payload {
+            HookPayload::ResponseComplete { message_id, text } => {
+                format!("response:{message_id}:{text}")
+            }
+            HookPayload::ReasoningComplete {
+                message_id,
+                text,
+                duration,
+            } => format!("reasoning:{message_id}:{text}:{duration:?}"),
+            HookPayload::SessionStart { .. }
+            | HookPayload::PromptSubmit { .. }
+            | HookPayload::ToolPre { .. }
+            | HookPayload::ToolResult { .. }
+            | HookPayload::ToolFailure { .. }
+            | HookPayload::SubagentStart { .. }
+            | HookPayload::TurnStop { .. } => "other".to_owned(),
+        })
+        .collect::<Vec<_>>();
+    reported.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(reported, expected);
+    conversation_id
+}
+
+/// The native harness withdraws a turn whose command it will not send and asks the model again.
+#[test]
+fn a_withdrawn_turn_is_not_reported_and_its_retry_is() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![begin(), add(task, vec![output(task, "out-1", "WITHDRAWN")])],
+                    vec![append_text(task, "out-1", " text")],
+                    vec![rollback(), add(task, Vec::new())],
+                    vec![
+                        begin(),
+                        add(task, vec![output(task, "out-2", "Retry text")]),
+                    ],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Finished,
+            &["response:out-2:Retry text"],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn a_withdrawn_turn_reports_neither_its_finished_reasoning_nor_its_text() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![
+                        begin(),
+                        add(task, vec![finished_reasoning(task, "think-1", "WITHDRAWN")]),
+                    ],
+                    vec![add(task, vec![output(task, "out-1", "WITHDRAWN text")])],
+                    vec![rollback(), add(task, Vec::new())],
+                    vec![
+                        begin(),
+                        add(task, vec![output(task, "out-2", "Retry text")]),
+                    ],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Finished,
+            &["response:out-2:Retry text"],
+        )
+        .await;
+    });
+}
+
+/// The turn that reaches the harness's limit is withdrawn and the stream ends with nothing after
+/// it.
+#[test]
+fn a_withdrawn_last_turn_is_not_reported_when_the_stream_ends() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![
+                        begin(),
+                        add(task, vec![finished_reasoning(task, "think-1", "Plan")]),
+                    ],
+                    vec![commit()],
+                    vec![begin(), add(task, vec![output(task, "out-2", "WITHDRAWN")])],
+                    vec![rollback(), add(task, Vec::new())],
+                ]
+            },
+            StreamEnd::Finished,
+            &["reasoning:think-1:Plan:Some(1s)"],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn a_committed_turn_reports_its_reasoning_and_text() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![
+                        begin(),
+                        add(task, vec![finished_reasoning(task, "think-1", "Plan")]),
+                    ],
+                    vec![add(task, vec![output(task, "out-1", "Hel")])],
+                    vec![append_text(task, "out-1", "lo")],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Finished,
+            &["reasoning:think-1:Plan:Some(1s)", "response:out-1:Hello"],
+        )
+        .await;
+    });
+}
+
+/// The client commits the open transaction of a cancelled stream. As without a transaction, the
+/// text still streaming when the stream is cancelled is not reported.
+#[test]
+fn a_stream_cancelled_inside_a_transaction_reports_what_finished_once() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![begin(), add(task, vec![output(task, "out-1", "First")])],
+                    vec![add(task, vec![finished_reasoning(task, "think-1", "Plan")])],
+                    vec![add(task, vec![output(task, "out-2", "Half an ans")])],
+                ]
+            },
+            StreamEnd::Cancelled,
+            &["reasoning:think-1:Plan:Some(1s)", "response:out-1:First"],
+        )
+        .await;
+    });
+}
+
+/// A rollback restores a task as it was when the transaction first added messages to it, so text
+/// appended to an earlier message before that stays, and the hook reports it.
+#[test]
+fn a_message_from_before_a_rolled_back_transaction_is_still_reported() {
+    App::test((), |mut app| async move {
+        let conversation_id = assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(task, vec![output(task, "out-1", "Hel")])],
+                    vec![begin(), append_text(task, "out-1", "lo")],
+                    vec![rollback(), add(task, Vec::new())],
+                ]
+            },
+            StreamEnd::Finished,
+            &["response:out-1:Hello"],
+        )
+        .await;
+        let kept = BlocklistAIHistoryModel::handle(&app).read(&app, |history, _| {
+            history
+                .conversation(&conversation_id)
+                .expect("the conversation exists")
+                .compute_active_tasks()
+                .into_iter()
+                .flat_map(|task| task.messages)
+                .find_map(|message| {
+                    let Some(Message::AgentOutput(output)) = message.message else {
+                        return None;
+                    };
+                    (message.id == "out-1").then_some(output.text)
+                })
+        });
+        assert_eq!(kept.as_deref(), Some("Hello"));
     });
 }

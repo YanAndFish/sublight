@@ -1,13 +1,16 @@
 //! A command that outlives its snapshot runs under a CLI subtask, as the upstream server runs it: a
 //! Subagent call in the root names the subtask, the harness's reads of the command go into the
 //! subtask, and the Subagent call's result closes it. The client shows the command as monitored by
-//! an agent while the subtask is open. The harness keeps nothing between requests: whether a subtask
-//! is open, and what a request does about it, follow from the history the request carries.
+//! an agent while the subtask is open. A question the user asks about a command of their own opens
+//! such a subtask too. The harness keeps nothing between requests: whether a subtask is open, and
+//! what a request does about it, follow from the history the request carries.
 
 mod standing;
 
 use std::time::SystemTime;
 
+use api::LongRunningShellCommandSnapshot;
+use api::attachment::Value as AttachmentValue;
 use api::message::Message as Kind;
 use api::message::tool_call::Tool;
 use api::message::tool_call::subagent::Metadata;
@@ -20,12 +23,17 @@ use warp_multi_agent_api as api;
 use crate::chat_completions::wire::PART_SEPARATOR;
 use crate::server_data::{self, Cli, CliMode, ServerData};
 use crate::tools::cli;
-use crate::turn::NewInput;
+use crate::turn::{CommandQuestion, NewInput};
 use crate::wait::{self, Hop};
-use crate::{tool_results, tools};
+use crate::{prompt, tool_results, tools};
 
 /// How long the client lets a command run before it returns a snapshot instead of the result.
 const SNAPSHOT_AFTER_MS: u64 = 2_000;
+
+/// The key under which the question that opened a subtask holds the command as the client saw it,
+/// among the question's attachments: the state the subagent first reads, kept with the question in
+/// the subtask so that every later request and a restored conversation rebuild the same input.
+pub(crate) const ASKED_ABOUT: &str = "running_command";
 
 /// The subtask that watches a command: the root's Subagent call that no result answers yet.
 pub(crate) struct CommandSession {
@@ -79,31 +87,45 @@ impl CommandSession {
         })
     }
 
-    /// Whether `item` goes to the subtask: a result of one of its calls, or a prompt the client
-    /// recorded under it.
+    /// Whether `item` goes to the subtask: a result of one of its calls, or a prompt to it.
     pub(crate) fn takes(&self, item: &NewInput) -> bool {
         match item {
-            NewInput::UserQuery(query) => is_for_cli(query),
+            NewInput::UserQuery(_) | NewInput::CommandQuestion(_) => self.is_prompted_by(item),
             NewInput::ToolCallResult { tool_call_id, .. } => {
                 call_message(&self.history, tool_call_id).is_some()
             }
         }
     }
 
+    /// Whether `item` is a prompt to the subtask: one the client recorded under it, or a question
+    /// about the command it watches.
+    fn is_prompted_by(&self, item: &NewInput) -> bool {
+        match item {
+            NewInput::UserQuery(query) => is_for_cli(query),
+            NewInput::CommandQuestion(question) => question.snapshot.command_id == self.command_id,
+            NewInput::ToolCallResult { .. } => false,
+        }
+    }
+
     /// The Subagent call's result that closes the subtask, with the command as `ending` says, and
     /// with the last text the subagent said as its summary. `root` is the root's history, which
-    /// holds the command's `run_shell_command` call.
+    /// holds the command's `run_shell_command` call when the model ran it.
     pub(crate) fn close(&self, root: &[api::Message], ending: &Ending) -> Payload {
-        let arguments = call_message(root, &self.cli.for_call)
-            .and_then(|call| ServerData::read(&call.server_message_data).model_call)
-            .map(|model_call| model_call.arguments)
-            .unwrap_or_default();
-        let mut result = tools::closed_text(
-            &arguments,
-            outcome(self.first_result(root)),
-            &self.command_id,
-            ending,
-        );
+        let mut result = match self.cli.mode {
+            CliMode::Wait | CliMode::Interact => {
+                let arguments = call_message(root, &self.cli.for_call)
+                    .and_then(|call| ServerData::read(&call.server_message_data).model_call)
+                    .map(|model_call| model_call.arguments)
+                    .unwrap_or_default();
+                tools::closed_text(
+                    &arguments,
+                    outcome(self.first_result(root)),
+                    &self.command_id,
+                    ending,
+                )
+            }
+            CliMode::Query => tools::asked_text(&self.command_id, ending),
+        };
         if let Some(sent) = cli::sent_input(&self.history) {
             result.push_str(PART_SEPARATOR);
             result.push_str(&sent);
@@ -123,6 +145,30 @@ impl CommandSession {
             matches!(&message.message, Some(Kind::ToolCallResult(result))
                 if result.tool_call_id == self.cli.for_call)
         })
+    }
+
+    /// The snapshot the subtask opened on, with the message that holds it: the first result of the
+    /// command's call in `root`, or the question that asked about the command.
+    pub(crate) fn opened_on<'a>(
+        &'a self,
+        root: &'a [api::Message],
+    ) -> Option<(&'a api::Message, &'a LongRunningShellCommandSnapshot)> {
+        match self.cli.mode {
+            CliMode::Wait | CliMode::Interact => {
+                let first = self.first_result(root)?;
+                match outcome(Some(first))? {
+                    Outcome::RunShellCommand(api::RunShellCommandResult {
+                        result: Some(Ran::LongRunningCommandSnapshot(snapshot)),
+                        ..
+                    }) => Some((first, snapshot)),
+                    _ => None,
+                }
+            }
+            CliMode::Query => self
+                .history
+                .iter()
+                .find_map(|message| Some((message, asked_about(message)?))),
+        }
     }
 
     /// Whether `root` holds a prompt from after the subtask opened. A request that brings one closes
@@ -172,7 +218,8 @@ impl CommandSession {
         said.join(PART_SEPARATOR)
     }
 
-    /// What the user said in the subtask, in order, without the prompts that hold no text.
+    /// What the user said in the subtask, in order, with what they attached, without the prompts
+    /// that hold nothing.
     fn user_messages(&self) -> Vec<String> {
         self.history
             .iter()
@@ -180,7 +227,7 @@ impl CommandSession {
                 let Some(Kind::UserQuery(query)) = &message.message else {
                     return None;
                 };
-                (!query.query.trim().is_empty()).then(|| query.query.clone())
+                Some(prompt::said_to_subagent(query)).filter(|said| !said.trim().is_empty())
             })
             .collect()
     }
@@ -200,8 +247,13 @@ pub(crate) enum Input<'a> {
 pub(crate) enum Decision {
     /// Call the main model on the root's history.
     CallModel,
-    /// Open a subtask for the command a `run_shell_command` call left running.
-    Open(Opening),
+    /// Open a subtask for the command a `run_shell_command` call left running, or for the command a
+    /// question asks about.
+    Open {
+        opening: Opening,
+        /// How the command of the subtask still open came out, which closes that one first.
+        closes: Option<Ending>,
+    },
     /// Send a read of the command in the open subtask.
     Read(Hop),
     /// Close the subtask, then call the main model. The root's inputs follow the close.
@@ -279,7 +331,10 @@ impl Payload {
 /// What the request does, given the root's history, the subtask open in it, the new input, and the
 /// tools the client declared for the main agent and for the CLI agent. A subtask opens only where
 /// the client can run its read, and one that the subagent takes over at once only where the client
-/// lets the subagent read the command too.
+/// lets the subagent read the command too. A question about a command that no open subtask watches
+/// opens one that the subagent answers at once, on what the question shows of the command, and
+/// closes the one still open. The caller refuses such a question where the client
+/// [cannot watch](can_watch) a command; [`decide_refused`] says what a refused request does.
 ///
 /// With no subtask open, news of a command whose subtask has closed calls the main model only when
 /// it has yet to answer what the root holds: the close told it how the command came out.
@@ -289,18 +344,20 @@ impl Payload {
 /// subtask. So does a prompt the client recorded under the root, which means that the command is no
 /// longer watched. Nothing else closes it while the command may still run.
 ///
-/// The command's state then goes to the one whose turn it is. The harness waits on while the wait lasts,
-/// and reads the command on after the subagent stopped. The subagent takes over once the wait is up,
-/// and as soon as the user asks for it, with a prompt to the subtask or by checking the command
-/// before the read's time. Without a state to act on, a prompt to the subtask and a resume ask for
-/// one: at once, or by waiting on when it is still the harness's turn and the wait is not up. So
-/// does a [late](News::Late) result, since the subagent's model input shows only the first result
-/// of a call, and since every call still out got its cancel when it came.
+/// The command's state then goes to the one whose turn it is. The harness waits on while the wait
+/// lasts, and reads the command on after the subagent stopped. The subagent takes over once the wait
+/// is up, and as soon as the user asks for it, with a prompt to the subtask or by checking the
+/// command before the read's time. It is nobody's once the subagent answered a question, until the
+/// next prompt. Without a state to act on, a prompt to the subtask and a resume ask for one: at
+/// once, or by waiting on when it is still the harness's turn and the wait is not up. So does a
+/// [late](News::Late) result, since the subagent's model input shows only the first result of a
+/// call, and since every call still out got its cancel when it came.
 ///
 /// A client that gives the subagent no read has it called only for a prompt to the subtask, and the
 /// harness reads on otherwise. Three things stop the reading with the subtask left open: a read that
 /// comes back long before its time for no reason, while it is not the subagent's turn; a read whose
-/// result is no read; and a client that no longer declares the read.
+/// result is no read; and a client that no longer declares the read. The subagent then answers a
+/// prompt on the state it last saw.
 pub(crate) fn decide(
     root: &[api::Message],
     session: Option<&CommandSession>,
@@ -312,6 +369,11 @@ pub(crate) fn decide(
     let now_ms = server_data::to_millis(now);
     let declares = |tool: api::ToolType| supported_tools.contains(&(tool as i32));
     let can_read = declares(api::ToolType::ReadShellCommandOutput);
+    if let Input::New(items) = &input
+        && let Some(open) = open_for_a_question(items, session, now_ms)
+    {
+        return open;
+    }
     let Some(session) = session else {
         let items = match input {
             Input::New(items) => items,
@@ -333,7 +395,10 @@ pub(crate) fn decide(
                     && declares(api::ToolType::Subagent)
                     && (opening.read.is_some() || cli::can_read(cli_agent_tools)) =>
             {
-                Decision::Open(opening)
+                Decision::Open {
+                    opening,
+                    closes: None,
+                }
             }
             Some(_) | None => Decision::CallModel,
         };
@@ -342,32 +407,30 @@ pub(crate) fn decide(
         Input::New(items) => (items, false),
         Input::Resume { .. } => (&[][..], true),
     };
-    let prompts = |to_subtask: bool| {
-        items.iter().any(|item| match item {
-            NewInput::UserQuery(query) => is_for_cli(query) == to_subtask,
-            NewInput::ToolCallResult { .. } => false,
-        })
-    };
+    let is_prompted = items.iter().any(|item| session.is_prompted_by(item));
+    let prompts_the_root = items
+        .iter()
+        .any(|item| matches!(item, NewInput::UserQuery(query) if !is_for_cli(query)));
     let standing = Standing::of(session, items, now_ms);
     if let Some(ending) = standing.over {
         return Decision::Close(ending);
     }
-    if prompts(false) || session.root_was_prompted(root) {
+    if prompts_the_root || session.root_was_prompted(root) {
         log::debug!("Closing a command's subtask on a prompt the client recorded under the root");
         return Decision::Close(Ending::Unseen);
     }
     let deadline_ms = session.cli.deadline_ms;
     let hop = match (standing.news, standing.turn) {
-        (None, _) if !resumes && !prompts(true) => return Decision::Nothing,
+        (None, _) if !resumes && !is_prompted => return Decision::Nothing,
+        (Some(News::Late | News::Early | News::Fresh), Turn::Answered) => return Decision::Nothing,
         (Some(News::Late | News::Fresh), Turn::Stopped) => {
             wait::after_subagent_stopped(deadline_ms, now_ms)
         }
         (None | Some(News::Late), Turn::Harness) => {
             wait::next(deadline_ms, now_ms).unwrap_or_else(|| wait::at_once(deadline_ms, now_ms))
         }
-        (None | Some(News::Late), Turn::Due | Turn::Subagent | Turn::Stopped) => {
-            wait::at_once(deadline_ms, now_ms)
-        }
+        (None | Some(News::Late), Turn::Due | Turn::Subagent | Turn::Stopped)
+        | (None, Turn::Answered) => wait::at_once(deadline_ms, now_ms),
         (Some(News::Early | News::Fresh), Turn::Subagent) => return Decision::HandToSubagent,
         (Some(News::Early | News::Fresh), Turn::Due) if cli::can_read(cli_agent_tools) => {
             return Decision::HandToSubagent;
@@ -379,6 +442,9 @@ pub(crate) fn decide(
         (Some(News::Fresh), Turn::Harness | Turn::Due) => wait::next(deadline_ms, now_ms)
             .unwrap_or_else(|| wait::past_deadline(deadline_ms, now_ms)),
     };
+    if !can_read && is_prompted {
+        return Decision::HandToSubagent;
+    }
     if !can_read {
         log::debug!("Stopped reading a command: the client no longer declares its read");
         return Decision::Nothing;
@@ -427,7 +493,8 @@ fn awaits_the_main_model(root: &[api::Message]) -> bool {
 /// a subtask that waits for its command, such an answer most often comes from a model that forgot
 /// its call: the command stays watched until it ends, so that the main agent hears how it came out.
 /// Where the subagent interacts with the command, the answer says the command is ready for the user,
-/// whose next prompt must reach the subagent at once: no read follows.
+/// whose next prompt must reach the subagent at once: no read follows. Nor does one follow the
+/// answer to a question.
 pub(crate) fn read_after_stop(
     session: &CommandSession,
     now: SystemTime,
@@ -438,7 +505,94 @@ pub(crate) fn read_after_stop(
         CliMode::Wait => can_read.then(|| {
             wait::after_subagent_stopped(session.cli.deadline_ms, server_data::to_millis(now))
         }),
-        CliMode::Interact => None,
+        CliMode::Interact | CliMode::Query => None,
+    }
+}
+
+/// Whether a client that declared `supported_tools` for the main agent can hold a command under a
+/// subtask: that takes the Subagent call and the harness's reads.
+pub(crate) fn can_watch(supported_tools: &[i32]) -> bool {
+    [
+        api::ToolType::Subagent,
+        api::ToolType::ReadShellCommandOutput,
+    ]
+    .iter()
+    .all(|tool| supported_tools.contains(&(*tool as i32)))
+}
+
+/// What a request the harness refuses at `now`, with the new inputs `items`, does about a command.
+/// A question that needs a subtask still opens it, where the client recorded it and keeps the card,
+/// so the command stays watched and the next prompt about it reaches that subtask. Any other
+/// refused request does nothing about a command.
+pub(crate) fn decide_refused(
+    items: &[NewInput],
+    session: Option<&CommandSession>,
+    now: SystemTime,
+) -> Decision {
+    open_for_a_question(items, session, server_data::to_millis(now)).unwrap_or(Decision::Nothing)
+}
+
+/// The question among `items` about a command that `session`, the open subtask, does not watch.
+pub(crate) fn question_without_a_subtask<'a>(
+    items: &'a [NewInput],
+    session: Option<&CommandSession>,
+) -> Option<&'a CommandQuestion> {
+    items.iter().find_map(|item| match item {
+        NewInput::CommandQuestion(question)
+            if !session.is_some_and(|session| session.is_prompted_by(item)) =>
+        {
+            Some(question.as_ref())
+        }
+        NewInput::CommandQuestion(_) | NewInput::UserQuery(_) | NewInput::ToolCallResult { .. } => {
+            None
+        }
+    })
+}
+
+/// The subtask to open at `now_ms` for a [question without one](question_without_a_subtask). The
+/// client asks about the command that runs in its terminal, so the one `session` watches is over.
+fn open_for_a_question(
+    items: &[NewInput],
+    session: Option<&CommandSession>,
+    now_ms: u64,
+) -> Option<Decision> {
+    let question = question_without_a_subtask(items, session)?;
+    Some(Decision::Open {
+        opening: asked(question, now_ms),
+        closes: session.map(|session| {
+            Standing::of(session, items, now_ms)
+                .over
+                .unwrap_or(Ending::Unseen)
+        }),
+    })
+}
+
+/// The subtask to open, at `now_ms`, for the command `question` asks about. The subagent answers
+/// at once, on the snapshot the question carries.
+fn asked(question: &CommandQuestion, now_ms: u64) -> Opening {
+    Opening {
+        command_id: question.snapshot.command_id.clone(),
+        cli: Cli {
+            for_call: question.for_call.clone(),
+            mode: CliMode::Query,
+            command: question.command.clone(),
+            task: String::new(),
+            expected_seconds: None,
+            started_ms: now_ms,
+            deadline_ms: now_ms,
+        },
+        read: None,
+    }
+}
+
+/// The snapshot `message` holds when it is the question that opened a subtask.
+fn asked_about(message: &api::Message) -> Option<&LongRunningShellCommandSnapshot> {
+    let Some(Kind::UserQuery(query)) = &message.message else {
+        return None;
+    };
+    match &query.referenced_attachments.get(ASKED_ABOUT)?.value {
+        Some(AttachmentValue::RunningShellCommand(command)) => command.snapshot.as_ref(),
+        _ => None,
     }
 }
 

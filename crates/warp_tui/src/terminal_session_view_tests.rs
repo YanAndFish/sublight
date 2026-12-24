@@ -39,6 +39,7 @@ use warp::tui_export::{
 };
 use warp_core::channel::{Channel, ChannelState};
 use warp_core::features::FeatureFlag;
+use warp_core::offline::override_offline;
 use warp_core::settings::Setting as _;
 use warp_editor::model::CoreEditorModel;
 use warpui::platform::WindowStyle;
@@ -955,6 +956,76 @@ fn enabled_auto_approve_indicator_is_always_visible_with_state_aware_color() {
                     .expect("success glyph style should have a foreground")
             })
         );
+    });
+}
+
+/// Offline, toggling auto-approve while a replacement conversation is pending is refused the way
+/// toggling a selected conversation is.
+#[test]
+fn offline_the_auto_approve_indicator_stays_off_when_toggled_while_a_new_conversation_is_pending() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let fixture = focus_test_fixture(&mut app);
+        let (view, _) = add_focus_test_session(&mut app, &fixture, true);
+        set_enabled_statusline_items(&mut app, vec![TuiStatuslineItem::AutoApprove]);
+        let conversation_id = view
+            .read(&app, |view, ctx| {
+                view.conversation_selection
+                    .as_ref(ctx)
+                    .selected_conversation_id(ctx)
+            })
+            .expect("the session starts with a conversation");
+        let terminal_surface_id = view.id();
+        app.update(|ctx| {
+            BlocklistAIHistoryModel::handle(ctx).update(ctx, |_, ctx| {
+                ctx.emit(BlocklistAIHistoryEvent::RemoveConversation {
+                    terminal_surface_id,
+                    conversation_id,
+                    run_id: None,
+                });
+            });
+        });
+
+        let toggle = |app: &mut App, show_feedback: bool| {
+            view.update(app, |view, ctx| {
+                assert_eq!(
+                    view.conversation_selection
+                        .as_ref(ctx)
+                        .selected_conversation_id(ctx),
+                    None,
+                    "the replacement conversation is still pending"
+                );
+                view.handle_action(
+                    &TuiTerminalSessionAction::ToggleAutoApprove { show_feedback },
+                    ctx,
+                );
+            });
+        };
+
+        // A click on the footer indicator toggles without a hint.
+        toggle(&mut app, false);
+        let footer = render_footer(&mut app, &view, 80);
+        assert_eq!(footer.to_lines(), vec!["▶▶".to_owned()]);
+        assert_eq!(
+            footer[(0, 0)].fg,
+            app.read(|ctx| {
+                TuiUiBuilder::from_app(ctx)
+                    .muted_text_style()
+                    .fg
+                    .expect("muted text style should have a foreground")
+            })
+        );
+
+        toggle(&mut app, true);
+        view.read(&app, |view, _| {
+            assert_eq!(
+                view.transient_hint.current(),
+                Some((
+                    AUTO_APPROVE_DISABLED_HINT,
+                    crate::transient_hint::TransientHintTone::Success
+                ))
+            );
+        });
     });
 }
 

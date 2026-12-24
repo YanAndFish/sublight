@@ -272,13 +272,6 @@ fn request_in_flight_reports_the_end(conversation: &AIConversation) -> bool {
         })
 }
 
-/// Whether a prompt sent while a command runs is sent as a question about that command. Offline it
-/// is sent as a plain prompt: the harness does not take questions about a running command yet, and
-/// the subtask opened for one would be left behind.
-pub(super) fn prompts_can_ask_about_running_command() -> bool {
-    !is_offline()
-}
-
 #[cfg(test)]
 #[path = "native_engine_tests.rs"]
 mod tests;

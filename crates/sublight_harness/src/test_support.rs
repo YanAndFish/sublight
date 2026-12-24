@@ -294,6 +294,17 @@ impl Clock for FakeClock {
 #[derive(Default)]
 pub(crate) struct CountingIds(AtomicUsize);
 
+impl CountingIds {
+    /// Ids that no other source made this way returns, as a restarted app never mints one that a
+    /// stored conversation holds.
+    fn of_a_new_run() -> Self {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        Self(AtomicUsize::new(
+            RUNS.fetch_add(1, Ordering::SeqCst) * 1_000_000,
+        ))
+    }
+}
+
 impl IdSource for CountingIds {
     fn new_id(&self) -> String {
         format!("id-{}", self.0.fetch_add(1, Ordering::SeqCst) + 1)
@@ -323,7 +334,7 @@ impl Harness {
         Self {
             transport: FakeTransport::new(canned, clock.clone()),
             clock,
-            ids: Arc::default(),
+            ids: Arc::new(CountingIds::of_a_new_run()),
             settings_url: Some("app://settings/models".to_owned()),
         }
     }
@@ -798,6 +809,20 @@ pub(crate) struct Store {
     pub(crate) may_stop_watching: bool,
 }
 
+/// The last of a subtask's `messages` in which the user or the subagent spoke or acted.
+fn last_word(messages: &[api::Message]) -> Option<&api::Message> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| match &message.message {
+            Some(Kind::ToolCallResult(_)) => false,
+            Some(Kind::ToolCall(_)) => ServerData::read(&message.server_message_data)
+                .wait
+                .is_none(),
+            _ => true,
+        })
+}
+
 /// A task as a transaction found it.
 enum SavedTask {
     Existing(api::Task),
@@ -883,8 +908,10 @@ impl Store {
     }
 
     /// The end of a command reaches the harness only as the result of a call the client still runs.
-    /// So a stream that ends well leaves such a call out in every open subtask, except where the
-    /// subagent answered in a command the model runs to interact with, which waits for the user.
+    /// So a stream that ends well leaves such a call out in every open subtask, except where it
+    /// waits for the user: after the subagent answered in a command the model runs to interact
+    /// with, and from the subagent's answer to a question to the next prompt, whatever comes back of
+    /// the command in between.
     fn check_every_open_subtask_is_watched(&self) {
         for subtask_id in self.pointed_to() {
             let task = self
@@ -892,13 +919,15 @@ impl Store {
                 .iter()
                 .find(|task| task.id == subtask_id)
                 .expect("the client has the subtask that an open Subagent call names");
-            let answered_the_user = !self.waits_for_its_command(&subtask_id)
-                && matches!(
-                    task.messages
-                        .last()
-                        .and_then(|message| message.message.as_ref()),
-                    Some(Kind::AgentOutput(_))
-                );
+            let is_answer =
+                |message: &api::Message| matches!(message.message, Some(Kind::AgentOutput(_)));
+            let answered_the_user = match self.mode(&subtask_id) {
+                None | Some(CliMode::Wait) => false,
+                Some(CliMode::Interact) => task.messages.last().is_some_and(is_answer),
+                Some(CliMode::Query) => last_word(&task.messages).is_some_and(|message| {
+                    is_answer(message) && ServerData::read(&message.server_message_data).answered
+                }),
+            };
             assert!(
                 answered_the_user || !tool_results::unanswered(&task.messages).is_empty(),
                 "no call is out in the open subtask {subtask_id}, so its command's end would never \
@@ -907,16 +936,14 @@ impl Store {
         }
     }
 
-    /// Whether the subtask waits for its command to end, rather than for what its user says next.
-    fn waits_for_its_command(&self, subtask_id: &str) -> bool {
-        self.root().messages.iter().any(|message| {
+    /// What the subtask watches its command for.
+    fn mode(&self, subtask_id: &str) -> Option<CliMode> {
+        let opened = self.root().messages.iter().find(|message| {
             matches!(&message.message, Some(Kind::ToolCall(call))
                 if matches!(&call.tool, Some(Tool::Subagent(subagent))
                     if subagent.task_id == subtask_id))
-                && ServerData::read(&message.server_message_data)
-                    .cli
-                    .is_some_and(|cli| cli.mode == CliMode::Wait)
-        })
+        })?;
+        Some(ServerData::read(&opened.server_message_data).cli?.mode)
     }
 
     /// Saves the task `task_id` to the open transaction, as the client does the first time a

@@ -1329,3 +1329,6 @@ mod standing;
 
 #[path = "lib_interactive_tests.rs"]
 mod interactive;
+
+#[path = "lib_question_tests.rs"]
+mod question;

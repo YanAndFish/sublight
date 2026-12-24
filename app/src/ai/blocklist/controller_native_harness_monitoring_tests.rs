@@ -825,3 +825,6 @@ fn giving_a_command_back_while_a_prompt_is_answered_resumes_after_the_answer() {
         assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
     });
 }
+
+#[path = "controller_native_harness_question_tests.rs"]
+mod question_tests;
