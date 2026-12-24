@@ -39,14 +39,14 @@ use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{Reasoning, Usage};
 use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
-use compaction::{Compaction, SummaryWriter};
+use compaction::{Compaction, SincePoint, SummaryWriter};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
 use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::{CliMode, InputUsage, ModelCall, ServerData};
+use server_data::{InputUsage, ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
@@ -99,10 +99,13 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// then ends the stream; before a model call whose input is projected to reach the threshold
 /// (`min(HarnessEnv::auto_compact_tokens, 90% of the context window)`); and once, followed by the
 /// call again, when the endpoint refuses a call as too long for its context before any output. The
-/// queries the request wrote back stay out of the summary and follow it as they are. A compaction
-/// call the endpoint refuses as too long before any output is made once more on what the input of
-/// the main model's last answered call held, when that holds more than the compaction point; the
-/// messages its round stored and everything after them follow the summary as they are. Each main
+/// prompts the model has not answered yet, whichever request brought them, stay out of the summary
+/// and follow it as they are, and with nothing answered since the last summary there is nothing to
+/// compact. Only a refused call with several such prompts and nothing answered summarizes those
+/// before the latest request's. A compaction call the endpoint refuses as too long before any
+/// output is made once more on what the input of the main model's last answered call held, when that
+/// holds more than the compaction point; the messages its round stored and everything after them
+/// follow the summary as they are. Each main
 /// model call that a round keeps records the size of its input on the round's last message, and
 /// every stream finishes with the share of the window the latest record takes.
 ///
@@ -203,15 +206,9 @@ pub fn run(
                 transcript::subagent_messages(system_prompt.clone(), &history, session),
             ),
         };
-        // The queries this request wrote back stay out of a summary, so there is something to
-        // compact only when an earlier query is there.
-        let compactable = history
-            .iter()
-            .filter_map(query_request)
-            .any(|request_id| request_id != stamp.request_id);
         if let Agent::Main = agent
-            && compactable
             && pending.is_none()
+            && !SincePoint::of(&history).answered().is_empty()
             && usage::projected(&history, usage::estimate(&messages, &definitions))
                 >= usage::threshold(window, env.auto_compact_tokens)
         {
@@ -235,16 +232,13 @@ pub fn run(
                     Compaction::Auto => "",
                 };
                 let asked = prompt::compaction_prompt(instructions);
-                // The queries this request wrote back, which it wrote last, stay out of the
-                // summary.
-                let mut covered = history
-                    .iter()
-                    .position(|message| query_request(message) == Some(stamp.request_id.as_str()))
-                    .unwrap_or(history.len());
-                let mut narrower = compaction::last_answered_input(&history);
+                let since = SincePoint::of(&history);
+                let mut covered = since.coverable();
+                let mut narrower = Some(since.last_answered_input()).filter(|it| !it.is_empty());
                 let mut input = transcript::compaction_messages(
                     system_prompt.clone(),
-                    &history[..covered],
+                    &since,
+                    covered,
                     asked.clone(),
                 );
                 let (mut summary, opening) = SummaryWriter::open(task_stamp.clone());
@@ -303,7 +297,8 @@ pub fn run(
                         covered = answered;
                         input = transcript::compaction_messages(
                             system_prompt.clone(),
-                            &history[..covered],
+                            &since,
+                            covered,
                             asked.clone(),
                         );
                         continue;
@@ -336,7 +331,7 @@ pub fn run(
                     .filter(|&tokens| tokens > 0)
                     .unwrap_or_else(|| usage::text_tokens(summary.text()));
                 let mut data = ServerData {
-                    covers_through: history[..covered].last().map(|message| message.id.clone()),
+                    covers_through: covered.last().map(|message| message.id.clone()),
                     ..Default::default()
                 };
                 let mut finished_summary =
@@ -403,8 +398,8 @@ pub fn run(
             }
             if let (Agent::Main, Err(Failure::ContextOverflow { .. })) = (&agent, &outcome)
                 && !streamed
-                && compactable
                 && !compacted
+                && !SincePoint::of(&history).coverable().is_empty()
             {
                 log::info!(
                     "The model endpoint refused the input as too long for its context; \
@@ -572,12 +567,6 @@ fn add_usage(total: Option<Usage>, more: Option<Usage>) -> Option<Usage> {
         (Some(total), Some(more)) => Some(total + more),
         (total, more) => total.or(more),
     }
-}
-
-/// The request that wrote `message` back, when it is a query.
-fn query_request(message: &api::Message) -> Option<&str> {
-    matches!(message.message, Some(MessageKind::UserQuery(_)))
-        .then_some(message.request_id.as_str())
 }
 
 /// What a stream reports of the conversation whose root holds `history`: the `latest` record, or
@@ -759,7 +748,7 @@ enum Refusal {
     /// A resume on a root task that holds no user query, which would call the model on the system
     /// prompt alone.
     NothingToResume,
-    /// `/compact` on a root task that holds no user query.
+    /// `/compact` on a root task whose main model answered nothing since the compaction point.
     NothingToCompact,
     /// `/compact` while a subtask watches a running command, when the main model is not called.
     CommandRunning,
@@ -878,18 +867,11 @@ fn prepare(
         ids: env.ids.clone(),
         clock: env.clock.clone(),
     };
-    // A question about a command reaches the main model as the user's message.
-    let has_query = history.iter().any(|message| {
-        matches!(message.message, Some(MessageKind::UserQuery(_)))
-            || ServerData::read(&message.server_message_data)
-                .cli
-                .is_some_and(|cli| cli.mode == CliMode::Query)
-    });
     // `requested` holds the instructions of `/compact`.
     let (items, context, resume, requested) = match input {
         TurnInput::New { items, context } => (items, context, false, None),
         TurnInput::Resume { context } => {
-            if !has_query {
+            if !history.iter().any(compaction::is_prompt) {
                 log::debug!("Refusing to resume a conversation that holds no query");
                 return (actions, Err(Refusal::NothingToResume));
             }
@@ -898,13 +880,7 @@ fn prepare(
         TurnInput::Summarize {
             instructions,
             context,
-        } => {
-            if !has_query {
-                log::debug!("Refusing to compact a conversation that holds no query");
-                return (actions, Err(Refusal::NothingToCompact));
-            }
-            (Vec::new(), context, false, Some(instructions))
-        }
+        } => (Vec::new(), context, false, Some(instructions)),
         TurnInput::Unsupported(kind) => {
             log::debug!("Refusing unsupported input: {kind}");
             return (actions, Err(Refusal::UnsupportedInput(kind)));
@@ -929,6 +905,10 @@ fn prepare(
     if requested.is_some() && session.is_some() {
         log::debug!("Refusing to compact while a command's subtask is open");
         return (actions, Err(Refusal::CommandRunning));
+    }
+    if requested.is_some() && SincePoint::of(&history).answered().is_empty() {
+        log::debug!("Refusing to compact a conversation with nothing answered since the last time");
+        return (actions, Err(Refusal::NothingToCompact));
     }
     let decision = match reply {
         Reply::Answer => command_session::decide(

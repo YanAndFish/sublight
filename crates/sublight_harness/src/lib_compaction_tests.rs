@@ -1445,24 +1445,24 @@ fn prompts_nobody_answered_are_summarized_only_when_the_endpoint_refuses_them() 
         answer_using("Done.", 3_000),
     ]);
     harness.auto_compact_tokens = Some(1);
-    harness.run(store.request(later_query("again")));
+    harness.run(store.request(later_query("just the end")));
     let sent = chat_messages_sent(&harness, 3);
     assert!(content(&sent[1]).contains("read this log"));
-    assert!(content(&sent[1]).ends_with("again"));
+    assert!(content(&sent[1]).ends_with("just the end"));
 
     let (harness, store) = failed_after_a_summary(vec![
         Canned::status(400, OVERFLOW),
         summary_answer(),
         answer_using("Done.", 3_000),
     ]);
-    let events = harness.run(store.request(later_query("again")));
+    let events = harness.run(store.request(later_query("just the end")));
     assert!(is_done(&events), "{:?}", finished(&events).reason);
     let compaction = chat_messages_sent(&harness, 4);
     assert!(content(&compaction[1]).contains("read this log"));
-    assert!(!content(&compaction[1]).contains("again"));
+    assert!(!content(&compaction[1]).contains("just the end"));
     let sent = chat_messages_sent(&harness, 5);
     assert!(!content(&sent[1]).contains("read this log"));
-    assert!(content(&sent[1]).ends_with("again"));
+    assert!(content(&sent[1]).ends_with("just the end"));
 }
 
 #[test]

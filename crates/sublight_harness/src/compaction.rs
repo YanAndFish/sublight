@@ -3,9 +3,8 @@
 //! writes back streams into a summary message in the root task, which the client shows as the
 //! conversation summarized, and the summary names the last message it covers. The latest finished
 //! summary is the compaction point: later model inputs start from it, followed by the messages it
-//! does not cover (see [`transcript::chat_messages`](crate::transcript::chat_messages)). The client
-//! keeps the whole history, and a summary that was never finished, as a Stop leaves one, is no
-//! point.
+//! does not cover (see [`SincePoint`]). The client keeps the whole history, and a summary that was
+//! never finished, as a Stop leaves one, is no point.
 
 use api::client_action::{
     Action, AppendToMessageContent, BeginTransaction, CommitTransaction, RollbackTransaction,
@@ -17,9 +16,10 @@ use instant::Instant;
 use prost_types::FieldMask;
 use warp_multi_agent_api as api;
 
+use crate::command_session::{Payload, PayloadOutcome};
 use crate::events::{self, Stamp};
-use crate::server_data::ServerData;
-use crate::usage;
+use crate::server_data::{CliMode, ServerData};
+use crate::transcript;
 
 const SUMMARY_TEXT_PATH: &str = "summarization.conversation_summary.summary";
 const FINISHED_PATHS: [&str; 3] = [
@@ -45,45 +45,163 @@ pub(crate) fn point(history: &[api::Message]) -> Option<usize> {
 
 /// Where the messages that the summary at `at` in `history` covers end: after the last message its
 /// compaction call held, or at the summary when it does not name that message.
-pub(crate) fn covered_end(history: &[api::Message], at: usize) -> usize {
+fn covered_end(history: &[api::Message], at: usize) -> usize {
     ServerData::read(&history[at].server_message_data)
         .covers_through
         .and_then(|id| history[..at].iter().rposition(|message| message.id == id))
         .map_or(at, |last| last + 1)
 }
 
-/// How many of the first messages of `history` the input of the latest main-model call answered
-/// since the compaction point held: those before the first message that call's round stored.
-/// `None` when no call was answered since the point, or when those messages hold nothing a summary
-/// would cover but the point.
-pub(crate) fn last_answered_input(history: &[api::Message]) -> Option<usize> {
-    let recorded_at = usage::latest_at(history)?;
-    let recorded = &history[recorded_at];
-    if summary(recorded).is_some() {
-        return None;
+/// What the main model's input holds of a root task's history: the compaction point, if there is
+/// one, and the messages since. Those divide into what the model has answered, which a summary can
+/// stand in for, and the prompts that wait for an answer, which it cannot. Which request wrote a
+/// message does not matter: a Retry answers the prompt of an earlier one.
+///
+/// The ranges a summary can cover are empty when they hold nothing the model sees.
+pub(crate) struct SincePoint<'a> {
+    /// The summary at the compaction point, and the messages it covers.
+    pub(crate) point: Option<(&'a str, &'a [api::Message])>,
+    /// The messages the point does not cover, in history order, without any summary.
+    pub(crate) messages: Vec<&'a api::Message>,
+    /// How many of `messages` come before the first prompt that waits for an answer.
+    answered: usize,
+}
+
+impl<'a> SincePoint<'a> {
+    pub(crate) fn of(history: &'a [api::Message]) -> Self {
+        let point = point(history).and_then(|at| {
+            let covered = &history[..covered_end(history, at)];
+            Some((summary(&history[at])?, covered))
+        });
+        let covered = point.map_or(0, |(_, covered)| covered.len());
+        let messages: Vec<_> = history[covered..]
+            .iter()
+            .filter(|message| !matches!(message.message, Some(Kind::Summarization(_))))
+            .collect();
+        let spoken = messages
+            .iter()
+            .rposition(|message| is_output(message))
+            .map_or(0, |last| last + 1);
+        let answered = messages[spoken..]
+            .iter()
+            .position(|message| waits_for_answer(message, &messages))
+            .map_or(messages.len(), |first| spoken + first);
+        Self {
+            point,
+            messages,
+            answered,
+        }
     }
-    // The record sits on the round's last text or reasoning message, or on its first call when it
-    // stored neither, so the round's messages before it are its text and reasoning.
-    let start = history[..recorded_at]
+
+    /// The messages before the prompts that wait for an answer.
+    pub(crate) fn answered(&self) -> &[&'a api::Message] {
+        visible(&self.messages[..self.answered])
+    }
+
+    /// What a summary covers to make the input shorter: the [`answered`](Self::answered) messages,
+    /// or, when there are none, those before the prompts of the latest request that brought any.
+    pub(crate) fn coverable(&self) -> &[&'a api::Message] {
+        let answered = self.answered();
+        if !answered.is_empty() {
+            return answered;
+        }
+        let latest = self.messages.iter().rfind(|message| is_prompt(message));
+        let start = self.messages.iter().position(|message| {
+            is_prompt(message) && latest.is_some_and(|last| last.request_id == message.request_id)
+        });
+        visible(&self.messages[..start.unwrap_or(0)])
+    }
+
+    /// What the input of the latest main-model call answered since the point held: the messages
+    /// before the first one that call's round stored.
+    pub(crate) fn last_answered_input(&self) -> &[&'a api::Message] {
+        let recorded_at = self.messages.iter().rposition(|message| {
+            ServerData::read(&message.server_message_data)
+                .usage
+                .is_some()
+        });
+        let Some(recorded_at) = recorded_at else {
+            return &[];
+        };
+        // The record sits on the round's last text or reasoning message, or on its first call when
+        // it stored neither, so the round's messages before it are its text and reasoning.
+        let start = self.messages[..recorded_at]
+            .iter()
+            .rposition(|message| {
+                message.request_id != self.messages[recorded_at].request_id
+                    || !matches!(
+                        message.message,
+                        Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_))
+                    )
+            })
+            .map_or(0, |before| before + 1);
+        visible(&self.messages[..start])
+    }
+}
+
+/// `messages`, or none of them when they hold nothing the model sees.
+fn visible<'m, 'a>(messages: &'m [&'a api::Message]) -> &'m [&'a api::Message] {
+    if messages
         .iter()
-        .rposition(|message| {
-            message.request_id != recorded.request_id
-                || !matches!(
-                    message.message,
-                    Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_))
-                )
-        })
-        .map_or(0, |before| before + 1);
-    let input = &history[..start];
-    let uncovered = match point(input) {
-        Some(at) => input.len() - covered_end(input, at) - 1,
-        None => input.len(),
+        .any(|message| is_prompt(message) || is_output(message))
+    {
+        messages
+    } else {
+        &[]
+    }
+}
+
+/// Whether the main model reads `message` as a prompt of the user: a query, or the Subagent call of
+/// a question about a command.
+pub(crate) fn is_prompt(message: &api::Message) -> bool {
+    match &message.message {
+        Some(Kind::UserQuery(_)) => true,
+        Some(Kind::ToolCall(_)) => ServerData::read(&message.server_message_data)
+            .cli
+            .is_some_and(|cli| cli.mode == CliMode::Query),
+        _ => false,
+    }
+}
+
+/// Whether `message` is a prompt that asks something of the main model. The record of a question
+/// does not once the subtask closed unseen (see
+/// [`asked_while_running`](crate::prompt::asked_while_running)); `messages` holds its result.
+fn waits_for_answer(message: &api::Message, messages: &[&api::Message]) -> bool {
+    if !is_prompt(message) {
+        return false;
+    }
+    let Some(Kind::ToolCall(call)) = &message.message else {
+        return true;
     };
-    (uncovered > 0).then_some(start)
+    let closed = messages.iter().find_map(|message| match &message.message {
+        Some(Kind::ToolCallResult(result)) if result.tool_call_id == call.tool_call_id => {
+            transcript::closed_payload(message)
+        }
+        _ => None,
+    });
+    !matches!(
+        closed,
+        Some(Payload {
+            outcome: PayloadOutcome::Unseen,
+            ..
+        })
+    )
+}
+
+/// Whether `message` is output of the main model that its later inputs show: text or a call. They
+/// show reasoning only with the calls it led to.
+fn is_output(message: &api::Message) -> bool {
+    match &message.message {
+        Some(Kind::AgentOutput(output)) => !output.text.is_empty(),
+        Some(Kind::ToolCall(_)) => ServerData::read(&message.server_message_data)
+            .model_call
+            .is_some(),
+        _ => false,
+    }
 }
 
 /// The text of `message` when it is a finished conversation summary.
-pub(crate) fn summary(message: &api::Message) -> Option<&str> {
+fn summary(message: &api::Message) -> Option<&str> {
     let Some(Kind::Summarization(api::message::Summarization {
         finished_duration: Some(_),
         summary_type: Some(SummaryType::ConversationSummary(summary)),
