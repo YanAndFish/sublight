@@ -37,11 +37,11 @@ impl Hop {
 /// second of the wait is left. A read waits until the command ends while two minutes or more are
 /// left, and the time left otherwise, so the wait stops at its deadline.
 pub(crate) fn next(deadline_ms: u64, now_ms: u64) -> Option<Hop> {
-    let left_seconds = deadline_ms.saturating_sub(now_ms) / 1_000;
-    if left_seconds == 0 {
+    if is_up(deadline_ms, now_ms) {
         log::debug!("Stopped waiting for a command: the time it was expected to take is up");
         return None;
     }
+    let left_seconds = seconds_left(deadline_ms, now_ms);
     let (delay, hop_seconds) = if left_seconds >= MAX_HOP_SECONDS {
         (Delay::OnCompletion(()), MAX_HOP_SECONDS)
     } else {
@@ -58,6 +58,15 @@ pub(crate) fn next(deadline_ms: u64, now_ms: u64) -> Option<Hop> {
         hop_seconds,
         subagent_stopped: false,
     })
+}
+
+/// Whether less than a second is left at `now_ms` of a wait that ends at `deadline_ms`.
+pub(crate) fn is_up(deadline_ms: u64, now_ms: u64) -> bool {
+    seconds_left(deadline_ms, now_ms) == 0
+}
+
+fn seconds_left(deadline_ms: u64, now_ms: u64) -> u64 {
+    deadline_ms.saturating_sub(now_ms) / 1_000
 }
 
 /// A read past the deadline `deadline_ms`, sent at `now_ms`, for a wait that goes on until the
@@ -95,19 +104,26 @@ pub(crate) fn at_once(deadline_ms: u64, now_ms: u64) -> Hop {
     }
 }
 
-/// Whether `read`, back at `now_ms` with the command still running, waited less than half of what
-/// it asked for. A client that came back early every time would have the harness send request after
+/// Whether `read`, back at `at_ms` with the command still running and marked by the client as cut
+/// short, came back because the user asked for a look. The client marks one other result so: that of
+/// a read until the command ends which waited as long as it could.
+pub(crate) fn came_back_before_its_time(read: &Wait, at_ms: u64) -> bool {
+    read.hop_seconds < MAX_HOP_SECONDS
+        || waited_ms(read, at_ms).is_none_or(|waited_ms| waited_ms < asked_ms(read))
+}
+
+/// Whether `read`, back at `at_ms` with the command still running, waited less than half of what it
+/// asked for. A client that came back early every time would have the harness send request after
 /// request without a model call, unseen by the user. A wall clock set back counts as early too.
-pub(crate) fn came_back_early(read: &Wait, now_ms: u64) -> bool {
-    let waited_ms = now_ms.checked_sub(read.sent_ms);
-    let asked_ms = read.hop_seconds.saturating_mul(1_000);
-    let early = waited_ms.is_none_or(|waited_ms| waited_ms < asked_ms / 2);
-    if early {
-        log::debug!(
-            "Stopped waiting for a command: a read asked to wait {} s came back after {waited_ms:?} \
-             ms",
-            read.hop_seconds
-        );
-    }
-    early
+pub(crate) fn came_back_early(read: &Wait, at_ms: u64) -> bool {
+    waited_ms(read, at_ms).is_none_or(|waited_ms| waited_ms < asked_ms(read) / 2)
+}
+
+/// How long `read` had waited at `at_ms`, or `None` when the wall clock was set back meanwhile.
+fn waited_ms(read: &Wait, at_ms: u64) -> Option<u64> {
+    at_ms.checked_sub(read.sent_ms)
+}
+
+fn asked_ms(read: &Wait) -> u64 {
+    read.hop_seconds.saturating_mul(1_000)
 }
