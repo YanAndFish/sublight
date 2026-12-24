@@ -237,6 +237,7 @@ impl<'a> Timeline<'a> {
     /// then, and how long its output had at least stayed the same: since the earliest snapshot of
     /// the unbroken run of snapshots, ending at this one, that show the same output. Nothing when
     /// the run is this snapshot alone: between two looks, the output may have changed at any time.
+    /// Snapshots that one request brought are one look, whatever their order.
     fn timers(&self, at: &api::Message, cli: &Cli) -> Timers {
         let time = |message: &api::Message| SystemTime::try_from(message.timestamp?).ok();
         let started = SystemTime::UNIX_EPOCH + Duration::from_millis(cli.started_ms);
@@ -246,9 +247,18 @@ impl<'a> Timeline<'a> {
             .position(|(message, _)| ptr::eq(*message, at))
             .and_then(|index| {
                 let screen = &self.points[index].1;
+                let same_look = |message: &api::Message| message.request_id == at.request_id;
+                if self
+                    .points
+                    .iter()
+                    .any(|(message, shown)| same_look(message) && shown != screen)
+                {
+                    return None;
+                }
                 let since = self.points[..index]
                     .iter()
                     .rev()
+                    .skip_while(|(message, _)| same_look(message))
                     .take_while(|(_, earlier)| earlier == screen)
                     .last()?
                     .0;
