@@ -37,7 +37,7 @@ use async_stream::stream;
 use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
-use chat_completions::wire::{Reasoning, Usage};
+use chat_completions::wire::{ChatMessage, Reasoning, Usage};
 use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
 use compaction::{Compaction, SincePoint, SummaryWriter};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
@@ -112,7 +112,7 @@ pub fn is_harness_conversation(token: &str) -> bool {
 /// When the endpoint refuses a model input that holds images before any output, as one that takes
 /// no images does, and no earlier model call of the same agent in the request was answered, the
 /// model is called once more with a note in place of each image, and that agent's later model calls
-/// in the request keep that input.
+/// in the request, those before and after a compaction among them, leave the images out as well.
 ///
 /// Pins an unpinned conversation with a second `StreamInit` once the endpoint produces output, or
 /// when a model call finishes after a response from the endpoint and no call without images
@@ -221,6 +221,8 @@ pub fn run(
         // Once a model call of this agent was answered, the endpoint took the images; a later
         // failure is about something else.
         let mut input_accepted = false;
+        // Whether the endpoint refused the images, which this agent's calls then leave out.
+        let mut images_refused = false;
         let mut compacted = false;
         // The size of the input of the main model's last answered call.
         let mut record = None;
@@ -235,11 +237,14 @@ pub fn run(
                 let since = SincePoint::of(&history);
                 let mut covered = since.coverable();
                 let mut narrower = Some(since.last_answered_input()).filter(|it| !it.is_empty());
-                let mut input = transcript::compaction_messages(
-                    system_prompt.clone(),
-                    &since,
-                    covered,
-                    asked.clone(),
+                let mut input = as_accepted(
+                    transcript::compaction_messages(
+                        system_prompt.clone(),
+                        &since,
+                        covered,
+                        asked.clone(),
+                    ),
+                    images_refused,
                 );
                 let (mut summary, opening) = SummaryWriter::open(task_stamp.clone());
                 for action in opening {
@@ -284,6 +289,7 @@ pub fn run(
                              ({failure:?}); calling it again without them"
                         );
                         input = without_images;
+                        images_refused |= !input_accepted;
                         continue;
                     }
                     if let Err(Failure::ContextOverflow { .. }) = &outcome
@@ -295,11 +301,14 @@ pub fn run(
                              context; compacting what its last answered call held"
                         );
                         covered = answered;
-                        input = transcript::compaction_messages(
-                            system_prompt.clone(),
-                            &since,
-                            covered,
-                            asked.clone(),
+                        input = as_accepted(
+                            transcript::compaction_messages(
+                                system_prompt.clone(),
+                                &since,
+                                covered,
+                                asked.clone(),
+                            ),
+                            images_refused,
                         );
                         continue;
                     }
@@ -338,7 +347,10 @@ pub fn run(
                     summary.finished(i32::try_from(token_count).unwrap_or(i32::MAX));
                 finished_summary.server_message_data = data.encode();
                 history.push(finished_summary);
-                messages = transcript::chat_messages(system_prompt.clone(), &history);
+                messages = as_accepted(
+                    transcript::chat_messages(system_prompt.clone(), &history),
+                    images_refused,
+                );
                 let estimate = usage::estimate(&messages, &definitions);
                 data.usage = Some(InputUsage {
                     tokens: estimate,
@@ -394,6 +406,7 @@ pub fn run(
                      calling it again without them"
                 );
                 messages = without_images;
+                images_refused = true;
                 continue;
             }
             if let (Agent::Main, Err(Failure::ContextOverflow { .. })) = (&agent, &outcome)
@@ -549,6 +562,14 @@ fn take_pin(pending: &mut Option<String>, ids: &dyn IdSource) -> Option<api::Res
     let request_id = pending.take()?;
     let token = format!("{HARNESS_CONVERSATION_PREFIX}{}", ids.new_id());
     Some(events::stream_init(token, request_id))
+}
+
+/// `messages` as the endpoint takes them: with a note in place of each image once it refused them.
+fn as_accepted(messages: Vec<ChatMessage>, images_refused: bool) -> Vec<ChatMessage> {
+    images_refused
+        .then(|| transcript::without_images(&messages))
+        .flatten()
+        .unwrap_or(messages)
 }
 
 fn log_usage(endpoint: &ResolvedEndpoint, used: Option<Usage>) {
