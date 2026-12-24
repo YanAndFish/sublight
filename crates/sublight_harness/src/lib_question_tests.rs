@@ -2,8 +2,10 @@
 //! that the subagent answers at once, and the main model reads the whole exchange as one user
 //! message once the subtask closes.
 
+use api::attachment::Value as AttachmentValue;
 use api::message::tool_call::read_shell_command_output::Delay;
 
+use super::standing::{AT_ONCE, resume, waiting};
 use super::*;
 
 const QUESTION: &str = "what is it doing?";
@@ -771,4 +773,444 @@ fn a_resume_of_a_conversation_that_holds_only_a_question_reads_the_command() {
     let (_, command_id, _) = wait_read(&resumed);
     assert_eq!(command_id, "blk-1");
     assert!(is_done(&resumed));
+}
+
+/// `kind`, a prompt or a question, with a file and a block the user attached to it.
+fn with_attachments(kind: UserInputKind) -> UserInputKind {
+    let attach = |query: &mut api::request::input::UserQuery| {
+        query.referenced_attachments = [
+            (
+                "file:notes".to_owned(),
+                AttachmentValue::FilePathReference(api::FilePathReference {
+                    file_path: "/repo/notes.md".to_owned(),
+                }),
+            ),
+            (
+                "block:b7".to_owned(),
+                AttachmentValue::ExecutedShellCommand(api::ExecutedShellCommand {
+                    command: "curl localhost:3000".to_owned(),
+                    output: "connection refused".to_owned(),
+                    command_id: "blk-7".to_owned(),
+                    exit_code: 7,
+                    ..Default::default()
+                }),
+            ),
+        ]
+        .map(|(reference, value)| (reference, api::Attachment { value: Some(value) }))
+        .into();
+    };
+    match kind {
+        UserInputKind::CliAgentUserQuery(mut asked) => {
+            attach(asked.user_query.as_mut().unwrap());
+            UserInputKind::CliAgentUserQuery(asked)
+        }
+        UserInputKind::UserQuery(mut query) => {
+            attach(&mut query);
+            UserInputKind::UserQuery(query)
+        }
+        other => panic!("no prompt: {other:?}"),
+    }
+}
+
+/// The request inputs of `kind` with everything a user can attach to it.
+fn attaching_all(kind: UserInputKind) -> api::request::Input {
+    let mut context = context("/repo", 1_700_000_000);
+    context
+        .selected_text
+        .push(api::input_context::SelectedText {
+            text: "ECONNREFUSED 3000".to_owned(),
+        });
+    with_image(
+        inputs(vec![with_attachments(kind)], Some(context)),
+        PNG_BASE64.as_bytes(),
+    )
+}
+
+/// The text of [`attaching_all`]'s attachments, after the prompt's own.
+fn attached_text(files_note: &str) -> String {
+    format!(
+        "\n\n<attached_command reference=\"block:b7\">\nCommand: curl localhost:3000\n\
+         Exit code: 7\nOutput:\nconnection refused\n</attached_command>\n\n\
+         <selected_text>\nECONNREFUSED 3000\n</selected_text>\n\n\
+         <attached_files>\n{files_note}\n/repo/notes.md\n</attached_files>"
+    )
+}
+
+/// The subagent has no tool that reads files.
+const PATHS_ONLY: &str = "I attached these files. You see only their paths: none of your tools \
+                          reads files.";
+
+#[test]
+fn what_the_user_attaches_to_a_question_or_to_a_prompt_reaches_the_subagent() {
+    let harness = Harness::new(vec![answer(&[ANSWER]), answer(&["Yes."])]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_commands(request(
+        vec![],
+        "",
+        attaching_all(asked(QUESTION)),
+    ))));
+    let looked = harness.run(with_commands(store.request(attaching_all(prompt_for(
+        api::AgentType::Cli,
+        "is it this?",
+    )))));
+    store.apply(&looked);
+    let (read, _, _) = wait_read(&looked);
+
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    let first = chat_messages_sent(&harness, 0);
+    let second = chat_messages_sent(&harness, 1);
+    for (input, prompt) in [(&first, QUESTION), (&second, "is it this?")] {
+        let content = &input.last().unwrap()["content"];
+        let text = content[0]["text"].as_str().unwrap();
+        let expected = format!("{prompt}{}", attached_text(PATHS_ONLY));
+        assert!(text.contains(&expected), "{text}");
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG_BASE64}")
+        );
+    }
+    assert_eq!(image_urls(&second).len(), 2);
+    assert_extends(&first, &second);
+}
+
+/// The main model answers what the subagent left, so it reads what came with it.
+#[test]
+fn the_main_model_reads_what_the_user_attached_while_the_command_ran() {
+    let harness = Harness::new(vec![
+        calling(
+            &[("r1", "read_output", r#"{"wait_seconds": 30}"#)],
+            "tool_calls",
+        ),
+        answer(&["It stopped."]),
+    ]);
+    let mut store = Store::default();
+    let events = harness.run(with_commands(request(
+        vec![],
+        "",
+        attaching_all(asked(QUESTION)),
+    )));
+    store.apply(&events);
+    let (read, _) = subagent_call(&events, &store);
+
+    send(
+        &harness,
+        &mut store,
+        vec![read_finished(&read, "blk-1", "stopped", 0)],
+    );
+
+    let expected = format!(
+        "{QUESTION}{}\n\n[An image was attached here. It is not shown again.]",
+        attached_text(
+            "I attached these files. Read them with `read_files` when you need their contents."
+        )
+    );
+    let main = chat_messages_sent(&harness, 1);
+    let text = main.last().unwrap()["content"].as_str().unwrap();
+    assert!(text.contains(&expected), "{text}");
+}
+
+/// Once the subagent answered, nothing waits for it. A resume still asks the client for the
+/// command, which may have ended, and a command that runs on calls no model.
+#[test]
+fn a_resume_after_the_answer_looks_at_the_command_and_calls_no_model() {
+    let harness = Harness::new(vec![answer(&[ANSWER]), answer(&["It stopped."])]);
+    let (mut store, _) = asked_first(&harness);
+
+    let resumed = resume(&harness, &mut store);
+    let (look, _, delay) = wait_read(&resumed);
+    let looked = send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&look, "blk-1", LISTENING)],
+    );
+    let calls_while_it_ran = model_calls_made(&harness);
+    let resumed = resume(&harness, &mut store);
+    let (read, _, _) = wait_read(&resumed);
+    let ended = send(
+        &harness,
+        &mut store,
+        vec![read_finished(&read, "blk-1", "stopped", 0)],
+    );
+
+    assert_eq!(delay, AT_ONCE);
+    assert_eq!(
+        writes(&looked, &store.root().id),
+        [format!("subtask: result {look}")]
+    );
+    assert!(is_done(&looked));
+    assert_eq!(calls_while_it_ran, 1, "only the question called a model");
+    assert_eq!(closing_payload(&ended)["outcome"], "ended");
+    assert_eq!(closing_payload(&ended)["summary"], ANSWER);
+    assert_eq!(model_calls_made(&harness), 2);
+}
+
+/// A prompt after the look has the subagent answer again.
+#[test]
+fn a_prompt_after_a_resumed_answer_reaches_the_subagent() {
+    let harness = Harness::new(vec![answer(&[ANSWER]), answer(&["Yes."])]);
+    let (mut store, _) = asked_first(&harness);
+    let resumed = resume(&harness, &mut store);
+    let (read, _, _) = wait_read(&resumed);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    let prompt = send(
+        &harness,
+        &mut store,
+        vec![prompt_for(api::AgentType::Cli, "still?")],
+    );
+    let (read, _, delay) = wait_read(&prompt);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(delay, AT_ONCE);
+    assert_eq!(texts(store.subtask()), [ANSWER, "Yes."]);
+}
+
+/// An answer that broke off is no answer yet: a retry has the subagent go on.
+#[test]
+fn a_retry_after_an_answer_that_broke_off_calls_the_subagent_again() {
+    let harness = Harness::new(vec![
+        Canned::ok(vec![
+            Ok(sse_bytes(&[text("It is serving")])),
+            Err(TransportError::Read),
+        ]),
+        answer(&[ANSWER]),
+    ]);
+    let (mut store, events) = asked_first(&harness);
+    assert!(!is_done(&events));
+    assert_eq!(texts(store.subtask()), ["It is serving"]);
+
+    let resumed = resume(&harness, &mut store);
+    let (read, _, _) = wait_read(&resumed);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(texts(store.subtask()), ["It is serving", ANSWER]);
+}
+
+/// A client that runs no subtask, or no read of the harness in it, gets the card and no more: a
+/// subtask it cannot serve would leave the next prompt without an answer.
+#[test]
+fn a_question_the_client_cannot_serve_is_refused_and_opens_nothing() {
+    for declared in [
+        &[
+            api::ToolType::RunShellCommand,
+            api::ToolType::ReadShellCommandOutput,
+        ],
+        &[api::ToolType::RunShellCommand, api::ToolType::Subagent],
+    ] {
+        let harness = Harness::new(vec![running(RUN_ARGS)]);
+        let (mut store, run_id) = command_started(&harness);
+        send(
+            &harness,
+            &mut store,
+            vec![command_snapshot(&run_id, "npm run dev", "blk-1")],
+        );
+        let ask = |store: &Store| {
+            declaring(
+                with_commands(store.request(inputs(
+                    vec![asked_about(QUESTION, "blk-2", LISTENING, "")],
+                    None,
+                ))),
+                declared,
+            )
+        };
+
+        let answered = harness.run(ask(&store));
+        let refused = collect(refuse(
+            ask(&store),
+            ResolveError::NoEndpointConfigured,
+            harness.env(),
+        ));
+
+        for events in [&answered, &refused] {
+            assert_eq!(card(events).code, "unsupported_input.cli_agent_user_query");
+            assert_eq!(shape(events), ["init", "finished"], "{declared:?}");
+        }
+        assert_eq!(model_calls_made(&harness), 1);
+    }
+}
+
+/// A client that stops declaring the harness's read still gets a prompt to the open subtask
+/// answered, on what the subagent last saw of the command.
+#[test]
+fn a_prompt_reaches_the_subagent_without_the_harness_s_read() {
+    let harness = Harness::new(vec![answer(&[ANSWER]), answer(&["Yes."])]);
+    let (mut store, _) = asked_first(&harness);
+
+    let events = harness.run(declaring(
+        with_commands(store.request(inputs(
+            vec![prompt_for(api::AgentType::Cli, "on /health too?")],
+            None,
+        ))),
+        &[api::ToolType::RunShellCommand, api::ToolType::Subagent],
+    ));
+    store.apply(&events);
+
+    assert!(is_done(&events));
+    assert_eq!(texts(store.subtask()), [ANSWER, "Yes."]);
+    assert_eq!(
+        chat_messages_sent(&harness, 1).last(),
+        Some(&json!({ "role": "user", "content": "on /health too?" }))
+    );
+}
+
+/// The client asks about a command that a subtask watches already, as it does to have a command it
+/// interrupted exit: the question goes to that subtask, with a fresh look at the command.
+#[test]
+fn a_question_about_the_command_a_subtask_watches_goes_to_that_subtask() {
+    let (harness, mut store, first_read) = waiting(vec![answer(&["Stopping it."])]);
+    let subtask = store.subtask().id.clone();
+
+    let question = send(
+        &harness,
+        &mut store,
+        vec![asked_about(QUESTION, "blk-1", LISTENING, "")],
+    );
+    let (read, _, delay) = wait_read(&question);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&read, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(
+        writes(&question, &store.root().id),
+        [
+            format!("subtask: cancel {first_read}, query {QUESTION}"),
+            "subtask: read".to_owned(),
+        ]
+    );
+    assert_eq!(delay, AT_ONCE);
+    assert_eq!(store.subtask().id, subtask, "no second subtask opens");
+    assert_eq!(texts(store.subtask()), ["Stopping it."]);
+    assert_eq!(carried(&store), ["root", "subtask"]);
+}
+
+/// The command's end comes with a question about it: the subtask closes on that end, and the main
+/// model answers what the user asked.
+#[test]
+fn a_question_that_comes_with_its_command_s_end_closes_the_subtask_as_ended() {
+    let (harness, mut store, read) = waiting(vec![answer(&["It stopped."])]);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            read_finished(&read, "blk-1", "stopped", 0),
+            asked_about(QUESTION, "blk-1", LISTENING, ""),
+        ],
+    );
+
+    let payload = closing_payload(&events);
+    assert_eq!(payload["outcome"], "ended");
+    assert_eq!(payload["user_messages"], json!([QUESTION]));
+    assert!(!shape(&events).contains(&"create_task"));
+    assert_eq!(model_calls_made(&harness), 2);
+    assert_eq!(carried(&store), ["root"]);
+}
+
+/// A question about another command closes the earlier subtask with what is known of its command.
+#[test]
+fn a_question_about_another_command_closes_the_earlier_subtask_as_its_command_came_out() {
+    let (harness, mut store, read) = waiting(vec![answer(&[ANSWER])]);
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![
+            read_finished(&read, "blk-1", "stopped", 0),
+            asked_about(QUESTION, "blk-2", LISTENING, ""),
+        ],
+    );
+
+    assert_eq!(
+        writes(&events, &store.root().id),
+        [
+            format!("subtask: result {read}"),
+            "root: subagent result".to_owned(),
+            "root: subagent call".to_owned(),
+            "create subtask under root".to_owned(),
+            format!("subtask: query {QUESTION}"),
+            "subtask: output".to_owned(),
+        ]
+    );
+    let payload = closing_payload(&events);
+    assert_eq!(payload["outcome"], "ended");
+    assert_eq!(payload["result"], "Exit code: 0\nOutput:\nstopped");
+}
+
+/// A refused question about the command a subtask watches stays with that subtask, which goes on
+/// watching; a retry has the subagent answer it.
+#[test]
+fn a_refused_question_leaves_the_subtask_of_its_command_open() {
+    let (harness, mut store, read) = waiting(vec![answer(&[ANSWER])]);
+    let subtask = store.subtask().id.clone();
+
+    let refused = collect(refuse(
+        with_commands(store.request(inputs(
+            vec![asked_about(QUESTION, "blk-1", LISTENING, "")],
+            None,
+        ))),
+        ResolveError::NoEndpointConfigured,
+        harness.env(),
+    ));
+    store.apply(&refused);
+    let written = writes(&refused, &store.root().id);
+    let resumed = resume(&harness, &mut store);
+    let (look, _, _) = wait_read(&resumed);
+    send(
+        &harness,
+        &mut store,
+        vec![read_snapshot(&look, "blk-1", LISTENING)],
+    );
+
+    assert_eq!(card(&refused).code, "no_endpoint");
+    assert_eq!(
+        written,
+        [format!("subtask: cancel {read}, query {QUESTION}")]
+    );
+    assert_eq!(store.subtask().id, subtask);
+    assert_eq!(texts(store.subtask()), [ANSWER]);
+}
+
+/// One request holds one question or prompts to answer, never both: two agents would have to answer
+/// in one stream. Nothing of such a request is stored, so nothing waits for an answer unnoticed.
+#[test]
+fn a_question_that_comes_with_another_prompt_is_refused_whole() {
+    for agent in [api::AgentType::Primary, api::AgentType::Cli] {
+        for question_first in [true, false] {
+            let harness = Harness::new(vec![answer(&["Hi."])]);
+            let store = after_a_text_turn(&harness);
+            let mut items = vec![asked(QUESTION), prompt_for(agent, "and tidy up")];
+            if !question_first {
+                items.reverse();
+            }
+
+            let events = harness.run(with_commands(store.request(inputs(items, None))));
+
+            assert_eq!(
+                card(&events).code,
+                "unsupported_input.cli_agent_user_query_with_another_prompt"
+            );
+            assert_eq!(shape(&events), ["init", "finished"]);
+            assert_eq!(model_calls_made(&harness), 1);
+        }
+    }
 }
