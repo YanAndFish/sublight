@@ -28,9 +28,9 @@ app/src/settings_view/warp_agent_page.rs	527	Allow auto-approve to bypass comman
 app/src/settings_view/warp_agent_page.rs	538	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	Removed from HIDDEN_TOGGLE_SUFFIXES: controls the local conversation list.
 app/src/settings_view/warp_agent_page.rs	552	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	File-based MCP auto-spawn; local.
 app/src/settings_view/warp_agent_page.rs	571	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'AI credit fallback' in HIDDEN_TOGGLE_SUFFIXES; also unsupported without BYOK. Keep.
-app/src/terminal/input.rs	2294	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)	hidden	In HIDDEN_BINDINGS (c).
-app/src/terminal/input.rs	2311	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),	hidden	input:start_new_agent_conversation is .with_enabled(!AgentView); AgentView is on.
-app/src/terminal/input.rs	2325	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)	ok	input:enable_auto_detection; local NLD.
+app/src/terminal/input.rs	2295	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)	hidden	In HIDDEN_BINDINGS (c).
+app/src/terminal/input.rs	2312	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),	hidden	input:start_new_agent_conversation is .with_enabled(!AgentView); AgentView is on.
+app/src/terminal/input.rs	2326	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)	ok	input:enable_auto_detection; local NLD.
 app/src/terminal/view/init.rs	771	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected block) is in HIDDEN_BINDINGS. Keep: block context not carried.
 app/src/terminal/view/init.rs	790	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected text) is in HIDDEN_BINDINGS. Keep.
 app/src/terminal/view/init.rs	806	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED)	hidden	terminal:ask_ai_assistant legacy variant; in HIDDEN_BINDINGS and disabled (AgentMode on).
