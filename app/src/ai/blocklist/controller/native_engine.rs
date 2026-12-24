@@ -56,6 +56,48 @@ impl BlocklistAIController {
             && engine_for(conversation, &self.local_agent.links, ctx) == AgentEngine::ExternalAgent
     }
 
+    fn harness_answers_conversation(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &AppContext,
+    ) -> bool {
+        is_offline() && !self.external_agent_answers_conversation(conversation_id, ctx)
+    }
+
+    /// Whether `conversation_id` has a subtask open that only another prompt can close. The harness
+    /// closes a subtask when a request reaches it, and with no request in flight and no call whose
+    /// result would start one, none comes on its own.
+    pub(crate) fn harness_left_subtask_open(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &AppContext,
+    ) -> bool {
+        self.harness_answers_conversation(conversation_id, ctx)
+            && BlocklistAIHistoryModel::as_ref(ctx)
+                .conversation(&conversation_id)
+                .is_some_and(AIConversation::has_active_subagent)
+            && !self.has_active_stream_for_conversation(conversation_id, ctx)
+            && !self
+                .action_model
+                .as_ref(ctx)
+                .has_unfinished_actions_for_conversation(conversation_id)
+    }
+
+    /// How many of the prompts queued behind a command go out together once it ends. Each one
+    /// cancels the request before it, and the harness writes a prompt into the conversation only
+    /// when it answers it, so the model would never see a prompt sent right before another.
+    pub(crate) fn queued_prompts_sent_together(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &AppContext,
+    ) -> usize {
+        if self.harness_answers_conversation(conversation_id, ctx) {
+            1
+        } else {
+            usize::MAX
+        }
+    }
+
     /// Ends the harness turns that a turn of the external agent on `conversation_id` (`None` for
     /// a new conversation) would otherwise run beside, as a prompt to the harness ends them: that
     /// conversation's and the pane's active conversation's.

@@ -321,10 +321,7 @@ async fn stopped_and_ended(app: &mut App) -> Monitored {
     monitored
 }
 
-/// A monitored command that ended while the inline agent view showed its conversation; the
-/// caller turns the `AgentView` flag on.
-async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
-    let monitored = Monitored::reading(app).await;
+fn enter_the_inline_view(app: &mut App, monitored: &Monitored) {
     let conversation_id = monitored.conversation_id;
     monitored.harness.terminal.update(app, |view, ctx| {
         view.agent_view_controller().update(ctx, |controller, ctx| {
@@ -337,6 +334,13 @@ async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
                 .expect("the inline agent view opens")
         })
     });
+}
+
+/// A monitored command that ended while the inline agent view showed its conversation; the
+/// caller turns the `AgentView` flag on.
+async fn ended_in_the_inline_view(app: &mut App) -> Monitored {
+    let monitored = Monitored::reading(app).await;
+    enter_the_inline_view(app, &monitored);
     monitored.finish_command(app);
     monitored.result_of(app, READ).await;
     let_requests_arrive(app).await;
@@ -1268,3 +1272,231 @@ fn asking_by_reading_after_the_inline_view_ended_the_read() {
         );
     });
 }
+
+// Asking whether the command still runs on a resume: a resume carries nothing the user typed, and
+// not every one says how the command ended, so the harness reads first and closes in the next stream.
+
+/// Answers the resume in flight by reading the command in the subtask, and closes the subtask once
+/// the read's result, the request at `index`, has arrived. Returns that result.
+async fn close_the_resume_after_reading(
+    app: &mut App,
+    server: &ScriptedServer,
+    conversation_id: AIConversationId,
+    command_id: &str,
+    index: usize,
+    probe_echo: Kind,
+) -> String {
+    server.answer(answer_in(
+        "req-probe",
+        vec![zero_delay_read_call(PROBE, command_id)],
+        vec![],
+    ));
+    let read = server.request(app, index).await;
+    assert_eq!(sent_task_ids(&read), [CLI, ROOT]);
+    assert_eq!(
+        task_of_result(app, conversation_id, PROBE),
+        Some(task_id(CLI))
+    );
+    server.answer(answer_in(
+        "req-close",
+        vec![probe_echo],
+        vec![subagent_result(SUBAGENT_CALL), output("It was stopped.")],
+    ));
+    until_status(app, conversation_id, ConversationStatus::Success).await;
+    let_requests_arrive(app).await;
+    assert_eq!(server.request_count(), index + 1);
+    sent_read(&read, PROBE)
+}
+
+/// The resume leaves an exchange without output in the root and the close opens another, one more
+/// AI block than closing on the resume itself. The next request is the same, and a restore drops
+/// the resume's exchange.
+fn closed_after_reading_on_the_resume(blocks: usize, exchanges: Vec<String>) -> Shown {
+    Shown {
+        blocks,
+        status: Some(ConversationStatus::Success),
+        subtask_finished: Some(true),
+        next_request: only_the_closed_root(&["output:It was stopped."]),
+        restore_matches_next_request: true,
+        exchanges,
+        restored_exchanges: strings(&[
+            "root-1:[user_query:start the server]:success",
+            "root-1:[result:call-1]:success",
+            "cli-1:[]:success",
+            "cli-1:[]:success",
+            "cli-1:[result:read-probe]:success",
+            "root-1:[]:success",
+        ]),
+    }
+}
+
+#[test]
+fn asking_by_reading_on_the_resume_after_the_command_ended_under_a_take_over() {
+    App::test((), |mut app| async move {
+        let mut monitored = resumed_after_the_end_under_a_take_over(&mut app).await;
+        let conversation_id = monitored.conversation_id;
+        let block = monitored.block_id.to_string();
+
+        let result = close_the_resume_after_reading(
+            &mut app,
+            &monitored.server,
+            conversation_id,
+            &block,
+            3,
+            finished_read_result(PROBE, &block),
+        )
+        .await;
+
+        assert_eq!(result, "finished:0:listening on 3000");
+        assert_eq!(
+            shown(
+                &mut app,
+                &monitored.harness,
+                &mut monitored.persistence,
+                conversation_id
+            )
+            .await,
+            closed_after_reading_on_the_resume(
+                5,
+                opened_then(&[
+                    "cli-1:[]:success",
+                    "cli-1:[result:read-probe,result:read-1]:success",
+                    "root-1:[resume]:success",
+                    "root-1:[]:success",
+                ])
+            )
+        );
+    });
+}
+
+/// A retry after a restore: the command's block did not survive.
+#[test]
+fn asking_by_reading_on_a_retry_after_a_restore() {
+    let (conversation_id, block, snapshot) = persisted_with_the_subtask_open();
+    App::test((), |mut app| async move {
+        let mut restored = Restored::into_pane(&mut app, snapshot);
+        restored
+            .harness
+            .update_controller(&mut app, |controller, ctx| {
+                controller.resume_conversation(conversation_id, vec![], ctx)
+            });
+        let resume = restored.server.request(&mut app, 0).await;
+        assert_eq!(sent_inputs(&resume), ["resume_conversation"]);
+
+        let result = close_the_resume_after_reading(
+            &mut app,
+            &restored.server,
+            conversation_id,
+            &block,
+            1,
+            not_found_read_result(PROBE),
+        )
+        .await;
+
+        assert_eq!(result, BLOCK_NOT_FOUND);
+        assert_eq!(
+            shown(
+                &mut app,
+                &restored.harness,
+                &mut restored.persistence,
+                conversation_id
+            )
+            .await,
+            closed_after_reading_on_the_resume(
+                2,
+                strings(&[
+                    "root-1:[user_query:start the server]:success",
+                    "root-1:[result:call-1]:cancelled",
+                    "cli-1:[]:cancelled",
+                    "cli-1:[]:success",
+                    "cli-1:[result:read-probe]:success",
+                    "root-1:[resume]:success",
+                    "root-1:[]:success",
+                ])
+            )
+        );
+    });
+}
+
+/// How tall the pane's block list draws, in lines.
+fn drawn_height(app: &mut App, monitored: &Monitored) -> f64 {
+    monitored
+        .harness
+        .terminal
+        .update(app, |_, ctx| ctx.notify());
+    monitored
+        .terminal_model
+        .lock()
+        .block_list()
+        .block_heights()
+        .summary()
+        .height
+        .as_f64()
+}
+
+/// How many lines the turn that closes the subtask on the resume adds to the pane, with a read
+/// before the close if `reading`.
+fn lines_added_by_closing_on_the_resume(agent_view: bool, reading: bool) -> f64 {
+    let added = Arc::new(Mutex::new(None));
+    let measured = added.clone();
+    App::test((), move |mut app| async move {
+        let _agent_view = FeatureFlag::AgentView.override_enabled(agent_view);
+        let monitored = Monitored::reading_in(
+            &mut app,
+            Setup {
+                full_screen_agent_view: agent_view,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let conversation_id = monitored.conversation_id;
+        let block = monitored.block_id.to_string();
+        monitored.toggle_control(&mut app);
+        monitored.result_of(&mut app, READ).await;
+        let_requests_arrive(&mut app).await;
+        monitored.finish_command(&mut app);
+        monitored.server.request(&mut app, 2).await;
+        let before = drawn_height(&mut app, &monitored);
+
+        if reading {
+            close_the_resume_after_reading(
+                &mut app,
+                &monitored.server,
+                conversation_id,
+                &block,
+                3,
+                finished_read_result(PROBE, &block),
+            )
+            .await;
+        } else {
+            monitored.server.answer(answer_in(
+                "req-close",
+                vec![],
+                vec![subagent_result(SUBAGENT_CALL), output("It was stopped.")],
+            ));
+            until_status(&mut app, conversation_id, ConversationStatus::Success).await;
+            let_requests_arrive(&mut app).await;
+        }
+        *measured.lock().unwrap() = Some(drawn_height(&mut app, &monitored) - before);
+    });
+    let added = added.lock().unwrap().take();
+    added.expect("measured")
+}
+
+/// The extra AI block holds only the space above the answer, which the answer's own block then
+/// leaves out.
+#[test]
+fn asking_by_reading_on_the_resume_draws_the_pane_no_taller() {
+    for agent_view in [true, false] {
+        let closed_at_once = lines_added_by_closing_on_the_resume(agent_view, false);
+        let closed_after_reading = lines_added_by_closing_on_the_resume(agent_view, true);
+        assert!(closed_at_once > 1., "the answer is drawn: {closed_at_once}");
+        assert!(
+            (closed_at_once - closed_after_reading).abs() < 0.01,
+            "{closed_at_once} lines at once, {closed_after_reading} after reading"
+        );
+    }
+}
+
+#[path = "controller_native_harness_subtask_queue_tests.rs"]
+mod queue_tests;

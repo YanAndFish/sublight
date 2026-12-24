@@ -31,6 +31,7 @@ use warp_util::standardized_path::StandardizedPath;
 use crate::ai::block_context::BlockContext;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
 pub(crate) mod docker_sandbox;
+mod harness_queue;
 mod link_detection;
 mod open_in_warp;
 mod pane_impl;
@@ -5837,10 +5838,15 @@ impl TerminalView {
             });
         }
 
+        let sent_together = self
+            .ai_controller
+            .as_ref(ctx)
+            .queued_prompts_sent_together(conversation_id, ctx);
         let rows: Vec<(QueuedQueryId, String)> = QueuedQueryModel::as_ref(ctx)
             .queue(conversation_id)
             .iter()
             .take_while(|row| row.origin() == QueuedQueryOrigin::LrcAutoQueue)
+            .take(sent_together)
             .map(|row| (row.id(), row.text().to_owned()))
             .collect();
         for (query_id, text) in rows {
@@ -7101,6 +7107,7 @@ impl TerminalView {
             CLISubagentEvent::FinishedSubagent {
                 block_id,
                 conversation_id,
+                closes_inline_agent_view,
                 ..
             } => {
                 self.cli_subagent_views.remove(block_id);
@@ -7113,6 +7120,11 @@ impl TerminalView {
                         model.clear_queue_next_lrc_prompt_override(*conversation_id, ctx);
                     });
                     self.send_lrc_queued_prompts(*conversation_id, ctx);
+                    self.release_queue_behind_open_subtask(
+                        *conversation_id,
+                        *closes_inline_agent_view,
+                        ctx,
+                    );
                 }
 
                 if FeatureFlag::AgentView.is_enabled() {
