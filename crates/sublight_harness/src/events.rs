@@ -36,6 +36,7 @@ use crate::{Clock, IdSource};
 const OUTPUT_TEXT_PATH: &str = "agent_output.text";
 const REASONING_TEXT_PATH: &str = "agent_reasoning.reasoning";
 const REASONING_DURATION_PATH: &str = "agent_reasoning.finished_duration";
+const SERVER_DATA_PATH: &str = "server_message_data";
 
 pub(crate) enum Finish {
     Done,
@@ -455,6 +456,35 @@ impl OutputWriter {
             actions.push(Action::CommitTransaction(CommitTransaction {}));
         }
         actions
+    }
+
+    /// [`commit`](Self::commit) for the round that ends the answer to a question, which its text
+    /// records.
+    pub(crate) fn commit_answer(&mut self) -> Vec<Action> {
+        let mark = match &self.open {
+            Some(OpenMessage {
+                id,
+                kind: OpenKind::Text,
+            }) => Some(Action::UpdateTaskMessage(UpdateTaskMessage {
+                task_id: self.stamp.task_id.clone(),
+                message: Some(api::Message {
+                    id: id.clone(),
+                    server_message_data: ServerData {
+                        answered: true,
+                        ..Default::default()
+                    }
+                    .encode(),
+                    ..Default::default()
+                }),
+                mask: Some(mask(SERVER_DATA_PATH)),
+            })),
+            Some(OpenMessage {
+                kind: OpenKind::Reasoning { .. },
+                ..
+            })
+            | None => None,
+        };
+        mark.into_iter().chain(self.commit()).collect()
     }
 
     /// Takes the round written so far out of the task and ends it.

@@ -467,8 +467,8 @@ fn text_alone_in_a_wait_is_followed_by_reads_until_the_command_s_end_closes_the_
     );
 }
 
-/// A read after the subagent stopped that comes back still running long before its time stops the
-/// reading, as any read of the harness does, and the subtask stays open.
+/// A read after the subagent stopped that comes back still running long before its time, for no
+/// reason the client gives, stops the reading, and the subtask stays open.
 #[test]
 fn a_read_after_the_subagent_stopped_that_comes_back_early_stops_the_reading() {
     let (harness, mut store, events) = past_its_time(vec![answer(&[
@@ -476,11 +476,12 @@ fn a_read_after_the_subagent_stopped_that_comes_back_early_stops_the_reading() {
     ])]);
     let (read, _, _) = wait_read(&events);
     harness.clock.advance(secs(10));
+    store.may_stop_watching = true;
 
     let early = send(
         &harness,
         &mut store,
-        vec![read_snapshot(&read, "blk-1", LISTENING)],
+        vec![read_output_snapshot(&read, snapshot(LISTENING))],
     );
 
     assert_eq!(
@@ -1218,8 +1219,8 @@ fn the_subagent_calls_the_cli_agent_s_model_or_else_the_base_model() {
 
 /// A client that offers the CLI agent no way to read the command leaves no one to hand the command
 /// to: past its deadline the harness reads on, read after read, until the command ends. A read that
-/// comes back still running long before its time stops the reading with the subtask left open, and
-/// a resume reads again.
+/// comes back still running long before its time, for no reason the client gives, stops the reading
+/// with the subtask left open, and a resume reads again.
 #[test]
 fn without_a_read_for_the_cli_agent_the_harness_reads_on_past_the_deadline_until_the_end() {
     let harness = Harness::new(vec![running(RUN_ARGS), answer(&["It ended."])]);
@@ -1260,13 +1261,15 @@ fn without_a_read_for_the_cli_agent_the_harness_reads_on_past_the_deadline_until
     );
     let (third, _, again_delay) = wait_read(&again);
     harness.clock.advance(secs(10));
+    store.may_stop_watching = true;
     let early = send_without_cli_read(
         &mut store,
         inputs(
-            vec![read_snapshot(&third, "blk-1", "still listening")],
+            vec![read_output_snapshot(&third, snapshot("still listening"))],
             None,
         ),
     );
+    store.may_stop_watching = false;
     let open = carried(&store);
     let resumed = send_without_cli_read(&mut store, resume_input());
     let (fourth, _, resumed_delay) = wait_read(&resumed);
@@ -1321,6 +1324,9 @@ fn a_failed_subagent_call_ends_with_its_card_and_leaves_the_subtask_open() {
     assert!(!card(&events).actions.is_empty());
     assert_eq!(carried(&store), ["root", "subtask"]);
 }
+
+#[path = "lib_standing_tests.rs"]
+mod standing;
 
 #[path = "lib_interactive_tests.rs"]
 mod interactive;

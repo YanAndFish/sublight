@@ -4495,6 +4495,7 @@ fn a_read_a_hook_denied_stops_the_reading_and_leaves_the_subtask_open() {
     );
     let (read, _, _) = wait_read(&hop);
     harness.clock.advance(secs(20));
+    store.may_stop_watching = true;
 
     let denied = send(
         &harness,
@@ -4549,6 +4550,7 @@ fn a_client_that_no_longer_declares_the_read_leaves_the_subtask_open_unread() {
         )
     };
 
+    store.may_stop_watching = true;
     let events = harness.run(without_read(store.request(inputs(
         vec![read_snapshot(&read, "blk-1", "still listening")],
         None,
@@ -4576,7 +4578,6 @@ fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen
             vec![
                 running(RUN_ARGS),
                 answer(&["I will check on it."]),
-                answer(&["Still checking."]),
                 answer(&["You are welcome."]),
             ]
         };
@@ -4590,16 +4591,16 @@ fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen
         let (read, _, _) = wait_read(&hop);
 
         let events = send(&harness, &mut store, vec![prompt_for(agent, "never mind")]);
-        // Should a result of the read still come after the close, the model reads what the close left.
+        // Should a result of the read still come after the close, it changes nothing.
         harness.clock.advance(secs(120));
-        send(
+        let late = send(
             &harness,
             &mut store,
             vec![read_snapshot(&read, "blk-1", "still listening")],
         );
         let restored = store.restored();
         store.apply(&harness.run(with_commands(store.request(query_input("thanks", None)))));
-        let after_restore = Harness::new(canned()[3..].to_vec());
+        let after_restore = Harness::new(canned()[2..].to_vec());
         after_restore.run(with_commands(restored.request(query_input("thanks", None))));
 
         assert_eq!(
@@ -4611,8 +4612,9 @@ fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen
             "{agent:?}: the close comes first, and the subtask's read stays as the client left it"
         );
         assert_eq!(closing_payload(&events)["outcome"], "unseen");
-        assert_eq!(model_calls_made(&harness), 4, "{agent:?}");
-        let sent: Vec<_> = (1..4)
+        assert_eq!(shape(&late), ["init", "finished"], "{agent:?}");
+        assert_eq!(model_calls_made(&harness), 3, "{agent:?}");
+        let sent: Vec<_> = (1..3)
             .map(|index| chat_messages_sent(&harness, index))
             .collect();
         assert_eq!(
@@ -4621,11 +4623,10 @@ fn a_prompt_to_the_root_closes_the_subtask_first_and_the_command_reads_as_unseen
             "{agent:?}"
         );
         assert_extends(&sent[0], &sent[1]);
-        assert_extends(&sent[1], &sent[2]);
-        assert_eq!(tool_messages(&sent[2]).len(), 1);
+        assert_eq!(tool_messages(&sent[1]).len(), 1);
         assert_eq!(
             chat_messages_sent(&after_restore, 0),
-            sent[2],
+            sent[1],
             "a restored conversation rebuilds the same input"
         );
     }
