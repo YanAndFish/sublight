@@ -206,8 +206,9 @@ fn the_usage_the_harness_reports_reaches_the_conversation_and_survives_a_restore
 /// `/compact` typed as a prompt runs one compaction on the history as it stands, with the text after
 /// the command as what the user asked for in particular, and finishes without an answer. The summary
 /// is the exchange's output and the compaction point of the next request, which the user goes on
-/// with. `/compact-and` typed the same way is `/compact` followed by "-and ...", which is no
-/// prompt: it compacts again and loses its follow-up.
+/// with; a second `/compact` before that has nothing to summarize and calls no model. `/compact-and`
+/// typed as a prompt is `/compact` followed by "-and ...", which is no prompt: it compacts and loses
+/// its follow-up.
 #[test]
 fn compact_runs_one_compaction_and_the_user_goes_on_from_the_summary() {
     App::test((), |mut app| async move {
@@ -254,35 +255,22 @@ fn compact_runs_one_compaction_and_the_user_goes_on_from_the_summary() {
         );
         assert!(usage(&app, conversation_id).1);
 
-        prompt_and_wait(
-            &mut app,
-            &harness,
-            conversation_id,
-            "/compact-and now fix it",
-            &bodies,
-            2,
-        )
+        harness.send_prompt_in(&mut app, conversation_id, "/compact");
+        settle_slowly(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Error)
+        })
         .await;
-        assert_eq!(
-            shown(&app, conversation_id)[2].0,
-            vec!["summarize:None".to_owned()]
-        );
-        assert!(is_compaction(&bodies.lock().unwrap()[1]));
-        assert!(queue(&app, conversation_id).is_empty());
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert_eq!(next_request_lines(&app, conversation_id).len(), 3);
 
-        prompt_and_wait(&mut app, &harness, conversation_id, "go on", &bodies, 3).await;
-        let answered = bodies.lock().unwrap()[2].clone();
+        prompt_and_wait(&mut app, &harness, conversation_id, "go on", &bodies, 2).await;
+        let answered = bodies.lock().unwrap()[1].clone();
         assert!(first_user_text(&answered).starts_with(SUMMARY_HEADER));
         assert!(last_user_text(&answered).ends_with("go on"));
         assert!(
             !serde_json::to_string(&answered)
                 .unwrap()
                 .contains("say hello")
-        );
-        assert!(
-            !serde_json::to_string(&answered)
-                .unwrap()
-                .contains("now fix it")
         );
         assert_eq!(
             shown(&app, conversation_id)[3],
@@ -291,6 +279,28 @@ fn compact_runs_one_compaction_and_the_user_goes_on_from_the_summary() {
                 vec![format!("text:{ANSWER}")]
             )
         );
+
+        prompt_and_wait(
+            &mut app,
+            &harness,
+            conversation_id,
+            "/compact-and now fix it",
+            &bodies,
+            3,
+        )
+        .await;
+        assert_eq!(
+            shown(&app, conversation_id)[4].0,
+            vec!["summarize:None".to_owned()]
+        );
+        let compaction = bodies.lock().unwrap()[2].clone();
+        assert!(is_compaction(&compaction));
+        assert!(
+            !serde_json::to_string(&compaction)
+                .unwrap()
+                .contains("now fix it")
+        );
+        assert!(queue(&app, conversation_id).is_empty());
     });
 }
 
