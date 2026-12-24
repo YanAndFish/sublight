@@ -1,6 +1,8 @@
 //! Rebuilds the model input from stored task messages alone. Nothing else feeds it, so a restored
 //! conversation rebuilds the same input.
 
+mod subagent;
+
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::time::{Duration, SystemTime};
@@ -8,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use api::message::Message as Kind;
 use api::message::tool_call_result::Result as Outcome;
 use serde_json::Value;
+pub(crate) use subagent::subagent_messages;
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{
@@ -60,19 +63,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
             }
         }
     }
-    let mut walk = Walk {
-        messages: vec![ChatMessage::System {
-            content: system_prompt,
-        }],
-        pending_results: Vec::new(),
-        pending_images: Vec::new(),
-        pending_notes: Vec::new(),
-    };
-    // The request whose output the last assistant message holds, while nothing else followed it.
-    let mut assistant_request: Option<&str> = None;
-    // The request whose calls the last assistant message holds.
-    let mut calls_request: Option<&str> = None;
-    let mut reasoning: Option<RoundReasoning> = None;
+    let mut walk = Walk::new(system_prompt);
     let mut called = HashSet::new();
     let mut skipped = 0;
     for message in history {
@@ -82,57 +73,16 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
         };
         match kind {
             Kind::UserQuery(query) => {
-                assistant_request = None;
-                calls_request = None;
-                reasoning = None;
                 if let Some(environment) =
                     query.context.as_ref().and_then(prompt::environment_message)
                 {
-                    walk.push(ChatMessage::User {
-                        content: environment.into(),
-                    });
+                    walk.user(environment.into());
                 }
-                walk.push(ChatMessage::User {
-                    content: prompt::query_message(query),
-                });
+                walk.user(prompt::query_message(query));
             }
             Kind::AgentOutput(output) if output.text.is_empty() => {}
-            Kind::AgentOutput(output) => match (assistant_request, walk.messages.last_mut()) {
-                (
-                    Some(request_id),
-                    Some(ChatMessage::Assistant {
-                        content,
-                        tool_calls,
-                        ..
-                    }),
-                ) if request_id == message.request_id && tool_calls.is_empty() => {
-                    join(content, &output.text);
-                }
-                _ => {
-                    walk.push(ChatMessage::assistant(output.text.clone()));
-                    assistant_request = Some(&message.request_id);
-                    calls_request = None;
-                }
-            },
-            Kind::AgentReasoning(agent_reasoning) => {
-                let field = ServerData::read(&message.server_message_data)
-                    .reasoning_field
-                    .as_deref()
-                    .and_then(ReasoningField::parse);
-                match &mut reasoning {
-                    Some(round) if round.request_id == message.request_id => {
-                        round.text.push_str(PART_SEPARATOR);
-                        round.text.push_str(&agent_reasoning.reasoning);
-                    }
-                    _ => {
-                        reasoning = Some(RoundReasoning {
-                            request_id: &message.request_id,
-                            field,
-                            text: agent_reasoning.reasoning.clone(),
-                        });
-                    }
-                }
-            }
+            Kind::AgentOutput(output) => walk.output(message, &output.text),
+            Kind::AgentReasoning(reasoning) => walk.reasoning(message, &reasoning.reasoning),
             Kind::ToolCall(call) => {
                 let data = ServerData::read(&message.server_message_data);
                 let Some(model_call) = data.model_call else {
@@ -169,23 +119,11 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     (None, None) => tools::result_text(&model_call, outcome(result)),
                 };
                 let images = tools::result_images(&model_call, outcome(result));
-                let round_reasoning = reasoning
-                    .as_ref()
-                    .filter(|round| round.request_id == message.request_id)
-                    .and_then(RoundReasoning::to_wire);
-                walk.add_call(
-                    model_call,
-                    text,
-                    images,
-                    round_reasoning,
-                    calls_request == Some(&message.request_id),
-                );
+                walk.call(message, model_call, text, images);
                 if !said.is_empty() {
                     walk.pending_notes.push(prompt::said_while_running(&said));
                 }
                 called.insert(call.tool_call_id.as_str());
-                calls_request = Some(&message.request_id);
-                assistant_request = None;
             }
             // A result follows its call, which carries it into the input.
             Kind::ToolCallResult(result) => {
@@ -332,7 +270,7 @@ impl RoundReasoning<'_> {
 }
 
 /// The model input as the history is walked.
-struct Walk {
+struct Walk<'a> {
     messages: Vec<ChatMessage>,
     /// The `tool` messages owed to the calls of the last message.
     pending_results: Vec<ChatMessage>,
@@ -340,12 +278,102 @@ struct Walk {
     pending_images: Vec<(String, Image)>,
     /// What the user said while those calls' commands ran under a subtask.
     pending_notes: Vec<UserContent>,
+    /// The request whose output the last assistant message holds, while nothing else followed it.
+    assistant_request: Option<&'a str>,
+    /// The request whose calls the last assistant message holds.
+    calls_request: Option<&'a str>,
+    /// The reasoning of the request whose output is walked.
+    reasoning: Option<RoundReasoning<'a>>,
 }
 
-impl Walk {
+impl<'a> Walk<'a> {
+    fn new(system_prompt: String) -> Self {
+        Self {
+            messages: vec![ChatMessage::System {
+                content: system_prompt,
+            }],
+            pending_results: Vec::new(),
+            pending_images: Vec::new(),
+            pending_notes: Vec::new(),
+            assistant_request: None,
+            calls_request: None,
+            reasoning: None,
+        }
+    }
+
     fn push(&mut self, message: ChatMessage) {
         self.close_round();
         self.messages.push(message);
+    }
+
+    /// Adds a user message, which ends the assistant's turn.
+    fn user(&mut self, content: UserContent) {
+        self.assistant_request = None;
+        self.calls_request = None;
+        self.reasoning = None;
+        self.push(ChatMessage::User { content });
+    }
+
+    /// Adds the text of the output `message`, joining the text the same request stored before it.
+    fn output(&mut self, message: &'a api::Message, text: &str) {
+        match (self.assistant_request, self.messages.last_mut()) {
+            (
+                Some(request_id),
+                Some(ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                }),
+            ) if request_id == message.request_id && tool_calls.is_empty() => {
+                join(content, text);
+            }
+            _ => {
+                self.push(ChatMessage::assistant(text.to_owned()));
+                self.assistant_request = Some(&message.request_id);
+                self.calls_request = None;
+            }
+        }
+    }
+
+    /// Records the reasoning `message` stored, for the calls of its request.
+    fn reasoning(&mut self, message: &'a api::Message, text: &str) {
+        let field = ServerData::read(&message.server_message_data)
+            .reasoning_field
+            .as_deref()
+            .and_then(ReasoningField::parse);
+        match &mut self.reasoning {
+            Some(round) if round.request_id == message.request_id => {
+                round.text.push_str(PART_SEPARATOR);
+                round.text.push_str(text);
+            }
+            _ => {
+                self.reasoning = Some(RoundReasoning {
+                    request_id: &message.request_id,
+                    field,
+                    text: text.to_owned(),
+                });
+            }
+        }
+    }
+
+    /// Adds `call`, which `message` stores, with `result` as the text the model reads for it and
+    /// `images` what it is shown with it.
+    fn call(
+        &mut self,
+        message: &'a api::Message,
+        call: ModelCall,
+        result: String,
+        images: Vec<(String, Image)>,
+    ) {
+        let round_reasoning = self
+            .reasoning
+            .as_ref()
+            .filter(|round| round.request_id == message.request_id)
+            .and_then(RoundReasoning::to_wire);
+        let same_request = self.calls_request == Some(message.request_id.as_str());
+        self.add_call(call, result, images, round_reasoning, same_request);
+        self.calls_request = Some(&message.request_id);
+        self.assistant_request = None;
     }
 
     /// Adds `call` to the last assistant message when it holds no calls yet, or holds those of the

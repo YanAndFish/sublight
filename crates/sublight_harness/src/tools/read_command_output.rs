@@ -68,22 +68,27 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         Some(_) => return Err("`command_id` must be a non-empty string".to_owned()),
         None => return Err("`command_id` is missing".to_owned()),
     };
-    // The client reads a negative wait as unsigned, which waits the full 120 seconds.
-    let delay = match arguments.get("wait_seconds") {
-        None | Some(Value::Null) => Delay::OnCompletion(()),
-        Some(Value::Number(seconds)) => match seconds.as_u64() {
-            Some(seconds) => Delay::Duration(prost_types::Duration {
-                seconds: seconds.min(MAX_WAIT_SECONDS) as i64,
-                nanos: 0,
-            }),
-            None => return Err(invalid_wait()),
-        },
-        Some(_) => return Err(invalid_wait()),
-    };
     Ok(Action::ReadShellCommandOutput(ReadShellCommandOutput {
         command_id,
-        delay: Some(delay),
+        delay: Some(delay(arguments)?),
     }))
+}
+
+/// How long a read with the argument `wait_seconds` waits: until the command ends when it is left
+/// out, at most [`MAX_WAIT_SECONDS`] otherwise.
+pub(super) fn delay(arguments: &Map<String, Value>) -> Result<Delay, String> {
+    // The client reads a negative wait as unsigned, which waits the full 120 seconds.
+    match arguments.get("wait_seconds") {
+        None | Some(Value::Null) => Ok(Delay::OnCompletion(())),
+        Some(Value::Number(seconds)) => match seconds.as_u64() {
+            Some(seconds) => Ok(Delay::Duration(prost_types::Duration {
+                seconds: seconds.min(MAX_WAIT_SECONDS) as i64,
+                nanos: 0,
+            })),
+            None => Err(invalid_wait()),
+        },
+        Some(_) => Err(invalid_wait()),
+    }
 }
 
 fn invalid_wait() -> String {

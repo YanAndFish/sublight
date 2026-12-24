@@ -10,12 +10,13 @@ use api::message::Message as Kind;
 use api::message::tool_call::Tool;
 use api::message::tool_call::subagent::Metadata;
 use api::message::tool_call_result::Result as Outcome;
-use api::read_shell_command_output_result::Result as Read;
 use api::run_shell_command_result::Result as Ran;
 use serde::{Deserialize, Serialize};
 use warp_multi_agent_api as api;
 
+use crate::chat_completions::wire::PART_SEPARATOR;
 use crate::server_data::{self, Cli, CliMode, ServerData};
+use crate::tools::cli::{self, CommandState};
 use crate::turn::NewInput;
 use crate::wait::{self, Hop};
 use crate::{tool_results, tools, transcript};
@@ -86,35 +87,118 @@ impl CommandSession {
         }
     }
 
-    /// The Subagent call's result that closes the subtask, with the command as `ending` says.
-    /// `root` is the root's history, which holds the command's `run_shell_command` call.
+    /// The Subagent call's result that closes the subtask, with the command as `ending` says, and
+    /// with the last text the subagent said as its summary. `root` is the root's history, which
+    /// holds the command's `run_shell_command` call.
     pub(crate) fn close(&self, root: &[api::Message], ending: &Ending) -> Payload {
         let arguments = call_message(root, &self.cli.for_call)
             .and_then(|call| ServerData::read(&call.server_message_data).model_call)
             .map(|model_call| model_call.arguments)
             .unwrap_or_default();
-        let first = root.iter().find(|message| {
-            matches!(&message.message, Some(Kind::ToolCallResult(result))
-                if result.tool_call_id == self.cli.for_call)
-        });
+        let first = self.first_result(root);
         let last = self
             .history
             .iter()
             .rev()
             .find(|message| matches!(message.message, Some(Kind::ToolCallResult(_))));
+        let mut result = tools::closed_text(
+            &arguments,
+            outcome(first),
+            &self.command_id,
+            ending,
+            transcript::between(first, last),
+        );
+        if let Some(sent) = cli::sent_input(&self.history) {
+            result.push_str(PART_SEPARATOR);
+            result.push_str(&sent);
+        }
         Payload {
             v: 1,
             outcome: ending.outcome(),
-            result: tools::closed_text(
-                &arguments,
-                outcome(first),
-                &self.command_id,
-                ending,
-                transcript::between(first, last),
-            ),
-            summary: String::new(),
+            result,
+            summary: self.last_text(),
             user_messages: self.user_messages(),
         }
+    }
+
+    /// The first result of the command's `run_shell_command` call in `root`: its first snapshot.
+    pub(crate) fn first_result<'a>(&self, root: &'a [api::Message]) -> Option<&'a api::Message> {
+        root.iter().find(|message| {
+            matches!(&message.message, Some(Kind::ToolCallResult(result))
+                if result.tool_call_id == self.cli.for_call)
+        })
+    }
+
+    /// The latest snapshot of the command: from the subtask's results, or else the first one the
+    /// command's call in `root` returned.
+    pub(crate) fn latest_snapshot(
+        &self,
+        root: &[api::Message],
+    ) -> Option<api::LongRunningShellCommandSnapshot> {
+        let in_subtask = self.history.iter().rev().find_map(|message| {
+            let Some(CommandState::Running(snapshot)) = cli::command_state(outcome(Some(message))?)
+            else {
+                return None;
+            };
+            Some(snapshot.clone())
+        });
+        in_subtask.or_else(|| match outcome(self.first_result(root)) {
+            Some(Outcome::RunShellCommand(api::RunShellCommandResult {
+                result: Some(Ran::LongRunningCommandSnapshot(snapshot)),
+                ..
+            })) => Some(snapshot.clone()),
+            _ => None,
+        })
+    }
+
+    /// Whether the subagent has produced any output in the subtask: text, reasoning or a call.
+    pub(crate) fn subagent_spoke(&self) -> bool {
+        self.history.iter().any(|message| match &message.message {
+            Some(Kind::AgentOutput(_) | Kind::AgentReasoning(_)) => true,
+            Some(Kind::ToolCall(_)) => ServerData::read(&message.server_message_data)
+                .model_call
+                .is_some(),
+            _ => false,
+        })
+    }
+
+    /// The protocol ids of the subtask's hand-overs to the user that no result answers yet.
+    pub(crate) fn unanswered_hand_overs(&self) -> Vec<String> {
+        let answered = tool_results::answered(&self.history);
+        self.history
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(Kind::ToolCall(api::message::ToolCall {
+                    tool_call_id,
+                    tool: Some(Tool::TransferShellCommandControlToUser(_)),
+                })) if !answered.contains(tool_call_id.as_str()) => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last text the subagent said: that of the last request in which it said any, empty when
+    /// it said none.
+    fn last_text(&self) -> String {
+        let texts = |message: &'_ api::Message| match &message.message {
+            Some(Kind::AgentOutput(output)) if !output.text.is_empty() => Some(output.text.clone()),
+            _ => None,
+        };
+        let Some(last) = self
+            .history
+            .iter()
+            .rev()
+            .find(|message| texts(message).is_some())
+        else {
+            return String::new();
+        };
+        let said: Vec<_> = self
+            .history
+            .iter()
+            .filter(|message| message.request_id == last.request_id)
+            .filter_map(texts)
+            .collect();
+        said.join(PART_SEPARATOR)
     }
 
     /// What the user said in the subtask, in order.
@@ -147,8 +231,8 @@ pub(crate) enum Decision {
     Read(Hop),
     /// Close the subtask, then call the main model. The root's inputs follow the close.
     Close(Ending),
-    /// Hand the subtask to its subagent, the command still running as this snapshot shows.
-    HandToSubagent(api::LongRunningShellCommandSnapshot),
+    /// Hand the subtask to its subagent.
+    HandToSubagent,
     /// Write the inputs back and do nothing else.
     Nothing,
 }
@@ -223,11 +307,12 @@ impl Payload {
 /// What the request does, given the root's history, the subtask open in it, the new input and the
 /// tools the client declared. A subtask opens only where the client can run its read.
 ///
-/// With a subtask open: a read that saw the command end, or found it gone, closes the subtask. A
+/// With a subtask open: a result that saw the command end, or found it gone, closes the subtask. A
 /// prompt the client recorded under the root means the command is no longer watched, and closes
 /// it. A read that comes back still running waits on while the wait lasts; once it is up, or after
-/// the user spoke in the subtask, the subagent takes over. A prompt to the subtask asks for a fresh
-/// look at the command, and so does a resume, which waits on if the wait is not up.
+/// the user spoke in the subtask, the subagent takes over, and from its first output on, every
+/// result in the subtask goes to it. A prompt to the subtask asks for a fresh look at the command,
+/// and so does a resume, which waits on if the wait is not up and the subagent has not spoken.
 pub(crate) fn decide(
     root: &[api::Message],
     session: Option<&CommandSession>,
@@ -258,12 +343,11 @@ pub(crate) fn decide(
         }
     };
     let deadline_ms = session.cli.deadline_ms;
+    let spoke = session.subagent_spoke();
     let items = match input {
         Input::Resume => {
-            return read(
-                wait::next(deadline_ms, now_ms)
-                    .unwrap_or_else(|| wait::at_once(deadline_ms, now_ms)),
-            );
+            let hop = wait::next(deadline_ms, now_ms).filter(|_| !spoke);
+            return read(hop.unwrap_or_else(|| wait::at_once(deadline_ms, now_ms)));
         }
         Input::New(items) => items,
     };
@@ -275,30 +359,29 @@ pub(crate) fn decide(
         NewInput::UserQuery(query) => !is_for_cli(query),
         NewInput::ToolCallResult { .. } => false,
     });
-    let seen = first_results(&session.history, items)
-        .into_iter()
-        .find_map(|(call, outcome)| Some((call, seen(outcome)?)));
-    let running = match seen {
-        Some((_, Seen::Over(ending))) => return Decision::Close(ending),
-        Some((call, Seen::Running(snapshot))) => Some((call, snapshot)),
-        None => None,
-    };
+    let mut running = None;
+    for (call, outcome) in first_results(&session.history, items) {
+        match seen(call, outcome) {
+            Some(Seen::Over(ending)) => return Decision::Close(ending),
+            Some(Seen::Running) => {
+                running.get_or_insert(call);
+            }
+            None => {}
+        }
+    }
     if to_root {
         log::debug!("Closing a command's subtask on a prompt the client recorded under the root");
         return Decision::Close(Ending::Unseen);
     }
-    if let Some((call, snapshot)) = running {
-        if to_subtask || !session.user_messages().is_empty() {
-            return Decision::HandToSubagent(snapshot.clone());
-        }
-        let hop = ServerData::read(&call.server_message_data)
+    if let Some(call) = running {
+        // A result of the subagent's own call carries no wait.
+        let wait = ServerData::read(&call.server_message_data)
             .wait
+            .filter(|_| !to_subtask && !spoke && session.user_messages().is_empty());
+        let hop = wait
             .filter(|wait| !wait::came_back_early(wait, now_ms))
             .and_then(|wait| wait::next(wait.deadline_ms, now_ms));
-        return match hop {
-            Some(hop) => read(hop),
-            None => Decision::HandToSubagent(snapshot.clone()),
-        };
+        return hop.map_or(Decision::HandToSubagent, read);
     }
     if to_subtask {
         return read(wait::at_once(deadline_ms, now_ms));
@@ -361,27 +444,33 @@ fn opening(root: &[api::Message], items: &[NewInput], now_ms: u64) -> Option<Ope
         })
 }
 
-/// What a result of one of the subtask's reads says of the command.
-enum Seen<'a> {
-    Running(&'a api::LongRunningShellCommandSnapshot),
+/// What a result of one of the subtask's calls says of the command.
+enum Seen {
+    /// The command runs on, or the result of a call of the subagent says nothing of it.
+    Running,
     Over(Ending),
 }
 
-/// `None` for a read the client cancelled, which saw nothing: what comes with the cancel decides.
-fn seen(outcome: &Outcome) -> Option<Seen<'_>> {
-    let read = match outcome {
-        Outcome::ReadShellCommandOutput(read) => read,
-        Outcome::Cancel(()) => return None,
-        _ => {
-            log::debug!("A call of a command's subtask has a result that is no read");
-            return Some(Seen::Over(Ending::Unseen));
+/// What `outcome`, the result of `call`, says; `None` for a call the client cancelled, which saw
+/// nothing: what comes with the cancel decides.
+fn seen(call: &api::Message, outcome: &Outcome) -> Option<Seen> {
+    if let Outcome::Cancel(()) = outcome {
+        return None;
+    }
+    Some(match cli::command_state(outcome) {
+        Some(CommandState::Running(_)) => Seen::Running,
+        Some(CommandState::Ended(finished)) => Seen::Over(Ending::Ended(finished.clone())),
+        Some(CommandState::Gone(error)) => Seen::Over(Ending::Gone(error.copied())),
+        None if ServerData::read(&call.server_message_data)
+            .model_call
+            .is_some() =>
+        {
+            Seen::Running
         }
-    };
-    Some(match &read.result {
-        Some(Read::LongRunningCommandSnapshot(snapshot)) => Seen::Running(snapshot),
-        Some(Read::CommandFinished(finished)) => Seen::Over(Ending::Ended(finished.clone())),
-        Some(Read::Error(error)) => Seen::Over(Ending::Gone(Some(*error))),
-        None => Seen::Over(Ending::Gone(None)),
+        None => {
+            log::debug!("A read of a command's subtask has a result that is no read");
+            Seen::Over(Ending::Unseen)
+        }
     })
 }
 
