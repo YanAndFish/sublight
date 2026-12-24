@@ -25,10 +25,10 @@ use serde_json::Value;
 use warp_multi_agent_api as api;
 
 use crate::endpoint::{Endpoints, take_selected};
-use crate::server_data::{ModelCall, ServerData};
+use crate::server_data::{CliMode, ModelCall, ServerData};
 use crate::{
     Clock, CommandSplitter, HarnessEnv, HttpRequest, HttpResponse, IdSource, Transport,
-    TransportError,
+    TransportError, tool_results,
 };
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -794,6 +794,8 @@ pub(crate) fn added_messages(events: &[api::ResponseEvent]) -> Vec<&api::Message
 pub(crate) struct Store {
     pub(crate) token: Option<String>,
     pub(crate) tasks: Vec<api::Task>,
+    /// Set by a test of a case in which the harness stops watching a command that may still run.
+    pub(crate) may_stop_watching: bool,
 }
 
 /// A task as a transaction found it.
@@ -875,6 +877,46 @@ impl Store {
                 other => panic!("unexpected action {other:?}"),
             }
         }
+        if is_done(events) && !self.may_stop_watching {
+            self.check_every_open_subtask_is_watched();
+        }
+    }
+
+    /// The end of a command reaches the harness only as the result of a call the client still runs.
+    /// So a stream that ends well leaves such a call out in every open subtask, except where the
+    /// subagent answered in a command the model runs to interact with, which waits for the user.
+    fn check_every_open_subtask_is_watched(&self) {
+        for subtask_id in self.pointed_to() {
+            let task = self
+                .tasks
+                .iter()
+                .find(|task| task.id == subtask_id)
+                .expect("the client has the subtask that an open Subagent call names");
+            let answered_the_user = !self.waits_for_its_command(&subtask_id)
+                && matches!(
+                    task.messages
+                        .last()
+                        .and_then(|message| message.message.as_ref()),
+                    Some(Kind::AgentOutput(_))
+                );
+            assert!(
+                answered_the_user || !tool_results::unanswered(&task.messages).is_empty(),
+                "no call is out in the open subtask {subtask_id}, so its command's end would never \
+                 reach the harness"
+            );
+        }
+    }
+
+    /// Whether the subtask waits for its command to end, rather than for what its user says next.
+    fn waits_for_its_command(&self, subtask_id: &str) -> bool {
+        self.root().messages.iter().any(|message| {
+            matches!(&message.message, Some(Kind::ToolCall(call))
+                if matches!(&call.tool, Some(Tool::Subagent(subagent))
+                    if subagent.task_id == subtask_id))
+                && ServerData::read(&message.server_message_data)
+                    .cli
+                    .is_some_and(|cli| cli.mode == CliMode::Wait)
+        })
     }
 
     /// Saves the task `task_id` to the open transaction, as the client does the first time a
@@ -976,6 +1018,7 @@ impl Store {
                 .iter()
                 .map(|task| api::Task::decode(task.encode_to_vec().as_slice()).unwrap())
                 .collect(),
+            may_stop_watching: self.may_stop_watching,
         }
     }
 }
