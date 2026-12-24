@@ -11774,7 +11774,7 @@ impl TerminalView {
             };
 
             self.ai_controller.update(ctx, |controller, ctx| {
-                controller.resume_conversation(conversation_id, resume_context, ctx);
+                controller.resume_once_idle(conversation_id, resume_context, ctx);
             });
         }
 
@@ -28315,6 +28315,12 @@ impl TypedActionView for TerminalView {
                     .session(self.view_id)
                     .is_some()
                 {
+                    return;
+                }
+                if crate::offline_ui::refuses_agent_for_running_command(
+                    self.model.lock().block_list().active_block(),
+                    ctx,
+                ) {
                     return;
                 }
                 if self

@@ -578,7 +578,7 @@ impl CLISubagentController {
                         .collect()
                 };
                 self.controller.update(ctx, |controller, ctx| {
-                    controller.resume_conversation(conversation_id, resume_context, ctx);
+                    controller.resume_once_idle(conversation_id, resume_context, ctx);
                 });
             }
         }

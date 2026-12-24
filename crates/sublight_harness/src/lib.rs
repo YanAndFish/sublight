@@ -583,11 +583,11 @@ struct DeclaredTools<'a> {
 ///
 /// Each input goes back to the task the client recorded it under: with a subtask open, the results
 /// of its calls and the prompts the client recorded under it go to the subtask, the rest to the
-/// root. In each task a cancel result goes in first for every call that neither the history nor the
-/// new results answer, so each call has exactly one; the new results follow, and the queries go in
-/// last. The client restores an exchange whose last input is a cancel result as cancelled. A
-/// Subagent result that closes the subtask goes into the root ahead of the root's new results, so
-/// the model sees it next to its call.
+/// root, except for [strays](command_session::drop_strays). In each task a cancel result goes in
+/// first for every call that neither the history nor the new results answer, so each call has
+/// exactly one; the new results follow, and the queries go in last. The client restores an exchange
+/// whose last input is a cancel result as cancelled. A Subagent result that closes the subtask goes
+/// into the root ahead of the root's new results, so the model sees it next to its call.
 fn prepare(
     root: Root,
     input: TurnInput,
@@ -634,12 +634,15 @@ fn prepare(
         }
     };
     let mut session = CommandSession::find(&history, subtasks);
+    let items = command_session::drop_strays(items, &history, session.as_ref());
     let decision = match reply {
         Reply::Answer => command_session::decide(
             &history,
             session.as_ref(),
             if resume {
-                command_session::Input::Resume
+                command_session::Input::Resume {
+                    after_an_end: context.as_deref().is_some_and(names_an_ended_command),
+                }
             } else {
                 command_session::Input::New(&items)
             },
@@ -649,6 +652,18 @@ fn prepare(
         ),
         Reply::Refuse => Decision::Nothing,
     };
+    // With nothing to store, a call still out is the client's to finish.
+    if items.is_empty() && matches!(decision, Decision::Nothing) {
+        return (
+            actions,
+            Ok(Opened {
+                stamp,
+                history,
+                next: Next::Finish,
+                shell: ShellKind::Unknown,
+            }),
+        );
+    }
     let mut answered: HashSet<String> = items
         .iter()
         .filter_map(|item| match item {
@@ -791,6 +806,16 @@ fn write_back(
     written.extend(events::written_back(queries, context, stamp));
     log_ignored_context(&written);
     written
+}
+
+/// Whether the context of a resume names a command that ended. The client names one only when it
+/// resumes by itself, on the end of a command the user held.
+#[allow(deprecated)]
+fn names_an_ended_command(context: &api::InputContext) -> bool {
+    context
+        .executed_shell_commands
+        .iter()
+        .any(|command| command.finished_ts.is_some())
 }
 
 /// The shell the session runs: the one the request's `context` names, or else the one named by the

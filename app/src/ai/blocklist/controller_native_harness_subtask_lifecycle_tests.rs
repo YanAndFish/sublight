@@ -2,6 +2,8 @@
 //! through the controller: every request the controller sends goes, offline, to the harness, which
 //! calls a scripted model endpoint on loopback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::ai::agent::AIAgentAction;
 
@@ -24,8 +26,18 @@ struct HarnessPane {
     _endpoint: mockito::ServerGuard,
     _chat: mockito::Mock,
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    answers_held: Arc<AtomicBool>,
     harness: ControllerHarness,
     persistence: PersistenceLog,
+}
+
+/// Keeps the model endpoint from answering the calls it receives until dropped.
+struct HeldAnswers(Arc<AtomicBool>);
+
+impl Drop for HeldAnswers {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl HarnessPane {
@@ -33,14 +45,22 @@ impl HarnessPane {
         let mut endpoint = mockito::Server::new();
         let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = bodies.clone();
+        let answers_held = Arc::new(AtomicBool::new(false));
+        let held = answers_held.clone();
         let chat = endpoint
             .mock("POST", "/v1/chat/completions")
             .with_header("content-type", "text/event-stream")
             .with_body_from_request(move |request| {
-                let mut bodies = recorded.lock().unwrap();
-                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                let call = {
+                    let mut bodies = recorded.lock().unwrap();
+                    bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
+                    bodies.len() - 1
+                };
+                while held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 script
-                    .get(bodies.len() - 1)
+                    .get(call)
                     .cloned()
                     .unwrap_or_else(|| chat_answer(&["Nothing more."]))
             })
@@ -58,9 +78,15 @@ impl HarnessPane {
             _endpoint: endpoint,
             _chat: chat,
             bodies,
+            answers_held,
             harness,
             persistence,
         }
+    }
+
+    fn hold_answers(&self) -> HeldAnswers {
+        self.answers_held.store(true, Ordering::SeqCst);
+        HeldAnswers(self.answers_held.clone())
     }
 
     fn model_calls(&self) -> usize {
@@ -117,13 +143,26 @@ impl Launched {
     async fn start(
         app: &mut App,
         run_arguments: &str,
+        shown: (&str, &str),
+        later_answers: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::start_prepared(app, run_arguments, shown, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
         (command, output): (&str, &str),
         later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
     ) -> Self {
         let mut script = vec![runs_the_command(run_arguments)];
         script.extend(later_answers);
         let pane = HarnessPane::new(app, script);
         let conversation_id = new_conversation(app, &pane.harness);
+        prepare(app, &pane.harness, conversation_id);
         let (executed_recorder, executed) = record_executed_commands(app, &pane.harness);
 
         harness_request(
@@ -200,6 +239,17 @@ impl Watched {
 
     /// As [`Self::start`], with the model running the command with `run_arguments`.
     async fn start_with(app: &mut App, run_arguments: &str, later_answers: Vec<Vec<u8>>) -> Self {
+        Self::start_prepared(app, run_arguments, later_answers, |_, _, _| {}).await
+    }
+
+    /// As [`Self::start_with`], with `prepare` run on the pane and its new conversation before the
+    /// user's first prompt.
+    async fn start_prepared(
+        app: &mut App,
+        run_arguments: &str,
+        later_answers: Vec<Vec<u8>>,
+        prepare: impl FnOnce(&mut App, &ControllerHarness, AIConversationId),
+    ) -> Self {
         let Launched {
             pane,
             conversation_id,
@@ -207,11 +257,12 @@ impl Watched {
             block_id,
             run,
             executed,
-        } = Launched::start(
+        } = Launched::start_prepared(
             app,
             run_arguments,
             ("npm run dev", "listening on 3000"),
             later_answers,
+            prepare,
         )
         .await;
         let harness = &pane.harness;
@@ -756,3 +807,6 @@ fn a_wait_resumed_after_a_restart_restores_only_the_interrupted_turn_as_cancelle
 
 #[path = "controller_native_harness_subagent_tests.rs"]
 mod subagent_tests;
+
+#[path = "controller_native_harness_monitoring_tests.rs"]
+mod monitoring_tests;

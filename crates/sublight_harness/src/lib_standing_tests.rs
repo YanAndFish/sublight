@@ -494,3 +494,139 @@ fn without_a_read_for_the_cli_agent_a_prompt_is_still_answered_and_the_command_s
     assert_eq!(calls_before_the_end, 2);
     assert_eq!(closing_payload(&ended)["outcome"], "ended");
 }
+
+/// A conversation in which the client's resume told of the end of a command that the user held after
+/// a hand-over: the read of the resume saw the end, the subtask closed, and the main model was
+/// called. The hand-over's own result is still to come; its protocol id.
+fn closed_ahead_of_the_hand_over(later: Vec<Canned>) -> (Harness, Store, String) {
+    let (harness, mut store, hand_over_id) = handed_over(later);
+    let resumed = resume_after_the_end(&harness, &mut store);
+    let (read, _, _) = wait_read(&resumed);
+    let closing = send(
+        &harness,
+        &mut store,
+        vec![read_finished(&read, "blk-1", "done\n", 0)],
+    );
+    assert_eq!(closing_payload(&closing)["outcome"], "ended");
+    (harness, store, hand_over_id)
+}
+
+/// The resume the client sends by itself when a command the user holds ends: its context names the
+/// command, with when it ended.
+#[allow(deprecated)]
+fn resume_after_the_end(harness: &Harness, store: &mut Store) -> Vec<api::ResponseEvent> {
+    let context = api::InputContext {
+        executed_shell_commands: vec![api::ExecutedShellCommand {
+            command: "npm run dev".to_owned(),
+            output: "done\n".to_owned(),
+            command_id: "blk-1".to_owned(),
+            started_ts: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            finished_ts: Some(prost_types::Timestamp {
+                seconds: 1_700_000_400,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }],
+        ..context("/repo", 1_700_000_400)
+    };
+    let events = harness.run(with_commands(store.request(resume_with(Some(context)))));
+    store.apply(&events);
+    events
+}
+
+/// The result of a call of a subtask that closed before it came says nothing the main model has not
+/// heard: it is stored nowhere and calls no model, alone or beside the user's next prompt.
+#[test]
+fn a_result_that_comes_after_its_subtask_closed_is_dropped() {
+    for beside_a_prompt in [false, true] {
+        let (harness, mut store, hand_over_id) =
+            closed_ahead_of_the_hand_over(vec![answer(&["All done."]), answer(&["Running them."])]);
+        let mut items = vec![hand_over_finished(&hand_over_id, "done\n")];
+        if beside_a_prompt {
+            items.push(prompt_for(api::AgentType::Primary, "now run the tests"));
+        }
+
+        let late = send(&harness, &mut store, items);
+
+        let (written, calls): (&[&str], _) = if beside_a_prompt {
+            (&["root: query now run the tests", "root: output"], 4)
+        } else {
+            (&[], 3)
+        };
+        assert_eq!(writes(&late, &store.root().id), written);
+        assert_eq!(model_calls_made(&harness), calls);
+        assert!(is_done(&late));
+    }
+}
+
+/// When the request that closed the subtask failed, the main model has yet to answer the end, and
+/// the late result has it do so.
+#[test]
+fn a_result_after_a_close_the_main_model_never_answered_calls_it() {
+    let (harness, mut store, hand_over_id) =
+        closed_ahead_of_the_hand_over(vec![Canned::status(401, "{}"), answer(&["All done."])]);
+
+    let late = send(
+        &harness,
+        &mut store,
+        vec![hand_over_finished(&hand_over_id, "done\n")],
+    );
+
+    assert_eq!(writes(&late, &store.root().id), ["root: output"]);
+    assert_eq!(texts(store.root()).last().unwrap(), "All done.");
+}
+
+/// The hand-over's result can close the subtask before the client's own resume tells of the same
+/// end. The main model answers the end once, however the closing request came out.
+#[test]
+fn a_resume_that_tells_of_an_end_the_main_model_answered_calls_no_model() {
+    for (closing_call, calls_after_the_resume) in
+        [(answer(&["All done."]), 3), (Canned::status(401, "{}"), 4)]
+    {
+        let (harness, mut store, hand_over_id) =
+            handed_over(vec![closing_call, answer(&["It ended."])]);
+        let closing = send(
+            &harness,
+            &mut store,
+            vec![hand_over_finished(&hand_over_id, "done\n")],
+        );
+        assert_eq!(closing_payload(&closing)["outcome"], "ended");
+        assert_eq!(model_calls_made(&harness), 3);
+
+        let resumed = resume_after_the_end(&harness, &mut store);
+
+        assert_eq!(model_calls_made(&harness), calls_after_the_resume);
+        assert!(is_done(&resumed));
+    }
+}
+
+/// The main model answered the end by running another command, which still waits for the user's
+/// approval. Late news of the first command cancels nothing.
+#[test]
+fn late_news_of_a_closed_subtask_leaves_the_main_model_s_next_call_out() {
+    let next = || {
+        calling(
+            &[(
+                "call_d",
+                "run_shell_command",
+                r#"{"command": "ls", "expected_duration_seconds": 1}"#,
+            )],
+            "tool_calls",
+        )
+    };
+    let (harness, mut store, hand_over_id) = closed_ahead_of_the_hand_over(vec![next()]);
+
+    let resumed = resume_after_the_end(&harness, &mut store);
+    let late = send(
+        &harness,
+        &mut store,
+        vec![hand_over_finished(&hand_over_id, "done\n")],
+    );
+
+    assert_eq!(shape(&resumed), ["init", "finished"]);
+    assert_eq!(shape(&late), ["init", "finished"]);
+    assert_eq!(model_calls_made(&harness), 3);
+}
