@@ -11,7 +11,10 @@ use warpui::{AppContext, ModelContext, SingletonEntity as _};
 
 use super::{BlocklistAIController, RequestInput};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId};
-use crate::ai::agent::{AIAgentInput, CancellationReason, RenderableAIError};
+use crate::ai::agent::{
+    AIAgentActionResultType, AIAgentContext, AIAgentInput, CancellationReason, RenderableAIError,
+    TransferShellCommandControlToUserResult,
+};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 
@@ -101,6 +104,46 @@ impl BlocklistAIController {
         }
     }
 
+    /// Resumes the conversation after the user gave its command back or the command the user held
+    /// ended. A second request may not join one in flight, so the resume is then held until that
+    /// one ends; see [`Self::send_held_resume`]. None is needed where the request in flight
+    /// already tells the agent that the command ended.
+    pub(crate) fn resume_once_idle(
+        &mut self,
+        conversation_id: AIConversationId,
+        context: Vec<AIAgentContext>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if !self.has_active_stream_for_conversation(conversation_id, ctx) {
+            self.resume_conversation(conversation_id, context, ctx);
+        } else if !BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_some_and(request_in_flight_reports_the_end)
+        {
+            self.held_resumes.insert(conversation_id, context);
+        }
+    }
+
+    /// Sends the resume held for the conversation, whose request has ended. It is dropped if the
+    /// turn has not `turn_ended`: the user stopped the request or sent another in its place, or
+    /// the request left calls, whose results tell the agent how the command stands.
+    pub(super) fn send_held_resume(
+        &mut self,
+        conversation_id: AIConversationId,
+        turn_ended: bool,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(context) = self.held_resumes.remove(&conversation_id) else {
+            return;
+        };
+        let resumes_by_itself = self
+            .pending_auto_resume_handles
+            .contains_key(&conversation_id);
+        if turn_ended && !resumes_by_itself && !self.turn_in_flight(conversation_id, ctx) {
+            self.resume_conversation(conversation_id, context, ctx);
+        }
+    }
+
     /// Retries the conversation's latest turn on the external agent, which answers the
     /// conversation now: the agent is sent the conversation's unanswered prompt again. Without
     /// one, the retry ends at once with a card that says so.
@@ -166,6 +209,25 @@ fn unanswered_prompt(conversation: &AIConversation) -> Option<String> {
         Some(MessageKind::UserQuery(query)) => Some(query.query.clone()),
         _ => None,
     }
+}
+
+/// Whether the request in flight carries the end of the command the user held, as the result of the
+/// call that handed it over.
+fn request_in_flight_reports_the_end(conversation: &AIConversation) -> bool {
+    conversation
+        .all_exchanges()
+        .into_iter()
+        .filter(|exchange| !exchange.output_status.is_finished())
+        .flat_map(|exchange| &exchange.input)
+        .filter_map(AIAgentInput::action_result)
+        .any(|result| {
+            matches!(
+                result.result,
+                AIAgentActionResultType::TransferShellCommandControlToUser(
+                    TransferShellCommandControlToUserResult::CommandFinished { .. }
+                )
+            )
+        })
 }
 
 /// Whether a prompt sent while a command runs is sent as a question about that command. Offline it
