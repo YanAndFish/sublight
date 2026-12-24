@@ -4,8 +4,8 @@ use ai::hooks::test_util::{test_binding, test_source_id};
 use ai::hooks::{HookBoundary, HookPayload};
 use prost_types::FieldMask;
 use warp_multi_agent_api::client_action::{
-    AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction,
-    RollbackTransaction, UpdateTaskMessage,
+    AddMessagesToTask, AppendToMessageContent, BeginTransaction, CommitTransaction, CreateTask,
+    RollbackTransaction, StartNewConversation, UpdateTaskDescription, UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::tool_call::{Server, Tool};
 use warp_multi_agent_api::message::{AgentOutput, AgentReasoning, ToolCall};
@@ -367,6 +367,7 @@ fn an_update_to_an_earlier_tool_call_does_not_end_the_streaming_text() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 StreamObservation::OtherMessage {
                     message_id: "call".to_owned(),
                 },
@@ -451,7 +452,9 @@ fn a_server_tool_call_does_not_end_the_text_streaming_beside_it() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Set("The".to_owned())),
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Append(" answer".to_owned())),
             ],
             "the server tool call is not observed"
@@ -542,6 +545,7 @@ fn collect_observations_reads_text_reasoning_and_splits_from_client_actions() {
         assert_eq!(
             observations,
             vec![
+                StreamObservation::TaskCheckpoint,
                 text("t1", TextUpdate::Set("Hi".to_owned())),
                 reasoning(
                     "r1",
@@ -620,6 +624,16 @@ fn output(task_id: &str, id: &str, text: &str) -> api::Message {
     }
 }
 
+fn unfinished_reasoning(task_id: &str, id: &str, text: &str) -> api::Message {
+    api::Message {
+        message: Some(Message::AgentReasoning(AgentReasoning {
+            reasoning: text.to_owned(),
+            finished_duration: None,
+        })),
+        ..output(task_id, id, "")
+    }
+}
+
 /// A reasoning message that arrives already finished, after a second of thought.
 fn finished_reasoning(task_id: &str, id: &str, text: &str) -> api::Message {
     api::Message {
@@ -629,6 +643,44 @@ fn finished_reasoning(task_id: &str, id: &str, text: &str) -> api::Message {
                 seconds: 1,
                 nanos: 0,
             }),
+        })),
+        ..output(task_id, id, "")
+    }
+}
+
+/// An update that carries `message` but lets only the fields `paths` name through.
+fn update(message: api::Message, paths: &[&str]) -> Action {
+    Action::UpdateTaskMessage(UpdateTaskMessage {
+        task_id: message.task_id.clone(),
+        message: Some(message),
+        mask: Some(FieldMask {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        }),
+    })
+}
+
+/// How the native harness ends a reasoning message: with its duration and no text.
+fn finish_reasoning(task_id: &str, id: &str) -> Action {
+    update(
+        finished_reasoning(task_id, id, ""),
+        &["agent_reasoning.finished_duration"],
+    )
+}
+
+fn describe(task_id: &str) -> Action {
+    Action::UpdateTaskDescription(UpdateTaskDescription {
+        task_id: task_id.to_owned(),
+        description: "A description".to_owned(),
+    })
+}
+
+fn server_tool_call(task_id: &str, id: &str) -> api::Message {
+    api::Message {
+        message: Some(Message::ToolCall(ToolCall {
+            tool_call_id: id.to_owned(),
+            tool: Some(Tool::Server(Server {
+                payload: "{}".to_owned(),
+            })),
         })),
         ..output(task_id, id, "")
     }
@@ -649,16 +701,24 @@ enum StreamEnd {
     Cancelled,
 }
 
+fn response(id: &str, text: &str) -> String {
+    format!("response:{id}:{text}")
+}
+
+fn thought(id: &str, text: &str, duration: Option<Duration>) -> String {
+    format!("reasoning:{id}:{text}:{duration:?}")
+}
+
 /// Streams the batches `batches` builds for the root task into a new conversation whose
-/// completion hooks are bound, ends the stream, and checks the completions the hooks saw against
-/// `expected`, as `kind:message_id:text` in any order, since detached dispatches finish in any
-/// order. Returns the conversation.
-async fn assert_completions_reported(
+/// completion hooks are bound, and ends the stream. Returns the conversation, and once there are
+/// `count` completions, each one the hooks saw with its conversation, sorted by its text, since
+/// detached dispatches finish in any order.
+async fn completions_reported(
     app: &mut App,
     batches: impl FnOnce(&str) -> Vec<Vec<Action>>,
     end: StreamEnd,
-    expected: &[&str],
-) -> AIConversationId {
+    count: usize,
+) -> (AIConversationId, Vec<(AIConversationId, String)>) {
     let harness = controller_harness(app);
     let source = test_source_id("s");
     app.update(|ctx| {
@@ -706,43 +766,89 @@ async fn assert_completions_reported(
             )
         }),
     }
-    settle(app, |_| {
-        harness.hooks.adapter.encoded_count() >= expected.len()
-    })
-    .await;
+    settle(app, |_| harness.hooks.adapter.encoded_count() >= count).await;
     let_background_work_settle(app).await;
 
-    let envelopes = harness.hooks.adapter.encoded_envelopes();
-    assert!(
-        envelopes
-            .iter()
-            .all(|e| e.conversation_id == conversation_id)
-    );
-    let mut reported = envelopes
+    let mut reported = harness
+        .hooks
+        .adapter
+        .encoded_envelopes()
         .iter()
-        .map(|envelope| match &envelope.payload {
-            HookPayload::ResponseComplete { message_id, text } => {
-                format!("response:{message_id}:{text}")
-            }
-            HookPayload::ReasoningComplete {
-                message_id,
-                text,
-                duration,
-            } => format!("reasoning:{message_id}:{text}:{duration:?}"),
-            HookPayload::SessionStart { .. }
-            | HookPayload::PromptSubmit { .. }
-            | HookPayload::ToolPre { .. }
-            | HookPayload::ToolResult { .. }
-            | HookPayload::ToolFailure { .. }
-            | HookPayload::SubagentStart { .. }
-            | HookPayload::TurnStop { .. } => "other".to_owned(),
+        .map(|envelope| {
+            let completion = match &envelope.payload {
+                HookPayload::ResponseComplete { message_id, text } => response(message_id, text),
+                HookPayload::ReasoningComplete {
+                    message_id,
+                    text,
+                    duration,
+                } => thought(message_id, text, *duration),
+                HookPayload::SessionStart { .. }
+                | HookPayload::PromptSubmit { .. }
+                | HookPayload::ToolPre { .. }
+                | HookPayload::ToolResult { .. }
+                | HookPayload::ToolFailure { .. }
+                | HookPayload::SubagentStart { .. }
+                | HookPayload::TurnStop { .. } => "other".to_owned(),
+            };
+            (envelope.conversation_id, completion)
         })
         .collect::<Vec<_>>();
-    reported.sort();
+    reported.sort_by(|(_, a), (_, b)| a.cmp(b));
+    (conversation_id, reported)
+}
+
+/// The text and finished reasoning messages `conversation_id` holds, written as the completions
+/// are and sorted.
+fn completions_kept(app: &App, conversation_id: AIConversationId) -> Vec<String> {
+    let mut kept = BlocklistAIHistoryModel::handle(app).read(app, |history, _| {
+        history
+            .conversation(&conversation_id)
+            .expect("the conversation exists")
+            .compute_active_tasks()
+            .into_iter()
+            .flat_map(|task| task.messages)
+            .filter_map(|message| {
+                if let Some(Message::AgentOutput(output)) = &message.message {
+                    Some(response(&message.id, &output.text))
+                } else if let Some(Message::AgentReasoning(reasoning)) = &message.message {
+                    let duration = proto_duration(reasoning.finished_duration.as_ref()?);
+                    Some(thought(&message.id, &reasoning.reasoning, duration))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    kept.sort();
+    kept
+}
+
+/// Checks the completions of a stream (see [`completions_reported`]) against `expected`, in any
+/// order, and against what the conversation holds once a stream has finished: the hooks report
+/// every message the user keeps, with the text they keep.
+async fn assert_completions_reported(
+    app: &mut App,
+    batches: impl FnOnce(&str) -> Vec<Vec<Action>>,
+    end: StreamEnd,
+    expected: &[&str],
+) {
+    let finished = matches!(end, StreamEnd::Finished);
+    let (conversation_id, reported) = completions_reported(app, batches, end, expected.len()).await;
+    assert!(reported.iter().all(|(id, _)| *id == conversation_id));
+    let reported = reported
+        .into_iter()
+        .map(|(_, completion)| completion)
+        .collect::<Vec<_>>();
     let mut expected = expected.to_vec();
     expected.sort();
-    assert_eq!(reported, expected);
-    conversation_id
+    assert_eq!(reported, expected, "what the hooks reported");
+    if finished {
+        assert_eq!(
+            completions_kept(app, conversation_id),
+            expected,
+            "what the conversation kept"
+        );
+    }
 }
 
 /// The native harness withdraws a turn whose command it will not send and asks the model again.
@@ -866,12 +972,12 @@ fn a_stream_cancelled_inside_a_transaction_reports_what_finished_once() {
     });
 }
 
-/// A rollback restores a task as it was when the transaction first added messages to it, so text
-/// appended to an earlier message before that stays, and the hook reports it.
+/// A rollback restores a task as it was when the transaction first saved it, so text appended to an
+/// earlier message before that stays, and the hook reports it.
 #[test]
 fn a_message_from_before_a_rolled_back_transaction_is_still_reported() {
     App::test((), |mut app| async move {
-        let conversation_id = assert_completions_reported(
+        assert_completions_reported(
             &mut app,
             |task| {
                 vec![
@@ -884,20 +990,286 @@ fn a_message_from_before_a_rolled_back_transaction_is_still_reported() {
             &["response:out-1:Hello"],
         )
         .await;
-        let kept = BlocklistAIHistoryModel::handle(&app).read(&app, |history, _| {
-            history
-                .conversation(&conversation_id)
-                .expect("the conversation exists")
-                .compute_active_tasks()
-                .into_iter()
-                .flat_map(|task| task.messages)
-                .find_map(|message| {
-                    let Some(Message::AgentOutput(output)) = message.message else {
-                        return None;
-                    };
-                    (message.id == "out-1").then_some(output.text)
-                })
+    });
+}
+
+/// Creating or describing a task saves it as adding messages does, whatever is added.
+#[test]
+fn text_appended_after_the_transaction_saved_the_task_is_not_reported_once_rolled_back() {
+    let saves_the_task: [fn(&str) -> Action; 3] = [
+        describe,
+        |task| add(task, vec![server_tool_call(task, "call-1")]),
+        |task| add(task, Vec::new()),
+    ];
+    for save in saves_the_task {
+        App::test((), |mut app| async move {
+            assert_completions_reported(
+                &mut app,
+                |task| {
+                    vec![
+                        vec![add(task, vec![output(task, "out-1", "Hel")])],
+                        vec![begin(), append_text(task, "out-1", "lo"), save(task)],
+                        vec![append_text(task, "out-1", " WITHDRAWN")],
+                        vec![rollback(), add(task, Vec::new())],
+                        vec![append_text(task, "out-1", "!")],
+                    ]
+                },
+                StreamEnd::Finished,
+                &["response:out-1:Hello!"],
+            )
+            .await;
         });
-        assert_eq!(kept.as_deref(), Some("Hello"));
+    }
+}
+
+#[test]
+fn a_retry_that_reuses_the_withdrawn_message_ids_is_reported() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![
+                        begin(),
+                        add(
+                            task,
+                            vec![
+                                finished_reasoning(task, "think-1", "WITHDRAWN"),
+                                output(task, "out-1", "WITHDRAWN"),
+                                output(task, "out-2", "WITHDRAWN"),
+                            ],
+                        ),
+                    ],
+                    vec![rollback(), add(task, Vec::new())],
+                    vec![
+                        begin(),
+                        add(
+                            task,
+                            vec![
+                                finished_reasoning(task, "think-1", "Plan"),
+                                output(task, "out-1", "Retry text"),
+                            ],
+                        ),
+                    ],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Finished,
+            &[
+                "reasoning:think-1:Plan:Some(1s)",
+                "response:out-1:Retry text",
+            ],
+        )
+        .await;
+    });
+}
+
+/// Without the withdrawn message, the text before it was never ended.
+#[test]
+fn text_that_only_a_withdrawn_message_followed_goes_on_streaming() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(task, vec![output(task, "out-1", "Hel")])],
+                    vec![begin(), add(task, vec![output(task, "out-2", "WITHDRAWN")])],
+                    vec![rollback(), add(task, Vec::new())],
+                    vec![append_text(task, "out-1", "lo")],
+                ]
+            },
+            StreamEnd::Finished,
+            &["response:out-1:Hello"],
+        )
+        .await;
+    });
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(task, vec![output(task, "out-1", "Half an ans")])],
+                    vec![begin(), add(task, vec![output(task, "out-2", "WITHDRAWN")])],
+                    vec![rollback(), add(task, Vec::new())],
+                ]
+            },
+            StreamEnd::Cancelled,
+            &[],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn text_from_before_a_transaction_is_reported_once_a_committed_message_follows_it() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(task, vec![output(task, "out-1", "First")])],
+                    vec![
+                        begin(),
+                        add(task, vec![output(task, "out-2", "Half an ans")]),
+                    ],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Cancelled,
+            &["response:out-1:First"],
+        )
+        .await;
+    });
+}
+
+/// Reasoning that a withdrawn update finished is unfinished again.
+#[test]
+fn reasoning_from_before_a_transaction_is_reported_when_an_update_that_stays_finishes_it() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(
+                        task,
+                        vec![unfinished_reasoning(task, "think-1", "Plan")],
+                    )],
+                    vec![
+                        begin(),
+                        describe(task),
+                        update(
+                            finished_reasoning(task, "think-1", "WITHDRAWN"),
+                            &["agent_reasoning"],
+                        ),
+                    ],
+                    vec![rollback()],
+                    vec![update(
+                        finished_reasoning(task, "think-1", "Plan B"),
+                        &["agent_reasoning"],
+                    )],
+                ]
+            },
+            StreamEnd::Finished,
+            &["reasoning:think-1:Plan B:Some(1s)"],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn reasoning_the_harness_finishes_is_reported_with_the_text_it_streamed() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                let more = api::Message {
+                    message: Some(Message::AgentReasoning(AgentReasoning {
+                        reasoning: "an".to_owned(),
+                        finished_duration: None,
+                    })),
+                    ..output(task, "think-1", "")
+                };
+                vec![
+                    vec![
+                        begin(),
+                        add(task, vec![unfinished_reasoning(task, "think-1", "Pl")]),
+                    ],
+                    vec![Action::AppendToMessageContent(AppendToMessageContent {
+                        task_id: task.to_owned(),
+                        message: Some(more),
+                        mask: Some(FieldMask {
+                            paths: vec!["agent_reasoning.reasoning".to_owned()],
+                        }),
+                    })],
+                    vec![finish_reasoning(task, "think-1")],
+                    vec![add(task, vec![output(task, "out-1", "Answer")])],
+                    vec![commit()],
+                ]
+            },
+            StreamEnd::Finished,
+            &["reasoning:think-1:Plan:Some(1s)", "response:out-1:Answer"],
+        )
+        .await;
+    });
+}
+
+/// The conversation takes only the fields an update's mask names, whatever else it carries.
+#[test]
+fn what_an_updates_mask_leaves_out_is_not_reported() {
+    App::test((), |mut app| async move {
+        assert_completions_reported(
+            &mut app,
+            |task| {
+                vec![
+                    vec![add(task, vec![unfinished_reasoning(task, "think-1", "Pl")])],
+                    vec![update(
+                        finished_reasoning(task, "think-1", "Plan"),
+                        &["agent_reasoning.reasoning"],
+                    )],
+                    vec![add(task, vec![output(task, "out-1", "Hel")])],
+                    vec![
+                        update(
+                            output(task, "out-1", "MASKED OUT"),
+                            &["server_message_data"],
+                        ),
+                        update(
+                            finished_reasoning(task, "think-1", "MASKED OUT"),
+                            &["server_message_data"],
+                        ),
+                    ],
+                    vec![append_text(task, "out-1", "lo")],
+                ]
+            },
+            StreamEnd::Finished,
+            &["response:out-1:Hello"],
+        )
+        .await;
+    });
+}
+
+/// A split leaves the transaction with the old conversation, so a later rollback finds none in the
+/// new one and withdraws nothing.
+#[test]
+fn a_split_inside_a_transaction_reports_each_message_in_its_own_conversation() {
+    App::test((), |mut app| async move {
+        let (old, reported) = completions_reported(
+            &mut app,
+            |task| {
+                let new_task = "new-root";
+                vec![
+                    vec![begin(), add(task, vec![output(task, "out-1", "Old")])],
+                    vec![
+                        Action::StartNewConversation(StartNewConversation {
+                            start_from_message_id: "out-1".to_owned(),
+                        }),
+                        Action::CreateTask(CreateTask {
+                            task: Some(api::Task {
+                                id: new_task.to_owned(),
+                                ..Default::default()
+                            }),
+                        }),
+                        add(
+                            new_task,
+                            vec![finished_reasoning(new_task, "think-2", "New")],
+                        ),
+                    ],
+                    vec![rollback()],
+                ]
+            },
+            StreamEnd::Finished,
+            2,
+        )
+        .await;
+        let [(new, thought), (first, answer)] = reported.as_slice() else {
+            panic!("expected two completions, got {reported:?}");
+        };
+        assert_eq!(thought, "reasoning:think-2:New:Some(1s)");
+        assert_eq!(answer, "response:out-1:Old");
+        assert_eq!(*first, old);
+        assert_ne!(*new, old);
+        assert_eq!(
+            completions_kept(&app, *new),
+            ["reasoning:think-2:New:Some(1s)"]
+        );
     });
 }

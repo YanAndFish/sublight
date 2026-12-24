@@ -675,16 +675,18 @@ fn offline_a_pending_new_conversation_never_shows_auto_approve_on() {
     });
 }
 
+/// The replacement starts with the session default whatever was toggled while it was pending, as
+/// upstream has it.
 #[test]
 fn online_a_pending_new_conversation_shows_and_toggles_the_session_default() {
     App::test((), |mut app| async move {
         let _online = override_offline(false);
-        let [before_toggle, after_toggle, _] = pending_replacement_auto_approve(&mut app).await;
         assert_eq!(
-            [before_toggle, after_toggle],
+            pending_replacement_auto_approve(&mut app).await,
             [
                 AIConversationAutoexecuteMode::RunToCompletion,
-                AIConversationAutoexecuteMode::RespectUserSettings
+                AIConversationAutoexecuteMode::RespectUserSettings,
+                AIConversationAutoexecuteMode::RunToCompletion,
             ]
         );
     });
