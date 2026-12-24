@@ -264,6 +264,20 @@ pub(crate) fn images_message(images: Vec<(String, Image)>) -> UserContent {
     content
 }
 
+/// The user message with what the user said to the command's watcher while a command ran, after
+/// the result of the call that ran it. The watcher passed it on without an answer, so the model
+/// answers it now.
+pub(crate) fn said_while_running(messages: &[String]) -> UserContent {
+    let said: Vec<_> = messages
+        .iter()
+        .map(|message| escape_harness_tags(message))
+        .collect();
+    UserContent::from(format!(
+        "While that command was running, I said:\n\n{}",
+        said.join(PART_SEPARATOR)
+    ))
+}
+
 fn push_command(
     message: &mut String,
     reference: Option<&str>,

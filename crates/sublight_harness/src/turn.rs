@@ -21,6 +21,9 @@ pub(crate) enum Root {
     Existing {
         id: String,
         history: Vec<api::Message>,
+        /// The other tasks the request carries: the client sends a subtask while a Subagent call
+        /// that no result answers names it.
+        subtasks: Vec<api::Task>,
     },
     /// The request carries tasks but none of them is a root.
     Missing,
@@ -81,23 +84,18 @@ fn root(tasks: Vec<api::Task>) -> Root {
     if tasks.is_empty() {
         return Root::New;
     }
-    let task_count = tasks.len();
-    let Some(root) = tasks.into_iter().find(|task| {
+    let (roots, subtasks): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|task| {
         task.dependencies
             .as_ref()
             .is_none_or(|dependencies| dependencies.parent_task_id.is_empty())
-    }) else {
+    });
+    let Some(root) = roots.into_iter().next() else {
         return Root::Missing;
     };
-    if task_count > 1 {
-        log::debug!(
-            "Ignoring {} subtask(s); only the root task feeds the model",
-            task_count - 1
-        );
-    }
     Root::Existing {
         id: root.id,
         history: root.messages,
+        subtasks,
     }
 }
 

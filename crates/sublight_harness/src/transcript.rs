@@ -11,8 +11,9 @@ use serde_json::Value;
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{
-    ChatMessage, Image, PART_SEPARATOR, Reasoning, ReasoningField, ToolCall,
+    ChatMessage, Image, PART_SEPARATOR, Reasoning, ReasoningField, ToolCall, UserContent,
 };
+use crate::command_session::Payload;
 use crate::server_data::{ModelCall, ServerData};
 use crate::{prompt, tools};
 
@@ -25,9 +26,11 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// it, in call order, carrying the call's first result wherever that sits in the history. A `tool`
 /// message holds only text, so the images the results of a round return follow its `tool` messages
 /// in a user message of their own. The reads the harness sent to wait for a command are no calls
-/// of their own: the command's call carries the first result of the wait's last read instead.
-/// Texts a request stored as separate messages join with a blank line, as the client shows them
-/// apart. The input ends with a user message or with `tool` messages.
+/// of their own: the command's call carries the first result of the wait's last read instead. A
+/// command that ran under a subtask carries the text its closed subtask left, and what the user
+/// said in the subtask follows the round's `tool` messages in a user message; the Subagent call
+/// and its subtask never show. Texts a request stored as separate messages join with a blank line,
+/// as the client shows them apart. The input ends with a user message or with `tool` messages.
 ///
 /// The input of a request's first model call repeats that of the previous request's first model
 /// call, less a closing cut-off reminder, and may add to the end of the last message it repeats: a
@@ -40,15 +43,21 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 /// together with their results.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
     let mut results: HashMap<&str, &api::Message> = HashMap::new();
-    // The last read of each wait, by the command call it waited for.
+    // The last read of each wait in the root, by the command call it waited for.
     let mut last_reads: HashMap<String, &str> = HashMap::new();
+    // The Subagent call that ran each command under a subtask, by the command's call.
+    let mut subagents: HashMap<String, &str> = HashMap::new();
     for message in history {
         if let Some(Kind::ToolCallResult(result)) = &message.message {
             results.entry(&result.tool_call_id).or_insert(message);
-        } else if let Some(Kind::ToolCall(call)) = &message.message
-            && let Some(wait) = ServerData::read(&message.server_message_data).wait
-        {
-            last_reads.insert(wait.for_call, &call.tool_call_id);
+        } else if let Some(Kind::ToolCall(call)) = &message.message {
+            let data = ServerData::read(&message.server_message_data);
+            if let Some(wait) = data.wait {
+                last_reads.insert(wait.for_call, &call.tool_call_id);
+            }
+            if let Some(cli) = data.cli {
+                subagents.insert(cli.for_call, &call.tool_call_id);
+            }
         }
     }
     let mut walk = Walk {
@@ -57,6 +66,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
         }],
         pending_results: Vec::new(),
         pending_images: Vec::new(),
+        pending_notes: Vec::new(),
     };
     // The request whose output the last assistant message holds, while nothing else followed it.
     let mut assistant_request: Option<&str> = None;
@@ -126,7 +136,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
             Kind::ToolCall(call) => {
                 let data = ServerData::read(&message.server_message_data);
                 let Some(model_call) = data.model_call else {
-                    if data.wait.is_some() {
+                    if data.wait.is_some() || data.cli.is_some() {
                         called.insert(call.tool_call_id.as_str());
                     } else {
                         skipped += 1;
@@ -134,8 +144,20 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     continue;
                 };
                 let result = results.get(call.tool_call_id.as_str()).copied();
-                let text = match last_reads.get(&call.tool_call_id) {
-                    Some(read) => {
+                let closed = subagents
+                    .get(&call.tool_call_id)
+                    .and_then(|subagent| results.get(subagent))
+                    .and_then(|closing| closed_payload(closing));
+                let mut said = Vec::new();
+                let text = match (closed, last_reads.get(&call.tool_call_id)) {
+                    (Some(payload), _) => {
+                        said = payload.user_messages;
+                        match payload.summary.as_str() {
+                            "" => payload.result,
+                            summary => format!("{}\n\n{summary}", payload.result),
+                        }
+                    }
+                    (None, Some(read)) => {
                         let read = results.get(read).copied();
                         tools::waited_text(
                             &model_call,
@@ -144,7 +166,7 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                             between(result, read),
                         )
                     }
-                    None => tools::result_text(&model_call, outcome(result)),
+                    (None, None) => tools::result_text(&model_call, outcome(result)),
                 };
                 let images = tools::result_images(&model_call, outcome(result));
                 let round_reasoning = reasoning
@@ -158,6 +180,9 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
                     round_reasoning,
                     calls_request == Some(&message.request_id),
                 );
+                if !said.is_empty() {
+                    walk.pending_notes.push(prompt::said_while_running(&said));
+                }
                 called.insert(call.tool_call_id.as_str());
                 calls_request = Some(&message.request_id);
                 assistant_request = None;
@@ -267,8 +292,16 @@ fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {
     result.result.as_ref()
 }
 
+/// What the Subagent result `closing` says its subtask left, when the harness wrote it.
+fn closed_payload(closing: &api::Message) -> Option<Payload> {
+    let Some(Outcome::Subagent(result)) = outcome(Some(closing)) else {
+        return None;
+    };
+    Payload::read(&result.payload)
+}
+
 /// The time between two stored messages, when both carry a time and the later one is not earlier.
-fn between(from: Option<&api::Message>, to: Option<&api::Message>) -> Option<Duration> {
+pub(crate) fn between(from: Option<&api::Message>, to: Option<&api::Message>) -> Option<Duration> {
     let time = |message: Option<&api::Message>| SystemTime::try_from(message?.timestamp?).ok();
     time(to)?.duration_since(time(from)?).ok()
 }
@@ -305,6 +338,8 @@ struct Walk {
     pending_results: Vec<ChatMessage>,
     /// The images the results of those calls return, each with the path of its file.
     pending_images: Vec<(String, Image)>,
+    /// What the user said while those calls' commands ran under a subtask.
+    pending_notes: Vec<UserContent>,
 }
 
 impl Walk {
@@ -367,6 +402,11 @@ impl Walk {
                 content: prompt::images_message(mem::take(&mut self.pending_images)),
             });
         }
+        self.messages.extend(
+            self.pending_notes
+                .drain(..)
+                .map(|content| ChatMessage::User { content }),
+        );
     }
 }
 
