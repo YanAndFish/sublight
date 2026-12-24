@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use ai::api_keys::CustomEndpointSchema;
+use ai::api_keys::{ApiKeyManager, CustomEndpointSchema};
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
@@ -16,7 +16,7 @@ use crate::ai::blocklist::{
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
-use crate::ai::llms::LLMPreferences;
+use crate::ai::llms::{LLMId, LLMPreferences};
 use crate::ai::native_harness::engine::{
     AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
 };
@@ -447,6 +447,27 @@ pub fn offered_endpoint_schemas(current: CustomEndpointSchema) -> Vec<CustomEndp
     .collect()
 }
 
+/// Whether the harness can call the model `id`: a model of the user's, on an endpoint that speaks
+/// Chat Completions.
+pub fn harness_can_call(id: &LLMId, app: &AppContext) -> bool {
+    ApiKeyManager::as_ref(app)
+        .custom_endpoints()
+        .iter()
+        .any(|endpoint| {
+            endpoint.schema == CustomEndpointSchema::OpenaiChatCompletions
+                && endpoint
+                    .models
+                    .iter()
+                    .any(|model| model.config_key == id.as_str())
+        })
+}
+
+/// Whether the model `id` is offered for the CLI agent. Offline only the harness calls it, and one
+/// the harness cannot call would give way to the base model without a word.
+pub fn offers_cli_agent_model(id: &LLMId, app: &AppContext) -> bool {
+    !is_offline() || harness_can_call(id, app)
+}
+
 fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {
     matches!(
         action,
@@ -564,10 +585,10 @@ pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContex
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
 }
 
-/// Whether the model of the CLI agent in the pane `terminal_view_id`, when the user chose none or
-/// chose one that is gone, is the pane's base model rather than the first model of the list.
-/// Offline the harness answers there, and the first model of the list is whichever endpoint was
-/// added first, not one the user picked for the conversation.
+/// Whether the model of the CLI agent in the pane `terminal_view_id`, unless the user chose one the
+/// harness [can call](harness_can_call), is the pane's base model rather than the first model of
+/// the list. Offline the harness answers there, and the first model of the list is whichever
+/// endpoint was added first, not one the user picked for the conversation.
 pub fn cli_agent_model_follows_base_model(
     terminal_view_id: Option<EntityId>,
     app: &AppContext,
