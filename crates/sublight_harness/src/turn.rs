@@ -194,6 +194,16 @@ fn turn_input(input_type: Option<InputType>, context: Option<api::InputContext>)
         };
         items.push(item);
     }
+    let prompts = items
+        .iter()
+        .filter(|item| !matches!(item, NewInput::ToolCallResult { .. }));
+    let asks = items
+        .iter()
+        .any(|item| matches!(item, NewInput::CommandQuestion(_)));
+    // Two agents would have to answer in one stream. The client sends one prompt a request.
+    if asks && prompts.count() > 1 {
+        return TurnInput::Unsupported("cli_agent_user_query_with_another_prompt");
+    }
     TurnInput::New {
         items,
         context: context.map(Box::new),
