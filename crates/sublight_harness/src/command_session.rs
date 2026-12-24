@@ -172,7 +172,7 @@ impl CommandSession {
         said.join(PART_SEPARATOR)
     }
 
-    /// What the user said in the subtask, in order.
+    /// What the user said in the subtask, in order, without the prompts that hold no text.
     fn user_messages(&self) -> Vec<String> {
         self.history
             .iter()
@@ -180,7 +180,7 @@ impl CommandSession {
                 let Some(Kind::UserQuery(query)) = &message.message else {
                     return None;
                 };
-                Some(query.query.clone())
+                (!query.query.trim().is_empty()).then(|| query.query.clone())
             })
             .collect()
     }

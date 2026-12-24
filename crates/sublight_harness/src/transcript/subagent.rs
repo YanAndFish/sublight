@@ -82,6 +82,7 @@ pub(crate) fn subagent_messages(
             spoke = true;
         }
         match kind {
+            Kind::UserQuery(query) if query.query.trim().is_empty() => {}
             Kind::UserQuery(query) => walk.user(query.query.clone().into()),
             Kind::AgentOutput(output) if output.text.is_empty() => {}
             Kind::AgentOutput(output) => walk.output(message, &output.text),
