@@ -1,4 +1,4 @@
-//! The context window of an endpoint model: how the user types it and how it reaches the harness.
+//! How the context window of an endpoint model reaches the harness.
 
 use ai::api_keys::{ApiKeyManager, custom_endpoint_is_usable};
 use warpui::{AppContext, SingletonEntity as _};
@@ -30,41 +30,6 @@ pub(crate) fn context_window_limit_for_model(
         Some(endpoint_model) => endpoint_model.context_window,
         None => profile_limit,
     }
-}
-
-/// Reads a token count the user typed: digits with an optional `k` (thousand) or `m` (million)
-/// suffix in either case, such as `256000`, `400k` or `1M`. After a suffix the digits may have a
-/// fraction, such as `1.5m`, as long as the count comes out whole. `None` for anything else, zero
-/// and counts beyond `u32` included.
-pub(crate) fn parse_token_count(text: &str) -> Option<u32> {
-    let text = text.trim();
-    let (number, multiplier): (&str, u128) = match text.char_indices().last()? {
-        (at, 'k' | 'K') => (&text[..at], 1_000),
-        (at, 'm' | 'M') => (&text[..at], 1_000_000),
-        _ => (text, 1),
-    };
-    let (whole, fraction) = match number.split_once('.') {
-        Some((whole, fraction)) if multiplier > 1 && !fraction.is_empty() => (whole, fraction),
-        Some(_) => return None,
-        None => (number, ""),
-    };
-    let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
-    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction) {
-        return None;
-    }
-    let whole: u128 = whole.parse().ok()?;
-    let fraction_scale = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
-    let scaled_fraction = match fraction {
-        "" => 0,
-        digits => digits.parse::<u128>().ok()?.checked_mul(multiplier)?,
-    };
-    if scaled_fraction % fraction_scale != 0 {
-        return None;
-    }
-    let count = whole
-        .checked_mul(multiplier)?
-        .checked_add(scaled_fraction / fraction_scale)?;
-    u32::try_from(count).ok().filter(|&count| count > 0)
 }
 
 #[cfg(test)]
