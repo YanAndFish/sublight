@@ -591,6 +591,37 @@ fn a_model_stored_without_a_context_window_loads_without_one_and_a_stored_one_re
 }
 
 #[test]
+fn a_context_window_edited_by_hand_reads_as_a_count_or_as_unset_and_keeps_the_entry() {
+    for (stored_window, expected) in [
+        (serde_json::json!("400k"), Some(400_000)),
+        (serde_json::json!("1.5M"), Some(1_500_000)),
+        (serde_json::json!("128000"), Some(128_000)),
+        (serde_json::json!("lots"), None),
+        (serde_json::json!(""), None),
+        (serde_json::json!(0), None),
+        (serde_json::json!(-1), None),
+        (serde_json::json!(4_294_967_296_u64), None),
+        (serde_json::json!(1.5), None),
+        (serde_json::json!(true), None),
+        (serde_json::json!([400_000]), None),
+        (serde_json::Value::Null, None),
+    ] {
+        let mut entry = stored_entry("https://api.example.com/v1", "key");
+        entry["models"][0]["context_window"] = stored_window.clone();
+        let stored = serde_json::json!({ "endpoint": entry });
+
+        let definitions =
+            CustomEndpointDefinitions::from_file_value(&stored).expect("an object of entries loads");
+
+        let windows: Vec<_> = definitions
+            .definitions()
+            .map(|(_, definition)| definition.models[0].context_window)
+            .collect();
+        assert_eq!(windows, [expected], "{stored_window}");
+    }
+}
+
+#[test]
 fn stored_definitions_that_are_not_a_table_do_not_load() {
     for stored in [serde_json::json!([]), serde_json::json!("endpoint")] {
         assert!(CustomEndpointDefinitions::from_file_value(&stored).is_none());

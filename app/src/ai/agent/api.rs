@@ -430,8 +430,12 @@ impl RequestParams {
             .active_profile(terminal_view_id, app)
             .data()
             .context_window_limit_for_request(app);
-        let context_window_limit =
-            context_window_limit_for_model(&request_input.model_id, context_window_limit, app);
+        let context_window_limit = context_window_limit_for_model(
+            &request_input.model_id,
+            context_window_limit,
+            is_custom_inference_enabled,
+            app,
+        );
 
         Self {
             input: request_input.all_inputs().cloned().collect(),

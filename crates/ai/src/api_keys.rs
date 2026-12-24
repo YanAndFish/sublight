@@ -28,6 +28,7 @@ use crate::telemetry::{
     AITelemetryEvent, ProviderCredentialTelemetryAction, ProviderCredentialTelemetryKind,
     ProviderCredentialTelemetryProvider,
 };
+use crate::token_count::deserialize_token_count;
 
 const SECURE_STORAGE_KEY: &str = "AiApiKeys";
 const CUSTOM_ENDPOINT_KEYS_SECURE_STORAGE_KEY: &str = "AiCustomEndpointKeys";
@@ -516,6 +517,7 @@ pub struct CustomEndpointModel {
     /// Generated as a UUIDv4 at model creation.
     pub config_key: String,
     /// The model's context window in tokens, if the user set one.
+    #[serde(deserialize_with = "deserialize_token_count")]
     pub context_window: Option<u32>,
 }
 

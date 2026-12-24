@@ -1,6 +1,7 @@
 //! `/auto-compact`: a token count, kept in a global setting, at which the harness compacts a
 //! conversation before 90% of the model's context window is reached.
 
+use ai::token_count::parse_token_count;
 use settings::macros::maybe_define_setting;
 use settings::{Setting as _, SupportedPlatforms, SyncToCloud};
 use thousands::Separable as _;
@@ -8,7 +9,7 @@ use warp_core::offline::is_offline;
 use warp_errors::report_if_error;
 use warpui::{AppContext, EntityId, SingletonEntity as _, View, ViewContext};
 
-use super::context_window::{auto_compact_tokens, parse_token_count};
+use super::context_window::auto_compact_tokens;
 use super::engine::{AgentEngine, engine_for_pane};
 use crate::search::slash_command_menu::StaticCommand;
 use crate::search::slash_command_menu::static_commands::{
