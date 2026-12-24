@@ -1,8 +1,14 @@
 //! The subagent the harness calls for a command it stopped waiting on, driven through the
 //! controller: its calls run as actions of the command's subtask, and the command's end closes it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use settings::Setting as _;
+
 use super::*;
 use crate::ai::agent::AIAgentPtyWriteMode;
+use crate::ai::native_harness::engine::AgentEngine;
+use crate::settings::AISettings;
 
 /// A command the model expects to take two seconds, so the first read of its subtask ends at the
 /// deadline and the subagent takes over.
@@ -91,8 +97,8 @@ fn past_its_time_the_subagent_writes_to_the_command_and_the_command_s_end_closes
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == watched.block_id
-                        && input.as_ref() == b"y"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"y\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
@@ -318,8 +324,8 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
                 &write.action,
                 AIAgentActionType::WriteToLongRunningShellCommand { block_id, input, mode }
                     if *block_id == launched.block_id
-                        && input.as_ref() == b"print(2 + 2)"
-                        && *mode == AIAgentPtyWriteMode::Line
+                        && input.as_ref() == b"print(2 + 2)\r"
+                        && *mode == AIAgentPtyWriteMode::Raw
             ),
             "{:?}",
             write.action
@@ -420,5 +426,123 @@ fn an_interactive_command_opens_its_subtask_straight_into_the_subagent_s_first_w
             task_lines(next_request_tasks(&app, conversation_id)),
             "the restored conversation sends the same history"
         );
+    });
+}
+
+const FIRST_MODEL: &str = "first-model";
+const FIRST_MODEL_ID: &str = "00000000-0000-4000-8000-00000000f125";
+
+/// A second endpoint, added before the one the pane's agent uses and so first in the list, which
+/// counts the calls it gets.
+struct FirstEndpoint {
+    _endpoint: mockito::ServerGuard,
+    _chat: mockito::Mock,
+    calls: Arc<AtomicUsize>,
+}
+
+impl FirstEndpoint {
+    fn add(app: &mut App) -> Self {
+        let mut endpoint = mockito::Server::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                chat_answer(&["The first endpoint answers."])
+            })
+            .create();
+        app.update(|ctx| {
+            custom_endpoints::add(
+                CustomEndpointParams {
+                    name: "First endpoint".to_owned(),
+                    url: format!("{}/v1", endpoint.url()),
+                    api_key: String::new(),
+                    models: vec![(
+                        FIRST_MODEL.to_owned(),
+                        None,
+                        Some(FIRST_MODEL_ID.to_owned()),
+                    )],
+                    schema: CustomEndpointSchema::OpenaiChatCompletions,
+                },
+                ctx,
+            )
+        })
+        .expect("a local endpoint without a key is saved");
+        Self {
+            _endpoint: endpoint,
+            _chat: chat,
+            calls,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+/// A watched command of an agent on the second endpoint of the list, with no model chosen for the
+/// subagent.
+async fn watched_on_the_second_endpoint(app: &mut App) -> (Watched, FirstEndpoint) {
+    let pane = HarnessPane::without_endpoint(
+        app,
+        vec![
+            runs_the_command(SHORT_RUN_ARGUMENTS),
+            chat_answer(&[SUMMARY]),
+        ],
+    );
+    let first = FirstEndpoint::add(app);
+    pane.use_endpoint(app);
+    (Watched::start_in(app, pane).await, first)
+}
+
+/// The subagent's call, the second of the conversation, goes to the model the pane's agent uses.
+async fn assert_the_subagent_calls_the_agent_s_model(
+    watched: &Watched,
+    first: &FirstEndpoint,
+    app: &mut App,
+) {
+    settle_slowly(app, |_| watched.pane.model_calls() + first.calls() == 2).await;
+    assert_eq!(first.calls(), 0);
+    let models: Vec<_> = watched
+        .pane
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| body["model"].clone())
+        .collect();
+    assert_eq!(models, [LOCAL_MODEL, LOCAL_MODEL]);
+}
+
+/// Offline, with no model chosen for the subagent, it calls the model the pane's agent uses, not
+/// the first model of the list.
+#[test]
+fn offline_the_subagent_calls_the_pane_s_model_when_none_was_chosen_for_it() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let (watched, first) = watched_on_the_second_endpoint(&mut app).await;
+
+        assert_the_subagent_calls_the_agent_s_model(&watched, &first, &mut app).await;
+    });
+}
+
+/// The harness goes on answering a conversation it answered when new ones go to the external
+/// agent, and so does the model of its subagent.
+#[test]
+fn offline_the_subagent_keeps_the_agent_s_model_when_the_engine_setting_changes() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let (watched, first) = watched_on_the_second_endpoint(&mut app).await;
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings
+                .agent_engine
+                .set_value(AgentEngine::ExternalAgent, ctx)
+                .expect("the setting is written");
+        });
+
+        assert_the_subagent_calls_the_agent_s_model(&watched, &first, &mut app).await;
     });
 }

@@ -20414,6 +20414,9 @@ impl TerminalView {
     /// Handle AI entrypoints, routing to AI in blocklist when possible and falling back to the AI
     /// Assistant panel.
     fn ask_ai(&mut self, ask_source: &AskAISource, ctx: &mut ViewContext<Self>) {
+        if crate::offline_ui::agent_takes_text_only(Some(self.view_id), ctx) {
+            return;
+        }
         let semantic_selection = SemanticSelection::as_ref(ctx);
         let selection_string = self.model.lock().selection_to_string(
             semantic_selection,
@@ -20578,18 +20581,14 @@ impl TerminalView {
             return;
         }
 
-        let switches_input_to_agent =
-            crate::offline_ui::ask_switches_input_to_agent(self.view_id, ctx);
         self.ai_input_model.update(ctx, |ai_input, ctx| {
             ai_input.set_input_type(
                 InputType::AI,
                 Some(InputTypeAutoDetectionSource::AskAi),
                 ctx,
             );
-            if switches_input_to_agent && !ai_input.is_ai_input_enabled() {
-                ai_input.enable_autodetection(InputType::AI, ctx);
-            }
         });
+        super::input::asking::start_asking(self.view_id, &self.ai_input_model, ctx);
 
         if !context_block_indices.is_empty() {
             self.change_block_selections(

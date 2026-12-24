@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
-use crate::terminal::view::queued_prompts_panel::QueuedPromptsPanelAction;
+use crate::terminal::view::queued_prompts_panel::{
+    QueuedPromptsPanelAction, queue_row_position_id,
+};
 use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 
 /// A command the model expects to take two seconds, so the first read of its subtask ends at the
@@ -363,12 +365,19 @@ fn queued(app: &App, conversation_id: AIConversationId) -> Vec<(String, QueuedQu
     })
 }
 
+/// Whether the last frame drawn in the pane's window holds the first row of the queued-prompts
+/// panel.
 fn queued_prompts_panel_shows(app: &App, harness: &ControllerHarness) -> bool {
-    harness.terminal.read(app, |view, ctx| {
+    let window_id = app.read(|ctx| harness.terminal.window_id(ctx));
+    let first_row = harness.terminal.read(app, |view, ctx| {
         view.input()
             .as_ref(ctx)
             .queued_prompts_panel()
-            .is_some_and(|panel| panel.as_ref(ctx).should_render(ctx))
+            .map(|panel| queue_row_position_id(panel.id(), 0))
+    });
+    first_row.is_some_and(|first_row| {
+        app.read(|ctx| ctx.element_position_by_id_at_last_frame(window_id, first_row))
+            .is_some()
     })
 }
 
@@ -824,6 +833,155 @@ fn giving_a_command_back_while_a_prompt_is_answered_resumes_after_the_answer() {
         assert!(agent_in_control());
         assert_eq!(panics.in_flight_assertions(), Vec::<String>::new());
     });
+}
+
+/// The conversation once the prompt typed while the harness watched its command has gone out on
+/// its own: the harness closed the subtask in the prompt's answer, without having seen how the
+/// command ended, and the main model read the prompt.
+async fn assert_the_typed_prompt_closed_the_subtask(app: &mut App, watched: &Watched) {
+    let conversation_id = watched.conversation_id;
+    settle_slowly(app, |app| {
+        queue_len(app, conversation_id) == 0
+            && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+            && watched.pane.model_calls() == 2
+    })
+    .await;
+    let_requests_arrive(app).await;
+
+    let root = optimistic_root_id(app, conversation_id);
+    assert_eq!(
+        task_of_exchange(app, conversation_id, |inputs| has_query(inputs, TYPED)),
+        Some(root.clone())
+    );
+    assert_eq!(
+        intended_agent_of(app, conversation_id, TYPED),
+        Some(api::AgentType::Primary)
+    );
+    assert_eq!(
+        next_request_task_ids(app, conversation_id),
+        [root.to_string()],
+        "the subtask closed"
+    );
+    assert_eq!(watched.pane.model_calls(), 2, "one call answers the prompt");
+    let (result, after) = tool_result_and_after(&watched.pane.model_input(1));
+    assert!(
+        result.contains("may have ended, or it may still be running"),
+        "{result}"
+    );
+    assert!(
+        matches!(after.as_slice(), [prompt] if prompt.ends_with(TYPED)),
+        "{after:?}"
+    );
+}
+
+async fn stop_twice(app: &mut App, watched: &Watched) {
+    watched.stop(app);
+    watched.result_of(app, &watched.read).await;
+    watched.stop(app);
+    let_requests_arrive(app).await;
+}
+
+/// After two Stops nothing more reaches the harness on its own, so the command's end sends the
+/// queued prompt.
+#[test]
+fn a_prompt_queued_while_the_harness_watches_goes_out_when_the_command_ends_after_two_stops() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = typed_while_watched(&mut app, vec![chat_answer(&["Running them."])]).await;
+        stop_twice(&mut app, &watched).await;
+        assert_eq!(queue_len(&app, watched.conversation_id), 1);
+        assert_eq!(watched.pane.model_calls(), 1, "nothing is sent");
+
+        watched.finish_command(&mut app);
+
+        assert_the_typed_prompt_closed_the_subtask(&mut app, &watched).await;
+    });
+}
+
+/// The inline agent view cancels the subtask's read when the command ends, so there too only the
+/// command's end can send the queued prompt.
+#[test]
+fn a_prompt_queued_while_the_harness_watches_goes_out_when_the_command_ends_in_the_inline_view() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = Watched::start(&mut app, vec![chat_answer(&["Running them."])]).await;
+        let conversation_id = watched.conversation_id;
+        watched.pane.harness.terminal.update(&mut app, |view, ctx| {
+            view.agent_view_controller().update(ctx, |controller, ctx| {
+                controller
+                    .try_enter_inline_agent_view(
+                        Some(conversation_id),
+                        AgentViewEntryOrigin::LongRunningCommand,
+                        ctx,
+                    )
+                    .expect("the inline agent view opens")
+            })
+        });
+        type_prompt(&mut app, &watched.pane.harness, TYPED);
+        assert_eq!(
+            queued(&app, conversation_id),
+            [(TYPED.to_owned(), QueuedQueryOrigin::LrcAutoQueue)]
+        );
+
+        watched.finish_command(&mut app);
+
+        assert_the_typed_prompt_closed_the_subtask(&mut app, &watched).await;
+    });
+}
+
+/// Every prompt queued behind the command reaches the model, however the command ended.
+fn both_queued_prompts_reach_the_model(stopped: bool) {
+    const SECOND: &str = "and commit the result";
+    App::test((), move |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _queue = FeatureFlag::QueueSlashCommand.override_enabled(true);
+        let watched = typed_while_watched(&mut app, vec![]).await;
+        let conversation_id = watched.conversation_id;
+        type_prompt(&mut app, &watched.pane.harness, SECOND);
+        assert_eq!(queue_len(&app, conversation_id), 2);
+        if stopped {
+            stop_twice(&mut app, &watched).await;
+        }
+
+        watched.finish_command(&mut app);
+        settle_slowly(&mut app, |app| {
+            queue_len(app, conversation_id) == 0
+                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
+        })
+        .await;
+        let_requests_arrive(&mut app).await;
+
+        let last = watched.pane.model_calls() - 1;
+        let asked = watched
+            .pane
+            .model_input(last)
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first = asked.find(TYPED);
+        assert!(first.is_some(), "the model never reads {TYPED:?}: {asked}");
+        assert!(
+            first < asked.find(SECOND),
+            "the model never reads {SECOND:?} after {TYPED:?}: {asked}"
+        );
+    });
+}
+
+#[test]
+fn both_prompts_queued_while_the_harness_watches_reach_the_model_once_the_subtask_closes() {
+    both_queued_prompts_reach_the_model(false);
+}
+
+#[test]
+fn both_prompts_queued_while_the_harness_watches_reach_the_model_after_two_stops() {
+    both_queued_prompts_reach_the_model(true);
 }
 
 #[path = "controller_native_harness_question_tests.rs"]

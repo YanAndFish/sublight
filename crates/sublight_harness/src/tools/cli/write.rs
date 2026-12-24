@@ -1,5 +1,5 @@
 //! `write_line` and `write_text`: send text to the running command through the client's
-//! `WriteToLongRunningShellCommand` action, as a line or as a pasted block.
+//! `WriteToLongRunningShellCommand` action, as typed keys ending in Enter or as a pasted block.
 
 use api::message::tool_call::write_to_long_running_shell_command::{Mode, mode};
 use api::message::tool_call::{Tool as Action, WriteToLongRunningShellCommand};
@@ -64,11 +64,23 @@ fn parse_line(arguments: &Map<String, Value>, command_id: &str) -> Result<Action
         Some(_) => return Err("`text` must be a string".to_owned()),
         None => return Err("`text` is missing".to_owned()),
     };
-    Ok(write(
-        text.as_bytes().to_vec(),
-        mode::Mode::Line(()),
-        command_id,
-    ))
+    // A break at the end stands for the Enter that follows anyway.
+    let line = ["\r\n", "\n", "\r"]
+        .iter()
+        .find_map(|line_break| text.strip_suffix(line_break))
+        .unwrap_or(text);
+    if line.contains(['\n', '\r']) {
+        return Err(
+            "`text` holds a line break, and each one would press Enter. Send one line per call, \
+             or use `write_text` for input of several lines"
+                .to_owned(),
+        );
+    }
+    // Raw, not the client's line mode: that one types ^A first, which a program reading through
+    // the terminal's own line discipline (`read`, a yes/no question) takes as input.
+    let mut input = line.as_bytes().to_vec();
+    input.push(b'\r');
+    Ok(write(input, mode::Mode::Raw(()), command_id))
 }
 
 fn parse_text(arguments: &Map<String, Value>, command_id: &str) -> Result<Action, String> {

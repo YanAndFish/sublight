@@ -313,7 +313,7 @@ impl RequestInput {
             .id
             .clone();
         let cli_agent_model_id = llm_prefs
-            .get_active_cli_agent_model(scope, app, Some(terminal_surface_id))
+            .cli_agent_model_for_request(conversation_id, scope, app, terminal_surface_id)
             .id
             .clone();
         let computer_use_model_id = llm_prefs
