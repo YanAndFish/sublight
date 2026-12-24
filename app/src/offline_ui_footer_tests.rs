@@ -2,8 +2,9 @@
 //! monitored and the user took over, and offers the agent for a command the user started.
 
 use settings::Setting as _;
+use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
-use warpui::{App, SingletonEntity as _, ViewHandle};
+use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::offers_use_agent_footer;
 use crate::ai::agent::AIAgentActionId;
@@ -18,6 +19,7 @@ use crate::terminal::model::ansi::{
     BootstrappedValue, CommandFinishedValue, CompletionMetadata, Handler as _, InitShellValue,
     PrecmdValue, PromptMetadata,
 };
+use crate::terminal::view::TerminalAction;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A token the harness gives the conversations it answers.
@@ -183,5 +185,60 @@ fn online_the_footer_is_left_to_upstream_whatever_answers() {
         for pane in &panes {
             assert!(offers_footer(&app, pane));
         }
+    })
+}
+
+/// Presses the shortcut that stands for the footer's button, the block's hover button and the
+/// Command Palette entry.
+fn press_use_agent(app: &mut App, pane: &ViewHandle<TerminalView>) {
+    pane.update(app, |view, ctx| {
+        view.handle_action(&TerminalAction::SetInputModeAgent, ctx)
+    });
+}
+
+/// Whether the pane's agent was brought into the command the user started: the command's block says
+/// so, and the agent view is open for the question.
+fn agent_brought_in(app: &App, pane: &ViewHandle<TerminalView>) -> (bool, bool) {
+    pane.read(app, |view, ctx| {
+        let model = view.model.lock();
+        (
+            model.block_list().active_block().is_agent_tagged_in(),
+            view.agent_view_controller().as_ref(ctx).is_active(),
+        )
+    })
+}
+
+#[test]
+fn offline_the_shortcut_brings_the_agent_into_a_command_of_the_user_only_where_the_harness_answers()
+{
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = pane_running_a_command_of_the_user(&mut app);
+
+        set_engine(&mut app, AgentEngine::ExternalAgent);
+        press_use_agent(&mut app, &pane);
+        assert_eq!(agent_brought_in(&app, &pane), (false, false));
+
+        set_engine(&mut app, AgentEngine::DirectModel);
+        press_use_agent(&mut app, &pane);
+        assert_eq!(agent_brought_in(&app, &pane), (true, true));
+    })
+}
+
+#[test]
+fn offline_the_shortcut_gives_no_command_back_to_the_external_agent() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app_for_terminal_view(&mut app);
+        let pane = pane_with_a_taken_over_command(&mut app, AnsweredBy::ExternalAgent);
+
+        press_use_agent(&mut app, &pane);
+
+        pane.read(&app, |view, _| {
+            let model = view.model.lock();
+            assert!(!model.block_list().active_block().is_agent_in_control());
+        });
     })
 }

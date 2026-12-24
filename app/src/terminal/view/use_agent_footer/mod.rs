@@ -1209,8 +1209,9 @@ impl UseAgentToolbar {
             me.handle_agent_input_footer_event(event, ctx);
         });
 
-        let warpify_footer_view =
-            ctx.add_typed_action_view(|ctx| WarpifyFooterView::new(terminal_model.clone(), ctx));
+        let warpify_footer_view = ctx.add_typed_action_view(|ctx| {
+            WarpifyFooterView::new(terminal_view_id, terminal_model.clone(), ctx)
+        });
 
         ctx.subscribe_to_view(&warpify_footer_view, |me, _, event, ctx| {
             me.handle_warpify_footer_event(event, ctx);
