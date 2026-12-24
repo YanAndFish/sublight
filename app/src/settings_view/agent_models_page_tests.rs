@@ -141,6 +141,32 @@ fn the_agent_prompt_autodetection_toggle_is_shown_off_and_flips_the_setting() {
 }
 
 #[test]
+fn the_agent_prompt_autodetection_toggle_changes_nothing_while_ai_is_off() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        init_app(&mut app);
+        let page = add_page(&mut app);
+        let set_ai = |app: &mut App, enabled: bool| {
+            AISettings::handle(&*app).update(app, |settings, ctx| {
+                settings
+                    .is_any_ai_enabled
+                    .set_value(enabled, ctx)
+                    .expect("the setting is written");
+            });
+        };
+
+        set_ai(&mut app, false);
+        page.update(&mut app, |view, ctx| {
+            view.handle_action(&AgentModelsPageAction::ToggleAgentPromptAutodetection, ctx);
+        });
+        set_ai(&mut app, true);
+
+        assert!(!agent_prompt_autodetection(&app));
+    })
+}
+
+#[test]
 fn the_agent_prompt_autodetection_toggle_is_left_out_without_the_agent_view() {
     App::test((), |mut app| async move {
         let _offline = override_offline(true);
