@@ -28305,6 +28305,12 @@ impl TypedActionView for TerminalView {
                 {
                     return;
                 }
+                if crate::offline_ui::refuses_agent_for_running_command(
+                    self.model.lock().block_list().active_block(),
+                    ctx,
+                ) {
+                    return;
+                }
                 if self
                     .model
                     .lock()

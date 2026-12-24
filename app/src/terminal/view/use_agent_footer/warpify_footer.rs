@@ -121,15 +121,19 @@ impl View for WarpifyFooterView {
         "WarpifyFooterView"
     }
 
-    fn render(&self, _app: &AppContext) -> Box<dyn Element> {
+    fn render(&self, app: &AppContext) -> Box<dyn Element> {
         let terminal_model = self.terminal_model.lock();
+        let offers_agent = !crate::offline_ui::refuses_agent_for_running_command(
+            terminal_model.block_list().active_block(),
+            app,
+        );
 
         let button_row = Flex::row()
             .with_spacing(4.)
             .with_main_axis_size(MainAxisSize::Max)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(ChildView::new(&self.warpify_button).finish())
-            .with_child(ChildView::new(&self.use_agent_button).finish())
+            .with_children(offers_agent.then(|| ChildView::new(&self.use_agent_button).finish()))
             .with_child(Expanded::new(1., Empty::new().finish()).finish())
             .with_child(ChildView::new(&self.dismiss_button).finish());
 
