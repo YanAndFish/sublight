@@ -174,6 +174,11 @@ impl TerminalView {
             AISettingsChangedEvent::CLIAgentToolbarEnabledCommands { .. } => {
                 me.maybe_show_use_agent_footer_in_blocklist(ctx);
             }
+            AISettingsChangedEvent::AgentEngine { .. } => {
+                me.use_agent_footer
+                    .update(ctx, |footer, ctx| footer.notify_and_notify_children(ctx));
+                me.maybe_show_use_agent_footer_in_blocklist(ctx);
+            }
             _ => (),
         });
 
