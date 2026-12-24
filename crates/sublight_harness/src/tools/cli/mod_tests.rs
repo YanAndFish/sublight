@@ -473,3 +473,27 @@ fn the_input_sent_cuts_long_values_and_lists_at_most_twenty_writes() {
     assert_eq!(lines[20], "- write_line \"19\"");
     assert_eq!(lines[21], "- and 5 more");
 }
+
+/// One call submits one line. A break at the end of the text says the same as the Enter that
+/// follows it; any other would submit a line of its own.
+#[test]
+fn a_line_is_submitted_once_whatever_line_breaks_its_text_holds() {
+    for text in ["y\\n", "y\\r\\n", "y\\r"] {
+        assert_eq!(
+            written("write_line", &format!(r#"{{"text": "{text}"}}"#)),
+            written("write_line", r#"{"text": "y"}"#),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        written("write_line", r#"{"text": "\n"}"#),
+        written("write_line", r#"{"text": ""}"#)
+    );
+    for text in ["a\\nb", "a\\rb", "a\\nb\\n", "y\\n\\n", "\\ny"] {
+        let refused = step("write_line", &format!(r#"{{"text": "{text}"}}"#));
+        assert!(
+            refused.is_err_and(|texts| texts[0].contains("`write_text`")),
+            "{text}"
+        );
+    }
+}
