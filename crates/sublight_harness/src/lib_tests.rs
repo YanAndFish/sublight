@@ -4495,6 +4495,7 @@ fn a_read_a_hook_denied_stops_the_reading_and_leaves_the_subtask_open() {
     );
     let (read, _, _) = wait_read(&hop);
     harness.clock.advance(secs(20));
+    store.may_stop_watching = true;
 
     let denied = send(
         &harness,
@@ -4549,6 +4550,7 @@ fn a_client_that_no_longer_declares_the_read_leaves_the_subtask_open_unread() {
         )
     };
 
+    store.may_stop_watching = true;
     let events = harness.run(without_read(store.request(inputs(
         vec![read_snapshot(&read, "blk-1", "still listening")],
         None,
