@@ -409,7 +409,8 @@ pub(crate) fn nothing_to_compact() -> Card {
     Card::new(
         "nothing_to_compact",
         "Nothing to compact",
-        "This conversation has no question for the model yet, so there is nothing to summarize."
+        "The model has answered nothing since the conversation started or was last compacted, so \
+         there is nothing to summarize."
             .to_owned(),
     )
 }

@@ -16,6 +16,13 @@ pub(crate) struct Turn {
     pub(crate) cli_agent_tools: Vec<i32>,
 }
 
+impl Turn {
+    /// Whether the request is `/compact`, which wants a summary and no answer.
+    pub(crate) fn wants_only_a_summary(&self) -> bool {
+        matches!(self.input, TurnInput::Summarize { .. })
+    }
+}
+
 pub(crate) enum Root {
     /// The first request of a conversation: the client's root task is optimistic, so the harness
     /// creates it.

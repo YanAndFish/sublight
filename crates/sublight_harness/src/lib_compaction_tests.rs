@@ -476,14 +476,8 @@ fn a_compaction_that_fails_takes_its_summary_back_and_its_card_offers_no_retry()
     }
 }
 
-#[test]
-fn an_unfinished_summary_is_no_compaction_point() {
-    let harness = Harness::new(vec![
-        answer_using("Hello", 64_000),
-        answer_using("Again", 64_100),
-    ]);
-    let mut store = greeted(&harness);
-    // What a Stop in the middle of a summary leaves in the task.
+/// Leaves what a Stop in the middle of a summary leaves in the root task.
+fn leave_unfinished_summary(store: &mut Store) {
     let task_id = store.root().id.clone();
     store.tasks[0].messages.push(api::Message {
         id: "sum-1".to_owned(),
@@ -500,6 +494,16 @@ fn an_unfinished_summary_is_no_compaction_point() {
         })),
         ..Default::default()
     });
+}
+
+#[test]
+fn an_unfinished_summary_is_no_compaction_point() {
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        answer_using("Again", 64_100),
+    ]);
+    let mut store = greeted(&harness);
+    leave_unfinished_summary(&mut store);
 
     let events = harness.run(store.request(later_query("again")));
 
@@ -1165,4 +1169,565 @@ fn a_later_compaction_covers_the_summary_and_what_followed_it() {
     assert!(!content(&after[1]).contains(SUMMARY));
     assert!(!content(&after[1]).contains(&"b".repeat(99)));
     assert!(content(&after[1]).ends_with("thanks"));
+}
+
+const FOLLOW_UP: &str = "what is in the picture?";
+
+fn text_of(messages: &[Value]) -> String {
+    serde_json::to_string(messages).unwrap()
+}
+
+/// A question the user asks about a command of their own while it runs.
+fn question(query: &str) -> UserInputKind {
+    UserInputKind::CliAgentUserQuery(api::request::input::CliAgentUserQuery {
+        user_query: Some(api::request::input::UserQuery {
+            query: query.to_owned(),
+            intended_agent: api::AgentType::Cli as i32,
+            ..Default::default()
+        }),
+        running_command: Some(api::RunningShellCommand {
+            command: "npm run dev".to_owned(),
+            snapshot: Some(api::LongRunningShellCommandSnapshot {
+                output: "listening on 3000".to_owned(),
+                command_id: "blk-1".to_owned(),
+                ..Default::default()
+            }),
+        }),
+        run_shell_command_tool_call_id: String::new(),
+    })
+}
+
+/// The first request of a conversation that opens with a [`question`].
+fn first_question() -> api::Request {
+    with_commands(request(
+        vec![],
+        "",
+        inputs(vec![question("what is it doing?")], None),
+    ))
+}
+
+/// The round in which the helper that answers a [`question`] looks at the command.
+fn helper_looks() -> Canned {
+    calling(
+        &[("r1", "read_output", r#"{"wait_seconds": 30}"#)],
+        "tool_calls",
+    )
+}
+
+/// Returns the end of the command for the look the stream `asked` took at it, which the main model
+/// then hears of.
+fn command_ends(
+    harness: &Harness,
+    store: &mut Store,
+    asked: &[api::ResponseEvent],
+) -> Vec<api::ResponseEvent> {
+    let look = added_calls(asked).last().unwrap().0.tool_call_id.clone();
+    send(
+        harness,
+        store,
+        vec![read_finished(&look, "blk-1", "stopped", 0)],
+    )
+}
+
+/// Runs `request` up to where the endpoint stops answering, and has the user stop it there: the
+/// client drops the stream and commits the transaction it finds open.
+fn stop_when_it_hangs(harness: &Harness, store: &mut Store, mut request: api::Request) {
+    // No time passes, so nothing times out.
+    harness.clock.hold_sleeps();
+    let endpoints = crate::endpoint::take_selected(&mut request).unwrap();
+    let mut stream = Box::pin(run(request, endpoints, harness.env()));
+    let mut events = drain_until_pending(&mut stream);
+    if transaction_actions(&events).last() == Some(&"begin") {
+        events.push(crate::events::action(Action::CommitTransaction(
+            api::client_action::CommitTransaction {},
+        )));
+    }
+    events.push(crate::events::finished(Finish::Done, Vec::new(), None));
+    store.apply(&events);
+}
+
+#[test]
+fn a_conversation_of_only_questions_about_a_command_is_compacted_like_any_other() {
+    let cases = [
+        ("the next call is projected to be too large", 240_000, None),
+        (
+            "the endpoint refuses the next call",
+            64_000,
+            Some(Canned::status(400, OVERFLOW)),
+        ),
+    ];
+    for (case, tokens, refusal) in cases {
+        let mut canned = vec![helper_looks(), answer_using("It stopped.", tokens)];
+        canned.extend(refusal);
+        canned.extend([summary_answer(), answer_using("You stopped it.", 3_000)]);
+        let harness = Harness::new(canned);
+        let mut store = Store::default();
+        let asked = harness.run(first_question());
+        store.apply(&asked);
+        command_ends(&harness, &mut store, &asked);
+
+        let events = harness.run(with_commands(store.request(later_query("why?"))));
+
+        assert!(is_done(&events), "{case}: {:?}", finished(&events).reason);
+        assert!(reported(&events).summarized, "{case}");
+        let calls = harness.transport.requests().len();
+        let compaction = text_of(&chat_messages_sent(&harness, calls - 2));
+        assert!(compaction.contains("what is it doing?"), "{case}");
+        assert!(!compaction.contains("why?"), "{case}");
+        let answered = chat_messages_sent(&harness, calls - 1);
+        assert!(content(&answered[1]).starts_with("Summary of"), "{case}");
+        assert!(content(&answered[1]).ends_with("why?"), "{case}");
+    }
+}
+
+/// The record says the helper has answered, so it asks nothing of the main model.
+#[test]
+fn a_question_the_helper_answered_is_summarized_though_the_main_model_never_spoke() {
+    let harness = Harness::new(vec![
+        answer(&["It serves on port 3000."]),
+        Canned::status(400, OVERFLOW),
+        summary_answer(),
+        answer_using("Because of the port.", 3_000),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(first_question()));
+
+    let events = send(
+        &harness,
+        &mut store,
+        vec![prompt_for(api::AgentType::Primary, "why?")],
+    );
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert!(text_of(&chat_messages_sent(&harness, 2)).contains("It serves on port 3000."));
+    let answered = chat_messages_sent(&harness, 3);
+    assert!(!text_of(&answered).contains("It serves on port 3000."));
+    assert!(content(&answered[1]).ends_with("why?"));
+}
+
+/// The record asks the main model how the command turned out, so it waits for an answer as a prompt
+/// does.
+#[test]
+fn a_question_whose_command_ended_stays_whole_after_the_summary() {
+    let mut harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        helper_looks(),
+        summary_answer(),
+        answer_using("It stopped.", 3_000),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_commands(first_request("say hello"))));
+    harness.auto_compact_tokens = Some(60_000);
+    let asked = send(&harness, &mut store, vec![question("what is it doing?")]);
+
+    let events = command_ends(&harness, &mut store, &asked);
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert!(!text_of(&chat_messages_sent(&harness, 2)).contains("what is it doing?"));
+    let answered = chat_messages_sent(&harness, 3);
+    assert!(content(&answered[1]).starts_with("Summary of the earlier conversation"));
+    assert!(content(&answered[1]).contains("what is it doing?"));
+    assert!(content(&answered[1]).ends_with("Tell me now, briefly."));
+}
+
+#[test]
+fn an_unanswered_first_prompt_is_not_compacted_when_it_is_retried() {
+    let cases = [
+        (
+            "past the user's count",
+            Some(1),
+            answer_using("Hello", 3_000),
+            None,
+        ),
+        (
+            "refused as too long",
+            None,
+            Canned::status(400, OVERFLOW),
+            Some("context_overflow"),
+        ),
+    ];
+    for (case, count, response, refused) in cases {
+        let mut harness = Harness::new(vec![
+            Canned::status(401, ""),
+            response,
+            summary_answer(),
+            answer_using("Hello", 3_000),
+        ]);
+        harness.auto_compact_tokens = count;
+        let mut store = Store::default();
+        store.apply(&harness.run(first_request("say hello")));
+
+        let events = harness.run(store.request(resume_input()));
+
+        assert_eq!(harness.transport.requests().len(), 2, "{case}");
+        assert_eq!(
+            chat_messages_sent(&harness, 1),
+            chat_messages_sent(&harness, 0),
+            "{case}"
+        );
+        assert!(!reported(&events).summarized, "{case}");
+        match refused {
+            Some(code) => assert_eq!(card(&events).code, code, "{case}"),
+            None => assert!(is_done(&events), "{case}"),
+        }
+    }
+}
+
+/// The follow-up failed before any output, so the model has yet to answer it, whether the user
+/// presses Retry, types another prompt, or compacts the conversation first.
+#[test]
+fn a_prompt_that_was_never_answered_stays_whole_after_the_summary() {
+    let cases = [
+        ("retried", false, resume_input()),
+        ("followed by another", false, later_query("try again")),
+        ("after /compact", true, later_query("try again")),
+    ];
+    for (case, compact_first, input) in cases {
+        let mut harness = Harness::new(vec![
+            answer_using("Hello", 64_000),
+            Canned::status(401, ""),
+            summary_answer(),
+            answer_using("A logo.", 3_000),
+            answer_using("Yes.", 3_100),
+            answer_using("Yes.", 3_100),
+        ]);
+        let mut store = greeted(&harness);
+        store.apply(
+            &harness.run(store.request(with_image(later_query(FOLLOW_UP), PNG_BASE64.as_bytes()))),
+        );
+        if compact_first {
+            store.apply(&harness.run(store.request(summarize_input(""))));
+        } else {
+            harness.auto_compact_tokens = Some(60_000);
+        }
+
+        let events = harness.run(store.request(input));
+        store.apply(&events);
+        harness.auto_compact_tokens = None;
+        harness.run(store.request(later_query("sure?")));
+        harness.run(store.restored().request(later_query("sure?")));
+
+        assert!(is_done(&events), "{case}: {:?}", finished(&events).reason);
+        let compaction = chat_messages_sent(&harness, 2);
+        assert_eq!(compaction[2]["content"], "Hello", "{case}");
+        assert!(!text_of(&compaction).contains(FOLLOW_UP), "{case}");
+        let answered = chat_messages_sent(&harness, 3);
+        assert_eq!(roles(&answered), ["system", "user"], "{case}");
+        assert!(text_of(&answered).contains(SUMMARY), "{case}");
+        assert!(text_of(&answered).contains(FOLLOW_UP), "{case}");
+        assert_eq!(image_urls(&answered).len(), 1, "{case}");
+        let next = chat_messages_sent(&harness, 4);
+        assert_eq!(next[..answered.len()], answered[..], "{case}");
+        assert_eq!(chat_messages_sent(&harness, 5), next, "{case}");
+    }
+}
+
+/// With nothing answered since the summary, only the prompts before the latest are left to
+/// shorten, and only the endpoint's refusal makes that worth losing their words.
+#[test]
+fn prompts_nobody_answered_are_summarized_only_when_the_endpoint_refuses_them() {
+    let failed_after_a_summary = |later: Vec<Canned>| {
+        let mut canned = vec![
+            answer_using("Hello", 64_000),
+            summary_answer(),
+            Canned::status(401, ""),
+        ];
+        canned.extend(later);
+        let harness = Harness::new(canned);
+        let mut store = greeted(&harness);
+        store.apply(&harness.run(store.request(summarize_input(""))));
+        store.apply(&harness.run(store.request(later_query("read this log"))));
+        (harness, store)
+    };
+
+    let (mut harness, store) = failed_after_a_summary(vec![
+        answer_using("Done.", 3_000),
+        answer_using("Done.", 3_000),
+    ]);
+    harness.auto_compact_tokens = Some(1);
+    harness.run(store.request(later_query("just the end")));
+    let sent = chat_messages_sent(&harness, 3);
+    assert!(content(&sent[1]).contains("read this log"));
+    assert!(content(&sent[1]).ends_with("just the end"));
+
+    let (harness, store) = failed_after_a_summary(vec![
+        Canned::status(400, OVERFLOW),
+        summary_answer(),
+        answer_using("Done.", 3_000),
+    ]);
+    let events = harness.run(store.request(later_query("just the end")));
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    let compaction = chat_messages_sent(&harness, 4);
+    assert!(content(&compaction[1]).contains("read this log"));
+    assert!(!content(&compaction[1]).contains("just the end"));
+    let sent = chat_messages_sent(&harness, 5);
+    assert!(!content(&sent[1]).contains("read this log"));
+    assert!(content(&sent[1]).ends_with("just the end"));
+}
+
+#[test]
+fn a_prompt_right_after_a_compaction_is_sent_without_another() {
+    let cases = [
+        (
+            "past the user's count",
+            Some(1),
+            answer_using("Yes.", 3_000),
+        ),
+        ("refused as too long", None, Canned::status(400, OVERFLOW)),
+    ];
+    for (case, count, response) in cases {
+        let mut harness = Harness::new(vec![
+            answer_using("Hello", 64_000),
+            summary_answer(),
+            response,
+            summary_answer(),
+            answer_using("Yes.", 3_000),
+        ]);
+        let mut store = greeted(&harness);
+        store.apply(&harness.run(store.request(summarize_input(""))));
+        harness.auto_compact_tokens = count;
+
+        store.apply(&harness.run(store.request(later_query("sure?"))));
+
+        assert_eq!(harness.transport.requests().len(), 3, "{case}");
+        let sent = chat_messages_sent(&harness, 2);
+        assert!(content(&sent[1]).ends_with("sure?"), "{case}");
+        let summaries = lines(store.root())
+            .iter()
+            .filter(|line| line.starts_with("summary:"))
+            .count();
+        assert_eq!(summaries, 1, "{case}");
+    }
+}
+
+#[test]
+fn compact_with_nothing_answered_since_the_last_one_is_refused() {
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        summary_answer(),
+        Canned::status(401, ""),
+        summary_answer(),
+        summary_answer(),
+    ]);
+    let mut store = greeted(&harness);
+    let first = harness.run(store.request(summarize_input("")));
+    store.apply(&first);
+
+    let again = harness.run(store.request(summarize_input("")));
+    store.apply(&harness.run(store.request(later_query("sure?"))));
+    let before = lines(store.root());
+    let after_a_failed_prompt = harness.run(store.request(summarize_input("")));
+    store.apply(&after_a_failed_prompt);
+
+    for events in [&again, &after_a_failed_prompt] {
+        assert_eq!(card(events).code, "nothing_to_compact");
+        assert_eq!(reported(events), reported(&first));
+    }
+    assert_eq!(lines(store.root()), before);
+    assert_eq!(harness.transport.requests().len(), 3);
+}
+
+/// The number of images in each call the endpoint got.
+fn images_sent(harness: &Harness) -> Vec<usize> {
+    (0..harness.transport.requests().len())
+        .map(|index| image_urls(&chat_messages_sent(harness, index)).len())
+        .collect()
+}
+
+#[test]
+fn images_the_endpoint_refused_stay_out_of_the_request_s_calls_after_a_compaction() {
+    let refuses_images = || Canned::status(400, &error_body("image_url is not supported"));
+    let overflow = || Canned::status(400, OVERFLOW);
+    let picture = |query| with_image(later_query(query), PNG_BASE64.as_bytes());
+
+    // The call that tells the model what was wrong with its first round is too long.
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        refuses_images(),
+        calling(&[("call_a", "read_files", "{")], "tool_calls"),
+        overflow(),
+        summary_answer(),
+        answer_using("I cannot see it.", 3_000),
+    ]);
+    let store = greeted(&harness);
+    let events = harness.run(with_read_files(store.request(picture(FOLLOW_UP))));
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(images_sent(&harness), [0, 1, 0, 0, 0, 0]);
+    let answered = chat_messages_sent(&harness, 5);
+    assert!(content(&answered[1]).ends_with(prompt::IMAGE_NOT_ACCEPTED));
+
+    // The compaction call is the one that is refused.
+    let mut harness = Harness::new(vec![
+        refuses_images(),
+        answer_using("I cannot see it.", 64_000),
+        refuses_images(),
+        summary_answer(),
+        answer_using("Nor this one.", 3_000),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(request(vec![], "", picture("what is this?"))));
+    harness.auto_compact_tokens = Some(60_000);
+    let events = harness.run(store.request(picture(FOLLOW_UP)));
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(images_sent(&harness), [1, 0, 1, 0, 0]);
+
+    // Both ranges of the compaction hold an image.
+    let harness = Harness::new(vec![
+        refuses_images(),
+        answer_using("I cannot see it.", 64_000),
+        refuses_images(),
+        overflow(),
+        overflow(),
+        summary_answer(),
+        answer_using("I still cannot.", 3_000),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(request(vec![], "", picture("what is this?"))));
+    let events = harness.run(store.request(later_query("look again")));
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    assert_eq!(images_sent(&harness), [1, 0, 1, 0, 0, 0, 0]);
+}
+
+#[test]
+fn compact_that_cannot_start_offers_no_retry() {
+    let harness = Harness::new(vec![answer_using("Hello", 64_000)]);
+    let store = greeted(&harness);
+    let refused = |input| {
+        collect(refuse(
+            store.request(input),
+            ResolveError::NoEndpointConfigured,
+            harness.env(),
+        ))
+    };
+
+    let compact = refused(summarize_input(""));
+    let prompt = refused(later_query("sure?"));
+
+    assert_eq!(card(&compact).code, card(&prompt).code);
+    assert_eq!(action_names(card(&compact)), ["open_settings"]);
+    assert_eq!(action_names(card(&prompt)), ["open_settings", "retry"]);
+}
+
+/// The model never sees the unfinished summary between the compaction point and the last answered
+/// round, so a narrower range would cover nothing but the point.
+#[test]
+fn an_unfinished_summary_does_not_make_a_narrower_compaction() {
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        summary_answer(),
+        read_files_round("call_b", "Now b.rs.", B_ARGS),
+        Canned::status(400, OVERFLOW),
+        Canned::status(400, OVERFLOW),
+        summary_answer(),
+        answer_using("Read.", 3_000),
+    ]);
+    let mut store = greeted(&harness);
+    store.apply(&harness.run(store.request(summarize_input(""))));
+    leave_unfinished_summary(&mut store);
+    store.apply(&harness.run(with_read_files(store.request(resume_input()))));
+
+    let events = harness.run(read_returned(&store, "/repo/b.rs", 'b'));
+
+    assert_eq!(harness.transport.requests().len(), 5);
+    assert_eq!(card(&events).code, "context_overflow");
+    assert_eq!(transaction_actions(&events), ["begin", "rollback"]);
+}
+
+/// A turn in which the model only thought shows it nothing later, so its prompt still waits.
+#[test]
+fn neither_range_of_a_compaction_covers_a_prompt_that_only_got_thoughts() {
+    let overflow = || Canned::status(400, OVERFLOW);
+    let harness = Harness::new(vec![
+        answer_using("Hello", 64_000),
+        Canned::sse(&[
+            reasoning("reasoning", "hmm"),
+            finish("stop"),
+            usage(64_100, 5),
+        ]),
+        overflow(),
+        overflow(),
+        summary_answer(),
+        answer_using("A logo.", 3_000),
+    ]);
+    let mut store = greeted(&harness);
+    store.apply(&harness.run(store.request(later_query(FOLLOW_UP))));
+
+    let events = harness.run(store.request(later_query("well?")));
+
+    assert!(is_done(&events), "{:?}", finished(&events).reason);
+    for compaction in [3, 4] {
+        assert!(!text_of(&chat_messages_sent(&harness, compaction)).contains(FOLLOW_UP));
+    }
+    let answered = chat_messages_sent(&harness, 5);
+    let prompts = content(answered.last().unwrap());
+    assert!(prompts.contains(FOLLOW_UP));
+    assert!(prompts.ends_with("well?"));
+}
+
+/// The user stops a prompt while the conversation is compacted for it. The request wrote what it
+/// brought before the summary, so the task keeps it, and the model gets the prompt whole with the
+/// next one.
+#[test]
+fn a_stop_during_a_compaction_loses_neither_the_prompt_nor_a_result() {
+    let cut_short = || Canned::sse(&[text("The user said")]).hanging();
+    let cases = [
+        ("before the summary has text", vec![Canned::Hang], 1),
+        ("in the middle of the summary", vec![cut_short()], 1),
+        (
+            "once the summary is written",
+            vec![summary_answer(), Canned::Hang],
+            0,
+        ),
+    ];
+    for (case, responses, unfinished) in cases {
+        let mut canned = vec![answer_using("Hello", 240_000)];
+        canned.extend(responses);
+        if unfinished > 0 {
+            canned.push(summary_answer());
+        }
+        canned.push(answer_using("A crate.", 3_000));
+        let harness = Harness::new(canned);
+        let mut store = greeted(&harness);
+
+        let stopped = store.request(later_query("what is in /repo?"));
+        stop_when_it_hangs(&harness, &mut store, stopped);
+        let store = store.restored();
+        let events = harness.run(store.request(later_query("go on")));
+
+        let kept = lines(store.root());
+        assert_eq!(kept[2], "query:what is in /repo?", "{case}");
+        let cut = kept.iter().filter(|line| line.ends_with(":unfinished"));
+        assert_eq!(cut.count(), unfinished, "{case}");
+        assert!(is_done(&events), "{case}: {:?}", finished(&events).reason);
+        let calls = harness.transport.requests().len();
+        let answered = chat_messages_sent(&harness, calls - 1);
+        assert_eq!(roles(&answered), ["system", "user"], "{case}");
+        let prompt = content(&answered[1]);
+        assert!(prompt.starts_with("Summary of the earlier"), "{case}");
+        assert!(prompt.contains(SUMMARY), "{case}");
+        assert!(prompt.contains("what is in /repo?"), "{case}");
+        assert!(prompt.ends_with("go on"), "{case}");
+    }
+
+    let harness = Harness::new(vec![
+        Canned::sse(&[
+            call_pieces(&[(Some(0), Some("call_a"), Some("read_files"), Some(A_ARGS))]),
+            finish("tool_calls"),
+            usage(240_000, 5),
+        ]),
+        cut_short(),
+    ]);
+    let mut store = Store::default();
+    store.apply(&harness.run(with_read_files(first_request("what is in a.rs?"))));
+    let returned = read_returned(&store, "/repo/a.rs", 'a');
+    stop_when_it_hangs(&harness, &mut store, returned);
+    assert_eq!(
+        lines(store.root()),
+        [
+            "query:what is in a.rs?",
+            "call",
+            "result",
+            "summary:The user said:unfinished"
+        ]
+    );
 }

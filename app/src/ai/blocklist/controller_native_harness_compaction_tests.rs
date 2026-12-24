@@ -22,7 +22,8 @@ use warp_core::offline::override_offline_on_all_threads;
 use warp_core::ui::Icon;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
+    Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CreateTask,
+    UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::Message as Kind;
 use warp_multi_agent_api::message::summarization::{ConversationSummary, SummaryType};
@@ -1507,6 +1508,81 @@ fn stopping_mid_summary_leaves_the_unfinished_summary_in_the_task() {
             ]
         );
     });
+}
+
+/// Stop in the middle of the summary that a prompt's request writes before the prompt is answered.
+/// The client commits the transaction the summary opened, so `kept` is what the next request
+/// carries and a restart reads back: the prompt is there only if the harness `echoed` it before the
+/// summary.
+fn stop_mid_summary_of_a_query_turn(echoed: bool, kept: &'static [&'static str]) {
+    App::test((), move |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        first_turn(&mut app, &harness, conversation_id).await;
+
+        let stream = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(root(), vec![user_query_input("next question")])],
+        );
+        let mut events = vec![init("req-2")];
+        if echoed {
+            events.push(actions(vec![add(vec![message(
+                "m-uq-2",
+                "req-2",
+                user_query("next question"),
+            )])]));
+        }
+        events.extend([
+            actions(vec![Action::BeginTransaction(BeginTransaction {})]),
+            actions(vec![add(vec![opening_summary("m-sum", "req-2")])]),
+            actions(vec![append_summary("m-sum", "Partial")]),
+        ]);
+        emit(&mut app, &stream, events);
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        });
+        settle(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+
+        assert_eq!(next_request_lines(&app, conversation_id), kept);
+        let restored = persistence.restored(&mut app, conversation_id).await;
+        assert_eq!(lines(&restored.compute_active_tasks()[0]), kept);
+    });
+}
+
+#[test]
+fn a_stop_mid_summary_keeps_the_prompt_echoed_before_it() {
+    stop_mid_summary_of_a_query_turn(
+        true,
+        &[
+            "user_query:say hello",
+            "output:Hello",
+            "user_query:next question",
+            "summary:Partial:running",
+        ],
+    );
+}
+
+/// Why the harness echoes a prompt before it compacts for it.
+#[test]
+fn a_stop_mid_summary_loses_a_prompt_not_echoed_yet() {
+    stop_mid_summary_of_a_query_turn(
+        false,
+        &[
+            "user_query:say hello",
+            "output:Hello",
+            "summary:Partial:running",
+        ],
+    );
 }
 
 /// The usage ratio in `StreamFinished` lands on the conversation, persists and restores. A finish
