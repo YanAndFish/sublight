@@ -918,6 +918,7 @@ impl AgentInputFooter {
                             .active_conversation(me.terminal_view_id)
                             .is_some_and(|conversation| conversation.id() == *conversation_id);
                         if is_active_conversation {
+                            me.update_context_window_button(ctx);
                             me.update_usage_button(ctx);
                             ctx.notify();
                         }

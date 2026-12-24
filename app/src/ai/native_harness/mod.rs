@@ -2,6 +2,7 @@
 
 pub(crate) mod auto_compact;
 mod cli_agent_model;
+pub(crate) mod context_usage;
 pub(crate) mod context_window;
 pub mod engine;
 mod splitter;
