@@ -22,12 +22,11 @@ pub(super) const TOOL: Tool = Tool {
     no_result,
 };
 
-const DESCRIPTION: &str = "Reads the output of a command that was still running when \
-`run_shell_command` returned, and waits for it to end.
+const DESCRIPTION: &str = "Reads the output of a command that may still be running in the \
+terminal, and waits for it to end.
 
 Usage:
-- `command_id` is the id on the `Command id:` line of the result that said the command was still \
-running.
+- `command_id` is the command's id as a result gave it, on a `Command id:` line or in its text.
 - Leave out `wait_seconds` to wait until the command ends, for up to 120 seconds. If it is still \
 running then, you get its output so far and can call this tool again to keep waiting.
 - `wait_seconds: 0` returns the output so far at once. Any other number waits up to that many \
@@ -46,8 +45,8 @@ fn parameters() -> Value {
         "properties": {
             "command_id": {
                 "type": "string",
-                "description": "The id from the `Command id:` line of the result that said the \
-                                command was still running."
+                "description": "The command's id, from the `Command id:` line or the text of \
+                                the result that gave it."
             },
             "wait_seconds": {
                 "type": "integer",
@@ -68,22 +67,27 @@ fn parse(arguments: &Map<String, Value>) -> Result<Action, String> {
         Some(_) => return Err("`command_id` must be a non-empty string".to_owned()),
         None => return Err("`command_id` is missing".to_owned()),
     };
-    // The client reads a negative wait as unsigned, which waits the full 120 seconds.
-    let delay = match arguments.get("wait_seconds") {
-        None | Some(Value::Null) => Delay::OnCompletion(()),
-        Some(Value::Number(seconds)) => match seconds.as_u64() {
-            Some(seconds) => Delay::Duration(prost_types::Duration {
-                seconds: seconds.min(MAX_WAIT_SECONDS) as i64,
-                nanos: 0,
-            }),
-            None => return Err(invalid_wait()),
-        },
-        Some(_) => return Err(invalid_wait()),
-    };
     Ok(Action::ReadShellCommandOutput(ReadShellCommandOutput {
         command_id,
-        delay: Some(delay),
+        delay: Some(delay(arguments)?),
     }))
+}
+
+/// How long a read with the argument `wait_seconds` waits: until the command ends when it is left
+/// out, at most [`MAX_WAIT_SECONDS`] otherwise.
+pub(super) fn delay(arguments: &Map<String, Value>) -> Result<Delay, String> {
+    // The client reads a negative wait as unsigned, which waits the full 120 seconds.
+    match arguments.get("wait_seconds") {
+        None | Some(Value::Null) => Ok(Delay::OnCompletion(())),
+        Some(Value::Number(seconds)) => match seconds.as_u64() {
+            Some(seconds) => Ok(Delay::Duration(prost_types::Duration {
+                seconds: seconds.min(MAX_WAIT_SECONDS) as i64,
+                nanos: 0,
+            })),
+            None => Err(invalid_wait()),
+        },
+        Some(_) => Err(invalid_wait()),
+    }
 }
 
 fn invalid_wait() -> String {
@@ -109,8 +113,7 @@ fn render(outcome: &Outcome, arguments: &Map<String, Value>) -> Option<String> {
                 };
                 format!(
                     "Error: no command in this terminal has the id{id}. Check that the id is \
-                     copied exactly from the `Command id:` line of the result that gave it. Do \
-                     not read this id again."
+                     copied exactly from the result that gave it. Do not read this id again."
                 )
             }
             None => "Error: the command's output could not be read.".to_owned(),

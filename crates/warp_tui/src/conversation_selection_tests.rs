@@ -8,6 +8,7 @@ use warp::tui_export::{
     TerminalModel, TranscriptScope, register_tui_session_view_test_singletons,
 };
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
+use warp_core::offline::override_offline;
 use warpui::{App, EntityId, ModelHandle, SingletonEntity};
 
 use super::{
@@ -603,5 +604,90 @@ fn tui_new_conversations_respect_the_active_execution_profile() {
                 AIConversationAutoexecuteMode::RespectUserSettings
             );
         });
+    });
+}
+
+/// What a session started with auto-approve on shows for the replacement of a removed conversation
+/// while the replacement is pending: auto-approve before and after one toggle, then the
+/// replacement conversation's own.
+async fn pending_replacement_auto_approve(app: &mut App) -> [AIConversationAutoexecuteMode; 3] {
+    let (history, selection, terminal_surface_id, _) =
+        build_tui_selection_with_default(app, AIConversationAutoexecuteMode::RunToCompletion);
+    let conversation_id = selection
+        .read(app, |selection, ctx| {
+            selection.selected_conversation_id(ctx)
+        })
+        .expect("TUI should have an initial conversation");
+    let (replacement_tx, replacement_rx) = futures::channel::oneshot::channel();
+    let replacement_tx = std::cell::RefCell::new(Some(replacement_tx));
+    app.update(|ctx| {
+        ctx.subscribe_to_model(&selection, move |_, event, _| {
+            if matches!(event, ConversationSelectionEvent::Activated { .. })
+                && let Some(tx) = replacement_tx.borrow_mut().take()
+            {
+                let _ = tx.send(());
+            }
+        });
+    });
+    history.update(app, |_, ctx| {
+        ctx.emit(BlocklistAIHistoryEvent::RemoveConversation {
+            terminal_surface_id,
+            conversation_id,
+            run_id: None,
+        });
+    });
+    let pending = |app: &App| {
+        selection.read(app, |selection, ctx| {
+            assert_eq!(selection.selected_conversation_id(ctx), None);
+            selection.pending_query_autoexecute_override(ctx)
+        })
+    };
+    let before_toggle = pending(app);
+    selection.update(app, |selection, ctx| {
+        selection.toggle_pending_query_autoexecute(ctx);
+    });
+    let after_toggle = pending(app);
+
+    replacement_rx
+        .await
+        .expect("removing the selected conversation should select a replacement");
+    let replacement = selection.read(app, |selection, ctx| {
+        let conversation_id = selection
+            .selected_conversation_id(ctx)
+            .expect("replacement should be selected");
+        history
+            .as_ref(ctx)
+            .conversation(&conversation_id)
+            .expect("replacement conversation should exist")
+            .autoexecute_override()
+    });
+    [before_toggle, after_toggle, replacement]
+}
+
+#[test]
+fn offline_a_pending_new_conversation_never_shows_auto_approve_on() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        assert_eq!(
+            pending_replacement_auto_approve(&mut app).await,
+            [AIConversationAutoexecuteMode::RespectUserSettings; 3]
+        );
+    });
+}
+
+/// The replacement starts with the session default whatever was toggled while it was pending, as
+/// upstream has it.
+#[test]
+fn online_a_pending_new_conversation_shows_and_toggles_the_session_default() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        assert_eq!(
+            pending_replacement_auto_approve(&mut app).await,
+            [
+                AIConversationAutoexecuteMode::RunToCompletion,
+                AIConversationAutoexecuteMode::RespectUserSettings,
+                AIConversationAutoexecuteMode::RunToCompletion,
+            ]
+        );
     });
 }

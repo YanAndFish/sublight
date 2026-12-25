@@ -1,5 +1,6 @@
 //! Glue between the Agent request path and the in-process harness (`sublight_harness`).
 
+mod cli_agent_model;
 pub mod engine;
 mod splitter;
 mod transport;

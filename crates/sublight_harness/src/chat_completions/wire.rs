@@ -136,6 +136,19 @@ impl UserContent {
         self.parts.iter().any(|part| matches!(part, Part::Image(_)))
     }
 
+    /// The text of the content, which leaves the images out.
+    pub(crate) fn text(&self) -> String {
+        let texts: Vec<_> = self
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(text.as_str()),
+                Part::Image(_) => None,
+            })
+            .collect();
+        texts.join(PART_SEPARATOR)
+    }
+
     /// The content with `text` in place of each image.
     pub(crate) fn with_images_as(&self, text: &str) -> Self {
         let mut replaced = Self::default();

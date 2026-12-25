@@ -9,18 +9,21 @@ use chrono::{DateTime, SecondsFormat};
 use warp_multi_agent_api as api;
 
 use crate::chat_completions::wire::{Image, ImageKind, PART_SEPARATOR, UserContent};
+use crate::command_session::PayloadOutcome;
 
 const SYSTEM_TEMPLATE: &str = include_str!("system.md");
+const CLI_SUBAGENT_TEMPLATE: &str = include_str!("cli_subagent.md");
 
 /// The tags the harness writes around and into user messages. The system prompt tells the model to
 /// follow `system-reminder`, so text from the user or their machine must not open or close any of
 /// them.
-const HARNESS_TAGS: [&str; 5] = [
+const HARNESS_TAGS: [&str; 6] = [
     "system-reminder",
     "environment",
     "attached_command",
     "selected_text",
     "attached_files",
+    "running_command",
 ];
 
 /// Follows an answer that was cut off, when the model is called again on that history.
@@ -31,17 +34,38 @@ pub(crate) const CUT_OFF_REMINDER: &str = "<system-reminder>Your previous respon
 pub(crate) const IMAGE_NOT_ACCEPTED: &str = "[An image was here. The model endpoint did not \
                                               accept image input, so it is not shown.]";
 
+/// Takes the place of each image the user attached for the subagent, where the main model reads
+/// what they said to it.
+const IMAGE_SHOWN_BEFORE: &str = "[An image was attached here. It is not shown again.]";
+
+/// Introduces the paths of attached files to a model that can read them.
+const FILES_TO_READ: &str = "I attached these files. Read them with `read_files` when you need \
+                             their contents.";
+
+/// Introduces the paths of attached files to the subagent of a running command.
+const FILES_OUT_OF_REACH: &str = "I attached these files. You see only their paths: none of your \
+                                  tools reads files.";
+
 pub(crate) struct PromptValues<'a> {
     pub(crate) product_name: &'a str,
     pub(crate) model_name: &'a str,
 }
 
 pub(crate) fn system_prompt(values: &PromptValues) -> String {
-    render(SYSTEM_TEMPLATE, |slot| match slot {
+    render(SYSTEM_TEMPLATE, |slot| fill(values, slot))
+}
+
+/// The system prompt of the subagent that looks after a running command.
+pub(crate) fn cli_subagent_prompt(values: &PromptValues) -> String {
+    render(CLI_SUBAGENT_TEMPLATE, |slot| fill(values, slot))
+}
+
+fn fill<'a>(values: &PromptValues<'a>, slot: &str) -> Option<&'a str> {
+    match slot {
         "product_name" => Some(values.product_name),
         "model_name" => Some(values.model_name),
         _ => None,
-    })
+    }
 }
 
 /// Fills `{{slot}}` placeholders. `value` returns `None` for a slot it does not know, which stays
@@ -135,6 +159,22 @@ pub(crate) fn environment_message(context: &api::InputContext) -> Option<String>
 /// The query followed by the command blocks, the text and the paths of the files the user attached
 /// to it, then the images. The model input leaves out an image it cannot show, and says so.
 pub(crate) fn query_message(query: &api::message::UserQuery) -> UserContent {
+    query_content(query, FILES_TO_READ)
+}
+
+/// [`query_message`] for the subagent of a running command.
+pub(crate) fn subagent_query_message(query: &api::message::UserQuery) -> UserContent {
+    query_content(query, FILES_OUT_OF_REACH)
+}
+
+/// What the user said to the subagent with `query`, for the main model to read later.
+pub(crate) fn said_to_subagent(query: &api::message::UserQuery) -> String {
+    query_message(query)
+        .with_images_as(IMAGE_SHOWN_BEFORE)
+        .text()
+}
+
+fn query_content(query: &api::message::UserQuery, files_note: &str) -> UserContent {
     let mut message = escape_harness_tags(&query.query);
     let mut referenced: Vec<_> = query
         .referenced_attachments
@@ -177,7 +217,7 @@ pub(crate) fn query_message(query: &api::message::UserQuery) -> UserContent {
             escape_harness_tags(&selection.text)
         );
     }
-    push_files(&mut message, query);
+    push_files(&mut message, query, files_note);
     let mut images = Vec::new();
     let mut unsupported = 0;
     let mut empty = 0;
@@ -222,9 +262,9 @@ fn push_left_out(message: &mut String, count: usize, which: &str) {
     }
 }
 
-/// Adds the paths of the files the query references, sorted by reference. The client sends a path
-/// without the file's contents.
-fn push_files(message: &mut String, query: &api::message::UserQuery) {
+/// Adds the paths of the files the query references, sorted by reference, after `note`. The client
+/// sends a path without the file's contents.
+fn push_files(message: &mut String, query: &api::message::UserQuery, note: &str) {
     let mut files: Vec<_> = query
         .referenced_attachments
         .iter()
@@ -246,8 +286,7 @@ fn push_files(message: &mut String, query: &api::message::UserQuery) {
         .collect();
     let _ = write!(
         message,
-        "\n\n<attached_files>\nI attached these files. Read them with `read_files` when you need \
-         their contents.\n{}\n</attached_files>",
+        "\n\n<attached_files>\n{note}\n{}\n</attached_files>",
         paths.join("\n")
     );
 }
@@ -262,6 +301,58 @@ pub(crate) fn images_message(images: Vec<(String, Image)>) -> UserContent {
         content.push_image(image);
     }
     content
+}
+
+/// The user message with what the user said to the command's watcher while a command ran, after
+/// the result of the call that ran it. The watcher passed it on without an answer, so the model
+/// answers it now. Each of `messages` is as [`said_to_subagent`] renders it.
+pub(crate) fn said_while_running(messages: &[String]) -> UserContent {
+    UserContent::from(format!(
+        "While that command was running, I said:\n\n{}",
+        messages.join(PART_SEPARATOR)
+    ))
+}
+
+/// The user message that records the questions the user asked a helper about `command` while it
+/// ran: `asked` in order, each as [`said_to_subagent`] renders it, then what the helper's subtask
+/// left as it closed with `outcome`, the command's `result` and the helper's last message
+/// `summary`, which is empty when the helper never answered, as when the questions were refused.
+pub(crate) fn asked_while_running(
+    command: &str,
+    asked: &[String],
+    result: &str,
+    summary: &str,
+    outcome: &PayloadOutcome,
+) -> UserContent {
+    let mut text = format!(
+        "I was running this command in the terminal and asked a helper agent about it while it \
+         ran:\n\n<running_command>\nCommand: {}\n</running_command>\n\n\
+         What I asked the helper, in order:\n\n{}\n\n{}",
+        escape_harness_tags(command),
+        asked.join(PART_SEPARATOR),
+        escape_harness_tags(result)
+    );
+    if !summary.is_empty() {
+        let _ = write!(
+            text,
+            "\n\nThe helper's last message to me:\n\n{}",
+            escape_harness_tags(summary)
+        );
+    }
+    let closing = match outcome {
+        PayloadOutcome::Ended | PayloadOutcome::Gone => {
+            "The helper's work ended there, before it could tell me how things turned out. Tell \
+             me now, briefly."
+        }
+        PayloadOutcome::Unseen if summary.is_empty() => {
+            "The helper did not answer me. This is a record of what happened, not a request."
+        }
+        PayloadOutcome::Unseen => {
+            "The helper has already answered me. This is a record of what happened, not a request."
+        }
+    };
+    let _ = write!(text, "\n\n{closing}");
+    UserContent::from(text)
 }
 
 fn push_command(

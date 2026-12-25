@@ -10,8 +10,8 @@ cfg_if::cfg_if! {
         use warpui::{ViewContext};
 
         use crate::{
-            ai::blocklist::SerializedBlockListItem, pane_group::TerminalViewResources,
-            resource_center::TipsCompleted,
+            ai::blocklist::{InputConfig, SerializedBlockListItem},
+            pane_group::TerminalViewResources, resource_center::TipsCompleted,
         };
         use crate::terminal::model::session::Sessions;
         use crate::terminal::model_events::ModelEventDispatcher;
@@ -40,6 +40,18 @@ impl TerminalView {
         tips_model: ModelHandle<TipsCompleted>,
         restored_blocks: Option<&[SerializedBlockListItem]>,
         is_cloud_mode: bool,
+        ctx: &mut ViewContext<Self>,
+    ) -> Self {
+        Self::new_for_test_with_input_config(tips_model, restored_blocks, is_cloud_mode, None, ctx)
+    }
+
+    /// `initial_input_config` is the input state saved with a restored pane.
+    #[cfg(test)]
+    pub fn new_for_test_with_input_config(
+        tips_model: ModelHandle<TipsCompleted>,
+        restored_blocks: Option<&[SerializedBlockListItem]>,
+        is_cloud_mode: bool,
+        initial_input_config: Option<InputConfig>,
         ctx: &mut ViewContext<Self>,
     ) -> Self {
         use pathfinder_geometry::vector::vec2f;
@@ -115,7 +127,7 @@ impl TerminalView {
             colors,
             None,
             prompt_type,
-            None,
+            initial_input_config,
             None, // conversation_restoration - not used for test
             None, // inactive_pty_reads_rx - not used for test
             is_cloud_mode,
