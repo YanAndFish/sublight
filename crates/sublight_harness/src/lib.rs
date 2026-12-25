@@ -38,7 +38,7 @@ use cards::{Card, CardContext};
 use chat_completions::client::{self, Delta, Finished, Step as CallStep};
 use chat_completions::error::Failure;
 use chat_completions::wire::{ChatMessage, Reasoning, Usage};
-use command_session::{CommandSession, Decision, Ending as SessionEnding, Opening};
+use command_session::{CommandSession, Decision, Opening};
 use compaction::{Compaction, SincePoint, SummaryWriter};
 use endpoint::{Endpoints, ResolveError, ResolvedEndpoint};
 pub use env::{Clock, CommandSplitter, HarnessEnv, IdSource};
@@ -46,7 +46,7 @@ use events::{Finish, OutputWriter, Stamp};
 use futures::{Stream, StreamExt as _};
 use prompt::PromptValues;
 pub use secret::Secret;
-use server_data::{InputUsage, ModelCall, ServerData};
+use server_data::{CliMode, InputUsage, ModelCall, ServerData};
 use shell_guard::ShellKind;
 use tools::Cause;
 pub use transport::{HeaderValue, HttpRequest, HttpResponse, Transport, TransportError};
@@ -955,6 +955,8 @@ fn prepare(
         );
     }
     let decision = match reply {
+        // `/compact` comes with no subtask open and brings nothing a command could be waiting for.
+        Reply::Answer if requested.is_some() => Decision::CallModel,
         Reply::Answer => command_session::decide(
             &history,
             session.as_ref(),

@@ -495,7 +495,7 @@ impl OutputWriter {
     }
 
     /// [`commit`](Self::commit) for the round that ends the answer to a question, which its text
-    /// records.
+    /// records. The subagent gives that answer, and its calls record no usage.
     pub(crate) fn commit_answer(&mut self) -> Vec<Action> {
         let mark = match &self.open {
             Some(OpenMessage {
@@ -520,7 +520,7 @@ impl OutputWriter {
             })
             | None => None,
         };
-        mark.into_iter().chain(self.commit()).collect()
+        mark.into_iter().chain(self.commit(None)).collect()
     }
 
     /// Takes the round written so far out of the task and ends it.
