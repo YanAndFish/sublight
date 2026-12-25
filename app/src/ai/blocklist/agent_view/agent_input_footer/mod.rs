@@ -28,14 +28,21 @@ use voice_input::{
 };
 use warp_cli::agent::Harness;
 use warp_core::context_flag::ContextFlag;
+use warp_core::send_telemetry_from_ctx;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::color::ContrastingColor;
 use warp_core::ui::color::blend::Blend;
 use warp_core::ui::color::contrast::MinimumAllowedContrast;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, Fill};
 #[cfg(any(not(target_family = "wasm"), feature = "voice_input"))]
 use warp_errors::report_error;
 use warp_errors::report_if_error;
+use warp_features::FeatureFlag;
+use warp_server_auth::auth_state::AuthStateProvider;
+#[cfg(not(target_family = "wasm"))]
+use warp_terminal::shell::ShellLaunchData;
 use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::elements::{
     ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
@@ -62,14 +69,13 @@ use crate::ai::blocklist::usage::usage_popover_view::{
 };
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::harness_availability::HarnessAvailabilityModel;
-use crate::appearance::Appearance;
-use crate::auth::{AuthManager, AuthStateProvider};
+use crate::auth::AuthManager;
 use crate::completer::SessionContext;
 use crate::context_chips::display_chip::{DisplayChip, DisplayChipConfig, PromptChipShellCommand};
 use crate::context_chips::prompt_type::PromptType;
 use crate::context_chips::{self, ContextChipKind};
-use crate::features::FeatureFlag;
 use crate::network::NetworkStatus;
+use crate::offline_ui;
 #[cfg(feature = "voice_input")]
 use crate::server::server_api::TranscribeError;
 #[cfg(feature = "voice_input")]
@@ -82,8 +88,6 @@ use crate::settings::{
     PrivacySettingsChangedEvent,
 };
 use crate::settings_view::SettingsSection;
-#[cfg(not(target_family = "wasm"))]
-use crate::terminal::ShellLaunchData;
 #[cfg(not(target_family = "wasm"))]
 use crate::terminal::cli_agent_sessions::plugin_manager::{
     CliAgentPluginManager, PluginInstallError, PluginModalKind, compare_versions,
@@ -107,7 +111,6 @@ use crate::terminal::view::ambient_agent::{
 use crate::terminal::view::init::{ATTACH_FILE_KEYBINDING, OPEN_CLI_AGENT_RICH_INPUT_KEYBINDING};
 use crate::terminal::view::{CloudRoutingIndicator, TerminalAction, resolve_ai_query_routing};
 use crate::terminal::{CLIAgent, TerminalModel};
-use crate::ui_components::icons::Icon;
 use crate::view_components::DismissibleToast;
 #[cfg(not(target_family = "wasm"))]
 use crate::view_components::ToastLink;
@@ -120,7 +123,6 @@ use crate::workspace::WorkspaceAction;
 use crate::workspace::view::TOGGLE_PROJECT_EXPLORER_BINDING_NAME;
 use crate::workspaces::user_workspaces::{UserWorkspaces, UserWorkspacesEvent};
 use crate::workspaces::workspace::ChargeUnit;
-use crate::{offline_ui, send_telemetry_from_ctx};
 
 const ENABLE_NLD_TOOLTIP: &str = "Enable terminal command autodetection";
 const DISABLE_NLD_TOOLTIP: &str = "Disable terminal command autodetection";
@@ -2988,7 +2990,7 @@ impl ActionButtonTheme for AgentInputButtonTheme {
     }
 
     fn font_properties(&self) -> Option<warpui::fonts::Properties> {
-        if crate::features::FeatureFlag::CloudModeInputV2.is_enabled() {
+        if warp_features::FeatureFlag::CloudModeInputV2.is_enabled() {
             Some(warpui::fonts::Properties {
                 weight: warpui::fonts::Weight::Semibold,
                 ..Default::default()

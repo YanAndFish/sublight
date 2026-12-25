@@ -2,14 +2,14 @@
 //! auto-approve is never on.
 
 use ai::agent::action::{AskUserQuestionItem, AskUserQuestionOption, AskUserQuestionType};
+use ai_types::AIAgentActionId;
+use cloud_object_models::AskUserQuestionPermission;
 use warp_core::offline::override_offline;
 use warpui::platform::WindowStyle;
 use warpui::{App, SingletonEntity as _, ViewHandle};
 
 use super::{AskUserQuestionView, AskUserQuestionViewAction};
-use crate::ai::agent::AIAgentActionId;
 use crate::ai::blocklist::hooks::test_utils::{action_model, hook_test_app};
-use crate::ai::execution_profiles::AskUserQuestionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 
 fn question() -> AskUserQuestionItem {

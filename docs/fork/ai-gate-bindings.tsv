@@ -1,36 +1,36 @@
 file	line	binding	source	verdict	note
-app/src/settings_view/agent_models_page.rs	89	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Agent engine choice (FixedBinding::empty per AgentEngine); registered only offline, each entry listed while the other engine is selected.
-app/src/settings_view/agent_profiles_page.rs	1858	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Palette toggle; suffix 'model picker in prompt' in HIDDEN_TOGGLE_SUFFIXES. Keep: the picker lists server models.
-app/src/settings_view/agent_profiles_page.rs	1872	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/code_indexing_page.rs	729	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/agent_models_page.rs	88	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Agent engine choice (FixedBinding::empty per AgentEngine); registered only offline, each entry listed while the other engine is selected.
+app/src/settings_view/agent_profiles_page.rs	1861	model picker in prompt	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Palette toggle; suffix 'model picker in prompt' in HIDDEN_TOGGLE_SUFFIXES. Keep: the picker lists server models.
+app/src/settings_view/agent_profiles_page.rs	1875	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/code_indexing_page.rs	730	codebase index	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'codebase index' in HIDDEN_TOGGLE_SUFFIXES. Keep.
 app/src/settings_view/knowledge_page.rs	165	Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Rules' in HIDDEN_TOGGLE_SUFFIXES. Keep (rules are server-side).
 app/src/settings_view/knowledge_page.rs	175	Suggested Rules	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Suggested Rules' in HIDDEN_TOGGLE_SUFFIXES. Keep.
 app/src/settings_view/knowledge_page.rs	187	Drive as agent context	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Drive as agent context' in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/privacy_page.rs	2023	cloud AI conversation storage	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Suffix 'cloud AI conversation storage' in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/warp_agent_page.rs	149	AI	flags::IS_ANY_AI_ENABLED,	ok	Removed 'AI' from HIDDEN_TOGGLE_SUFFIXES: the palette master toggle is visible offline.
-app/src/settings_view/warp_agent_page.rs	163	Active AI	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Active AI' in HIDDEN_TOGGLE_SUFFIXES. Keep (server).
-app/src/settings_view/warp_agent_page.rs	182	terminal command autodetection in agent input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in agent input; local classifier. Becomes visible.
-app/src/settings_view/warp_agent_page.rs	197	agent prompt autodetection in terminal input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in terminal input; local classifier. Becomes visible.
-app/src/settings_view/warp_agent_page.rs	212	'#' trigger for AI command search	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix "'#' trigger for AI command search" in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/warp_agent_page.rs	272	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hidden	AgentTips is in DISABLED_FEATURES (a); the pair is .with_enabled(AgentTips) and the tips never render.
-app/src/settings_view/warp_agent_page.rs	275	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hidden	AgentTips is in DISABLED_FEATURES (a); the pair is .with_enabled(AgentTips) and the tips never render.
-app/src/settings_view/warp_agent_page.rs	297	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
-app/src/settings_view/warp_agent_page.rs	300	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
-app/src/settings_view/warp_agent_page.rs	315	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Thinking display mode (FixedBinding::empty); the ACP mapper streams agent thoughts (mapping.rs ThoughtState).
-app/src/settings_view/warp_agent_page.rs	340	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	hidden	Orchestration message display mode bindings are not registered offline (d).
-app/src/settings_view/warp_agent_page.rs	369	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Prompt submission mode (interrupt/steer/queue) works with the local agent (steering supported). The LRC submission entries in the same block are inert offline (the local agent never runs a command in the PTY) but harmless.
-app/src/settings_view/warp_agent_page.rs	471	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'voice input' in HIDDEN_TOGGLE_SUFFIXES. Keep.
-app/src/settings_view/warp_agent_page.rs	491	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
-app/src/settings_view/warp_agent_page.rs	494	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
-app/src/settings_view/warp_agent_page.rs	510	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix in HIDDEN_TOGGLE_SUFFIXES (c).
-app/src/settings_view/warp_agent_page.rs	524	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
-app/src/settings_view/warp_agent_page.rs	527	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
-app/src/settings_view/warp_agent_page.rs	538	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	Removed from HIDDEN_TOGGLE_SUFFIXES: controls the local conversation list.
-app/src/settings_view/warp_agent_page.rs	552	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	File-based MCP auto-spawn; local.
-app/src/settings_view/warp_agent_page.rs	571	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'AI credit fallback' in HIDDEN_TOGGLE_SUFFIXES; also unsupported without BYOK. Keep.
-app/src/terminal/input.rs	2295	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)	hidden	In HIDDEN_BINDINGS (c).
-app/src/terminal/input.rs	2312	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),	hidden	input:start_new_agent_conversation is .with_enabled(!AgentView); AgentView is on.
-app/src/terminal/input.rs	2326	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)	ok	input:enable_auto_detection; local NLD.
+app/src/settings_view/privacy_page.rs	2022	cloud AI conversation storage	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Suffix 'cloud AI conversation storage' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	151	AI	flags::IS_ANY_AI_ENABLED,	ok	Removed 'AI' from HIDDEN_TOGGLE_SUFFIXES: the palette master toggle is visible offline.
+app/src/settings_view/warp_agent_page.rs	165	Active AI	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'Active AI' in HIDDEN_TOGGLE_SUFFIXES. Keep (server).
+app/src/settings_view/warp_agent_page.rs	184	terminal command autodetection in agent input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in agent input; local classifier. Becomes visible.
+app/src/settings_view/warp_agent_page.rs	199	agent prompt autodetection in terminal input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	NLD in terminal input; local classifier. Becomes visible.
+app/src/settings_view/warp_agent_page.rs	214	'#' trigger for AI command search	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix "'#' trigger for AI command search" in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	274	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hidden	AgentTips is in DISABLED_FEATURES (a); the pair is .with_enabled(AgentTips) and the tips never render.
+app/src/settings_view/warp_agent_page.rs	277	Show agent tips	& id!(flags::IS_ANY_AI_ENABLED)	hidden	AgentTips is in DISABLED_FEATURES (a); the pair is .with_enabled(AgentTips) and the tips never render.
+app/src/settings_view/warp_agent_page.rs	299	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
+app/src/settings_view/warp_agent_page.rs	302	Show Agent changelog in new agent conversation view	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
+app/src/settings_view/warp_agent_page.rs	317	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Thinking display mode (FixedBinding::empty); the ACP mapper streams agent thoughts (mapping.rs ThoughtState).
+app/src/settings_view/warp_agent_page.rs	342	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	hidden	Orchestration message display mode bindings are not registered offline (d).
+app/src/settings_view/warp_agent_page.rs	371	let ai_context	let ai_context = context.clone() & id!(flags::IS_ANY_AI_ENABLED);	ok	Prompt submission mode (interrupt/steer/queue) works with the local agent (steering supported). The LRC submission entries in the same block are inert offline (the local agent never runs a command in the PTY) but harmless.
+app/src/settings_view/warp_agent_page.rs	473	voice input	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'voice input' in HIDDEN_TOGGLE_SUFFIXES. Keep.
+app/src/settings_view/warp_agent_page.rs	493	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
+app/src/settings_view/warp_agent_page.rs	496	Show \"Use Agent\" footer	& id!(flags::IS_ANY_AI_ENABLED)	ok	Shown offline: the footer shows in panes the harness answers; a no-op for the external agent.
+app/src/settings_view/warp_agent_page.rs	512	include agent-executed commands in history	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix in HIDDEN_TOGGLE_SUFFIXES (c).
+app/src/settings_view/warp_agent_page.rs	526	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
+app/src/settings_view/warp_agent_page.rs	529	Allow auto-approve to bypass command denylist	& id!(flags::IS_ANY_AI_ENABLED)	hidden	Enable description in HIDDEN_TOGGLE_DESCRIPTIONS (c).
+app/src/settings_view/warp_agent_page.rs	540	conversation history in tools panel	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	Removed from HIDDEN_TOGGLE_SUFFIXES: controls the local conversation list.
+app/src/settings_view/warp_agent_page.rs	554	Auto-spawn servers from third-party agents	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	ok	File-based MCP auto-spawn; local.
+app/src/settings_view/warp_agent_page.rs	573	AI credit fallback	&(context.clone() & id!(flags::IS_ANY_AI_ENABLED)),	hidden	Suffix 'AI credit fallback' in HIDDEN_TOGGLE_SUFFIXES; also unsupported without BYOK. Keep.
+app/src/terminal/input.rs	2292	input:toggle_natural_language_command_search	& id!(flags::IS_ANY_AI_ENABLED)	hidden	In HIDDEN_BINDINGS (c).
+app/src/terminal/input.rs	2309	START_NEW_CONVERSATION_KEYBINDING_NAME	id!("Input") & id!(flags::IS_ANY_AI_ENABLED) & id!("TerminalView_NonEmptyBlockList"),	hidden	input:start_new_agent_conversation is .with_enabled(!AgentView); AgentView is on.
+app/src/terminal/input.rs	2323	input:enable_auto_detection	& id!(flags::IS_ANY_AI_ENABLED)	ok	input:enable_auto_detection; local NLD.
 app/src/terminal/view/init.rs	771	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected block) is in HIDDEN_BINDINGS. Keep: block context not carried.
 app/src/terminal/view/init.rs	790	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED),	hidden	terminal:ask_ai_assistant (attach selected text) is in HIDDEN_BINDINGS. Keep.
 app/src/terminal/view/init.rs	806	terminal:ask_ai_assistant	& id!(flags::IS_ANY_AI_ENABLED)	hidden	terminal:ask_ai_assistant legacy variant; in HIDDEN_BINDINGS and disabled (AgentMode on).

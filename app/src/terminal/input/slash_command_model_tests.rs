@@ -1,9 +1,9 @@
+use ai_types::AIConversationId;
 use settings::Setting as _;
 use warp_errors::report_if_error;
 use warpui::{App, SingletonEntity as _};
 
 use super::{ParsedSlashCommandInput, SlashCommandEntryState};
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::{QueuedQuery, QueuedQueryModel, QueuedQueryOrigin};
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::AISettings;
@@ -236,9 +236,9 @@ fn test_disabled_until_empty_buffer_reevaluates_when_slash_is_added_to_start() {
         let input = terminal.read(&app, |terminal, _| terminal.input().clone());
         let slash_command_data_source =
             input.read(&app, |input, _| input.slash_command_data_source.clone());
-        let detected_command_name = slash_command_data_source.read(&app, |data_source, _| {
+        let detected_command_name = slash_command_data_source.read(&app, |data_source, ctx| {
             data_source
-                .active_commands()
+                .offered_commands(ctx)
                 .find_map(|(_, command)| {
                     data_source
                         .parse_slash_command(command.name)
@@ -333,7 +333,7 @@ fn test_detect_command_finds_known_slash_command() {
             let slash_command_data_source = &input.slash_command_data_source;
             let command_name = slash_command_data_source
                 .as_ref(ctx)
-                .active_commands()
+                .offered_commands(ctx)
                 .find_map(|(_, command)| {
                     slash_command_data_source
                         .as_ref(ctx)

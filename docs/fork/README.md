@@ -22,7 +22,7 @@ Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户�
 | `upstream-mirror` | 只跟随上游 `master`，从不提交分叉补丁 |
 | `main` | `upstream-mirror` 加上 Sublight 的补丁，所有发布都从这里出 |
 
-上游基线：`686a64a2`（2026-12-01，`fix(deps): patch CVE-2026-123609 …`）。
+上游基线：`8eaa8d44`（2026-12-16，上游发布版 `v0.2026.12.16.08.18` 的切出点）。
 
 ### 与上游同步（每 1–2 周一次）
 
@@ -32,6 +32,8 @@ Sublight 是 [warpdotdev/warp](https://github.com/warpdotdev/warp) 开源客户�
 ```
 
 脚本会快进 `upstream-mirror`，从 `main` 拉出 `sync/upstream-<日期>-<sha>` 分支并合并，但**不会推送**。解决冲突、本地构建通过后，推送该分支并向 `main` 开 PR，等 Sublight CI 通过再合并，最后推送 `upstream-mirror`。合入后在 [progress.md](progress.md) 的"上游同步记录"追加一行，并更新基线提交。
+
+上游的公开仓库从 2026 年 6 月起不再推送发布标签。要同步到某个发布版时，从上游更新日志查版本号，按版本号里的切出时间在 `master` 上找到对应提交，再用 `--ref` 指定。
 
 建议开启 git rerere，同样的冲突解决过一次后会自动套用（每个克隆执行一次）：
 
@@ -45,6 +47,7 @@ git config rerere.enabled true
 |---|---|
 | M1 改过文案的源码 | 保留上游的逻辑改动，文案继续引用 `warp_core::brand` |
 | 上游新增含 "Warp" 的文案 | 不会冲突，但 `check_branding` 会报错：按 [branding.md](branding.md) 改写或加白名单（注明理由） |
+| 两边都只改了单行 `use` 的导入冲突 | 保留上游的行，去掉分叉删过的，补回分叉加的；上游删掉重导出时，分叉代码改用真实路径，不把重导出加回来 |
 | `README.md` | 用分叉版本：`git checkout --ours README.md` |
 | `AGENTS.md` | 取上游版本，再把顶部那行指向 `CLAUDE.md` 的说明加回去 |
 | `app/assets/bundled/svg/warp*.svg` | 用分叉版本，或重新运行 `./script/sublight/generate_logo_svgs` |

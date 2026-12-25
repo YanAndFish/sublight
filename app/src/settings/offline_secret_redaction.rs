@@ -3,13 +3,13 @@
 //! adds the recommended patterns only after the first sync with the server.
 
 use regex::Regex;
-use warp_core::offline::is_offline;
-
-use super::CustomSecretRegex;
-use crate::terminal::model::secrets::regexes::{
+use secret_redaction::regexes::{
     DEFAULT_REGEXES_WITH_NAMES, FIREBASE_AUTH_DOMAIN, IPV4_ADDRESS, IPV6_ADDRESS, MAC_ADDRESS,
     PHONE_NUMBER,
 };
+use warp_core::offline::is_offline;
+
+use super::CustomSecretRegex;
 
 /// Recommended patterns that match no credential. Masking them would hide every address in terminal
 /// output from the user and the model.

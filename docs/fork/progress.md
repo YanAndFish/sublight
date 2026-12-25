@@ -2,8 +2,8 @@
 
 计划原文见 [landing-plan.md](landing-plan.md)。本文件记录实际进度、未验证项和待办，每完成一步或发现新问题就更新这里。
 
-- 最后更新：2026-12-10
-- 上游基线：`686a64a2`（2026-12-01）。每次同步上游后更新这一行，并在下方"上游同步记录"追加一条。
+- 最后更新：2026-12-25
+- 上游基线：`8eaa8d44`（2026-12-16，上游发布版 `v0.2026.12.16.08.18` 的切出点）。每次同步上游后更新这一行，并在下方"上游同步记录"追加一条。
 
 ## 里程碑总览
 
@@ -590,13 +590,15 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 本机（macOS arm64）全量单元测试，排除 `integration` 包：14,018 个，修复改名相关的 3 个后，剩余以下失败在**未修改的上游代码上同样失败**，与本分叉改动无关：
 
 - `ai::agent_sdk::driver::snapshot::tests::declarations_writer_*`（5 个）：依赖主目录下的临时路径判定
-- `remote_server::server_model::tests::file_operations::remote_*`（每次失败的子集不同，不稳定）：读取了本机 `~/.codex/skills`
+- `remote_server::server_model::tests::file_operations::remote_*`（每次失败的子集不同，不稳定）：读取了本机的用户级技能目录（`~/.codex/skills`、`~/.agents/skills`）
 - `ai::agent_sdk::driver::standby_bootstrap_tests::standby_command_bootstrap_subprocess`：等待云端 harness 超时（501）
 - `ai::agent_sdk::driver::tests::debug_window_controller_finish_of_unknown_turn_is_a_no_op`：依赖 30ms 定时器配合 80ms sleep 的时序，CI runner 负载高时偶发失败，本机单独运行通过。CI 的单元测试步骤因此加了 `--retries 2`
 - `pane_group::tests::local_child_restoration::*`：偶发。全量运行时同一模块里有时 1–4 个失败，单独运行该模块 8 个全部通过（2026-12-01 复核）。2026-12-02 复核：机器有其他编译负载时，单独运行也失败 2–4 个，每次子集不同，都是 `assert_eventually!` 超时
 - `ai::blocklist::controller::native_harness_tests::*` 里等落盘的测试（分叉自己加的契约测试）：全量并行运行时偶发失败，等写入的辅助函数按"连续几轮没有新写入"判断落盘结束，负载高时会读早。2026-12-06 全量运行失败 1 个（`message_ids_are_not_checked_and_request_ids_group_restored_exchanges`），单独运行 6 次都过。2026-12-18 机器上同时有两个构建时，按 `native_harness` 过滤并行跑又各失败过一次的有 `harness_answers_persist_restore_and_extend_the_same_model_input`（三个分支上各一次）、`a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled`、`a_harness_read_files_round_runs_and_its_result_reaches_the_model`，都是落盘的内容少了最后一条消息，单独运行都过
 - `terminal::view::tests::drag_drop_image_in_cli_agent_long_running_command_pastes_via_clipboard`：用系统剪贴板，全量运行时偶发失败，单独运行通过（2026-12-02）
 - `ai::blocklist::controller::local_agent::tests::pressing_stop_during_unsolicited_updates_cancels_the_agent` 和 `releasing_the_agent_during_unsolicited_updates_cancels_and_stops_cleanly`（分叉自己加的）：分包或全量并行运行时偶发等满 30 秒超时，单独运行约 2 秒通过。2026-12-06 前超时过两次，2026-12-07 `-p warp` 全量又超时一次，同模块连跑两次都过
+
+2026-12-25 同步到 `8eaa8d44` 后复核：15,473 个，12 个失败，都在上面的清单里（`declarations_writer_*` ×5、`standby_command_bootstrap_subprocess`、`remote_move_*` ×3、`local_child_restoration::*` ×3）。没有在未修改的新上游代码上重跑基线。
 
 已知上游问题：单独构建某些包（如 `cargo test -p warp_tui`）时 `warpui` 因特性组合缺少 `get_cursor_shape` 而编译失败；按工作区构建（`--workspace`）正常。
 
@@ -737,3 +739,34 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 | 日期 | 上游提交 | 冲突与处理 | 备注 |
 |---|---|---|---|
 | 2026-12-01 | `686a64a2` | — | 初始基线 |
+| 2026-12-25 | `8eaa8d44` | 54 个文件冲突。47 处只涉及导入的冲突按规则合并，其余手工处理；上游新增的 4 处产品名改写；分叉代码跟随上游删除重导出改了导入路径 | 上游发布版 `v0.2026.12.16.08.18`；工具链升到 1.100.1。详见下文 |
+
+### 2026-12-25：同步到 `8eaa8d44`
+
+状态：**本地完成**。CI 的 macOS 任务没有跑成，原因见下。
+
+- 目标的选法：上游的公开仓库从 2026 年 6 月起不再推送发布标签。最新发布版 `v0.2026.12.16.08.18` 是从上游更新日志查到的，按版本号里的切出时间对到 `master` 上的 `8eaa8d44`（2026-12-16 02:35 UTC）。发布分支上的 cherry-pick 在公开仓库里看不到，所以这个对应是推断。
+- 规模：上游 80 个提交、2,069 个文件。大头是两个提交：`82e414a9` 删掉跨 crate 的便利重导出（1,851 个文件，只动导入），`46ce2b20` 把 Rust 工具链从 1.94.0 升到 1.100.1。
+- 冲突：54 个文件。其中 47 处两边都只改了单行 `use`，按一条规则合并：保留上游的行，去掉分叉删过的，补回分叉加的。其余手工处理，多数是分叉改过文案或加过 `offline_ui` 导入的位置，保留上游的逻辑和分叉的文案。
+- 合并后的修复：
+  - 上游新增的 4 处产品名字样改成中性说法或引用 `warp_core::brand`，两个断言旧文案的测试跟着改。
+  - 分叉自己的代码（51 个文件、172 个导入名）改用上游现在的真实路径，没有把删掉的重导出加回来。
+  - 1.100.1 新报的 6 处未使用的 trait 导入删掉。
+  - 上游给 ACP 的 `open_session` 加了 `meta` 参数、给 `SessionUpdate::AgentMessageChunk` 加了 `meta` 字段。本地代理这边传 `None` 和 `Value::Null`，发给代理的请求不变。
+  - `slash_command_model_tests.rs` 里两个测试按哈希表顺序取第一条命令，取到 `/auto-compact` 时失败（250 次里 9 次）。这个问题在合并前的 `main` 上就有。改成从当前面板会提供的命令里取，之后 250 次都过。
+- 合入前的对抗式审查（2026-12-25，两个模型各自独立审，发现要用实际运行证明）：第一轮确认两个问题，都是上游的改动绕过了分叉的离线切断，已修复并用重新构建的二进制复核。
+  - 上游新增了隐藏子命令 `publish-verified-commit`，它用上游托管运行才有的令牌请求 `api.github.com`。离线构建原本还接受它、显示它的帮助、把它列进 shell 补全。现在它在 `SERVER_SUBCOMMANDS` 里，和其他依赖上游服务的子命令一样报 "unrecognized subcommand"。`crates/warp_cli/src/offline_tests.rs` 新增一个测试，固定离线构建保留的子命令清单，上游以后新增的顶层子命令在归类前通不过它。
+  - 上游把 `computer_use_mcp` 加进了应用的默认特性，隐藏子命令 `computer-use-mcp` 因此能启动，对外提供鼠标、键盘和屏幕工具。合并前它拒绝启动。现在 `FeatureFlag::ComputerUseMcp` 在 `DISABLED_FEATURES` 里，子命令恢复为拒绝启动。
+  - 第二轮只审这两处修复，两个模型都没有发现代码问题。其中一个往命令行里加了一个未归类的隐藏子命令，新测试随即失败；两个都确认了非离线路径不受影响，`warp-tui-oss` 同样拒绝这两个子命令。
+- 校验（本机 macOS arm64，提交 `551cc1a03`）：`check_branding`、`format --check`、`check_no_inline_test_modules`、`audit_ai_gates --check`、ShellCheck、clang-format、`check_license_config_sync`、`cargo deny`（licenses、bans、sources）、`cargo metadata --locked`、CI 那套 Clippy（`warp`、`sublight_harness`、`ai`、`warp_core`，`-D warnings`）、`cargo build --bin sublight`、文档测试通过。全量单元测试 15,473 个，12 个失败，都在"测试基线"清单内。`check_egress` 跑 debug 版 60 秒通过：应用启动并起了 shell，没有回环之外的连接，日志里没有请求打到 `127.0.0.1:9`。
+- 审查修复之后的校验（提交 `989bf514f`）：CI 那套 Clippy 通过；全量单元测试 15,475 个，12 个失败，都在"测试基线"清单内；重新构建的二进制上，`publish-verified-commit` 和 `help publish-verified-commit` 以退出码 2 被拒绝，zsh、bash、fish 的补全里都没有它，`computer-use-mcp --no-recording` 报 "not enabled in this build"。
+- CI：Linux 上的两个任务（格式与 lint、依赖许可证）在 PR 上通过。macOS 任务没有跑成：GitHub 的 macOS arm64 托管 runner 容量不足，任务排队 15 分钟后被取消（"The job was not acquired by Runner of type hosted"），`main` 上 2026-12-25 03:21 UTC 的那次也一样。它的各步骤（Clippy、构建、单元测试、文档测试）都在本机同平台跑过，文档测试是在 `551cc1a03` 上跑的。
+- 依赖：`Cargo.lock` 里的 git 来源只有 `warp-proto-apis` 换了锁定提交，没有新增来源，[dependency-licenses.md](dependency-licenses.md) 没有重新核对。
+- 没有验证的：
+  - 没有在应用里点过界面，也没有实机跑过 Agent 回合。本地代理和 harness 在这次同步后只有单元测试覆盖。
+  - `check_egress` 只覆盖启动和空闲阶段，而且是在 TUN 代理开着的机器上跑的，局限同 M2。
+- 留意：
+  - debug 构建现在会打印一条链接器警告（`__eh_frame section too large`），不影响构建和 Clippy。
+  - 升级工具链后第一次构建报 "missing Metal Toolchain"，组件其实装着，原因是 `xcrun` 的查找缓存过期，带 `--no-cache` 运行一次 `xcrun` 后恢复。
+
+已决定（同步目标，2026-12-25）：同步到上游最新发布版对应的提交，不跟 `master` 的最新提交。发布标签不公开时，按更新日志里的版本号和切出时间推断这个提交。

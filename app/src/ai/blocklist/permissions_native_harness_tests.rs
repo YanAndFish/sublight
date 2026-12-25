@@ -2,8 +2,14 @@
 //! risk flags a harness sets on it and the execution profile, through the real proto-to-action
 //! conversion and the permission check the shell command executor makes.
 
+use ai::agent::action::AIAgentActionType;
+use ai_types::AIConversationId;
+use cloud_object_models::{ActionPermission, AgentModeCommandExecutionPredicate};
+use cloud_objects::ids::ServerId;
 use warp_core::execution_mode::ExecutionMode;
+use warp_features::FeatureFlag;
 use warp_multi_agent_api as api;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warp_util::path::EscapeChar;
 use warpui::{App, EntityId, ModelHandle};
 
@@ -12,19 +18,13 @@ use super::{
     CommandExecutionPermissionAllowedReason, CommandExecutionPermissionDeniedReason,
 };
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::AIAgentActionType;
-use crate::ai::agent::conversation::AIConversationId;
-use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::mcp::templatable_manager::TemplatableMCPServerManager;
-use crate::auth::AuthStateProvider;
 use crate::cloud_object::model::persistence::CloudModel;
-use crate::features::FeatureFlag;
 use crate::network::NetworkStatus;
 use crate::server::cloud_objects::update_manager::UpdateManager;
-use crate::server::ids::ServerId;
 use crate::server::sync_queue::SyncQueue;
-use crate::settings::{AgentModeCommandExecutionPredicate, PrivacySettings};
+use crate::settings::PrivacySettings;
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
 use crate::test_util::settings::initialize_settings_for_tests_with_mode;
 use crate::workspaces::team_tester::TeamTesterStatus;

@@ -3,16 +3,17 @@
 
 use std::time::SystemTime;
 
-use warp_core::features::FeatureFlag;
+use ai_types::{AIAgentActionId, AIConversationId};
+use persistence::model::{AgentConversationData, PersistedAutoexecuteMode};
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warp_multi_agent_api::Message;
 use warp_multi_agent_api::message::tool_call::{ReadFiles, Tool, read_files};
 use warp_multi_agent_api::message::{Message as MessageKind, ToolCall};
 use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::accept_menu_items;
-use crate::ai::agent::AIAgentActionId;
-use crate::ai::agent::conversation::{AIConversation, AIConversationId};
+use crate::ai::agent::conversation::AIConversation;
 use crate::ai::blocklist::hooks::test_utils::{
     ControllerHarness, controller_harness, create_task_with_messages, done_event,
     let_background_work_settle, root_task_id, settle, shell_tool_call_message, stream_init_event,
@@ -22,7 +23,6 @@ use crate::ai::blocklist::inline_action::requested_command::{
 };
 use crate::ai::blocklist::{BlocklistAIHistoryModel, RecordingController};
 use crate::menu::{Menu, MenuItem, MenuItemFields};
-use crate::persistence::model::{AgentConversationData, PersistedAutoexecuteMode};
 use crate::settings::AISettings;
 
 fn read_call(task_id: &str, path: &str) -> Message {

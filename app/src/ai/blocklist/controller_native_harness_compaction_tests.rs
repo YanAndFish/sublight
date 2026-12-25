@@ -14,14 +14,19 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ai::agent::action_result::{AIAgentActionResultType, RequestCommandOutputResult};
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use ai::llm_id::LLMId;
+use ai_types::{AIAgentActionId, AIConversationId, TaskId};
 use chrono::{Local, Utc};
 use instant::Instant;
+use persistence::model::{AgentConversation, AgentConversationData, AgentConversationRecord};
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
 use warp_core::offline::override_offline_on_all_threads;
 use warp_core::ui::Icon;
+use warp_features::FeatureFlag;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
     Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CreateTask,
@@ -32,17 +37,17 @@ use warp_multi_agent_api::message::summarization::{ConversationSummary, SummaryT
 use warp_multi_agent_api::message::tool_call::Tool;
 use warp_multi_agent_api::response_event::{self, StreamFinished, StreamInit, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent};
+use warp_terminal::model::BlockId;
 use warpui::r#async::Timer;
 use warpui::{App, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 use crate::GlobalResourceHandlesProvider;
-use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
-use crate::ai::agent::task::TaskId;
+use crate::ai::agent::conversation::{AIConversation, ConversationStatus};
 use crate::ai::agent::{
-    AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentExchangeId, AIAgentInput,
-    AIAgentOutputMessageType, AIAgentText, AIAgentTextSection, CancellationReason,
-    PassiveSuggestionTrigger, RequestCommandOutputResult, SummarizationType, UserQueryMode,
+    AIAgentActionResult, AIAgentExchangeId, AIAgentInput, AIAgentOutputMessageType, AIAgentText,
+    AIAgentTextSection, CancellationReason, PassiveSuggestionTrigger, SummarizationType,
+    UserQueryMode,
 };
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -58,13 +63,8 @@ use crate::ai::blocklist::{
 };
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::llms::{LLMContextWindow, LLMId, LLMPreferences};
-use crate::features::FeatureFlag;
+use crate::ai::llms::{LLMContextWindow, LLMPreferences};
 use crate::persistence::ModelEvent;
-use crate::persistence::model::{
-    AgentConversation, AgentConversationData, AgentConversationRecord,
-};
-use crate::terminal::model::block::BlockId;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 use crate::workspaces::workspace::ChargeUnit;
 

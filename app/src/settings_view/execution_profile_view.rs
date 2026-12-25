@@ -1,7 +1,12 @@
 use std::path::PathBuf;
 
+use cloud_object_models::{
+    ActionPermission, AskUserQuestionPermission, RunAgentsPermission, WriteToPtyPermission,
+};
 use uuid::Uuid;
-use warp_core::features::FeatureFlag;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
+use warp_features::FeatureFlag;
 use warpui::elements::{
     ConstrainedBox, Container, CrossAxisAlignment, Flex, MainAxisAlignment, MainAxisSize,
     ParentElement, Shrinkable, Text, Wrap,
@@ -13,19 +18,14 @@ use warpui::{
 };
 
 use crate::ai::blocklist::BlocklistAIPermissions;
+use crate::ai::execution_profiles::ExecutionProfileId;
 use crate::ai::execution_profiles::profiles::{
     AIExecutionProfilesModel, AIExecutionProfilesModelEvent,
 };
-use crate::ai::execution_profiles::{
-    ActionPermission, AskUserQuestionPermission, ExecutionProfileId, RunAgentsPermission,
-    WriteToPtyPermission,
-};
 use crate::ai::llms::LLMPreferences;
-use crate::appearance::Appearance;
 use crate::cloud_object::model::generic_string_model::StringModel;
 use crate::offline_ui::{self, ProfileRow};
 use crate::settings::AISettings;
-use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
 use crate::{TemplatableMCPServerManager, UserWorkspaces};
 
@@ -565,7 +565,7 @@ fn render_pathbuf_allowlist_row(
 fn render_command_predicate_row(
     icon: Icon,
     label: String,
-    items: &[crate::settings::AgentModeCommandExecutionPredicate],
+    items: &[cloud_object_models::AgentModeCommandExecutionPredicate],
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -751,15 +751,15 @@ fn render_write_to_pty_permission_line_with_icon(
 fn render_computer_use_permission_line_with_icon(
     icon: Icon,
     label: impl Into<String>,
-    permission: &crate::ai::execution_profiles::ComputerUsePermission,
+    permission: &cloud_object_models::ComputerUsePermission,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
     let permission_text = match permission {
-        crate::ai::execution_profiles::ComputerUsePermission::Never
-        | crate::ai::execution_profiles::ComputerUsePermission::Unknown => "Never",
-        crate::ai::execution_profiles::ComputerUsePermission::AlwaysAsk => "Always ask",
-        crate::ai::execution_profiles::ComputerUsePermission::AlwaysAllow => "Always allow",
+        cloud_object_models::ComputerUsePermission::Never
+        | cloud_object_models::ComputerUsePermission::Unknown => "Never",
+        cloud_object_models::ComputerUsePermission::AlwaysAsk => "Always ask",
+        cloud_object_models::ComputerUsePermission::AlwaysAllow => "Always allow",
     };
     render_permission_line_with_icon(icon, label, permission_text, appearance, is_ai_enabled)
 }
@@ -808,7 +808,7 @@ fn render_bool_permission_line_with_icon(
 }
 
 fn render_directory_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -822,7 +822,7 @@ fn render_directory_allowlist(
 }
 
 fn render_command_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -836,7 +836,7 @@ fn render_command_allowlist(
 }
 
 fn render_command_denylist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -850,7 +850,7 @@ fn render_command_denylist(
 }
 
 fn render_mcp_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     app: &AppContext,
     is_ai_enabled: bool,
@@ -866,7 +866,7 @@ fn render_mcp_allowlist(
 }
 
 fn render_mcp_denylist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     app: &AppContext,
     is_ai_enabled: bool,

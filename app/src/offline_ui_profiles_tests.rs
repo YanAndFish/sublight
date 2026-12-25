@@ -1,19 +1,20 @@
 //! Execution profiles offline: the profile editor opens, what it changes is what the permission
 //! checks read, and every pane runs under the default profile.
 
+use ai_types::AIConversationId;
+use cloud_object_models::ActionPermission;
 use warp_core::offline::override_offline;
 use warp_util::path::EscapeChar;
 use warpui::platform::WindowStyle;
 use warpui::{App, EntityId, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::block::AIBlockEvent;
 use crate::ai::blocklist::{BlocklistAIHistoryModel, BlocklistAIPermissions};
+use crate::ai::execution_profiles::ExecutionProfileId;
 use crate::ai::execution_profiles::editor::{
     ExecutionProfileEditorManager, ExecutionProfileEditorView, ExecutionProfileEditorViewAction,
 };
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::execution_profiles::{ActionPermission, ExecutionProfileId};
 use crate::workspace::Workspace;
 use crate::workspace::view::tests::{initialize_app, mock_workspace};
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;

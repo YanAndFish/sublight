@@ -1,9 +1,9 @@
 use secret_redaction::redact_secrets;
 use settings::Setting as _;
 use warp_core::offline::override_offline;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::{App, SingletonEntity as _};
 
-use crate::auth::AuthStateProvider;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::network::NetworkStatus;
 use crate::server::cloud_objects::update_manager::UpdateManager;

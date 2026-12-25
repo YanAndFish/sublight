@@ -3,10 +3,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ai::agent::action::AIAgentPtyWriteMode;
 use settings::Setting as _;
 
 use super::*;
-use crate::ai::agent::AIAgentPtyWriteMode;
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::settings::AISettings;
 

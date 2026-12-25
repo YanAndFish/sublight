@@ -9,13 +9,13 @@
 use std::mem::discriminant;
 use std::sync::mpsc::{Sender, channel};
 
-use base64::Engine as _;
+use ai::agent::action_result::TransferShellCommandControlToUserResult;
 use base64::engine::general_purpose::URL_SAFE;
+use cloud_object_models::WriteToPtyPermission;
 use warp_core::channel::ChannelState;
 use warpui::TypedActionView as _;
 
 use super::*;
-use crate::ai::agent::TransferShellCommandControlToUserResult;
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::block::cli_controller::{
     LongRunningCommandControlState, UserTakeOverReason,
@@ -23,7 +23,6 @@ use crate::ai::blocklist::block::cli_controller::{
 use crate::ai::blocklist::queued_query::{
     QueuedQuery, QueuedQueryModel, QueuedQueryOrigin, is_lrc_auto_queue_active,
 };
-use crate::ai::execution_profiles::WriteToPtyPermission;
 use crate::terminal::view::TerminalAction;
 
 const RUN: &str = "call-1";

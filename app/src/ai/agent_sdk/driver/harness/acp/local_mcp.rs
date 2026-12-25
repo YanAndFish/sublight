@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use cloud_object_models::{JSONMCPServer, JSONTransportType};
 use mcp::ConnectedTransport;
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,9 +24,7 @@ use super::super::protocol::McpServer;
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::mcp::parsing::resolve_json;
 use crate::ai::mcp::templatable_installation::TemplatableMCPServerInstallation;
-use crate::ai::mcp::{
-    FileBasedMCPManager, JSONMCPServer, JSONTransportType, TemplatableMCPServerManager,
-};
+use crate::ai::mcp::{FileBasedMCPManager, TemplatableMCPServerManager};
 
 /// The hosts whose servers need the account the app does not have.
 const WARP_DOMAIN: &str = "warp.dev";

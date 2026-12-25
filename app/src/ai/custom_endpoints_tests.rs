@@ -4,22 +4,21 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use ai::api_keys::{ApiKeys, CustomEndpoint, CustomEndpointSchema};
-use settings::Setting as _;
+use settings::manager::SettingsManager;
 use settings_value::SettingsValue as _;
 use warp_core::offline::{is_offline, override_offline};
-use warpui::{App, SingletonEntity as _};
+use warp_server_auth::auth_state::AuthStateProvider;
+use warpui::App;
 use warpui_extras::secure_storage;
 
 use super::*;
 use crate::GlobalResourceHandles;
-use crate::auth::AuthStateProvider;
 use crate::auth::auth_manager::AuthManager;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::network::NetworkStatus;
 use crate::server::cloud_objects::update_manager::UpdateManager;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::sync_queue::SyncQueue;
-use crate::settings::manager::SettingsManager;
 use crate::settings::{CloudPreferencesSettings, init_and_register_user_preferences};
 use crate::workspaces::team_tester::TeamTesterStatus;
 use crate::workspaces::user_workspaces::UserWorkspaces;

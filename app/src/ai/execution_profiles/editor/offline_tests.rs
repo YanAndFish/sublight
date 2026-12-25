@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 
-use warp_core::features::FeatureFlag;
+use ai::llm_provider::LLMProvider;
+use cloud_object_models::{ActionPermission, AskUserQuestionPermission, WriteToPtyPermission};
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::platform::WindowStyle;
 use warpui::{App, EntityId, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
@@ -12,12 +14,8 @@ use super::ui_helpers::{render_models_section, render_permissions_section};
 use super::{ExecutionProfileEditorView, ExecutionProfileEditorViewAction};
 use crate::ai::blocklist::BlocklistAIPermissions;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::execution_profiles::{
-    ActionPermission, AskUserQuestionPermission, WriteToPtyPermission,
-};
 use crate::ai::llms::{
-    AvailableLLMs, LLMContextWindow, LLMInfo, LLMPreferences, LLMProvider, LLMUsageMetadata,
-    ModelsByFeature,
+    AvailableLLMs, LLMContextWindow, LLMInfo, LLMPreferences, LLMUsageMetadata, ModelsByFeature,
 };
 use crate::settings::AISettings;
 use crate::workspace::view::tests::initialize_app;

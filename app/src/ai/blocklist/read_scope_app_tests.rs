@@ -4,24 +4,25 @@
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use ai::agent::FileLocations;
+use ai::agent::action::{AIAgentActionType, ReadFilesRequest};
+use ai::agent::action_result::{AIAgentActionResultType, ReadFilesResult};
+use ai_types::{AIAgentActionId, TaskId};
+use cloud_object_models::ActionPermission;
 use repo_metadata::repositories::DetectedRepositories;
+use warp_core::SessionId;
 use warp_core::offline::override_offline;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warp_util::standardized_path::StandardizedPath;
 use warpui::{App, ModelHandle, SingletonEntity as _};
 
-use crate::ai::agent::task::TaskId;
-use crate::ai::agent::{
-    AIAgentAction, AIAgentActionId, AIAgentActionResultType, AIAgentActionType, CancellationReason,
-    FileLocations, ReadFilesRequest, ReadFilesResult,
-};
+use crate::ai::agent::{AIAgentAction, CancellationReason};
 use crate::ai::blocklist::BlocklistAIActionModel;
 use crate::ai::blocklist::hooks::test_utils::{
     HookTestApp, action_model, hook_test_app, set_working_directory, settle,
 };
-use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::auth::AuthStateProvider;
-use crate::terminal::model::session::{BootstrapSessionType, SessionId, SessionInfo};
+use crate::terminal::model::session::{BootstrapSessionType, SessionInfo};
 
 struct Pane {
     harness: HookTestApp,

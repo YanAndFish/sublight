@@ -5,8 +5,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use warp_features::FeatureFlag;
+
 use crate::channel::{OzConfig, WarpServerConfig};
-use crate::features::FeatureFlag;
 
 const OFFLINE_HTTP_URL: &str = "http://127.0.0.1:9";
 const OFFLINE_WS_URL: &str = "ws://127.0.0.1:9/graphql/v2";
@@ -118,6 +119,8 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     // Computer use on this machine: neither engine is handed the tool, so its profile rows would
     // configure nothing.
     FeatureFlag::LocalComputerUse,
+    // The MCP server that would hand it to an agent, started by a hidden subcommand.
+    FeatureFlag::ComputerUseMcp,
     // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
@@ -164,8 +167,9 @@ pub mod test_override {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    use warp_features::{FeatureFlag, ForceDisableOverrideGuard};
+
     use super::DISABLED_FEATURES;
-    use crate::features::{FeatureFlag, ForceDisableOverrideGuard};
 
     thread_local! {
         static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

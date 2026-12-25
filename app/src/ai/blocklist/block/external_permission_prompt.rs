@@ -1,6 +1,7 @@
 //! The inline confirmation for a permission request of an agent that runs its own tool calls.
 //! Choosing an option only answers the agent; nothing runs here.
 
+use ai_types::AIConversationId;
 use similar::{ChangeTag, TextDiff};
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::color::internal_colors;
@@ -20,7 +21,6 @@ use super::numbered_button::{build_numbered_button, build_text_button_content};
 use super::view_impl::{CONTENT_HORIZONTAL_PADDING, CONTENT_ITEM_VERTICAL_MARGIN};
 use super::{AIBlock, AIBlockEvent};
 use crate::ai::agent::AIAgentExchangeId;
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::icons::yellow_stop_icon;
 use crate::ai::agent_sdk::driver::harness::acp::local::{
     FileEdit, PermissionChoiceKind, PermissionPrompt, PermissionSubject,

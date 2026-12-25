@@ -5,16 +5,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ai_types::AIConversationId;
 use settings::{PublicPreferences, Setting as _};
 use tempfile::TempDir;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::r#async::Timer;
 use warpui::{App, SingletonEntity as _, ViewHandle};
 use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
 
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationDriver};
+use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::native_harness::auto_compact::AutoCompactTokens;
 use crate::ai::native_harness::context_window::auto_compact_tokens;

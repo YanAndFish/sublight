@@ -1,15 +1,16 @@
 //! The profiles page offline: what settings search finds on it, how it describes profiles, which
 //! profiles it lists and what their cards show.
 
-use warp_core::features::FeatureFlag;
+use cloud_object_models::AskUserQuestionPermission;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::platform::WindowStyle;
 use warpui::{App, SingletonEntity as _, View as _, ViewHandle};
 
 use super::{AgentProfilesPageView, AgentsWidget};
 use crate::Appearance;
+use crate::ai::execution_profiles::ExecutionProfileId;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::execution_profiles::{AskUserQuestionPermission, ExecutionProfileId};
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::settings_view::engine_label;
 use crate::settings_view::execution_profile_view::ExecutionProfileView;

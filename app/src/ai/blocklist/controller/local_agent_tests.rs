@@ -2,9 +2,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use ai_types::EntrypointType;
 use instant::Instant;
 use settings::Setting as _;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warp_files::FileModel;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warp_util::path::resolve_executable;
@@ -13,9 +15,7 @@ use warpui::keymap::Keystroke;
 use warpui::{App, AppContext, EntityId, ModelHandle, TypedActionView as _, ViewHandle};
 
 use super::*;
-use crate::ai::agent::{
-    AIAgentExchangeId, AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput,
-};
+use crate::ai::agent::{AIAgentExchangeId, AIAgentOutputStatus, FinishedAIAgentOutput};
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{AgentKind, SessionLink};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{
     OptionCategory, OptionChoice, OptionMenu, OptionValue, model_menu,
@@ -31,7 +31,6 @@ use crate::ai::blocklist::inline_action::code_diff_view::{CodeDiffState, CodeDif
 use crate::ai::blocklist::{CancellationRoute, QueuedQueryOrigin};
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::editor::EditorAction;
-use crate::features::FeatureFlag;
 use crate::offline_ui;
 use crate::settings::AISettings;
 use crate::terminal::TerminalView;

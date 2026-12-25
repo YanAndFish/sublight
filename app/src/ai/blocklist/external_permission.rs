@@ -3,11 +3,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use ai_types::AIConversationId;
 use futures::channel::oneshot;
 use warpui::{Entity, ModelContext};
 
 use crate::ai::agent::AIAgentExchangeId;
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_sdk::driver::harness::acp::local::PermissionPrompt;
 
 /// Tells one request from every other, so a choice made for one never answers a later one.

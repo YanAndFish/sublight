@@ -3,9 +3,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ai::api_keys::{ApiKeyManager, custom_endpoint_is_usable};
+use ai::llm_id::LLMId;
 use warpui::{AppContext, SingletonEntity as _};
 
-use crate::ai::llms::LLMId;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 
 /// The context window limit a request for `model` carries, which the harness reads as the model's

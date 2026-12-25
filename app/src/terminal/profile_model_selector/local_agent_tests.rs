@@ -1,3 +1,4 @@
+use ai_types::AIConversationId;
 use serde_json::json;
 use settings::Setting as _;
 use warp_multi_agent_api::ResponseEvent;
@@ -6,7 +7,6 @@ use warpui::{App, TypedActionView as _, ViewHandle};
 
 use super::*;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::hooks::test_utils::controller_harness;

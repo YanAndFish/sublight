@@ -1,10 +1,10 @@
 //! Sends the prompts queued on a conversation the harness answers when a command ends without the
 //! harness hearing of it, which leaves the command's subtask open and the queue behind it.
 
-use warp_core::features::FeatureFlag;
+use ai_types::AIConversationId;
+use warp_features::FeatureFlag;
 use warpui::{SingletonEntity as _, ViewContext};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::block::FinishReason;
 use crate::ai::blocklist::queued_query::QueuedQueryModel;
