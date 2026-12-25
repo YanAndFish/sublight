@@ -10,6 +10,7 @@ use crate::ai::agent::conversation::AIConversation;
 use crate::ai::execution_profiles::AIExecutionProfileAppExt as _;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::LLMPreferences;
+use crate::workspaces::user_workspaces::UserWorkspaces;
 
 /// Makes the context window figures of `usage` those the harness would report of `history`, the
 /// root task's messages after a change that no response reported, against the context `window` that
@@ -47,7 +48,8 @@ pub(crate) fn window_for_conversation(
         .active_profile(terminal_surface_id, app)
         .data()
         .context_window_limit_for_request(app);
-    let limit = context_window_limit_for_model(model, profile_limit, app);
+    let includes_endpoints = UserWorkspaces::as_ref(app).is_byo_endpoint_enabled_for_any_team(app);
+    let limit = context_window_limit_for_model(model, profile_limit, includes_endpoints, app);
     Some(
         limit
             .filter(|&limit| limit > 0)
