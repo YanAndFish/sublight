@@ -90,7 +90,7 @@ fn integration_app_credential_cannot_be_updated_with_a_value() {
 #[test]
 fn unknown_secret_type_cannot_be_updated_with_a_value() {
     let err = make_secret_value_from_gql_type(ManagedSecretType::Unknown, "new-value").unwrap_err();
-    assert!(err.to_string().contains("Update Warp"));
+    assert!(err.to_string().contains("Update the app"));
 }
 
 #[test]
