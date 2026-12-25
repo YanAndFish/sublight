@@ -3,11 +3,13 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use settings::{PublicPreferences, Setting as _};
 use tempfile::TempDir;
 use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warpui::r#async::Timer;
 use warpui::{App, SingletonEntity as _, ViewHandle};
 use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
 
@@ -100,9 +102,8 @@ fn start_with_settings_file(app: &mut App, contents: &str) -> (TempDir, PathBuf)
 /// Whether the pane's slash command menu lists `/auto-compact` and its input takes it as the
 /// command.
 fn offers_command(app: &App, pane: &ViewHandle<TerminalView>) -> bool {
-    let data_source = input_of(app, pane).read(app, |input, _| {
-        input.slash_command_data_source.clone()
-    });
+    let data_source =
+        input_of(app, pane).read(app, |input, _| input.slash_command_data_source.clone());
     data_source.read(app, |data_source, ctx| {
         let lists = |items: Vec<InlineItem>| items.iter().any(|i| i.name == AUTO_COMPACT.name);
         let runs = data_source.command_is_active(&AUTO_COMPACT, ctx);
@@ -263,6 +264,12 @@ fn enter_runs_a_command_typed_before_the_pane_offered_it() {
         let pane = pane_showing(&mut app, ConversationDriver::Native);
         let input = input_of(&app, &pane);
         type_text(&mut app, &input, "/auto-compact 400k");
+        // The menu opens for a command it does not know, until its search finds nothing.
+        while !input.read(&app, |input, ctx| {
+            input.suggestions_mode_model.as_ref(ctx).is_closed()
+        }) {
+            Timer::after(Duration::from_millis(10)).await;
+        }
 
         set_engine(&mut app, AgentEngine::DirectModel);
 
@@ -313,9 +320,7 @@ fn the_hint_for_the_argument_appears_once_the_engine_setting_offers_the_command(
         let hint = |app: &App| {
             input.read(app, |input, ctx| {
                 let editor = input.editor().as_ref(ctx);
-                editor
-                    .placeholder_text("/auto-compact ")
-                    .map(str::to_owned)
+                editor.placeholder_text("/auto-compact ").map(str::to_owned)
             })
         };
         assert_eq!(hint(&app), None);

@@ -165,6 +165,7 @@ impl GuiSlashCommandDataSource {
         let availability = self.availability(ctx);
         let gates = self.common_command_gates(ctx);
         command.supports_gui()
+            && self.pane_offers(command, ctx)
             && self.command_passes_common_gates(command, availability, &gates)
             && self.command_passes_gui_gates(
                 command,
