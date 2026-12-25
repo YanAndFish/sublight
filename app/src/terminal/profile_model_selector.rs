@@ -26,8 +26,8 @@ const SIDECAR_POSITION_ID: &str = "model_sidecar_panel";
 
 use ai::llm_id::LLMId;
 use warp_cli::agent::Harness;
-use warp_core::ui::appearance::Appearance;
 use warp_core::offline::is_offline;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::color::{Opacity, coloru_with_opacity};
 use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;

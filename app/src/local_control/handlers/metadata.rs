@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use settings::Setting as _;
 use warp_core::channel::ChannelState;
-use warp_features::FeatureFlag;
 use warp_core::offline::is_offline;
+use warp_features::FeatureFlag;
 use warpui::{AppContext, ModelContext, SingletonEntity, ViewHandle, WindowId};
 
 use crate::drive::settings::WarpDriveSettings;

@@ -1,7 +1,7 @@
 use settings::macros::define_settings_group;
 use settings::{RespectUserSyncSetting, Setting, SupportedPlatforms, SyncToCloud};
-use warp_terminal::model::secrets::ObfuscateSecrets;
 use warp_core::offline::is_offline;
+use warp_terminal::model::secrets::ObfuscateSecrets;
 use warpui::{AppContext, SingletonEntity};
 
 use crate::workspaces::user_workspaces::UserWorkspaces;

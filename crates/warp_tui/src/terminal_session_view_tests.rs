@@ -37,8 +37,8 @@ use warp::tui_export::{
     set_tui_default_team_admin_for_test, set_tui_workspace_teams_for_test, slash_commands,
 };
 use warp_core::channel::{Channel, ChannelState};
-use warp_core::ui::appearance::Appearance;
 use warp_core::offline::override_offline;
+use warp_core::ui::appearance::Appearance;
 use warp_editor::model::CoreEditorModel;
 use warp_features::FeatureFlag;
 use warp_terminal::model::ansi::{Handler, InputBufferValue, Mode};

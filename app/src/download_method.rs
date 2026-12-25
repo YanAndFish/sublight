@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use warp_server_auth::auth_state::AuthState;
 use warp_core::channel::ChannelState;
+use warp_server_auth::auth_state::AuthState;
 use warpui::r#async::executor::Background;
 
 use crate::send_telemetry_on_executor;

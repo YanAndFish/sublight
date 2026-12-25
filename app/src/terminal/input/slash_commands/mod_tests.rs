@@ -1,5 +1,5 @@
-use warp_features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::App;
 
 use super::slash_command_is_submitted_as_prompt;

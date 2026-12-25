@@ -18,8 +18,8 @@ use itertools::Itertools;
 use session_sharing_protocol::common::SessionId;
 use url::Url;
 use warp_core::channel::ChannelState;
-use warp_core::{safe_info, send_telemetry_from_app_ctx};
 use warp_core::offline::is_offline;
+use warp_core::{safe_info, send_telemetry_from_app_ctx};
 #[cfg(not(target_family = "wasm"))]
 use warp_errors::report_error;
 use warp_features::FeatureFlag;

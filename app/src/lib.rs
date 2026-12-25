@@ -226,13 +226,12 @@ use shellexpand::tilde;
 use terminal::input;
 use terminal::session_settings::SessionSettings;
 use url::Url;
-use warp_core::brand;
 use warp_core::channel::ChannelState;
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
 use warp_core::interval_timer::IntervalTimer;
 use warp_core::offline::is_offline;
-use warp_core::send_telemetry_from_app_ctx;
 use warp_core::ui::appearance::Appearance;
+use warp_core::{brand, send_telemetry_from_app_ctx};
 use warp_errors::{report_error, report_if_error};
 use warp_features::FeatureFlag;
 #[cfg(feature = "local_fs")]

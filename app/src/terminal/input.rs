@@ -80,11 +80,11 @@ use warp_core::SessionId;
 use warp_core::r#async::debounce;
 use warp_core::channel::{Channel, ChannelState};
 use warp_core::context_flag::ContextFlag;
+use warp_core::offline::is_offline;
 #[allow(unused_imports)]
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::{Appearance, AppearanceEvent};
 use warp_core::ui::icons::Icon;
-use warp_core::offline::is_offline;
 use warp_core::ui::theme::AnsiColorIdentifier;
 use warp_core::ui::theme::color::internal_colors;
 use warp_editor::editor::NavigationKey;

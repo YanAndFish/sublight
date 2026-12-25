@@ -4,9 +4,9 @@
 //! two-layer model and the team-scoped policies that layer on top.
 
 use warp_core::channel::ChannelState;
+use warp_core::offline::is_offline;
 use warp_features::FeatureFlag;
 use warp_server_auth::auth_state::AuthStateProvider;
-use warp_core::offline::is_offline;
 use warpui::{AppContext, SingletonEntity};
 
 use super::UserWorkspaces;
