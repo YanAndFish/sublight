@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ai::skills::SkillProvider;
+use ai::skills::{SkillDescriptor, SkillProvider};
+use cloud_object_models::CloudWorkflow;
 use fuzzy_match::FuzzyMatchResult;
 use ordered_float::OrderedFloat;
 #[cfg(not(target_family = "wasm"))]
 use repo_metadata::repositories::DetectedRepositories;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::is_offline;
 use warp_core::ui::Icon as WarpIcon;
 use warp_core::ui::appearance::Appearance;
+use warp_features::FeatureFlag;
 #[cfg(not(target_family = "wasm"))]
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::fonts::FamilyId;
@@ -18,7 +19,7 @@ use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonE
 use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConversationsModelEvent};
 use crate::ai::blocklist::block::cli_controller::{CLISubagentController, CLISubagentEvent};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
-use crate::ai::skills::{SkillDescriptor, SkillManager};
+use crate::ai::skills::SkillManager;
 use crate::offline_ui;
 use crate::search::slash_command_menu::fuzzy_match::SlashCommandFuzzyMatchResult;
 use crate::search::slash_command_menu::static_commands::{Availability, commands};
@@ -704,10 +705,7 @@ impl InlineItem {
         }
     }
 
-    pub(crate) fn from_saved_prompt(
-        saved_prompt: &crate::workflows::CloudWorkflow,
-        app: &AppContext,
-    ) -> Self {
+    pub(crate) fn from_saved_prompt(saved_prompt: &CloudWorkflow, app: &AppContext) -> Self {
         let appearance = Appearance::as_ref(app);
         Self {
             action: AcceptSlashCommandOrSavedPrompt::SavedPrompt {
@@ -747,7 +745,7 @@ impl InlineItem {
                 name: skill.name.clone(),
             },
             icon_path: Some(icon.into()),
-            name: format!("/{}", &skill.name),
+            name: format!("/{}", skill.name),
             description: Some(skill.description.clone()),
             font_family: appearance.monospace_font_family(),
             name_match_result: None,

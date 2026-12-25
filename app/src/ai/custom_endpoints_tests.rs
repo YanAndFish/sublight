@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use warpui::App;
 use ai::api_keys::{ApiKeys, CustomEndpoint, CustomEndpointSchema};
-use settings::Setting as _;
 use settings_value::SettingsValue as _;
 use warp_core::offline::{is_offline, override_offline};
-use warpui::{App, SingletonEntity as _};
 use warpui_extras::secure_storage;
 
 use super::*;
