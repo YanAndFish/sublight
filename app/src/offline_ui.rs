@@ -17,9 +17,7 @@ use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
 use crate::ai::llms::{LLMId, LLMPreferences};
-use crate::ai::native_harness::engine::{
-    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
-};
+use crate::ai::native_harness::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;

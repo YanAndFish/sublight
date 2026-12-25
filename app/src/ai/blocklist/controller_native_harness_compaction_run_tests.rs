@@ -2,7 +2,6 @@
 //! sends go to the in-process harness, which calls a scripted endpoint on loopback. Compaction
 //! requests are told apart by the compaction prompt that ends them.
 
-use std::io::Write as _;
 use std::sync::mpsc::{Sender, channel};
 
 use settings::Setting as _;
