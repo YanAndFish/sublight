@@ -70,8 +70,8 @@ pub fn get_cloud_mode_tips() -> Vec<CloudModeTip> {
             Some(brand::DOCS_URL),
         ),
         CloudModeTip::new(
-            "Add the `warp-agent` label to a Jira issue to start an Oz cloud agent on it.",
-            Some("https://docs.warp.dev/platform/integrations/jira"),
+            "Add the `warp-agent` label to a Jira issue to start a cloud agent on it.",
+            Some(brand::DOCS_URL),
         ),
         CloudModeTip::new(
             "Build agents that respond to CI failures and attempt automatic fixes.",

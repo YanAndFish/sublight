@@ -363,7 +363,7 @@ fn unavailable_on_server_error(
 ) -> Option<anyhow::Error> {
     is_http_status(err, 404).then(|| {
         anyhow::anyhow!(
-            "{subject} not available: this Warp server answered 404 Not Found, which usually \
+            "{subject} not available: this server answered 404 Not Found, which usually \
              means it predates `harness-support {command}` or has the feature turned off."
         )
     })

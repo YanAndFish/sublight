@@ -25,7 +25,7 @@ fn a_404_from_the_server_is_reported_as_the_command_being_unavailable() {
 
     assert_eq!(
         unavailable.to_string(),
-        "Media artifact links are not available: this Warp server answered 404 Not Found, which \
+        "Media artifact links are not available: this server answered 404 Not Found, which \
          usually means it predates `harness-support media-artifact-links` or has the feature \
          turned off."
     );

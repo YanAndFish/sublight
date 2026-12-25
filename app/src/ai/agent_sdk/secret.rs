@@ -745,7 +745,7 @@ fn make_secret_value_from_gql_type(
             ))
         }
         ManagedSecretType::Unknown => Err(anyhow::anyhow!(
-            "This secret's type isn't recognized by this version of the CLI, so its value can't be updated. Update Warp to manage this secret."
+            "This secret's type isn't recognized by this version of the CLI, so its value can't be updated. Update the app to manage this secret."
         )),
     }
 }
