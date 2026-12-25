@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use ai_types::AIConversationId;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use warp_core::brand::PRODUCT_NAME;
 
 use super::super::connection::AcpConnection;
-use crate::ai::agent::conversation::AIConversationId;
 
 const METHOD_SESSION_LIST: &str = "session/list";
 

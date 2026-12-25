@@ -12,11 +12,13 @@ use std::rc::Rc;
 use ai::api_keys::{
     ApiKeyManager, CustomEndpointDefinitions, CustomEndpointParams, CustomEndpointSchema,
 };
+use ai::llm_id::LLMId;
 use settings::Setting as _;
 use settings_value::SettingsValue as _;
 use uuid::Uuid;
 use warp_core::offline::override_offline;
 use warp_multi_agent_api::request::settings::custom_model_providers::CustomEndpointSchema as WireSchema;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::{App, SingletonEntity as _};
 use warpui_extras::secure_storage;
 
@@ -25,9 +27,8 @@ use crate::ai::agent::api::RequestParams;
 use crate::ai::blocklist::hooks::test_utils::{ControllerHarness, controller_harness};
 use crate::ai::custom_endpoints;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::ai::llms::LLMPreferences;
 use crate::ai::native_harness::engine::AgentEngine;
-use crate::auth::AuthStateProvider;
 use crate::settings::{AISettings, CustomEndpoints, init_and_register_user_preferences};
 use crate::workspaces::user_workspaces::{TeamlessScopeForTest, UserWorkspaces};
 

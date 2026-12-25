@@ -7,14 +7,14 @@
 //! attached context that the agent answering the pane takes. Deleting the text is therefore an edit
 //! while the block stays attached. Esc and Ctrl+C give up, whatever the input holds.
 
-use warp_core::features::FeatureFlag;
+use input_classifier::InputType;
 use warp_core::offline::is_offline;
+use warp_features::FeatureFlag;
 use warpui::{AppContext, EntityId, ModelHandle, SingletonEntity as _, ViewContext};
 
 use super::Input;
 use crate::ai::blocklist::{
-    BlocklistAIContextModel, BlocklistAIInputModel, InputConfig, InputType,
-    InputTypeAutoDetectionSource,
+    BlocklistAIContextModel, BlocklistAIInputModel, InputConfig, InputTypeAutoDetectionSource,
 };
 use crate::editor::Event as EditorEvent;
 use crate::offline_ui::agent_takes_text_only;

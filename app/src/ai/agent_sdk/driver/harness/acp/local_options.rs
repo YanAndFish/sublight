@@ -11,13 +11,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ai_types::AIConversationId;
 use futures::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use futures::stream::TryStreamExt as _;
 use parking_lot::Mutex;
 use serde_json::Value;
 use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for_pane};
 

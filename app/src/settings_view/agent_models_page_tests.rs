@@ -2,12 +2,12 @@ use ai::api_keys::{CustomEndpointDefinitions, CustomEndpointModel, CustomEndpoin
 use settings::Setting as _;
 use settings_value::SettingsValue as _;
 use warp_core::offline::override_offline;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::keymap::{BindingDescription, Context, DescriptionContext};
 use warpui::platform::WindowStyle;
 use warpui::{App, WindowId};
 
 use super::*;
-use crate::auth::AuthStateProvider;
 use crate::offline_ui;
 use crate::settings_view::custom_inference_modal::CustomEndpointModalAction;
 use crate::settings_view::keybindings::KeybindingChangedNotifier;

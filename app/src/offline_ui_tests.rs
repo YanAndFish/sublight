@@ -3,27 +3,25 @@ use std::path::Path;
 use std::rc::Rc;
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use ai::llm_id::LLMId;
+use ai_types::AIConversationId;
 use base64::Engine as _;
+use input_classifier::InputType;
 use settings::Setting as _;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::clipboard::{ClipboardContent, ImageData};
 use warpui::{App, ViewHandle};
 
 use super::test_util::{move_to_an_undrawn_window, open_in_agent_view, record_toasts};
 use super::*;
-use crate::ai::agent::conversation::{
-    AIConversation, AIConversationId, ConversationDriver, ConversationStatus,
-};
+use crate::ai::agent::conversation::{AIConversation, ConversationDriver, ConversationStatus};
 use crate::ai::agent::{AIAgentExchange, AIAgentExchangeId, AIAgentOutputStatus};
 use crate::ai::agent_sdk::driver::harness::acp::local::options::SessionOptions;
 use crate::ai::blocklist::agent_view::{AgentInputFooter, AgentMessageBar};
 use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle};
-use crate::ai::blocklist::{
-    BlocklistAIHistoryModel, InputConfig, InputType, PendingAttachment, PendingFile,
-};
+use crate::ai::blocklist::{BlocklistAIHistoryModel, InputConfig, PendingAttachment, PendingFile};
 use crate::ai::custom_endpoints;
-use crate::ai::llms::LLMId;
 use crate::editor::Event as EditorEvent;
 use crate::menu::MenuItemFields;
 use crate::settings::import::model::ImportedConfigModel;

@@ -5,8 +5,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use warp_features::FeatureFlag;
+
 use crate::channel::{OzConfig, WarpServerConfig};
-use crate::features::FeatureFlag;
 
 const OFFLINE_HTTP_URL: &str = "http://127.0.0.1:9";
 const OFFLINE_WS_URL: &str = "ws://127.0.0.1:9/graphql/v2";
@@ -164,8 +165,9 @@ pub mod test_override {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    use warp_features::{FeatureFlag, ForceDisableOverrideGuard};
+
     use super::DISABLED_FEATURES;
-    use crate::features::{FeatureFlag, ForceDisableOverrideGuard};
 
     thread_local! {
         static OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

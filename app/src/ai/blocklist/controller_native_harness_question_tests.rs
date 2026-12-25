@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use settings::Setting as _;
+use warp_terminal::model::ansi::{
+    CommandFinishedValue, CompletionMetadata, PrecmdValue, PromptMetadata,
+};
 
 use super::*;
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::settings::AISettings;
-use crate::terminal::model::ansi::{
-    CommandFinishedValue, CompletionMetadata, PrecmdValue, PromptMetadata,
-};
 use crate::terminal::model::block::Block;
 use crate::workspace::{ToastStack, ToastStackEvent};
 

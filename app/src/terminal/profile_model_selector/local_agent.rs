@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use warp_core::ui::icons::Icon;
 use warpui::{AppContext, SingletonEntity as _, ViewContext};
 
 use super::{
@@ -15,7 +16,6 @@ use crate::ai::agent_sdk::driver::harness::acp::local::options::{
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::menu::{MenuItem, MenuItemFields, MenuVariant};
 use crate::settings::{AISettings, AISettingsChangedEvent};
-use crate::ui_components::icons::Icon;
 
 /// The tallest the menu grows before it scrolls: an agent can offer a hundred models or more.
 const MENU_MAX_HEIGHT: f32 = 360.;

@@ -1,21 +1,20 @@
 //! Asking the agent about a block from the terminal: where the next prompt goes.
 
+use input_classifier::InputType;
 use settings::Setting as _;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
+use warp_terminal::model::BlockIndex;
 use warpui::platform::WindowStyle;
 use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::*;
 use crate::ai::agent::{AIAgentContext, AIAgentInput};
-use crate::ai::blocklist::{
-    BlocklistAIHistoryModel, InputConfig, InputType, InputTypeAutoDetectionSource,
-};
+use crate::ai::blocklist::{BlocklistAIHistoryModel, InputConfig, InputTypeAutoDetectionSource};
 use crate::ai_assistant::AskAIType;
 use crate::editor::EditorAction;
 use crate::settings::{InputBoxType, InputSettings};
 use crate::terminal::TerminalView;
-use crate::terminal::model::terminal_model::BlockIndex;
 use crate::terminal::session_settings::SessionSettings;
 use crate::terminal::view::AskAISource;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};

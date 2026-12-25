@@ -7,10 +7,12 @@ use ai::api_keys::{
 use settings::{Setting as _, ToggleableSetting as _};
 use strum::IntoEnumIterator as _;
 use url::Url;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::is_offline;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::color::internal_colors;
 use warp_errors::report_if_error;
+use warp_features::FeatureFlag;
 use warpui::elements::{
     Border, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Flex,
     MainAxisAlignment, MainAxisSize, ParentElement, Radius, Shrinkable, Text,
@@ -38,11 +40,8 @@ use super::settings_page::{
 use super::{SettingsAction, SettingsSection, ToggleState, flags};
 use crate::ai::custom_endpoints;
 use crate::ai::native_harness::engine::AgentEngine;
-use crate::appearance::Appearance;
 use crate::modal::{Modal, ModalEvent, ModalViewState};
 use crate::settings::{AISettings, AISettingsChangedEvent};
-use crate::ui_components::blended_colors;
-use crate::ui_components::icons::Icon;
 use crate::util::bindings::BindingGroup;
 use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
 use crate::view_components::{DismissibleToast, Dropdown, DropdownItem};
@@ -740,7 +739,7 @@ fn render_endpoint_row(
             font,
             CONTENT_FONT_SIZE,
         )
-        .with_color(blended_colors::text_sub(theme, theme.surface_1()))
+        .with_color(internal_colors::text_sub(theme, theme.surface_1()))
         .finish(),
     );
     if address.is_some_and(|url| url.scheme() == "http") {

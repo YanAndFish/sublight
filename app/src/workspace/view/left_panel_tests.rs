@@ -1,8 +1,8 @@
 use warp_core::offline::override_offline;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::App;
 
 use super::{ToolPanelAvailability, ToolPanelView};
-use crate::auth::AuthStateProvider;
 use crate::test_util::settings::initialize_settings_for_tests;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 

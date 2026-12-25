@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::{env, thread};
 
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
+use ai_types::EntrypointType;
 use settings::Setting as _;
 use tempfile::TempDir;
 use warp_core::offline::override_offline_on_all_threads;
@@ -26,8 +27,7 @@ use super::super::native_harness_custom_endpoint_tests::{logged_out_pane, select
 use super::*;
 use crate::ai::agent::conversation::{ConversationDriver, ConversationStatus};
 use crate::ai::agent::{
-    AIAgentOutputStatus, EntrypointType, FinishedAIAgentOutput, PassiveSuggestionTrigger,
-    RenderableAIError,
+    AIAgentOutputStatus, FinishedAIAgentOutput, PassiveSuggestionTrigger, RenderableAIError,
 };
 use crate::ai::agent_sdk::driver::harness::acp::local::LocalAgentLaunch;
 use crate::ai::agent_sdk::driver::harness::acp::local::link::{

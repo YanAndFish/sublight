@@ -3,16 +3,16 @@
 use settings::Setting as _;
 use warp_core::command::ExitCode;
 use warp_core::offline::override_offline;
+use warp_terminal::model::BlockId;
+use warp_terminal::model::ansi::{
+    CommandFinishedValue, CompletionMetadata, Handler as _, PrecmdValue, PromptMetadata,
+};
 use warpui::{App, SingletonEntity as _, View as _, ViewHandle};
 
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::offline_ui::test_util::move_to_an_undrawn_window;
 use crate::settings::AISettings;
 use crate::terminal::TerminalView;
-use crate::terminal::model::ansi::{
-    CommandFinishedValue, CompletionMetadata, Handler as _, PrecmdValue, PromptMetadata,
-};
-use crate::terminal::model::block::BlockId;
 use crate::terminal::view::init::{
     SELECT_PREVIOUS_BLOCK_ACTION_NAME, init as init_terminal_bindings,
 };

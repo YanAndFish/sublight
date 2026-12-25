@@ -1,6 +1,7 @@
 use std::iter;
 use std::sync::{Arc, Mutex};
 
+use ai::llm_id::LLMId;
 use api::request::input::Type as InputType;
 use api::request::input::user_inputs::user_input::Input as UserInputKind;
 use api::request::settings::custom_model_providers::{
@@ -11,6 +12,7 @@ use api::response_event::{StreamFinished, Type as EventType};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::executor::block_on;
+use secret_redaction::set_user_and_enterprise_secret_regexes;
 use warp_core::channel::ChannelState;
 use warp_core::offline::override_offline;
 
@@ -18,12 +20,10 @@ use super::*;
 use crate::ai::agent::api::{RequestParams, generate_multi_agent_output};
 use crate::ai::agent::{AIAgentContext, AIAgentInput, UserQueryMode};
 use crate::ai::block_context::BlockContext;
-use crate::ai::llms::LLMId;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
 use crate::settings::CustomSecretRegex;
 use crate::settings::offline_secret_redaction::default_custom_secret_regex_list;
-use crate::terminal::model::set_user_and_enterprise_secret_regexes;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;
 
 const SELECTED_KEY: &str = "sk-fake-selected-endpoint-key";

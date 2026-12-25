@@ -124,7 +124,7 @@ fn finds_server_subcommands_behind_global_options_urls_and_help() {
 
 #[test]
 fn offline_clap_command_rejects_server_subcommands_and_parses_local_commands() {
-    warp_core::features::mark_initialized();
+    warp_features::mark_initialized();
     let _guard = warp_core::offline::override_offline(true);
 
     let command = Args::clap_command();
@@ -213,7 +213,7 @@ fn offline_clap_command_rejects_server_subcommands_and_parses_local_commands() {
 
 #[test]
 fn offline_completions_omit_server_subcommands_and_upstream_copy() {
-    warp_core::features::mark_initialized();
+    warp_features::mark_initialized();
     let _guard = warp_core::offline::override_offline(true);
 
     for shell in [Shell::Zsh, Shell::Bash, Shell::Fish] {

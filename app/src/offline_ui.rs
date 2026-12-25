@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 
 use ai::api_keys::{ApiKeyManager, CustomEndpointSchema};
+use ai::llm_id::LLMId;
+use cloud_object_models::{ActionPermission, AskUserQuestionPermission};
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
@@ -13,10 +15,8 @@ use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToo
 use crate::ai::blocklist::{
     BlocklistAIContextEvent, BlocklistAIContextModel, BlocklistAIHistoryModel,
 };
-use crate::ai::execution_profiles::{
-    ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
-};
-use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::ai::execution_profiles::ExecutionProfileId;
+use crate::ai::llms::LLMPreferences;
 use crate::ai::native_harness::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;

@@ -4,17 +4,16 @@
 
 use std::collections::HashMap;
 
+use ai::agent::action_result::{AIAgentActionResultType, TransferShellCommandControlToUserResult};
+use ai_types::AIConversationId;
 use itertools::Itertools as _;
 use warp_core::offline::is_offline;
 use warp_multi_agent_api::message::Message as MessageKind;
 use warpui::{AppContext, ModelContext, SingletonEntity as _};
 
 use super::{BlocklistAIController, RequestInput};
-use crate::ai::agent::conversation::{AIConversation, AIConversationId};
-use crate::ai::agent::{
-    AIAgentActionResultType, AIAgentContext, AIAgentInput, CancellationReason, RenderableAIError,
-    TransferShellCommandControlToUserResult,
-};
+use crate::ai::agent::conversation::AIConversation;
+use crate::ai::agent::{AIAgentContext, AIAgentInput, CancellationReason, RenderableAIError};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::native_harness::engine::{AgentEngine, engine_for};
 

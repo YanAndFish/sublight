@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ai_types::AIConversationId;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -19,7 +20,7 @@ use super::response_stream::ResponseStreamId;
 use super::{
     BlocklistAIController, BlocklistAIControllerEvent, SessionContext, active_base_model_id,
 };
-use crate::ai::agent::conversation::{AIConversationId, ConversationStatus};
+use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::agent::{
     AIAgentAttachment, CancellationReason, ChatGPTSubscriptionErrorAction,
     ChatGPTSubscriptionErrorActionKind, RenderableAIError,
@@ -81,7 +82,7 @@ pub(super) struct LocalAgentState {
     pub(super) launch: Option<LocalAgentLaunch>,
     /// The MCP servers handed to the agent that runs in place of the installed one.
     #[cfg(test)]
-    mcp: HashMap<String, crate::ai::mcp::JSONMCPServer>,
+    mcp: HashMap<String, cloud_object_models::JSONMCPServer>,
 }
 
 /// The conversation whose turns the pane's local agent runs. It outlives a session that fails or

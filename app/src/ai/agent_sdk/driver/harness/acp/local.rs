@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use ai_types::AIConversationId;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -63,7 +64,6 @@ use super::turn_driver::{
     TurnState, TurnTelemetry, cancel_deadline,
 };
 use crate::ai::agent::CancellationReason;
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_sdk::driver::HarnessSetupStage;
 use crate::ai::agent_sdk::driver::harness::ResolvedMCPServers;
 use crate::ai::agent_sdk::setup_observability::AcpActionEvent;
@@ -573,6 +573,7 @@ fn run_session(
                 let notice = SessionUpdate::AgentMessageChunk {
                     content: ContentBlock::Text { text: notice },
                     message_id: Some(ATTACH_NOTICE_MESSAGE_ID.to_owned()),
+                    meta: Value::Null,
                 };
                 for event in mapper.map_update(notice) {
                     if let TurnEvent::Actions(actions) = event {
@@ -1329,6 +1330,7 @@ async fn handshake(
         plan,
         launch.cwd.display().to_string(),
         mcp_servers,
+        None,
         clock,
     )
     .await?;

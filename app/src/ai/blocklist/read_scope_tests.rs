@@ -3,10 +3,10 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::{iter, slice};
 
+use ai::paths::host_native_absolute_path;
 use tempfile::TempDir;
 
 use super::{needs_approval, placed, roots};
-use crate::ai::paths::host_native_absolute_path;
 
 /// A home directory holding a project and a credentials directory, next to a directory outside
 /// the home directory:

@@ -1,24 +1,23 @@
 //! The "Use Agent" footer offline: where the harness answers, it gives back a command the harness
 //! monitored and the user took over, and offers the agent for a command the user started.
 
+use ai_types::{AIAgentActionId, TaskId};
 use settings::Setting as _;
-use warp_core::features::FeatureFlag;
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
+use warp_terminal::model::ansi::{
+    BootstrappedValue, CommandFinishedValue, CompletionMetadata, Handler as _, InitShellValue,
+    PrecmdValue, PromptMetadata,
+};
 use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
 
 use super::offers_use_agent_footer;
-use crate::ai::agent::AIAgentActionId;
 use crate::ai::agent::conversation::{AIConversation, ConversationDriver};
-use crate::ai::agent::task::TaskId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::block::cli_controller::UserTakeOverReason;
 use crate::ai::native_harness::engine::AgentEngine;
 use crate::settings::AISettings;
 use crate::terminal::TerminalView;
-use crate::terminal::model::ansi::{
-    BootstrappedValue, CommandFinishedValue, CompletionMetadata, Handler as _, InitShellValue,
-    PrecmdValue, PromptMetadata,
-};
 use crate::terminal::view::TerminalAction;
 use crate::terminal::view::use_agent_footer::UseAgentToolbar;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};

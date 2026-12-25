@@ -2,8 +2,9 @@
 //! gives a command the user took over back to the agent, the command ending in the user's hands
 //! after the subagent handed it over, and the prompts typed while the agent watches the command.
 
+use warp_terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
+
 use super::*;
-use crate::terminal::model::ansi::{BootstrappedValue, Handler as _, InitShellValue};
 use crate::terminal::view::queued_prompts_panel::{
     QueuedPromptsPanelAction, queue_row_position_id,
 };

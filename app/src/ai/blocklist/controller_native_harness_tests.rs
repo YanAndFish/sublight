@@ -17,6 +17,16 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ai::agent::action::{
+    AIAgentActionType, AskUserQuestionItem, AskUserQuestionType, FileEdit, ReadFilesRequest,
+    ShellCommandDelay,
+};
+use ai::agent::action_result::{
+    AIAgentActionResultType, AnyFileContent, AskUserQuestionAnswerItem, AskUserQuestionResult,
+    FileContext, FileGlobV2Result, GrepFileMatch, GrepLineMatch, GrepResult, ReadFilesResult,
+    ReadShellCommandOutputResult, RequestCommandOutputResult, RequestFileEditsResult,
+};
+use ai::agent::convert::ConvertToAPITypeError;
 use ai::agent::{AskUserQuestionAction, AskUserQuestionEffect, AskUserQuestionSession};
 use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::diff_validation::{
@@ -24,19 +34,26 @@ use ai::diff_validation::{
 };
 use ai::hooks::test_util::{test_binding, test_source_id};
 use ai::hooks::{HookBoundary, HookPayload};
+use ai::llm_id::LLMId;
 use ai::project_context::model::ProjectContextModel;
 use ai::skills::SkillPathOrigin;
+use ai_types::{AIAgentActionId, AIConversationId, TaskId};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{Local, Utc};
+use cloud_object_models::ActionPermission;
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use instant::Instant;
 use parking_lot::FairMutex;
+use persistence::model::{
+    AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
+};
 use prost::Message as _;
 use prost_types::FieldMask;
 use warp_core::command::ExitCode;
 use warp_core::offline::{override_offline, override_offline_on_all_threads};
+use warp_features::FeatureFlag;
 use warp_files::FileModel;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
@@ -52,23 +69,20 @@ use warp_multi_agent_api::request::input::tool_call_result::Result as SentResult
 use warp_multi_agent_api::request::input::user_inputs::user_input::Input as SentInput;
 use warp_multi_agent_api::response_event::{self, StreamFinished, StreamInit, stream_finished};
 use warp_multi_agent_api::{ClientAction, ResponseEvent};
+use warp_server_auth::auth_state::AuthState;
+use warp_terminal::model::{BlockId, BlockIndex};
+use warp_terminal::shell::ShellType;
 use warpui::r#async::Timer;
 use warpui::{App, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::native_harness_custom_endpoint_tests::{logged_out_pane, select_model};
 use crate::GlobalResourceHandlesProvider;
-use crate::ai::agent::api::{ConvertToAPITypeError, generate_multi_agent_output};
-use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
-use crate::ai::agent::task::TaskId;
+use crate::ai::agent::api::generate_multi_agent_output;
+use crate::ai::agent::conversation::{AIConversation, ConversationStatus};
 use crate::ai::agent::{
-    AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType,
-    AIAgentContext, AIAgentInput, AIAgentOutputStatus, AIIdentifiers, AnyFileContent,
-    AskUserQuestionAnswerItem, AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType,
-    CancellationReason, FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput,
-    GrepFileMatch, GrepLineMatch, GrepResult, ImageContext, PassiveSuggestionTrigger,
-    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RenderableAIError,
-    RequestCommandOutputResult, RequestFileEditsResult, RunningCommand, ShellCommandDelay,
-    UserQueryMode,
+    AIAgentActionResult, AIAgentContext, AIAgentInput, AIAgentOutputStatus, AIIdentifiers,
+    CancellationReason, FinishedAIAgentOutput, ImageContext, PassiveSuggestionTrigger,
+    RenderableAIError, RunningCommand, UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
@@ -82,24 +96,16 @@ use crate::ai::blocklist::{
     ResponseStreamId, SessionContext, ShellCommandExecutor, ShellCommandExecutorEvent, apply_edits,
 };
 use crate::ai::custom_endpoints;
-use crate::ai::execution_profiles::ActionPermission;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::llms::LLMId;
-use crate::auth::auth_state::AuthState;
-use crate::features::FeatureFlag;
 use crate::persistence::ModelEvent;
-use crate::persistence::model::{
-    AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
-};
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::event::BlockMetadataReceivedEvent;
-use crate::terminal::model::block::{BlockId, BlockMetadata};
+use crate::terminal::model::block::BlockMetadata;
 use crate::terminal::model::session::command_executor::LocalCommandExecutor;
 use crate::terminal::model::session::{SessionInfo, Sessions};
-use crate::terminal::model::terminal_model::{BlockIndex, TerminalModel};
+use crate::terminal::model::terminal_model::TerminalModel;
 use crate::terminal::model_events::ModelEvent as TerminalModelEvent;
-use crate::terminal::shell::ShellType;
 use crate::vim_registers::VimRegisters;
 use crate::workspace::ToastStack;
 use crate::workspaces::user_workspaces::TeamlessScopeForTest;

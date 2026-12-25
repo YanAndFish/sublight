@@ -7,8 +7,13 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::{io, iter};
 
+use ai::agent::FileLocations;
+use ai::paths::{host_native_absolute_path, join_paths};
+use ai_types::AIConversationId;
+use cloud_object_models::ActionPermission;
 use repo_metadata::repositories::DetectedRepositories;
 use warp_core::offline::is_offline;
+use warp_terminal::shell::ShellLaunchData;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::{AppContext, EntityId, ModelHandle, SingletonEntity as _};
 
@@ -16,11 +21,6 @@ use super::{
     BlocklistAIPermissions, FileReadPermission, FileReadPermissionAllowedReason,
     FileReadPermissionDeniedReason,
 };
-use crate::ai::agent::FileLocations;
-use crate::ai::agent::conversation::AIConversationId;
-use crate::ai::execution_profiles::ActionPermission;
-use crate::ai::paths::{host_native_absolute_path, join_paths};
-use crate::terminal::ShellLaunchData;
 use crate::terminal::model::session::SessionType;
 use crate::terminal::model::session::active_session::ActiveSession;
 use crate::workspaces::user_workspaces::TeamScope;

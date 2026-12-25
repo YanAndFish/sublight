@@ -1,15 +1,15 @@
 //! The model the harness calls for the subagent that looks after a running command.
 
+use ai_types::AIConversationId;
+use cloud_objects::ids::ServerId;
 use warp_core::offline::is_offline;
 use warpui::{AppContext, EntityId, SingletonEntity as _};
 
 use super::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::llms::{LLMInfo, LLMPreferences};
 use crate::offline_ui;
-use crate::server::ids::ServerId;
 use crate::workspaces::user_workspaces::TeamScope;
 
 impl LLMPreferences {
