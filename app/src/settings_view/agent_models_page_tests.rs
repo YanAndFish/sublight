@@ -1,5 +1,4 @@
 use ai::api_keys::{CustomEndpointDefinitions, CustomEndpointModel, CustomEndpointSchema};
-use settings::Setting as _;
 use settings_value::SettingsValue as _;
 use warp_core::offline::override_offline;
 use warp_server_auth::auth_state::AuthStateProvider;

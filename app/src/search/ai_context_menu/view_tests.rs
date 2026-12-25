@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use settings::Setting as _;
 use warp_core::offline::override_offline;
 use warpui::App;
 use warpui::platform::WindowStyle;

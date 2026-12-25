@@ -17,7 +17,6 @@ use api::request::settings::custom_model_providers::CustomEndpointSchema;
 use api::response_event::stream_finished::chat_gpt_subscription_error::action::Kind as ActionKind;
 use api::response_event::stream_finished::{ChatGptSubscriptionError, Reason};
 use bytes::Bytes;
-use futures::StreamExt as _;
 use futures::executor::block_on;
 use futures::task::noop_waker_ref;
 use serde_json::{Value, json};

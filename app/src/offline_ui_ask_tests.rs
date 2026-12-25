@@ -6,7 +6,7 @@ use warp_core::offline::override_offline;
 use warp_features::FeatureFlag;
 use warp_terminal::model::BlockIndex;
 use warpui::platform::WindowStyle;
-use warpui::{App, SingletonEntity as _, TypedActionView as _, ViewHandle};
+use warpui::{App, TypedActionView as _, ViewHandle};
 
 use super::*;
 use crate::ai::agent::{AIAgentContext, AIAgentInput};

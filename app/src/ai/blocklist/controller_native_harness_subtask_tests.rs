@@ -10,7 +10,6 @@ use std::mem::discriminant;
 use std::sync::mpsc::{Sender, channel};
 
 use ai::agent::action_result::TransferShellCommandControlToUserResult;
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use cloud_object_models::WriteToPtyPermission;
 use warp_core::channel::ChannelState;

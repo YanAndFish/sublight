@@ -9,7 +9,6 @@ use api::request::settings::custom_model_providers::{
 };
 use api::response_event::stream_finished::Reason;
 use api::response_event::{StreamFinished, Type as EventType};
-use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use secret_redaction::set_user_and_enterprise_secret_regexes;
