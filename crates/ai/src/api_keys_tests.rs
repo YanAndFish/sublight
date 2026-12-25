@@ -610,8 +610,8 @@ fn a_context_window_edited_by_hand_reads_as_a_count_or_as_unset_and_keeps_the_en
         entry["models"][0]["context_window"] = stored_window.clone();
         let stored = serde_json::json!({ "endpoint": entry });
 
-        let definitions =
-            CustomEndpointDefinitions::from_file_value(&stored).expect("an object of entries loads");
+        let definitions = CustomEndpointDefinitions::from_file_value(&stored)
+            .expect("an object of entries loads");
 
         let windows: Vec<_> = definitions
             .definitions()
