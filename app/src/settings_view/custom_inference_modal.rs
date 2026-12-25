@@ -3,6 +3,7 @@ use ::ai::api_keys::{
     custom_endpoint_allows_empty_key, custom_endpoint_is_usable, validate_custom_endpoint_key,
     validate_custom_endpoint_url,
 };
+use ::ai::token_count::parse_token_count;
 use sublight_harness::endpoint::DEFAULT_CONTEXT_WINDOW_TOKENS;
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
@@ -19,7 +20,6 @@ use warpui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
 };
 
-use crate::ai::native_harness::context_window::parse_token_count;
 use crate::appearance::{Appearance, AppearanceEvent};
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,

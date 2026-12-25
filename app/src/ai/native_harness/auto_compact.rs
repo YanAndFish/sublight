@@ -1,13 +1,14 @@
 //! `/auto-compact`: a token count, kept in a global setting, at which the harness compacts a
 //! conversation before 90% of the model's context window is reached.
 
+use ai::token_count::parse_token_count;
+use anyhow::Context as _;
 use settings::macros::maybe_define_setting;
 use settings::{Setting as _, SupportedPlatforms, SyncToCloud};
 use thousands::Separable as _;
-use warp_errors::report_if_error;
-use warpui::{SingletonEntity as _, View, ViewContext};
+use warpui::{ModelContext, SingletonEntity as _, View, ViewContext};
 
-use super::context_window::{auto_compact_tokens, parse_token_count};
+use super::context_window::auto_compact_tokens;
 use crate::search::slash_command_menu::StaticCommand;
 use crate::search::slash_command_menu::static_commands::{
     Argument, Availability, SlashCommandKind, SlashCommandSurfaces,
@@ -63,9 +64,40 @@ impl Request {
     }
 }
 
+/// Saves `tokens` as the count, or removes the count. Leaves the count as it is when the settings
+/// file does not take the change, which [`settings::Setting::set_value`] would not say.
+fn save(
+    settings: &mut AISettings,
+    tokens: Option<u32>,
+    ctx: &mut ModelContext<AISettings>,
+) -> anyhow::Result<()> {
+    const NOT_WRITTEN: &str = "the settings file could not be written";
+    let preferences = AutoCompactTokens::preferences_for_setting(ctx);
+    let key = if preferences.is_settings_file() {
+        AutoCompactTokens::toml_key()
+    } else {
+        AutoCompactTokens::storage_key()
+    };
+    let hierarchy = AutoCompactTokens::hierarchy();
+    anyhow::ensure!(
+        !preferences.is_write_inhibited(key, hierarchy),
+        "the settings file has an error to fix first"
+    );
+    let Some(tokens) = tokens else {
+        return settings
+            .auto_compact_tokens
+            .clear_value(ctx)
+            .context(NOT_WRITTEN);
+    };
+    preferences
+        .write_value_with_hierarchy(key, tokens.to_string(), hierarchy, None)
+        .context(NOT_WRITTEN)?;
+    settings.auto_compact_tokens.set_value(Some(tokens), ctx)
+}
+
 /// Runs [`AUTO_COMPACT`] with `argument`, and says in a toast when conversations are compacted from
-/// now on, or, for an argument it does not take, which arguments it takes. Returns whether it took
-/// the argument.
+/// now on, or why the count stays as it is: `argument` is not one it takes, or could not be saved.
+/// Returns whether it did what `argument` asks.
 pub(crate) fn run<V: View>(argument: Option<&str>, ctx: &mut ViewContext<V>) -> bool {
     let argument = argument.unwrap_or_default().trim();
     let Some(request) = Request::parse(argument) else {
@@ -78,13 +110,19 @@ pub(crate) fn run<V: View>(argument: Option<&str>, ctx: &mut ViewContext<V>) -> 
         );
         return false;
     };
-    AISettings::handle(ctx).update(ctx, |settings, ctx| match request {
-        Request::Report => {}
-        Request::Set(tokens) => {
-            report_if_error!(settings.auto_compact_tokens.set_value(Some(tokens), ctx));
-        }
-        Request::Clear => report_if_error!(settings.auto_compact_tokens.clear_value(ctx)),
+    let saved = AISettings::handle(ctx).update(ctx, |settings, ctx| match request {
+        Request::Report => Ok(()),
+        Request::Set(tokens) => save(settings, Some(tokens), ctx),
+        Request::Clear => save(settings, None, ctx),
     });
+    if let Err(error) = saved {
+        log::warn!("Could not save the auto-compact token count: {error:#}");
+        show(
+            DismissibleToast::error(format!("Could not save the token count: {error}.")),
+            ctx,
+        );
+        return false;
+    }
     show(
         DismissibleToast::default(describe(auto_compact_tokens(ctx))),
         ctx,

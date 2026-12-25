@@ -574,6 +574,10 @@ impl super::UserPreferences for TomlBackedUserPreferences {
         self.write_inhibited_keys.borrow_mut().insert(compound);
     }
 
+    fn is_write_inhibited(&self, key: &str, hierarchy: Option<&str>) -> bool {
+        self.write_inhibited.get() || self.is_key_write_inhibited(key, hierarchy)
+    }
+
     fn clear_all_write_inhibitions(&self) {
         self.write_inhibited_keys.borrow_mut().clear();
     }

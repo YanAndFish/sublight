@@ -40,7 +40,8 @@ use crate::workspaces::user_workspaces::{
     TeamContext, TeamContextResolver, UserWorkspaces, UserWorkspacesEvent,
 };
 
-/// Event emitted when the set of active slash commands changes.
+/// Event emitted when the set of active slash commands, or what the pane offers of it, may have
+/// changed.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdatedActiveCommands;
 
@@ -69,7 +70,6 @@ pub struct CommonCommandGates {
     is_cloud_handoff_enabled: bool,
     has_default_host: bool,
     is_cli_agent_input: bool,
-    hidden_in_pane: Vec<&'static str>,
 }
 
 /// Subscribe a concrete surface data source to dependencies that affect both GUI and TUI command
@@ -102,9 +102,11 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
             AISettingsChangedEvent::IsAnyAIEnabled { .. }
                 | AISettingsChangedEvent::ShouldForceDisableCloudHandoff { .. }
                 | AISettingsChangedEvent::AIAutoDetectionEnabled { .. }
-                | AISettingsChangedEvent::AgentEngine { .. }
         ) {
             recompute_active_commands(me, ctx);
+        }
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            ctx.emit(UpdatedActiveCommands);
         }
     });
     ctx.subscribe_to_model(&PrivacySettings::handle(ctx), move |me, _, event, ctx| {
@@ -148,6 +150,7 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
                     | BlocklistAIHistoryEvent::ClearedActiveConversation { .. }
             ) {
                 recompute_active_commands(me, ctx);
+                ctx.emit(UpdatedActiveCommands);
             }
         },
     );
@@ -228,12 +231,30 @@ pub trait SlashCommandDataSource {
         self.state().active_commands_by_id.iter()
     }
 
+    /// Whether the pane itself offers `command`. What decides this changes without an event, so it
+    /// is asked wherever a command is listed or run instead of being kept in the active commands.
+    fn pane_offers(&self, command: &StaticCommand, ctx: &AppContext) -> bool {
+        !offline_ui::hides_slash_command_in_pane(command.name, self.terminal_view_id(), ctx)
+    }
+
+    /// The active commands that the pane offers.
+    fn offered_commands(
+        &self,
+        ctx: &AppContext,
+    ) -> impl Iterator<Item = (&SlashCommandId, &StaticCommand)> {
+        self.active_commands()
+            .filter(move |(_, command)| self.pane_offers(command, ctx))
+    }
+
     /// Classifies slash command input consistently across GUI and TUI surfaces.
     fn parse_input(&self, buffer: &str, ctx: &AppContext) -> ParsedSlashCommandInput {
         if !buffer.starts_with('/') {
             return ParsedSlashCommandInput::None;
         }
-        if let Some(detected) = self.parse_slash_command(buffer) {
+        if let Some(detected) = self
+            .parse_slash_command(buffer)
+            .filter(|detected| self.pane_offers(&detected.command, ctx))
+        {
             return ParsedSlashCommandInput::SlashCommand(detected);
         }
         if let Some(detected) = self.parse_skill_command(buffer, ctx) {
@@ -432,9 +453,6 @@ pub trait SlashCommandDataSource {
         if command.name == commands::HOST.name && !gates.has_default_host {
             return false;
         }
-        if gates.hidden_in_pane.contains(&command.name) {
-            return false;
-        }
         // When CLI agent input is open, restrict to the explicit allowlist.
         if gates.is_cli_agent_input && !CLI_AGENT_INPUT_ALLOWED_COMMANDS.contains(&command.name) {
             return false;
@@ -458,7 +476,6 @@ pub trait SlashCommandDataSource {
             is_cloud_handoff_enabled: ai_settings.is_cloud_handoff_enabled(ctx),
             has_default_host,
             is_cli_agent_input: self.is_cli_agent_input_open(ctx),
-            hidden_in_pane: offline_ui::slash_commands_hidden_in_pane(self.terminal_view_id(), ctx),
         }
     }
 
@@ -492,7 +509,7 @@ pub trait SlashCommandDataSource {
     /// compact layout left unset; the caller applies any surface-specific presentation.
     fn match_active_commands(&self, query_text: &str, app: &AppContext) -> Vec<InlineItem> {
         let mut results = Vec::new();
-        for (id, command) in &self.state().active_commands_by_id {
+        for (id, command) in self.offered_commands(app) {
             let Some(fuzzy_result) = SlashCommandFuzzyMatchResult::try_match(
                 query_text,
                 command.name,
@@ -605,7 +622,7 @@ pub trait SlashCommandDataSource {
         let mut results = vec![];
 
         for (active_command_id, active_command) in self
-            .active_commands()
+            .offered_commands(app)
             .sorted_by_key(|(_, command)| std::cmp::Reverse(&command.name))
         {
             if prioritized_commands

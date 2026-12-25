@@ -292,3 +292,39 @@ fn reading_the_settings_file_keeps_the_key_of_an_entry_taken_out_by_hand() {
         assert_eq!(keychain.endpoint_keys().len(), 2);
     });
 }
+
+/// A hand-edited window in the shorthand the endpoint form takes, or one that is no count at all,
+/// is no reason to lose the endpoint and its key.
+#[test]
+fn an_endpoint_with_a_mistyped_context_window_keeps_its_key_when_another_endpoint_is_added() {
+    for (stored_window, read_window) in [("400k", Some(400_000)), ("lots", None)] {
+        App::test((), |mut app| async move {
+            let _offline = override_offline(true);
+            let keychain =
+                MemoryKeychain::with_endpoint_keys(&[("endpoint-edited", "sk-fake-edited-key")]);
+            start_app(&mut app, keychain.clone());
+            let mut edited = stored_entry(PUBLIC_URL, "config-edited");
+            edited["models"][0]["context_window"] = stored_window.into();
+            load_stored_endpoints(&mut app, serde_json::json!({ "endpoint-edited": edited }));
+
+            app.update(|ctx| add(endpoint_params(PUBLIC_URL, "sk-fake-added-key"), ctx))
+                .expect("the endpoint is added");
+
+            assert_eq!(
+                keychain
+                    .endpoint_keys()
+                    .get("endpoint-edited")
+                    .map(String::as_str),
+                Some("sk-fake-edited-key")
+            );
+            app.read(|ctx| {
+                let id = CustomEndpointId::parse("endpoint-edited").expect("a valid id");
+                let endpoint = AISettings::as_ref(ctx)
+                    .custom_endpoints
+                    .get(&id)
+                    .expect("the endpoint is still in the settings");
+                assert_eq!(endpoint.models[0].context_window, read_window);
+            });
+        });
+    }
+}

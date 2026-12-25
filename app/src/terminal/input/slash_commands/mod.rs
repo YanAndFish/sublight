@@ -1421,7 +1421,7 @@ impl Input {
         }
 
         // If no menu but slash command detected in buffer, execute with cmd_or_ctrl_enter=true
-        match self.slash_command_model.as_ref(ctx).state() {
+        match self.slash_command_model.as_ref(ctx).current_command(ctx) {
             SlashCommandEntryState::SlashCommand(detected_command) => {
                 let command = detected_command.command.clone();
                 let argument = detected_command.argument.clone();
@@ -1520,7 +1520,7 @@ impl Input {
             return true;
         }
 
-        match self.slash_command_model.as_ref(ctx).state() {
+        match self.slash_command_model.as_ref(ctx).current_command(ctx) {
             SlashCommandEntryState::SlashCommand(detected_command) => {
                 let command = detected_command.command.clone();
                 let argument = detected_command.argument.clone();
