@@ -29,6 +29,8 @@ pub const SERVER_SUBCOMMANDS: &[&str] = &[
     "artifact",
     "api-key",
     "runner",
+    // Publishes commits to GitHub with a token that only Warp's hosted runs are given.
+    "publish-verified-commit",
 ];
 
 /// Exits like clap does for an unknown subcommand when `args` invokes a server subcommand, either

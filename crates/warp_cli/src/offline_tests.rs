@@ -53,6 +53,33 @@ fn customized_command_removes_server_subcommands() {
     assert!(command.find_subcommand("ripgrep-search").is_some());
 }
 
+/// Subcommands an offline build keeps. One that upstream adds fails the test below until it is
+/// listed here or in `SERVER_SUBCOMMANDS`.
+const LOCAL_SUBCOMMANDS: &[&str] = &[
+    "acp-bridge",
+    "completions",
+    "computer-use-mcp",
+    "dump-debug-info",
+    "dump-settings-schema",
+    "minidump-server",
+    "print-telemetry-events",
+    "remote-server-daemon",
+    "remote-server-proxy",
+    "ripgrep-search",
+    "terminal-server",
+];
+
+#[test]
+fn every_subcommand_left_in_the_customized_command_is_known_to_be_local() {
+    let command = customize_command(<Args as CommandFactory>::command());
+    let mut remaining: Vec<_> = command
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    remaining.sort_unstable();
+    assert_eq!(remaining, LOCAL_SUBCOMMANDS);
+}
+
 fn args(tokens: &[&str]) -> Vec<String> {
     std::iter::once("sublight")
         .chain(tokens.iter().copied())
