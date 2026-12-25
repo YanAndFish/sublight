@@ -743,7 +743,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 
 ### 2026-12-25：同步到 `8eaa8d44`
 
-状态：**本地完成**。PR 的 CI 还没跑。
+状态：**本地完成**。CI 的 macOS 任务没有跑成，原因见下。
 
 - 目标的选法：上游的公开仓库从 2026 年 6 月起不再推送发布标签。最新发布版 `v0.2026.12.16.08.18` 是从上游更新日志查到的，按版本号里的切出时间对到 `master` 上的 `8eaa8d44`（2026-12-16 02:35 UTC）。发布分支上的 cherry-pick 在公开仓库里看不到，所以这个对应是推断。
 - 规模：上游 80 个提交、2,069 个文件。大头是两个提交：`82e414a9` 删掉跨 crate 的便利重导出（1,851 个文件，只动导入），`46ce2b20` 把 Rust 工具链从 1.94.0 升到 1.100.1。
@@ -754,13 +754,18 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
   - 1.100.1 新报的 6 处未使用的 trait 导入删掉。
   - 上游给 ACP 的 `open_session` 加了 `meta` 参数、给 `SessionUpdate::AgentMessageChunk` 加了 `meta` 字段。本地代理这边传 `None` 和 `Value::Null`，发给代理的请求不变。
   - `slash_command_model_tests.rs` 里两个测试按哈希表顺序取第一条命令，取到 `/auto-compact` 时失败（250 次里 9 次）。这个问题在合并前的 `main` 上就有。改成从当前面板会提供的命令里取，之后 250 次都过。
+- 合入前的对抗式审查（2026-12-25，两个模型各自独立审，发现要用实际运行证明）：第一轮确认两个问题，都是上游的改动绕过了分叉的离线切断，已修复并用重新构建的二进制复核。
+  - 上游新增了隐藏子命令 `publish-verified-commit`，它用上游托管运行才有的令牌请求 `api.github.com`。离线构建原本还接受它、显示它的帮助、把它列进 shell 补全。现在它在 `SERVER_SUBCOMMANDS` 里，和其他依赖上游服务的子命令一样报 "unrecognized subcommand"。`crates/warp_cli/src/offline_tests.rs` 新增一个测试，固定离线构建保留的子命令清单，上游以后新增的顶层子命令在归类前通不过它。
+  - 上游把 `computer_use_mcp` 加进了应用的默认特性，隐藏子命令 `computer-use-mcp` 因此能启动，对外提供鼠标、键盘和屏幕工具。合并前它拒绝启动。现在 `FeatureFlag::ComputerUseMcp` 在 `DISABLED_FEATURES` 里，子命令恢复为拒绝启动。
+  - 第二轮只审这两处修复，两个模型都没有发现代码问题。其中一个往命令行里加了一个未归类的隐藏子命令，新测试随即失败；两个都确认了非离线路径不受影响，`warp-tui-oss` 同样拒绝这两个子命令。
 - 校验（本机 macOS arm64，提交 `551cc1a03`）：`check_branding`、`format --check`、`check_no_inline_test_modules`、`audit_ai_gates --check`、ShellCheck、clang-format、`check_license_config_sync`、`cargo deny`（licenses、bans、sources）、`cargo metadata --locked`、CI 那套 Clippy（`warp`、`sublight_harness`、`ai`、`warp_core`，`-D warnings`）、`cargo build --bin sublight`、文档测试通过。全量单元测试 15,473 个，12 个失败，都在"测试基线"清单内。`check_egress` 跑 debug 版 60 秒通过：应用启动并起了 shell，没有回环之外的连接，日志里没有请求打到 `127.0.0.1:9`。
+- 审查修复之后的校验（提交 `989bf514f`）：CI 那套 Clippy 通过；全量单元测试 15,475 个，12 个失败，都在"测试基线"清单内；重新构建的二进制上，`publish-verified-commit` 和 `help publish-verified-commit` 以退出码 2 被拒绝，zsh、bash、fish 的补全里都没有它，`computer-use-mcp --no-recording` 报 "not enabled in this build"。
+- CI：Linux 上的两个任务（格式与 lint、依赖许可证）在 PR 上通过。macOS 任务没有跑成：GitHub 的 macOS arm64 托管 runner 容量不足，任务排队 15 分钟后被取消（"The job was not acquired by Runner of type hosted"），`main` 上 2026-12-25 03:21 UTC 的那次也一样。它的各步骤（Clippy、构建、单元测试、文档测试）都在本机同平台跑过，文档测试是在 `551cc1a03` 上跑的。
 - 依赖：`Cargo.lock` 里的 git 来源只有 `warp-proto-apis` 换了锁定提交，没有新增来源，[dependency-licenses.md](dependency-licenses.md) 没有重新核对。
 - 没有验证的：
   - 没有在应用里点过界面，也没有实机跑过 Agent 回合。本地代理和 harness 在这次同步后只有单元测试覆盖。
   - `check_egress` 只覆盖启动和空闲阶段，而且是在 TUN 代理开着的机器上跑的，局限同 M2。
 - 留意：
-  - 上游新增了隐藏的命令行子命令 `PublishVerifiedCommit`，它会请求 `api.github.com`。它只在 `WARP_GITHUB_CREDENTIAL_MODE=restricted_installation`（上游的托管运行）时执行，否则报错退出，应用界面不调用它。这次没有另外关闭它。
   - debug 构建现在会打印一条链接器警告（`__eh_frame section too large`），不影响构建和 Clippy。
   - 升级工具链后第一次构建报 "missing Metal Toolchain"，组件其实装着，原因是 `xcrun` 的查找缓存过期，带 `--no-cache` 运行一次 `xcrun` 后恢复。
 
