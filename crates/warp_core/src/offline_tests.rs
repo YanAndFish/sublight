@@ -205,3 +205,12 @@ fn offline_local_computer_use_is_off() {
     let _offline = override_offline(true);
     assert!(!FeatureFlag::LocalComputerUse.is_enabled());
 }
+
+/// The hidden subcommand that serves computer use over MCP must refuse offline, whatever the
+/// build's default features enable.
+#[test]
+fn offline_computer_use_mcp_is_off() {
+    let _computer_use_mcp = enable_globally(FeatureFlag::ComputerUseMcp);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::ComputerUseMcp.is_enabled());
+}

@@ -119,6 +119,8 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     // Computer use on this machine: neither engine is handed the tool, so its profile rows would
     // configure nothing.
     FeatureFlag::LocalComputerUse,
+    // The MCP server that would hand it to an agent, started by a hidden subcommand.
+    FeatureFlag::ComputerUseMcp,
     // Model routers pick the model on Warp's servers; the harness calls one endpoint directly.
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
