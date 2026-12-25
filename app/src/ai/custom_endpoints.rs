@@ -248,12 +248,13 @@ fn definition_from_params(params: CustomEndpointParams) -> CustomEndpointDefinit
         models: params
             .models
             .into_iter()
-            .map(|(name, alias, config_key)| CustomEndpointModel {
+            .map(|(name, alias, config_key, window)| CustomEndpointModel {
                 name,
                 alias,
                 config_key: config_key
                     .filter(|key| !key.trim().is_empty())
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                context_window: window,
             })
             .collect(),
     }

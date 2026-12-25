@@ -42,7 +42,7 @@ fn picks_the_model_whose_config_key_is_selected_and_strips_every_key() {
         "k-gamma",
     ));
 
-    let endpoint = take_selected(&mut request).unwrap();
+    let endpoint = take_selected(&mut request).unwrap().main;
 
     assert_eq!(endpoint.model(), "gamma");
     assert_eq!(endpoint.host(), "two.example.com");
@@ -51,6 +51,109 @@ fn picks_the_model_whose_config_key_is_selected_and_strips_every_key() {
     let debug = format!("{request:?}");
     for key in ["key-one", "key-two", "sk-provider-key", "sk-ant-key"] {
         assert!(!debug.contains(key));
+    }
+}
+
+fn with_context_window_limit(
+    mut settings: api::request::Settings,
+    limit: u32,
+) -> api::request::Settings {
+    settings
+        .model_config
+        .as_mut()
+        .expect("the settings select a model")
+        .base_model_context_window_limit = limit;
+    settings
+}
+
+#[test]
+fn the_selected_model_has_the_context_window_the_request_carries_and_256k_without_one() {
+    let two_models = || {
+        vec![provider(
+            "https://one.example.com/v1",
+            "key-one",
+            CustomEndpointSchema::OpenaiChatCompletions,
+            &[("alpha", "k-alpha"), ("beta", "k-beta")],
+        )]
+    };
+    for (selected, limit, model, context_window) in [
+        ("k-alpha", 400_000, "alpha", 400_000),
+        ("k-beta", 32_000, "beta", 32_000),
+        ("k-beta", 0, "beta", 256_000),
+    ] {
+        let mut request = request_with(with_context_window_limit(
+            settings(two_models(), selected),
+            limit,
+        ));
+
+        let endpoint = take_selected(&mut request).unwrap().main;
+
+        assert_eq!(endpoint.model(), model);
+        assert_eq!(
+            endpoint.context_window(),
+            context_window,
+            "{selected} {limit}"
+        );
+    }
+}
+
+fn two_endpoints(base: &str, cli_agent: &str) -> api::Request {
+    let mut settings = settings(
+        vec![
+            provider(
+                "https://one.example.com/v1",
+                "key-one",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[("alpha", "k-alpha")],
+            ),
+            provider(
+                "https://two.example.com/v1",
+                "key-two",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[("beta", "k-beta")],
+            ),
+            provider(
+                "https://three.example.com/v1",
+                "key-three",
+                CustomEndpointSchema::AnthropicMessages,
+                &[("gamma", "k-gamma")],
+            ),
+        ],
+        base,
+    );
+    settings.model_config.as_mut().unwrap().cli_agent = cli_agent.to_owned();
+    request_with(settings)
+}
+
+#[test]
+fn the_cli_agent_slot_picks_its_own_endpoint_and_model() {
+    let mut request = two_endpoints("k-alpha", "k-beta");
+
+    let endpoints = take_selected(&mut request).unwrap();
+
+    assert_eq!(endpoints.main.model(), "alpha");
+    assert_eq!(endpoints.cli_agent.model(), "beta");
+    assert_eq!(endpoints.cli_agent.host(), "two.example.com");
+    assert_eq!(
+        endpoints.cli_agent.api_key().map(|key| key.expose()),
+        Some("key-two")
+    );
+    assert!(holds_no_credential(&request));
+}
+
+#[test]
+fn a_cli_agent_slot_that_names_no_usable_model_falls_back_to_the_base_slot() {
+    for cli_agent in ["", "auto", "k-gamma"] {
+        let mut request = two_endpoints("k-beta", cli_agent);
+
+        let endpoints = take_selected(&mut request).unwrap();
+
+        assert_eq!(endpoints.cli_agent.model(), "beta", "{cli_agent:?}");
+        assert_eq!(endpoints.cli_agent.host(), "two.example.com");
+        assert_eq!(
+            endpoints.cli_agent.api_key().map(|key| key.expose()),
+            Some("key-two")
+        );
     }
 }
 
@@ -66,7 +169,7 @@ fn an_empty_key_means_no_key() {
         "k",
     ));
 
-    let endpoint = take_selected(&mut request).unwrap();
+    let endpoint = take_selected(&mut request).unwrap().main;
 
     assert!(endpoint.api_key().is_none());
     assert_eq!(endpoint.host(), "localhost:11434");

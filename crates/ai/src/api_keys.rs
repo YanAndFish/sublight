@@ -28,6 +28,7 @@ use crate::telemetry::{
     AITelemetryEvent, ProviderCredentialTelemetryAction, ProviderCredentialTelemetryKind,
     ProviderCredentialTelemetryProvider,
 };
+use crate::token_count::deserialize_token_count;
 
 const SECURE_STORAGE_KEY: &str = "AiApiKeys";
 const CUSTOM_ENDPOINT_KEYS_SECURE_STORAGE_KEY: &str = "AiCustomEndpointKeys";
@@ -515,6 +516,9 @@ pub struct CustomEndpointModel {
     /// as the `CustomModelProviders.providers[*].models[*].config_key` on the request wire.
     /// Generated as a UUIDv4 at model creation.
     pub config_key: String,
+    /// The model's context window in tokens, if the user set one.
+    #[serde(deserialize_with = "deserialize_token_count")]
+    pub context_window: Option<u32>,
 }
 
 impl CustomEndpointModel {
@@ -704,12 +708,16 @@ pub struct ApiKeyManager {
     grok_secure_storage_write_version: u64,
 }
 
+/// A model as the endpoint form submits it: name, alias, config key (`None` for a new model) and
+/// context window in tokens.
+pub type CustomEndpointModelParams = (String, Option<String>, Option<String>, Option<u32>);
+
 #[derive(Clone)]
 pub struct CustomEndpointParams {
     pub name: String,
     pub url: String,
     pub api_key: String,
-    pub models: Vec<(String, Option<String>, Option<String>)>,
+    pub models: Vec<CustomEndpointModelParams>,
     pub schema: CustomEndpointSchema,
 }
 fn provider_credential_action(is_present: bool) -> ProviderCredentialTelemetryAction {
@@ -1107,12 +1115,13 @@ impl ApiKeyManager {
             schema,
             models: models
                 .into_iter()
-                .map(|(name, alias, config_key)| CustomEndpointModel {
+                .map(|(name, alias, config_key, window)| CustomEndpointModel {
                     name,
                     alias,
                     config_key: config_key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    context_window: window,
                 })
                 .collect(),
         });
@@ -1146,12 +1155,13 @@ impl ApiKeyManager {
             schema,
             models: models
                 .into_iter()
-                .map(|(name, alias, config_key)| CustomEndpointModel {
+                .map(|(name, alias, config_key, window)| CustomEndpointModel {
                     name,
                     alias,
                     config_key: config_key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    context_window: window,
                 })
                 .collect(),
         };

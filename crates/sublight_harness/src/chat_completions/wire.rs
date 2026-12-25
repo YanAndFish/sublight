@@ -41,6 +41,36 @@ impl ChatMessage {
             tool_calls: Vec::new(),
         }
     }
+
+    /// The texts the message sends, and how many images.
+    pub(crate) fn contents(&self) -> (Vec<&str>, usize) {
+        match self {
+            Self::System { content } | Self::Tool { content, .. } => (vec![content], 0),
+            Self::User { content } => {
+                let mut texts = Vec::new();
+                let mut images = 0;
+                for part in &content.parts {
+                    match part {
+                        Part::Text(text) => texts.push(text.as_str()),
+                        Part::Image(_) => images += 1,
+                    }
+                }
+                (texts, images)
+            }
+            Self::Assistant {
+                content,
+                reasoning,
+                tool_calls,
+            } => {
+                let mut texts = vec![content.as_str()];
+                texts.extend(reasoning.as_ref().map(|reasoning| reasoning.text.as_str()));
+                for call in tool_calls {
+                    texts.extend([call.id.as_str(), &call.name, &call.arguments]);
+                }
+                (texts, 0)
+            }
+        }
+    }
 }
 
 /// Reasoning goes back in the field it arrived in.
@@ -134,6 +164,19 @@ impl UserContent {
 
     pub(crate) fn has_images(&self) -> bool {
         self.parts.iter().any(|part| matches!(part, Part::Image(_)))
+    }
+
+    /// The text of the content, which leaves the images out.
+    pub(crate) fn text(&self) -> String {
+        let texts: Vec<_> = self
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(text.as_str()),
+                Part::Image(_) => None,
+            })
+            .collect();
+        texts.join(PART_SEPARATOR)
     }
 
     /// The content with `text` in place of each image.

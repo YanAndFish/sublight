@@ -235,6 +235,15 @@ impl SlashCommandModel {
         &self.state
     }
 
+    /// The command in the input as of now. [`Self::state`] is as of the last edit, and which
+    /// commands the pane offers can change after it.
+    pub(super) fn current_command(&self, ctx: &AppContext) -> SlashCommandEntryState {
+        if self.is_disabled() {
+            return SlashCommandEntryState::None;
+        }
+        self.detect_command(self.input_buffer_model.as_ref(ctx).current_value(), ctx)
+    }
+
     fn disable_until_empty_buffer(&mut self, input_is_empty: bool, ctx: &mut ModelContext<Self>) {
         if self.is_disabled() {
             return;

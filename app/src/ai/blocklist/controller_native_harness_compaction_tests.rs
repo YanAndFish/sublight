@@ -24,7 +24,8 @@ use warp_core::offline::override_offline_on_all_threads;
 use warp_core::ui::Icon;
 use warp_multi_agent_api as api;
 use warp_multi_agent_api::client_action::{
-    Action, AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
+    Action, AddMessagesToTask, AppendToMessageContent, BeginTransaction, CreateTask,
+    UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::Message as Kind;
 use warp_multi_agent_api::message::summarization::{ConversationSummary, SummaryType};
@@ -1176,6 +1177,7 @@ fn use_local_endpoint(app: &mut App, harness: &ControllerHarness, url: &str) {
                     LOCAL_MODEL.to_owned(),
                     None,
                     Some(LOCAL_MODEL_ID.to_owned()),
+                    None,
                 )],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
@@ -1560,83 +1562,6 @@ fn prompts_queued_during_a_summary_go_out_in_order_once_the_stream_ends() {
     });
 }
 
-/// `/compact` typed as a prompt reaches the controller as a summarize request, with the text after
-/// the command as its prompt, on the conversation's history as it stands; `/compact-and` typed the
-/// same way loses its follow-up. The harness answers a summarize input today with its "not
-/// supported" card, without calling the model: the exchange ends in an error, the task is
-/// unchanged, and the user can go on with a prompt.
-#[test]
-fn compact_sends_a_summarize_input_which_the_harness_refuses_and_the_user_can_go_on() {
-    App::test((), |mut app| async move {
-        let _offline = override_offline_on_all_threads(true);
-        let _agent_view = FeatureFlag::AgentView.override_enabled(false);
-        let mut endpoint = mockito::Server::new();
-        let (harness, bodies, _chat, conversation_id) =
-            offline_pane_with_first_turn(&mut app, &mut endpoint, "Going on.").await;
-        let history = next_request_tasks(&app, conversation_id);
-
-        harness.send_prompt_in(&mut app, conversation_id, "/compact keep the file names");
-        assert_eq!(
-            shown(&app, conversation_id)[1].0,
-            vec![format!("summarize:{:?}", Some("keep the file names"))]
-        );
-        assert_eq!(
-            next_request_tasks(&app, conversation_id),
-            history,
-            "the request carries the history as it stands"
-        );
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-        let card = with_conversation(&app, conversation_id, |conversation| {
-            format!(
-                "{:?}",
-                conversation.latest_exchange().unwrap().output_status
-            )
-        });
-        assert!(card.contains("Not supported yet"), "{card}");
-        assert!(bodies.lock().unwrap().is_empty(), "the model is not called");
-        assert_eq!(next_request_tasks(&app, conversation_id), history);
-        assert!(!is_summarizing(&app, conversation_id));
-
-        harness.send_prompt_in(&mut app, conversation_id, "/compact");
-        assert_eq!(
-            shown(&app, conversation_id)[2].0,
-            vec!["summarize:None".to_owned()]
-        );
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-        assert_eq!(next_request_tasks(&app, conversation_id), history);
-
-        // Read as a prompt, `/compact-and` is `/compact` followed by "-and ...", which is no prompt.
-        harness.send_prompt_in(&mut app, conversation_id, "/compact-and now fix it");
-        assert_eq!(
-            shown(&app, conversation_id)[3].0,
-            vec!["summarize:None".to_owned()]
-        );
-        assert!(queue(&app, conversation_id).is_empty());
-        settle_slowly(&mut app, |app| {
-            status(app, conversation_id) == Some(ConversationStatus::Error)
-        })
-        .await;
-
-        harness.send_prompt_in(&mut app, conversation_id, "go on");
-        settle_slowly(&mut app, |app| {
-            bodies.lock().unwrap().len() == 1
-                && status(app, conversation_id) == Some(ConversationStatus::Success)
-        })
-        .await;
-        assert!(last_user_text(&bodies.lock().unwrap()[0]).contains("go on"));
-        assert_eq!(
-            shown(&app, conversation_id)[4].0,
-            vec!["user_query:go on".to_owned()]
-        );
-    });
-}
-
 /// The harness's failure card ending a stream whose summary was opened but never finished: the
 /// unfinished summary stays in the task and goes out with the next request. On screen the card
 /// replaces the exchange's output, so the conversation is not summarizing; a restore rebuilds the
@@ -1792,6 +1717,81 @@ fn stopping_mid_summary_leaves_the_unfinished_summary_in_the_task() {
     });
 }
 
+/// Stop in the middle of the summary that a prompt's request writes before the prompt is answered.
+/// The client commits the transaction the summary opened, so `kept` is what the next request
+/// carries and a restart reads back: the prompt is there only if the harness `echoed` it before the
+/// summary.
+fn stop_mid_summary_of_a_query_turn(echoed: bool, kept: &'static [&'static str]) {
+    App::test((), move |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let mut persistence = PersistenceLog::install(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        first_turn(&mut app, &harness, conversation_id).await;
+
+        let stream = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(root(), vec![user_query_input("next question")])],
+        );
+        let mut events = vec![init("req-2")];
+        if echoed {
+            events.push(actions(vec![add(vec![message(
+                "m-uq-2",
+                "req-2",
+                user_query("next question"),
+            )])]));
+        }
+        events.extend([
+            actions(vec![Action::BeginTransaction(BeginTransaction {})]),
+            actions(vec![add(vec![opening_summary("m-sum", "req-2")])]),
+            actions(vec![append_summary("m-sum", "Partial")]),
+        ]);
+        emit(&mut app, &stream, events);
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            )
+        });
+        settle(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+
+        assert_eq!(next_request_lines(&app, conversation_id), kept);
+        let restored = persistence.restored(&mut app, conversation_id).await;
+        assert_eq!(lines(&restored.compute_active_tasks()[0]), kept);
+    });
+}
+
+#[test]
+fn a_stop_mid_summary_keeps_the_prompt_echoed_before_it() {
+    stop_mid_summary_of_a_query_turn(
+        true,
+        &[
+            "user_query:say hello",
+            "output:Hello",
+            "user_query:next question",
+            "summary:Partial:running",
+        ],
+    );
+}
+
+/// Why the harness echoes a prompt before it compacts for it.
+#[test]
+fn a_stop_mid_summary_loses_a_prompt_not_echoed_yet() {
+    stop_mid_summary_of_a_query_turn(
+        false,
+        &[
+            "user_query:say hello",
+            "output:Hello",
+            "summary:Partial:running",
+        ],
+    );
+}
+
 /// The usage ratio in `StreamFinished` lands on the conversation, persists and restores. A finish
 /// without usage leaves the last value; `summarized` latches once true.
 #[test]
@@ -1830,7 +1830,7 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
             .await;
             assert_eq!(usage(&app), expected, "after {request_id}");
             if request_id == "req-2" {
-                // The usage chip, which the fork hides offline, would show 58% remaining.
+                // The usage chip shows 58% remaining.
                 assert!(matches!(
                     icon_for_context_window_usage(usage(&app).0),
                     Icon::ContextRemaining60
@@ -1843,6 +1843,63 @@ fn context_window_usage_is_the_last_reported_ratio_and_summarized_latches() {
         assert_eq!(
             (restored.context_window_usage(), restored.was_summarized()),
             (0.2, true)
+        );
+    });
+}
+
+/// Only the harness records usage in the history. A conversation another agent answers keeps what
+/// that agent last reported when an answer is stopped.
+#[test]
+fn stopping_an_answer_of_another_agent_keeps_the_usage_it_reported() {
+    App::test((), |mut app| async move {
+        let harness = controller_harness(&mut app);
+        let conversation_id = new_conversation(&mut app, &harness);
+        first_turn(&mut app, &harness, conversation_id).await;
+        query_turn(
+            &mut app,
+            &harness,
+            conversation_id,
+            "req-2",
+            "more",
+            "More",
+            done_with_usage(0.85, false),
+        )
+        .await;
+
+        let stream = start_request(
+            &mut app,
+            &harness,
+            conversation_id,
+            vec![(root(), vec![user_query_input("again")])],
+        );
+        emit(
+            &mut app,
+            &stream,
+            vec![
+                init("req-3"),
+                actions(vec![add(vec![
+                    message("m-uq-3", "req-3", user_query("again")),
+                    message("m-out-3", "req-3", output("Ag")),
+                ])]),
+            ],
+        );
+        harness.update_controller(&mut app, |controller, ctx| {
+            controller.cancel_conversation_progress(
+                conversation_id,
+                CancellationReason::ManuallyCancelled,
+                ctx,
+            );
+        });
+        settle(&mut app, |app| {
+            status(app, conversation_id) == Some(ConversationStatus::Cancelled)
+        })
+        .await;
+
+        assert_eq!(
+            with_conversation(&app, conversation_id, |conversation| {
+                conversation.context_window_usage()
+            }),
+            0.85
         );
     });
 }
@@ -2050,3 +2107,6 @@ fn rewinding_removes_a_summary_only_with_the_exchange_that_wrote_it() {
         assert_eq!(shown(&app, conversation_id).len(), 1);
     });
 }
+
+#[path = "controller_native_harness_compaction_run_tests.rs"]
+mod harness_runs;

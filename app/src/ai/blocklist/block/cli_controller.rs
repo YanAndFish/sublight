@@ -333,6 +333,7 @@ impl CLISubagentController {
                         block_id,
                         conversation_id,
                         initial_requested_command_action_id: requested_command_action_id,
+                        closes_inline_agent_view: is_inline_agent_view,
                     });
                 }
 
@@ -577,7 +578,7 @@ impl CLISubagentController {
                         .collect()
                 };
                 self.controller.update(ctx, |controller, ctx| {
-                    controller.resume_conversation(conversation_id, resume_context, ctx);
+                    controller.resume_once_idle(conversation_id, resume_context, ctx);
                 });
             }
         }
@@ -760,6 +761,8 @@ pub enum CLISubagentEvent {
         block_id: BlockId,
         conversation_id: Option<AIConversationId>,
         initial_requested_command_action_id: Option<AIAgentActionId>,
+        /// The command ended in the inline agent view, which closes along with it.
+        closes_inline_agent_view: bool,
     },
     UpdatedControl {
         block_id: BlockId,

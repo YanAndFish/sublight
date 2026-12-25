@@ -1,4 +1,5 @@
 mod agent;
+pub(crate) mod asking;
 pub mod buffer_model;
 mod classic;
 mod cli_agent;
@@ -3690,6 +3691,15 @@ impl Input {
             if affects_hint {
                 me.set_zero_state_hint_text(ctx);
                 ctx.notify();
+            } else if matches!(
+                event,
+                QueuedQueryEvent::Appended { .. }
+                    | QueuedQueryEvent::Removed { .. }
+                    | QueuedQueryEvent::Cleared { .. }
+            ) {
+                // This view adds the queued-prompts panel only while its queue has rows. Without
+                // another reason to re-render, a prompt queued while nothing streams stays undrawn.
+                ctx.notify();
             }
         });
 
@@ -4249,6 +4259,7 @@ impl Input {
         if let Some(ambient_agent_view_model) = ambient_agent_view_model {
             input.attach_ambient_agent_view_model(ambient_agent_view_model, ctx);
         }
+        input.observe_asking(ctx);
         input
     }
 
@@ -7477,7 +7488,7 @@ impl Input {
         let slash_command_placeholders = self
             .slash_command_data_source
             .as_ref(ctx)
-            .active_commands()
+            .offered_commands(ctx)
             .filter_map(|(_, command)| {
                 command
                     .argument
@@ -11508,6 +11519,10 @@ impl Input {
                     cleared_buffer_len: *cleared_buffer_len,
                 });
             }
+            EditorEvent::DeleteAllLeft
+            | EditorEvent::BackspaceOnEmptyBuffer
+            | EditorEvent::BackspaceAtBeginningOfBuffer
+                if self.keeps_asking(ctx) => {}
             EditorEvent::DeleteAllLeft => {
                 if self.ai_input_model.as_ref(ctx).is_ai_input_enabled() {
                     self.ai_input_model.update(ctx, |ai_input_model, ctx| {
@@ -14373,7 +14388,7 @@ impl Input {
                 let cmd_enter_slash_command = {
                     self.slash_command_data_source
                         .as_ref(ctx)
-                        .active_commands()
+                        .offered_commands(ctx)
                         .find_map(|(_, command)| {
                             let binding = keybinding_name_to_normalized_string(command.name, ctx)?;
                             (binding == CMD_ENTER_KEYBINDING).then_some(command)
@@ -14521,7 +14536,11 @@ impl Input {
             commands::strip_command_prefix(&prompt, commands::COMPACT_AND.name).map(Some)
         };
         if let Some(argument) = compact_and_argument
-            && !crate::offline_ui::hides_slash_command(commands::COMPACT_AND.name)
+            && !crate::offline_ui::hides_slash_command_in_pane(
+                commands::COMPACT_AND.name,
+                self.terminal_view_id,
+                ctx,
+            )
         {
             self.execute_queued_compact_and(conversation_id, query_id, argument, ctx);
             return;
@@ -17177,7 +17196,11 @@ impl View for Input {
             ctx.set.insert(flags::PASSIVE_CODE_DIFF_KEYBINDINGS_ENABLED);
         }
 
-        for (_, command) in self.slash_command_data_source.as_ref(app).active_commands() {
+        for (_, command) in self
+            .slash_command_data_source
+            .as_ref(app)
+            .offered_commands(app)
+        {
             ctx.set.insert(command.name);
         }
 

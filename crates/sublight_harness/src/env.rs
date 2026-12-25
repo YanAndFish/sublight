@@ -18,6 +18,9 @@ pub struct HarnessEnv {
     /// action.
     pub settings_url: Option<String>,
     pub splitter: Arc<dyn CommandSplitter>,
+    /// The input size in tokens at which the user asked for conversations to be compacted, which
+    /// applies when lower than 90% of the model's context window.
+    pub auto_compact_tokens: Option<u32>,
 }
 
 /// How the client splits a command line into the commands it checks before running it.

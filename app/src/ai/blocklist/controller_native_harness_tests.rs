@@ -22,6 +22,8 @@ use ai::api_keys::{CustomEndpointParams, CustomEndpointSchema};
 use ai::diff_validation::{
     AIRequestedCodeDiff, DiffType, ParsedDiff, SearchAndReplace, parse_line_numbers,
 };
+use ai::hooks::test_util::{test_binding, test_source_id};
+use ai::hooks::{HookBoundary, HookPayload};
 use ai::project_context::model::ProjectContextModel;
 use ai::skills::SkillPathOrigin;
 use base64::Engine as _;
@@ -64,14 +66,15 @@ use crate::ai::agent::{
     AskUserQuestionAnswerItem, AskUserQuestionItem, AskUserQuestionResult, AskUserQuestionType,
     CancellationReason, FileContext, FileEdit, FileGlobV2Result, FinishedAIAgentOutput,
     GrepFileMatch, GrepLineMatch, GrepResult, ImageContext, PassiveSuggestionTrigger,
-    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RequestCommandOutputResult,
-    RequestFileEditsResult, RunningCommand, ShellCommandDelay, UserQueryMode,
+    ReadFilesRequest, ReadFilesResult, ReadShellCommandOutputResult, RenderableAIError,
+    RequestCommandOutputResult, RequestFileEditsResult, RunningCommand, ShellCommandDelay,
+    UserQueryMode,
 };
 use crate::ai::blocklist::block::model::{AIBlockModel, AIBlockModelImpl};
 use crate::ai::blocklist::history_model::convert_persisted_conversation_to_ai_conversation_with_metadata;
 use crate::ai::blocklist::hooks::test_utils::{
-    ControllerHarness, controller_harness, conversation_status, exchange_count,
-    has_unfinished_actions, let_background_work_settle, record_statuses, settle,
+    ControllerHarness, controller_harness, conversation_status, has_unfinished_actions,
+    let_background_work_settle, record_statuses, settle,
 };
 use crate::ai::blocklist::{
     AIActionStatus, AIBlock, BlocklistAIHistoryEvent, BlocklistAIHistoryModel, FileReadResult,
@@ -2293,6 +2296,7 @@ fn harness_answers_persist_restore_and_extend_the_same_model_input() {
                         LOCAL_MODEL.to_owned(),
                         None,
                         Some(LOCAL_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
@@ -2435,6 +2439,7 @@ fn a_harness_read_files_round_runs_and_its_result_reaches_the_model() {
                         LOCAL_MODEL.to_owned(),
                         None,
                         Some(LOCAL_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
@@ -2710,6 +2715,7 @@ fn harness_search_rounds_run_the_real_actions_and_their_results_reach_the_model(
                         LOCAL_MODEL.to_owned(),
                         None,
                         Some(LOCAL_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
@@ -2923,6 +2929,7 @@ fn a_restored_turn_that_answers_one_of_two_calls_is_not_cancelled() {
                         LOCAL_MODEL.to_owned(),
                         None,
                         Some(LOCAL_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
@@ -4560,11 +4567,12 @@ fn cancelling_the_conversation_during_a_read_leaves_the_command_running() {
 }
 
 /// A follow-up ends the wait the way a cancellation does, but the conversation goes on, and the
-/// follow-up's request does not answer the read's call either.
+/// follow-up's request does not answer the read's call. As online, the follow-up asks about the
+/// running command, in a CLI subtask; the harness refuses it for want of an endpoint, and the card
+/// stays on the follow-up's turn in that subtask.
 #[test]
 fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
     App::test((), |mut app| async move {
-        // Online, a prompt while a command runs becomes a question about it, in a CLI subtask.
         let _offline = override_offline_on_all_threads(true);
         let harness = controller_harness(&mut app);
         let (terminal_model, block_id, conversation_id, read) =
@@ -4598,34 +4606,47 @@ fn a_follow_up_during_a_read_ends_the_wait_and_leaves_the_command_running() {
             !statuses.contains(&ConversationStatus::Cancelled),
             "{statuses:?}"
         );
-        assert_eq!(
-            exchange_count(&app, conversation_id),
-            2,
-            "the follow-up goes out, and no request answers the read"
-        );
         with_conversation(&app, conversation_id, |conversation| {
-            let follow_up = &conversation
-                .root_task_exchanges()
-                .nth(1)
-                .expect("the follow-up's exchange")
-                .input;
+            let follow_up = conversation
+                .latest_exchange()
+                .expect("the follow-up's exchange");
             assert!(
-                follow_up.iter().any(|input| matches!(
-                    input,
-                    AIAgentInput::UserQuery { query, .. } if query == "never mind"
-                )),
-                "{follow_up:?}"
+                matches!(
+                    follow_up.input.as_slice(),
+                    [AIAgentInput::UserQuery { query, running_command: Some(_), .. }]
+                        if query == "never mind"
+                ),
+                "{:?}",
+                follow_up.input
             );
-            let sent_for_read = follow_up
-                .iter()
-                .filter_map(AIAgentInput::action_result)
-                .filter(|result| result.id == read)
-                .filter_map(|result| SentInput::try_from(result.clone()).ok())
-                .collect::<Vec<_>>();
             assert!(
-                sent_for_read.is_empty(),
-                "the follow-up's request answers the read: {sent_for_read:?}"
+                matches!(
+                    &follow_up.output_status,
+                    AIAgentOutputStatus::Finished {
+                        finished_output: FinishedAIAgentOutput::Error {
+                            error: RenderableAIError::ChatGPTSubscriptionError { title, .. },
+                            ..
+                        },
+                    } if title == "No model endpoint"
+                ),
+                "{:?}",
+                follow_up.output_status
             );
+            let tasks: Vec<_> = conversation
+                .all_exchanges_by_task()
+                .into_iter()
+                .map(|(task_id, exchanges)| {
+                    let is_cli = conversation
+                        .get_task(&task_id)
+                        .is_some_and(|task| task.is_cli_subagent());
+                    (
+                        task_id == *conversation.get_root_task_id(),
+                        is_cli,
+                        exchanges.len(),
+                    )
+                })
+                .collect();
+            assert_eq!(tasks, [(true, false, 2), (false, true, 1)]);
         });
     });
 }
@@ -4702,6 +4723,7 @@ fn a_harness_command_waits_for_approval_in_the_default_profile_then_goes_to_the_
                         LOCAL_MODEL.to_owned(),
                         None,
                         Some(LOCAL_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
@@ -4937,232 +4959,6 @@ fn a_denylisted_result_reaches_the_harness_as_permission_denied() {
     );
 }
 
-/// The test pane has no shell, so the command's block is simulated in the terminal model and tied
-/// to the call, as the terminal ties an agent's command to its block; the snapshot and the final
-/// result are the executor's own.
-#[test]
-fn the_harness_waits_on_a_long_command_with_a_read_the_controller_runs() {
-    App::test((), |mut app| async move {
-        // The controller sends the follow-ups with the results from a background thread.
-        let _offline = override_offline_on_all_threads(true);
-        let arguments = serde_json::json!({ "command": "npm run dev" }).to_string();
-        let mut endpoint = mockito::Server::new();
-        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-        let recorded = bodies.clone();
-        let _chat = endpoint
-            .mock("POST", "/v1/chat/completions")
-            .with_header("content-type", "text/event-stream")
-            .with_body_from_request(move |request| {
-                let mut bodies = recorded.lock().unwrap();
-                bodies.push(serde_json::from_slice(request.body().unwrap()).unwrap());
-                match bodies.len() {
-                    1 => chat_call(
-                        "Let me start it.",
-                        "call_run",
-                        "run_shell_command",
-                        &arguments,
-                    ),
-                    _ => chat_answer(&["It stopped."]),
-                }
-            })
-            .create();
-        let harness = logged_out_pane(&mut app);
-        app.update(|ctx| {
-            custom_endpoints::add(
-                CustomEndpointParams {
-                    name: "Local endpoint".to_owned(),
-                    url: format!("{}/v1", endpoint.url()),
-                    api_key: String::new(),
-                    models: vec![(
-                        LOCAL_MODEL.to_owned(),
-                        None,
-                        Some(LOCAL_MODEL_ID.to_owned()),
-                    )],
-                    schema: CustomEndpointSchema::OpenaiChatCompletions,
-                },
-                ctx,
-            )
-        })
-        .expect("a local endpoint without a key is saved");
-        select_model(&mut app, &harness, LOCAL_MODEL_ID);
-        let mut persistence = PersistenceLog::install(&mut app);
-        let conversation_id = new_conversation(&mut app, &harness);
-        register_recording_controller(&mut app);
-        let (_recorder, executed) = record_executed_commands(&mut app, &harness);
-
-        harness_request(
-            &mut app,
-            &harness,
-            conversation_id,
-            vec![user_query_input("start the server")],
-        )
-        .await;
-        settle(&mut app, |app| {
-            matches!(
-                conversation_status(app, conversation_id),
-                Some(ConversationStatus::Blocked { .. })
-            )
-        })
-        .await;
-        let run = with_conversation(&app, conversation_id, |conversation| {
-            let exchange = conversation.root_task_exchanges().next().expect("exchange");
-            let output = exchange.output_status.output().expect("output").get();
-            output
-                .actions()
-                .next()
-                .expect("the call is an action")
-                .id
-                .clone()
-        });
-        approve(&mut app, &harness, conversation_id, &run);
-        settle(&mut app, |_| !executed.lock().unwrap().is_empty()).await;
-        let terminal_model = harness.terminal.read(&app, |view, _| view.model.clone());
-        let block_id = {
-            let mut model = terminal_model.lock();
-            model.simulate_long_running_block("npm run dev", "listening on 3000");
-            model
-                .block_list_mut()
-                .active_block_mut()
-                .set_agent_interaction_mode_for_requested_command(
-                    run.clone(),
-                    None,
-                    conversation_id,
-                );
-            model.active_block_id().clone()
-        };
-        let (_statuses_recorder, statuses) = record_statuses(&mut app, conversation_id);
-
-        let read = |app: &App| {
-            with_conversation(app, conversation_id, |conversation| {
-                let exchange = conversation.root_task_exchanges().nth(1)?;
-                let output = exchange.output_status.output()?;
-                let action = output.get().actions().next()?.clone();
-                Some(action)
-            })
-        };
-        settle_slowly(&mut app, |app| {
-            read(app).is_some_and(|read| {
-                matches!(
-                    action_status(app, &harness, &read.id),
-                    Some(AIActionStatus::RunningAsync)
-                )
-            })
-        })
-        .await;
-
-        let read = read(&app).expect("the harness answered with a read");
-        assert!(
-            matches!(
-                &read.action,
-                AIAgentActionType::ReadShellCommandOutput {
-                    block_id: reads,
-                    delay: Some(ShellCommandDelay::OnCompletion),
-                } if *reads == block_id
-            ),
-            "{:?}",
-            read.action
-        );
-        assert_eq!(read.task_id, optimistic_root_id(&app, conversation_id));
-        assert_eq!(bodies.lock().unwrap().len(), 1, "the wait calls no model");
-        with_conversation(&app, conversation_id, |conversation| {
-            let sent = conversation
-                .root_task_exchanges()
-                .nth(1)
-                .expect("the follow-up's exchange")
-                .input[0]
-                .action_result()
-                .expect("the follow-up carries the command's result");
-            assert_eq!(sent.id, run);
-            assert!(
-                matches!(
-                    &sent.result,
-                    AIAgentActionResultType::RequestCommandOutput(
-                        RequestCommandOutputResult::LongRunningCommandSnapshot { block_id: ran, .. }
-                    ) if *ran == block_id
-                ),
-                "{:?}",
-                sent.result
-            );
-        });
-        let status_while_waiting = conversation_status(&app, conversation_id);
-
-        terminal_model.lock().finish_block();
-        report_precmd(&mut app, &harness);
-        settle_slowly(&mut app, |app| {
-            exchange_count(app, conversation_id) == 3
-                && conversation_status(app, conversation_id) == Some(ConversationStatus::Success)
-        })
-        .await;
-
-        assert_eq!(
-            status_while_waiting,
-            Some(ConversationStatus::InProgress),
-            "statuses: {:?}",
-            statuses.lock().unwrap()
-        );
-        let root = optimistic_root_id(&app, conversation_id).to_string();
-        let (run, read) = (run.to_string(), read.id.to_string());
-        assert_eq!(
-            lines(&next_request_task(&app, conversation_id, &root)),
-            [
-                "user_query:start the server".to_owned(),
-                "output:Let me start it.".to_owned(),
-                format!("tool_call:{run}"),
-                format!("tool_result:{run}"),
-                format!("tool_call:{read}"),
-                format!("tool_result:{read}"),
-                "output:It stopped.".to_owned(),
-            ]
-        );
-        {
-            let bodies = bodies.lock().unwrap();
-            let [first, second] = bodies.as_slice() else {
-                panic!("expected two model calls, got {}", bodies.len());
-            };
-            let first = first["messages"].as_array().unwrap();
-            let second = second["messages"].as_array().unwrap();
-            assert!(second.starts_with(first), "{second:#?}");
-            let added = &second[first.len()..];
-            assert_eq!(added.len(), 2, "one call and one result: {added:#?}");
-            assert_eq!(added[0]["tool_calls"][0]["id"], "call_run");
-            assert_eq!(
-                added[0]["tool_calls"].as_array().map(Vec::len),
-                Some(1),
-                "{added:#?}"
-            );
-            assert_eq!(added[1]["tool_call_id"], "call_run");
-            let result = added[1]["content"].as_str().unwrap();
-            assert!(
-                result.starts_with("Exit code: 0\nOutput:\n")
-                    && result.contains("listening on 3000"),
-                "{result}"
-            );
-        }
-
-        let restored = restore(persistence.latest(&mut app, conversation_id).await);
-        assert_eq!(
-            restored.compute_active_tasks(),
-            next_request_tasks(&app, conversation_id),
-            "the restored conversation sends the same history"
-        );
-        let exchanges = restored.root_task_exchanges().collect::<Vec<_>>();
-        assert_eq!(exchanges.len(), 3);
-        assert!(
-            exchanges[1]
-                .output_status
-                .output()
-                .expect("output")
-                .get()
-                .actions()
-                .any(|action| matches!(
-                    action.action,
-                    AIAgentActionType::ReadShellCommandOutput { .. }
-                )),
-            "the restored wait still holds its read"
-        );
-    });
-}
-
 /// Points the pane's agent at a keyless Chat Completions endpoint on loopback at `url`.
 fn use_local_endpoint(app: &mut App, harness: &ControllerHarness, url: &str) {
     app.update(|ctx| {
@@ -5175,6 +4971,7 @@ fn use_local_endpoint(app: &mut App, harness: &ControllerHarness, url: &str) {
                     LOCAL_MODEL.to_owned(),
                     None,
                     Some(LOCAL_MODEL_ID.to_owned()),
+                    None,
                 )],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
@@ -6395,6 +6192,86 @@ fn a_refused_round_is_withdrawn_and_only_the_next_rounds_command_waits_for_appro
     });
 }
 
+/// The start of a Chat Completions stream that thinks `parts` before what follows it.
+fn chat_reasoning(parts: &[&str]) -> Vec<u8> {
+    parts
+        .iter()
+        .map(|part| {
+            serde_json::json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": part } }] })
+        })
+        .map(|payload| format!("data: {payload}\n\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// The completion hooks get the reasoning and the text the user keeps, whole, and nothing of the
+/// round the harness withdrew.
+#[test]
+fn the_completion_hooks_report_the_kept_round_and_not_the_withdrawn_one() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline_on_all_threads(true);
+        let refused = serde_json::json!({ "command": "exit" }).to_string();
+        let mut endpoint = mockito::Server::new();
+        let calls = Arc::new(Mutex::new(0));
+        let _chat = endpoint
+            .mock("POST", "/v1/chat/completions")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                let mut calls = calls.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => [
+                        chat_reasoning(&["WITHDRAWN plan"]),
+                        chat_call("WITHDRAWN text", "call_exit", "run_shell_command", &refused),
+                    ],
+                    _ => [
+                        chat_reasoning(&["Say", " so."]),
+                        chat_answer(&["All ", "done."]),
+                    ],
+                }
+                .concat()
+            })
+            .create();
+        let harness = logged_out_pane(&mut app);
+        give_pane_a_local_bash_session(&mut app, &harness);
+        use_local_endpoint(&mut app, &harness, &endpoint.url());
+        let source = test_source_id("hooks");
+        app.update(|ctx| {
+            harness.hooks.install_bindings(
+                [
+                    HookBoundary::ReasoningComplete,
+                    HookBoundary::ResponseComplete,
+                ]
+                .into_iter()
+                .map(|boundary| test_binding(source.clone(), boundary, 0, None))
+                .collect(),
+                ctx,
+            )
+        });
+        let conversation_id = new_conversation(&mut app, &harness);
+
+        harness_turn(&mut app, &harness, conversation_id, "are we done?").await;
+        settle(&mut app, |_| harness.hooks.adapter.encoded_count() >= 2).await;
+        let_background_work_settle(&mut app).await;
+
+        let envelopes = harness.hooks.adapter.encoded_envelopes();
+        let mut reported = envelopes
+            .iter()
+            .map(|envelope| match &envelope.payload {
+                HookPayload::ResponseComplete { text, .. } => format!("response:{text}"),
+                HookPayload::ReasoningComplete {
+                    text,
+                    duration: Some(_),
+                    ..
+                } => format!("reasoning:{text}"),
+                other => panic!("unexpected completion {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        reported.sort();
+        assert_eq!(reported, ["reasoning:Say so.", "response:All done."]);
+    });
+}
+
 /// The client runs a command line in which it finds no command without asking, under the default
 /// profile too. The harness never sends one.
 #[test]
@@ -6665,3 +6542,6 @@ fn an_attached_file_reaches_the_model_as_its_path_in_the_query_text() {
         );
     });
 }
+
+#[path = "controller_native_harness_subtask_tests.rs"]
+mod subtask_tests;

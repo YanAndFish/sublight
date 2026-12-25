@@ -1,6 +1,9 @@
 //! Glue between the Agent request path and the in-process harness (`sublight_harness`).
 
+pub(crate) mod auto_compact;
+mod cli_agent_model;
 pub(crate) mod context_usage;
+pub(crate) mod context_window;
 pub mod engine;
 mod splitter;
 mod transport;
@@ -57,6 +60,7 @@ fn harness_env() -> HarnessEnv {
         },
         settings_url: Some(settings_url()),
         splitter: Arc::new(ClientSplitter),
+        auto_compact_tokens: context_window::auto_compact_tokens_setting(),
     }
 }
 

@@ -42,6 +42,7 @@ use crate::ai::agent::{
 use crate::ai::ambient_agents::AmbientAgentTask;
 use crate::ai::artifacts::Artifact;
 use crate::ai::document::ai_document_model::AIDocumentModel;
+use crate::ai::native_harness::context_usage;
 use crate::input_suggestions::HistoryOrder;
 use crate::offline_ui::allows_enabling_auto_approve;
 use crate::persistence::ModelEvent;
@@ -2241,6 +2242,16 @@ impl BlocklistAIHistoryModel {
         ctx: &mut ModelContext<Self>,
     ) {
         if let Some(conversation) = self.conversations_by_id.get_mut(&conversation_id) {
+            // A stopped stream reports nothing of what it added to the history. A conversation the
+            // harness has not answered records no usage there, so it keeps its last report.
+            let context_window = context_usage::window_for_conversation(
+                conversation,
+                Some(terminal_surface_id),
+                ctx,
+            );
+            if context_window.is_some() {
+                conversation.follow_history_usage(context_window);
+            }
             if reason.is_reverted() {
                 if let Err(e) =
                     conversation.mark_request_cancelled_due_to_revert(terminal_surface_id, ctx)
@@ -2741,6 +2752,7 @@ impl BlocklistAIHistoryModel {
         from_exchange_id: AIAgentExchangeId,
         ctx: &mut ModelContext<Self>,
     ) -> Result<HashSet<AIAgentExchangeId>, UpdateHistoryError> {
+        let terminal_surface_id = self.terminal_surface_id_for_conversation(&conversation_id);
         let conversation = self
             .conversations_by_id
             .get_mut(&conversation_id)
@@ -2748,7 +2760,9 @@ impl BlocklistAIHistoryModel {
 
         let removed_exchange_ids = conversation.truncate_from_exchange(from_exchange_id, ctx)?;
 
-        conversation.follow_history_usage();
+        let context_window =
+            context_usage::window_for_conversation(conversation, terminal_surface_id, ctx);
+        conversation.follow_history_usage(context_window);
         conversation.write_updated_conversation_state(ctx);
         ctx.emit(BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated { conversation_id });
 

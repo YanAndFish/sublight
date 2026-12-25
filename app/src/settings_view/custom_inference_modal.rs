@@ -1,7 +1,10 @@
 use ::ai::api_keys::{
-    CustomEndpoint, CustomEndpointSchema, custom_endpoint_allows_empty_key,
-    custom_endpoint_is_usable, validate_custom_endpoint_key, validate_custom_endpoint_url,
+    CustomEndpoint, CustomEndpointModelParams, CustomEndpointSchema,
+    custom_endpoint_allows_empty_key, custom_endpoint_is_usable, validate_custom_endpoint_key,
+    validate_custom_endpoint_url,
 };
+use ::ai::token_count::parse_token_count;
+use sublight_harness::endpoint::DEFAULT_CONTEXT_WINDOW_TOKENS;
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
     Border, ChildView, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox, Container,
@@ -45,7 +48,9 @@ const MODAL_SCROLLBAR_WIDTH: f32 = 4.;
 // edge (e.g. the remove-model "X" buttons) lines up with the Save/Cancel buttons,
 // which have no scrollbar.
 const SCROLL_CONTENT_RIGHT_MARGIN: f32 = 24. + MODAL_SCROLLBAR_WIDTH;
-const MODEL_INPUT_WIDTH: f32 = (INPUT_WIDTH - MODEL_ROW_SPACING) / 2.;
+const CONTEXT_WINDOW_INPUT_WIDTH: f32 = 112.;
+const MODEL_INPUT_WIDTH: f32 =
+    (INPUT_WIDTH - CONTEXT_WINDOW_INPUT_WIDTH - 2. * MODEL_ROW_SPACING) / 2.;
 fn model_row_scroll_position_id(index: usize) -> String {
     format!("custom_endpoint_model_row_{index}")
 }
@@ -58,7 +63,7 @@ pub enum CustomEndpointModalEvent {
         url: String,
         api_key: String,
         schema: CustomEndpointSchema,
-        models: Vec<(String, Option<String>, Option<String>)>,
+        models: Vec<CustomEndpointModelParams>,
     },
     SaveEndpoint {
         index: usize,
@@ -66,7 +71,7 @@ pub enum CustomEndpointModalEvent {
         url: String,
         api_key: String,
         schema: CustomEndpointSchema,
-        models: Vec<(String, Option<String>, Option<String>)>,
+        models: Vec<CustomEndpointModelParams>,
     },
     RemoveEndpoint {
         index: usize,
@@ -86,8 +91,17 @@ pub enum CustomEndpointModalAction {
 struct ModelRow {
     name_editor: ViewHandle<EditorView>,
     alias_editor: ViewHandle<EditorView>,
+    context_window_editor: ViewHandle<EditorView>,
     remove_mouse_state: MouseStateHandle,
     config_key: Option<String>,
+}
+
+impl ModelRow {
+    /// Whether the context window field is empty or holds a token count.
+    fn has_valid_context_window(&self, app: &AppContext) -> bool {
+        let text = self.context_window_editor.as_ref(app).buffer_text(app);
+        text.trim().is_empty() || parse_token_count(&text).is_some()
+    }
 }
 
 pub struct CustomEndpointModal {
@@ -209,6 +223,7 @@ impl CustomEndpointModal {
                     Some(&model.name),
                     model.alias.as_deref(),
                     Some(model.config_key.clone()),
+                    model.context_window,
                     font_family,
                     &text_colors,
                     ctx,
@@ -217,6 +232,7 @@ impl CustomEndpointModal {
         }
         if model_rows.is_empty() {
             model_rows.push(Self::create_model_row(
+                None,
                 None,
                 None,
                 None,
@@ -247,6 +263,10 @@ impl CustomEndpointModal {
             });
             let alias_editor = row.alias_editor.clone();
             ctx.subscribe_to_view(&alias_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            let context_window_editor = row.context_window_editor.clone();
+            ctx.subscribe_to_view(&context_window_editor, |me, editor, event, ctx| {
                 me.handle_model_editor_event(&editor, event, ctx);
             });
         }
@@ -280,6 +300,7 @@ impl CustomEndpointModal {
         name: Option<&str>,
         alias: Option<&str>,
         config_key: Option<String>,
+        context_window: Option<u32>,
         font_family: FamilyId,
         text_colors: &crate::editor::TextColors,
         ctx: &mut ViewContext<Self>,
@@ -324,9 +345,31 @@ impl CustomEndpointModal {
             editor
         });
 
+        let tc = text_colors.clone();
+        let context_window_editor = ctx.add_typed_action_view(move |ctx| {
+            let options = SingleLineEditorOptions {
+                text: TextOptions {
+                    font_family_override: Some(font_family),
+                    text_colors_override: Some(tc.clone()),
+                    ..Default::default()
+                },
+                propagate_and_no_op_vertical_navigation_keys:
+                    PropagateAndNoOpNavigationKeys::Always,
+                ..Default::default()
+            };
+            let mut editor = EditorView::single_line(options, ctx);
+            editor.set_placeholder_text("e.g., 400k", ctx);
+            // A stored 0 means not set, as an empty field does.
+            if let Some(window) = context_window.filter(|window| *window > 0) {
+                editor.set_buffer_text(&window.to_string(), ctx);
+            }
+            editor
+        });
+
         ModelRow {
             name_editor,
             alias_editor,
+            context_window_editor,
             remove_mouse_state: Default::default(),
             config_key,
         }
@@ -378,6 +421,7 @@ impl CustomEndpointModal {
                     Some(&model.name),
                     model.alias.as_deref(),
                     Some(model.config_key.clone()),
+                    model.context_window,
                     font_family,
                     &text_colors,
                     ctx,
@@ -386,6 +430,7 @@ impl CustomEndpointModal {
         }
         if self.model_rows.is_empty() {
             self.model_rows.push(Self::create_model_row(
+                None,
                 None,
                 None,
                 None,
@@ -401,6 +446,10 @@ impl CustomEndpointModal {
             });
             let alias_editor = row.alias_editor.clone();
             ctx.subscribe_to_view(&alias_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            let context_window_editor = row.context_window_editor.clone();
+            ctx.subscribe_to_view(&context_window_editor, |me, editor, event, ctx| {
                 me.handle_model_editor_event(&editor, event, ctx);
             });
         }
@@ -428,6 +477,9 @@ impl CustomEndpointModal {
             row.alias_editor.update(ctx, |editor, ctx| {
                 editor.clear_buffer_and_reset_undo_stack(ctx);
             });
+            row.context_window_editor.update(ctx, |editor, ctx| {
+                editor.clear_buffer_and_reset_undo_stack(ctx);
+            });
         }
     }
 
@@ -444,6 +496,7 @@ impl CustomEndpointModal {
         for row in &self.model_rows {
             editors.push(row.name_editor.clone());
             editors.push(row.alias_editor.clone());
+            editors.push(row.context_window_editor.clone());
         }
         for editor in editors {
             let colors = text_colors.clone();
@@ -462,7 +515,7 @@ impl CustomEndpointModal {
         let url = self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx);
         let api_key = self.api_key_editor.as_ref(ctx).buffer_text(ctx);
         let schema = self.selected_schema(ctx);
-        let models: Vec<(String, Option<String>, Option<String>)> = self
+        let models: Vec<CustomEndpointModelParams> = self
             .model_rows
             .iter()
             .map(|row| {
@@ -473,9 +526,11 @@ impl CustomEndpointModal {
                 } else {
                     Some(alias)
                 };
-                (name, alias_opt, row.config_key.clone())
+                let context_window =
+                    parse_token_count(&row.context_window_editor.as_ref(ctx).buffer_text(ctx));
+                (name, alias_opt, row.config_key.clone(), context_window)
             })
-            .filter(|(name, _, _)| !name.trim().is_empty())
+            .filter(|(name, _, _, _)| !name.trim().is_empty())
             .collect();
         if let Some(index) = self.editing_index {
             ctx.emit(CustomEndpointModalEvent::SaveEndpoint {
@@ -518,7 +573,7 @@ impl CustomEndpointModal {
     fn add_model(&mut self, ctx: &mut ViewContext<Self>) {
         let font_family = Appearance::as_ref(ctx).ui_font_family();
         let text_colors = crate::settings_view::editor_text_colors(Appearance::as_ref(ctx));
-        let row = Self::create_model_row(None, None, None, font_family, &text_colors, ctx);
+        let row = Self::create_model_row(None, None, None, None, font_family, &text_colors, ctx);
         // Subscribe to the new editors
         let name_editor = row.name_editor.clone();
         ctx.subscribe_to_view(&name_editor, |me, editor, event, ctx| {
@@ -526,6 +581,10 @@ impl CustomEndpointModal {
         });
         let alias_editor = row.alias_editor.clone();
         ctx.subscribe_to_view(&alias_editor, |me, editor, event, ctx| {
+            me.handle_model_editor_event(&editor, event, ctx);
+        });
+        let context_window_editor = row.context_window_editor.clone();
+        ctx.subscribe_to_view(&context_window_editor, |me, editor, event, ctx| {
             me.handle_model_editor_event(&editor, event, ctx);
         });
         self.model_rows.push(row);
@@ -554,6 +613,10 @@ impl CustomEndpointModal {
                 .is_empty()
         });
         is_endpoint_form_valid(&name, &url, &api_key, has_models)
+            && self
+                .model_rows
+                .iter()
+                .all(|row| row.has_valid_context_window(app))
     }
 
     fn focus_editor(&self, editor: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
@@ -567,7 +630,11 @@ impl CustomEndpointModal {
         } else {
             self.model_rows
                 .iter()
-                .position(|row| row.name_editor == *editor || row.alias_editor == *editor)
+                .position(|row| {
+                    row.name_editor == *editor
+                        || row.alias_editor == *editor
+                        || row.context_window_editor == *editor
+                })
                 .map(model_row_scroll_position_id)
         };
         if let Some(position_id) = position_id {
@@ -588,6 +655,7 @@ impl CustomEndpointModal {
         for row in &self.model_rows {
             editors.push(&row.name_editor);
             editors.push(&row.alias_editor);
+            editors.push(&row.context_window_editor);
         }
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let next = (pos + 1) % editors.len();
@@ -604,6 +672,7 @@ impl CustomEndpointModal {
         for row in &self.model_rows {
             editors.push(&row.name_editor);
             editors.push(&row.alias_editor);
+            editors.push(&row.context_window_editor);
         }
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let prev = if pos == 0 { editors.len() - 1 } else { pos - 1 };
@@ -904,6 +973,11 @@ impl View for CustomEndpointModal {
                             .with_width(MODEL_INPUT_WIDTH)
                             .finish(),
                     )
+                    .with_child(
+                        ConstrainedBox::new(label("Context window"))
+                            .with_width(CONTEXT_WINDOW_INPUT_WIDTH)
+                            .finish(),
+                    )
                     .finish(),
             );
         if has_remove_model_button {
@@ -942,6 +1016,18 @@ impl View for CustomEndpointModal {
                 .build()
                 .finish();
 
+            let context_window_input = appearance
+                .ui_builder()
+                .text_input(row.context_window_editor.clone())
+                .with_style(UiComponentStyles {
+                    width: Some(CONTEXT_WINDOW_INPUT_WIDTH),
+                    border_color: (!row.has_valid_context_window(app))
+                        .then(|| theme.ui_error_color().into()),
+                    ..Default::default()
+                })
+                .build()
+                .finish();
+
             let remove_button = if self.model_rows.len() > 1 {
                 appearance
                     .ui_builder()
@@ -958,6 +1044,7 @@ impl View for CustomEndpointModal {
                 .with_spacing(MODEL_ROW_SPACING)
                 .with_child(name_input)
                 .with_child(alias_input)
+                .with_child(context_window_input)
                 .finish();
 
             let mut row = Flex::row()
@@ -982,6 +1069,24 @@ impl View for CustomEndpointModal {
                 .finish(),
             );
         }
+
+        column.add_child(
+            Container::new(
+                Text::new(
+                    format!(
+                        "Context window in tokens, such as 128000, 400k or 1m. Empty means \
+                         {DEFAULT_CONTEXT_WINDOW_TOKENS}."
+                    ),
+                    appearance.ui_font_family(),
+                    LABEL_FONT_SIZE,
+                )
+                .with_color(theme.nonactive_ui_text_color().into())
+                .soft_wrap(true)
+                .finish(),
+            )
+            .with_margin_bottom(12.)
+            .finish(),
+        );
 
         let add_model_button = appearance
             .ui_builder()
@@ -1162,6 +1267,10 @@ impl TypedActionView for CustomEndpointModal {
 #[cfg(test)]
 #[path = "custom_inference_modal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "custom_inference_modal_context_window_tests.rs"]
+mod context_window_tests;
 
 pub struct CustomEndpointModalViewState {
     state: ModalViewState<Modal<CustomEndpointModal>>,

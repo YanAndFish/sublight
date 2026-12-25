@@ -40,7 +40,8 @@ use crate::workspaces::user_workspaces::{
     TeamContext, TeamContextResolver, UserWorkspaces, UserWorkspacesEvent,
 };
 
-/// Event emitted when the set of active slash commands changes.
+/// Event emitted when the set of active slash commands, or what the pane offers of it, may have
+/// changed.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdatedActiveCommands;
 
@@ -104,6 +105,9 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
         ) {
             recompute_active_commands(me, ctx);
         }
+        if matches!(event, AISettingsChangedEvent::AgentEngine { .. }) {
+            ctx.emit(UpdatedActiveCommands);
+        }
     });
     ctx.subscribe_to_model(&PrivacySettings::handle(ctx), move |me, _, event, ctx| {
         if matches!(
@@ -146,6 +150,7 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
                     | BlocklistAIHistoryEvent::ClearedActiveConversation { .. }
             ) {
                 recompute_active_commands(me, ctx);
+                ctx.emit(UpdatedActiveCommands);
             }
         },
     );
@@ -226,12 +231,30 @@ pub trait SlashCommandDataSource {
         self.state().active_commands_by_id.iter()
     }
 
+    /// Whether the pane itself offers `command`. What decides this changes without an event, so it
+    /// is asked wherever a command is listed or run instead of being kept in the active commands.
+    fn pane_offers(&self, command: &StaticCommand, ctx: &AppContext) -> bool {
+        !offline_ui::hides_slash_command_in_pane(command.name, self.terminal_view_id(), ctx)
+    }
+
+    /// The active commands that the pane offers.
+    fn offered_commands(
+        &self,
+        ctx: &AppContext,
+    ) -> impl Iterator<Item = (&SlashCommandId, &StaticCommand)> {
+        self.active_commands()
+            .filter(move |(_, command)| self.pane_offers(command, ctx))
+    }
+
     /// Classifies slash command input consistently across GUI and TUI surfaces.
     fn parse_input(&self, buffer: &str, ctx: &AppContext) -> ParsedSlashCommandInput {
         if !buffer.starts_with('/') {
             return ParsedSlashCommandInput::None;
         }
-        if let Some(detected) = self.parse_slash_command(buffer) {
+        if let Some(detected) = self
+            .parse_slash_command(buffer)
+            .filter(|detected| self.pane_offers(&detected.command, ctx))
+        {
             return ParsedSlashCommandInput::SlashCommand(detected);
         }
         if let Some(detected) = self.parse_skill_command(buffer, ctx) {
@@ -486,7 +509,7 @@ pub trait SlashCommandDataSource {
     /// compact layout left unset; the caller applies any surface-specific presentation.
     fn match_active_commands(&self, query_text: &str, app: &AppContext) -> Vec<InlineItem> {
         let mut results = Vec::new();
-        for (id, command) in &self.state().active_commands_by_id {
+        for (id, command) in self.offered_commands(app) {
             let Some(fuzzy_result) = SlashCommandFuzzyMatchResult::try_match(
                 query_text,
                 command.name,
@@ -599,7 +622,7 @@ pub trait SlashCommandDataSource {
         let mut results = vec![];
 
         for (active_command_id, active_command) in self
-            .active_commands()
+            .offered_commands(app)
             .sorted_by_key(|(_, command)| std::cmp::Reverse(&command.name))
         {
             if prioritized_commands

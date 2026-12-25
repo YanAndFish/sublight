@@ -3,21 +3,21 @@
 
 use std::borrow::Cow;
 
-use ai::api_keys::CustomEndpointSchema;
+use ai::api_keys::{ApiKeyManager, CustomEndpointSchema};
 use warp_core::offline::is_offline;
 use warpui::{Action, AppContext, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext};
 
 use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_sdk::driver::harness::acp::local::options::{LocalAgentOptions, model_menu};
 use crate::ai::blocklist::agent_view::agent_input_footer::toolbar_item::AgentToolbarItemKind;
-use crate::ai::blocklist::{BlocklistAIContextEvent, BlocklistAIContextModel};
+use crate::ai::blocklist::{
+    BlocklistAIContextEvent, BlocklistAIContextModel, BlocklistAIHistoryModel,
+};
 use crate::ai::execution_profiles::{
     ActionPermission, AskUserQuestionPermission, ExecutionProfileId,
 };
-use crate::ai::llms::LLMPreferences;
-use crate::ai::native_harness::engine::{
-    AgentEngine, engine_for_conversation, engine_for_pane, engine_setting,
-};
+use crate::ai::llms::{LLMId, LLMPreferences};
+use crate::ai::native_harness::engine::{AgentEngine, engine_for_conversation, engine_for_pane};
 use crate::menu::MenuItem;
 use crate::search::ai_context_menu::view::AIContextMenuCategory;
 use crate::search::slash_command_menu::static_commands::commands;
@@ -25,6 +25,7 @@ use crate::settings::{AISettings, AISettingsChangedEvent, FocusedTerminalInfo};
 use crate::settings_view::nav::{SettingsNavItem, SettingsUmbrella};
 use crate::settings_view::{SettingsSection, engine_label};
 use crate::terminal::cli_agent_sessions::{CLIAgentSessionsModel, CLIAgentSessionsModelEvent};
+use crate::terminal::model::block::Block;
 use crate::terminal::view::{ContextMenuAction, InputContextMenuAction, TerminalAction};
 use crate::view_components::DismissibleToast;
 use crate::workspace::{ToastStack, WorkspaceAction};
@@ -71,7 +72,6 @@ const HIDDEN_TOGGLE_SUFFIXES: &[&str] = &[
 /// Enable descriptions of the command palette toggles that do not start with "Enable ".
 const HIDDEN_TOGGLE_DESCRIPTIONS: &[&str] = &[
     "Show Agent changelog in new agent conversation view",
-    "Show \"Use Agent\" footer",
     "Allow auto-approve to bypass command denylist",
 ];
 
@@ -163,9 +163,8 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "input:toggle_natural_language_command_search",
 ];
 
-/// Agent-panel slash commands that need the hosted backend or Warp's own agent. `/compact` is
-/// decided in [`hides_slash_command`]: the local agent runs its own command of that name.
-fn hidden_slash_commands() -> [&'static str; 19] {
+/// Agent-panel slash commands that need the hosted backend or Warp's own agent.
+fn hidden_slash_commands() -> [&'static str; 18] {
     [
         // Installs a server as a Drive object, which needs an account and which the local agent
         // is not handed.
@@ -189,8 +188,6 @@ fn hidden_slash_commands() -> [&'static str; 19] {
         commands::USAGE.name,
         commands::COST.name,
         commands::COPY_DEBUGGING_ID.name,
-        // Summarizes the conversation on the server.
-        commands::COMPACT_AND.name,
         // Plan mode is Warp's agent's; the local agent would be sent the literal text.
         commands::PLAN.name,
     ]
@@ -273,14 +270,17 @@ pub enum ProfileRow {
     PlanAutoSync,
 }
 
-/// Whether the profile editor and its summary card leave out `row`. The harness reads none of
-/// these settings, and the external agent reads its own configuration.
+/// Whether the profile editor and its summary card leave out `row`. The external agent reads its
+/// own configuration. The harness reads two of these rows. The client checks the permission to
+/// interact with running commands before each write of the harness's subagent, so that row stays.
+/// The subagent calls the full terminal use model, but that row's list also offers the server's
+/// `auto`, for which the harness calls the base model.
 pub fn hides_profile_row(row: ProfileRow) -> bool {
     is_offline()
         && match row {
+            ProfileRow::InteractWithRunningCommands => false,
             ProfileRow::FullTerminalUseModel
             | ProfileRow::ContextWindow
-            | ProfileRow::InteractWithRunningCommands
             | ProfileRow::RunOrchestratedAgents
             | ProfileRow::CallMcpServers
             | ProfileRow::WebTools
@@ -442,6 +442,27 @@ pub fn offered_endpoint_schemas(current: CustomEndpointSchema) -> Vec<CustomEndp
     .collect()
 }
 
+/// Whether the harness can call the model `id`: a model of the user's, on an endpoint that speaks
+/// Chat Completions.
+pub fn harness_can_call(id: &LLMId, app: &AppContext) -> bool {
+    ApiKeyManager::as_ref(app)
+        .custom_endpoints()
+        .iter()
+        .any(|endpoint| {
+            endpoint.schema == CustomEndpointSchema::OpenaiChatCompletions
+                && endpoint
+                    .models
+                    .iter()
+                    .any(|model| model.config_key == id.as_str())
+        })
+}
+
+/// Whether the model `id` is offered for the CLI agent. Offline only the harness calls it, and one
+/// the harness cannot call would give way to the base model without a word.
+pub fn offers_cli_agent_model(id: &LLMId, app: &AppContext) -> bool {
+    !is_offline() || harness_can_call(id, app)
+}
+
 fn is_hidden_user_menu_action(action: &WorkspaceAction) -> bool {
     matches!(
         action,
@@ -538,12 +559,36 @@ pub fn hides_toggle_setting(enable_description: &str) -> bool {
                 .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
 }
 
-/// Whether the slash command named `name` is neither listed nor run. Under the direct engine
-/// `/compact` would ask the harness for a summary, which it does not make.
+/// Whether the slash command named `name` is neither listed nor run in any pane.
 pub fn hides_slash_command(name: &str) -> bool {
-    is_offline()
-        && (hidden_slash_commands().contains(&name)
-            || (name == commands::COMPACT.name && engine_setting() == AgentEngine::DirectModel))
+    is_offline() && hidden_slash_commands().contains(&name)
+}
+
+/// Whether the slash command named `name` is neither listed nor run in the pane
+/// `terminal_view_id`: in no pane, or not in this one.
+pub fn hides_slash_command_in_pane(
+    name: &str,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    hides_slash_command(name)
+        || slash_commands_hidden_in_pane(terminal_view_id, app).contains(&name)
+}
+
+/// The slash commands hidden in the pane `terminal_view_id` unless the harness answers its next
+/// prompt. Only the harness reads the count `/auto-compact` sets, and only the harness answers the
+/// summary request of `/compact-and`; the external agent compacts on the text `/compact`.
+pub fn slash_commands_hidden_in_pane(
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> Vec<&'static str> {
+    if !is_offline() {
+        vec![commands::AUTO_COMPACT.name]
+    } else if agent_takes_text_only(Some(terminal_view_id), app) {
+        vec![commands::AUTO_COMPACT.name, commands::COMPACT_AND.name]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether forking a conversation is hidden. The fork would have no agent session of its own, so
@@ -557,6 +602,17 @@ pub fn hides_conversation_fork() -> bool {
 /// also takes attached blocks, selected text, images and files.
 pub fn agent_takes_text_only(terminal_view_id: Option<EntityId>, app: &AppContext) -> bool {
     is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::ExternalAgent
+}
+
+/// Whether the model of the CLI agent in the pane `terminal_view_id`, unless the user chose one the
+/// harness [can call](harness_can_call), is the pane's base model rather than the first model of
+/// the list. Offline the harness answers there, and the first model of the list is whichever
+/// endpoint was added first, not one the user picked for the conversation.
+pub fn cli_agent_model_follows_base_model(
+    terminal_view_id: Option<EntityId>,
+    app: &AppContext,
+) -> bool {
+    is_offline() && engine_for_pane(terminal_view_id, app) == AgentEngine::DirectModel
 }
 
 /// Whether the pane `terminal_view_id` takes images and files as attachments and may hold them
@@ -645,9 +701,45 @@ pub fn offers_resume(conversation: Option<&AIConversation>, app: &AppContext) ->
     })
 }
 
+/// Whether the "Use Agent" footer may show below the active `block` of the pane `terminal_view_id`.
+/// Offline it shows where the harness answers: while the user holds a command the harness
+/// monitored, to give it back to the command's conversation, and below a command the user started,
+/// to ask the agent that answers the pane's next prompt about it. The external agent neither
+/// monitors a command nor answers questions about one.
+pub fn offers_use_agent_footer(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    if !is_offline() {
+        return true;
+    }
+    if block.is_eligible_for_agent_handoff() {
+        return block
+            .ai_conversation_id()
+            .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
+            .is_some_and(|conversation| {
+                engine_for_conversation(conversation, app) == AgentEngine::DirectModel
+            });
+    }
+    engine_for_pane(Some(terminal_view_id), app) == AgentEngine::DirectModel
+}
+
+/// Whether the agent may not be brought into the command the pane's active `block` runs, by giving
+/// the command back or by asking about it: wherever the "Use Agent" footer that offers it does not
+/// show.
+pub fn refuses_agent_for_running_command(
+    block: &Block,
+    terminal_view_id: EntityId,
+    app: &AppContext,
+) -> bool {
+    (block.is_eligible_for_agent_handoff() || block.is_eligible_to_tag_in_agent())
+        && !offers_use_agent_footer(block, terminal_view_id, app)
+}
+
 /// Whether the agent input toolbar of the pane `terminal_view_id` leaves out `item`. Context window
-/// usage belongs to Warp's agent. The model list shows the models the external agent offers the
-/// pane's conversation, or the model endpoints the harness calls.
+/// usage is the harness's, which reports it. The model list shows the models the external agent
+/// offers the pane's conversation, or the model endpoints the harness calls.
 pub fn hides_agent_toolbar_item(
     item: &AgentToolbarItemKind,
     terminal_view_id: EntityId,
@@ -666,7 +758,9 @@ pub fn hides_agent_toolbar_item(
                 }
             }
             AgentToolbarItemKind::FileAttach => !offers_attachments(terminal_view_id, ctx),
-            AgentToolbarItemKind::ContextWindowUsage => true,
+            AgentToolbarItemKind::ContextWindowUsage => {
+                agent_takes_text_only(Some(terminal_view_id), ctx)
+            }
             AgentToolbarItemKind::ContextChip(_)
             | AgentToolbarItemKind::NLDToggle
             | AgentToolbarItemKind::UsageSummary
@@ -778,6 +872,14 @@ mod cards_tests;
 #[cfg(test)]
 #[path = "offline_ui_profiles_tests.rs"]
 mod profiles_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_footer_tests.rs"]
+mod footer_tests;
+
+#[cfg(test)]
+#[path = "offline_ui_ask_tests.rs"]
+mod ask_tests;
 
 #[cfg(test)]
 #[path = "offline_ui_test_util.rs"]
