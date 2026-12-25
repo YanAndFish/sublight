@@ -4913,6 +4913,7 @@ impl TuiTerminalSessionView {
             | SlashCommandKind::Environment
             | SlashCommandKind::Profile
             | SlashCommandKind::CompactAnd
+            | SlashCommandKind::AutoCompact
             | SlashCommandKind::Queue
             | SlashCommandKind::ForkAndCompact
             | SlashCommandKind::ForkFrom

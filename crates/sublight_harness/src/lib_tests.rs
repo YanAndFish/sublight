@@ -151,6 +151,7 @@ fn a_first_request_creates_the_root_writes_the_query_back_and_streams_the_answer
             "begin",
             "add_messages",
             "append",
+            "update_message",
             "commit",
             "finished"
         ]
@@ -362,10 +363,6 @@ fn unsupported_inputs_end_in_band_without_calling_the_endpoint() {
             ),
         ),
         ("empty_user_inputs", inputs(Vec::new(), None)),
-        (
-            "summarize_conversation",
-            typed(InputType::SummarizeConversation(Default::default())),
-        ),
         (
             "init_project_rules",
             typed(InputType::InitProjectRules(Default::default())),
@@ -2084,6 +2081,7 @@ fn reasoning_is_recorded_with_the_field_it_arrived_in_and_closed_with_a_duration
                 "append",
                 "update_message",
                 "add_messages",
+                "update_message",
                 "commit",
                 "finished"
             ],
@@ -2120,6 +2118,7 @@ fn reasoning_that_ends_the_answer_is_closed_before_the_stream_finishes() {
         [
             "begin",
             "add_messages",
+            "update_message",
             "update_message",
             "commit",
             "finished"
@@ -5114,6 +5113,7 @@ fn a_withdrawn_round_and_the_round_after_it_stream_in_transactions_of_their_own(
                 "add_nothing",
                 "begin",
                 "add_messages",
+                "update_message",
                 "commit",
                 "add_messages",
                 "finished"
@@ -6193,3 +6193,6 @@ fn a_refused_request_stores_an_attached_image_as_its_bytes_so_a_retry_sends_it_o
 
 #[path = "lib_subagent_tests.rs"]
 mod subagent;
+
+#[path = "lib_compaction_tests.rs"]
+mod compaction;

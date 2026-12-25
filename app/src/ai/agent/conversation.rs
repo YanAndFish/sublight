@@ -64,6 +64,7 @@ use crate::ai::blocklist::{
     SerializedBlockListItem,
 };
 use crate::ai::llms::LLMPreferences;
+use crate::ai::native_harness::context_usage;
 use crate::ai::skills::SkillDescriptor;
 use crate::code_review::CodeReviewTelemetryEvent;
 use crate::notebooks::NotebookId;
@@ -4642,6 +4643,17 @@ impl AIConversation {
 
     pub fn reverted_action_ids(&self) -> &HashSet<AIAgentActionId> {
         &self.reverted_action_ids
+    }
+
+    /// Makes the context window figures those of the history as it stands, against a
+    /// `context_window` in tokens, after a change that no response reported.
+    pub(crate) fn follow_history_usage(&mut self, context_window: Option<u32>) {
+        let history = self.task_store.root_task().and_then(Task::source);
+        context_usage::follow_history(
+            &mut self.conversation_usage_metadata,
+            history.map_or(&[], |root| root.messages.as_slice()),
+            context_window,
+        );
     }
 
     /// Truncates the conversation from the given exchange ID, removing all exchanges

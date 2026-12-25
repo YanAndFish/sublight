@@ -41,6 +41,7 @@ use crate::ai::blocklist::{
     QueuedQueryId, QueuedQueryModel, QueuedQueryOrigin, SlashCommandRequest,
 };
 use crate::ai::conversation_rename::rename_conversation;
+use crate::ai::native_harness::auto_compact;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::code_review::telemetry_event::CodeReviewPaneEntrypoint;
 #[cfg(not(target_family = "wasm"))]
@@ -484,7 +485,7 @@ impl Input {
             show_error_toast(format!("{} requires AI to be enabled", command.name), ctx);
             return true;
         }
-        if offline_ui::hides_slash_command(command.name) {
+        if offline_ui::hides_slash_command_in_pane(command.name, self.terminal_view_id, ctx) {
             return false;
         }
 
@@ -1269,6 +1270,11 @@ impl Input {
                     ctx.dispatch_typed_action(&summarize);
                 }
             }
+            SlashCommandKind::AutoCompact => {
+                if !auto_compact::run(argument.map(String::as_str), ctx) {
+                    return true;
+                }
+            }
             SlashCommandKind::Queue => {
                 let Some(conversation_id) = self
                     .ai_context_model
@@ -1415,7 +1421,7 @@ impl Input {
         }
 
         // If no menu but slash command detected in buffer, execute with cmd_or_ctrl_enter=true
-        match self.slash_command_model.as_ref(ctx).state() {
+        match self.slash_command_model.as_ref(ctx).current_command(ctx) {
             SlashCommandEntryState::SlashCommand(detected_command) => {
                 let command = detected_command.command.clone();
                 let argument = detected_command.argument.clone();
@@ -1514,7 +1520,7 @@ impl Input {
             return true;
         }
 
-        match self.slash_command_model.as_ref(ctx).state() {
+        match self.slash_command_model.as_ref(ctx).current_command(ctx) {
             SlashCommandEntryState::SlashCommand(detected_command) => {
                 let command = detected_command.command.clone();
                 let argument = detected_command.argument.clone();
@@ -1683,3 +1689,7 @@ pub(crate) fn fork_button_action(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "auto_compact_tests.rs"]
+mod auto_compact_tests;

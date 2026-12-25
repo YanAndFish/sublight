@@ -44,8 +44,8 @@ use crate::test_util::terminal::add_window_with_terminal;
 const EXTERNAL_AGENT_CARD: &str = "Local agent not found";
 /// The card of a turn the harness was asked to run with no endpoint configured.
 const NO_ENDPOINT_CARD: &str = "No model endpoint";
-/// The card of a request the harness does not take.
-const UNSUPPORTED_CARD: &str = "Not supported yet";
+/// The card of a summary request for a conversation that holds no prompt.
+const NOTHING_TO_COMPACT_CARD: &str = "Nothing to compact";
 /// The card of a retry that the external agent has no unanswered prompt for.
 const NOTHING_TO_RETRY_CARD: &str = "Nothing to retry";
 /// The card of a harness turn whose endpoint accepts no connections.
@@ -194,7 +194,7 @@ fn add_endpoint(app: &mut App, pane: &Pane, url: String) {
                 name: "Local endpoint".to_owned(),
                 url,
                 api_key: String::new(),
-                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()))],
+                models: vec![(MODEL.to_owned(), None, Some(MODEL_ID.to_owned()), None)],
                 schema: CustomEndpointSchema::OpenaiChatCompletions,
             },
             ctx,
@@ -608,7 +608,7 @@ fn held_endpoint(
 }
 
 #[test]
-fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card() {
+fn the_harness_answers_through_the_entry_points_and_has_nothing_to_compact_in_a_new_conversation() {
     App::test((), |mut app| async move {
         let _offline = override_offline_on_all_threads(true);
         let mut endpoint = mockito::Server::new();
@@ -671,11 +671,13 @@ fn the_harness_answers_through_the_entry_points_and_refuses_compact_with_a_card(
         }
 
         pane.prompt(&mut app, id, "/compact");
+        // Sent this way the summary request opens a conversation of its own, which holds nothing to
+        // summarize.
         let surface = pane.harness.terminal_id();
         wait_until(&app, "the summary request ends with a card", |ctx| {
             BlocklistAIHistoryModel::as_ref(ctx)
                 .active_conversation_id(surface)
-                .is_some_and(|active| card(active, ctx).as_deref() == Some(UNSUPPORTED_CARD))
+                .is_some_and(|active| card(active, ctx).as_deref() == Some(NOTHING_TO_COMPACT_CARD))
         })
         .await;
         assert_eq!(

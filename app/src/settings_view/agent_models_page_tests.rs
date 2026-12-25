@@ -72,7 +72,7 @@ fn local_endpoint_without_key() -> CustomEndpointModalEvent {
         url: LOCAL_URL.to_owned(),
         api_key: String::new(),
         schema: CustomEndpointSchema::OpenaiChatCompletions,
-        models: vec![("llama3".to_owned(), None, None)],
+        models: vec![("llama3".to_owned(), None, None, None)],
     }
 }
 
@@ -406,7 +406,7 @@ fn only_plain_http_endpoints_are_marked_unencrypted() {
                     name: "Hosted".to_owned(),
                     url: PUBLIC_URL.to_owned(),
                     api_key: "sk-fake-agent-models-page-key".to_owned(),
-                    models: vec![("hosted-model".to_owned(), None, None)],
+                    models: vec![("hosted-model".to_owned(), None, None, None)],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },
                 ctx,
@@ -462,7 +462,7 @@ fn hosted_endpoint(name: &str, api_key: &str) -> CustomEndpointParams {
         name: name.to_owned(),
         url: PUBLIC_URL.to_owned(),
         api_key: api_key.to_owned(),
-        models: vec![(format!("{name}-model"), None, None)],
+        models: vec![(format!("{name}-model"), None, None, None)],
         schema: CustomEndpointSchema::OpenaiChatCompletions,
     }
 }
@@ -691,6 +691,7 @@ fn editing_an_endpoint_of_another_protocol_offline_keeps_its_protocol() {
                 name: "model".to_owned(),
                 alias: None,
                 config_key: "config-key".to_owned(),
+                context_window: None,
             }],
             schema: CustomEndpointSchema::OpenaiResponses,
         };

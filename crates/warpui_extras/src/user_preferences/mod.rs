@@ -107,6 +107,13 @@ pub trait UserPreferences {
         let _ = (key, hierarchy);
     }
 
+    /// Whether writes and removes for this key are silently skipped, because of the key itself or
+    /// of the whole backing store.
+    fn is_write_inhibited(&self, key: &str, hierarchy: Option<&str>) -> bool {
+        let _ = (key, hierarchy);
+        false
+    }
+
     /// Clears all per-key write inhibitions.
     ///
     /// Called after a successful reload from disk so that inhibitions can

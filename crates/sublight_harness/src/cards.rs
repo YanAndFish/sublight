@@ -45,6 +45,14 @@ impl Card {
         self
     }
 
+    /// The card without its Retry action, whose resume would answer the conversation rather than
+    /// repeat what failed.
+    pub(crate) fn without_retry(mut self) -> Self {
+        self.actions
+            .retain(|action| !matches!(action, CardAction::Retry));
+        self
+    }
+
     fn settings(mut self, settings_url: Option<&String>) -> Self {
         if let Some(url) = settings_url {
             self.actions.push(CardAction::OpenSettings(url.clone()));
@@ -380,6 +388,40 @@ pub(crate) fn nothing_to_resume() -> Card {
         "nothing_to_resume",
         "Nothing to retry",
         "This conversation has no question for the model yet. Ask one to continue.".to_owned(),
+    )
+}
+
+/// The card for a compaction whose model call answered without any text.
+pub(crate) fn no_summary(context: &CardContext) -> Card {
+    Card::new(
+        "no_summary",
+        "The conversation was not summarized",
+        format!(
+            "{} answered without a summary, so the conversation was not compacted. Try again, or \
+             pick another model.",
+            context.model
+        ),
+    )
+    .retry()
+}
+
+pub(crate) fn nothing_to_compact() -> Card {
+    Card::new(
+        "nothing_to_compact",
+        "Nothing to compact",
+        "The model has answered nothing since the conversation started or was last compacted, so \
+         there is nothing to summarize."
+            .to_owned(),
+    )
+}
+
+pub(crate) fn compact_while_command_runs() -> Card {
+    Card::new(
+        "compact_while_command_runs",
+        "Cannot compact yet",
+        "The agent is watching a command that is still running. Compact the conversation once the \
+         command ends."
+            .to_owned(),
     )
 }
 

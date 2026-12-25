@@ -7488,7 +7488,7 @@ impl Input {
         let slash_command_placeholders = self
             .slash_command_data_source
             .as_ref(ctx)
-            .active_commands()
+            .offered_commands(ctx)
             .filter_map(|(_, command)| {
                 command
                     .argument
@@ -14388,7 +14388,7 @@ impl Input {
                 let cmd_enter_slash_command = {
                     self.slash_command_data_source
                         .as_ref(ctx)
-                        .active_commands()
+                        .offered_commands(ctx)
                         .find_map(|(_, command)| {
                             let binding = keybinding_name_to_normalized_string(command.name, ctx)?;
                             (binding == CMD_ENTER_KEYBINDING).then_some(command)
@@ -14536,7 +14536,11 @@ impl Input {
             commands::strip_command_prefix(&prompt, commands::COMPACT_AND.name).map(Some)
         };
         if let Some(argument) = compact_and_argument
-            && !crate::offline_ui::hides_slash_command(commands::COMPACT_AND.name)
+            && !crate::offline_ui::hides_slash_command_in_pane(
+                commands::COMPACT_AND.name,
+                self.terminal_view_id,
+                ctx,
+            )
         {
             self.execute_queued_compact_and(conversation_id, query_id, argument, ctx);
             return;
@@ -17192,7 +17196,11 @@ impl View for Input {
             ctx.set.insert(flags::PASSIVE_CODE_DIFF_KEYBINDINGS_ENABLED);
         }
 
-        for (_, command) in self.slash_command_data_source.as_ref(app).active_commands() {
+        for (_, command) in self
+            .slash_command_data_source
+            .as_ref(app)
+            .offered_commands(app)
+        {
             ctx.set.insert(command.name);
         }
 

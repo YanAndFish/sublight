@@ -4893,6 +4893,10 @@ fn running_command_snapshot(terminal_model: &TerminalModel) -> RunningCommand {
 mod tests;
 
 #[cfg(test)]
+#[path = "controller_native_harness_compaction_tests.rs"]
+mod native_harness_compaction_tests;
+
+#[cfg(test)]
 #[path = "controller_native_harness_tests.rs"]
 mod native_harness_tests;
 

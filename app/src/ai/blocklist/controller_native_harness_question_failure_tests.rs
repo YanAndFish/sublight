@@ -187,6 +187,7 @@ fn a_question_to_a_model_the_harness_cannot_speak_to_shows_its_card_and_the_next
                         "unspoken-model".to_owned(),
                         None,
                         Some(UNSPOKEN_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::AnthropicMessages,
                 },

@@ -324,6 +324,7 @@ fn model(name: &str, alias: Option<&str>, config_key: &str) -> CustomEndpointMod
         name: name.into(),
         alias: alias.map(|s| s.into()),
         config_key: config_key.into(),
+        context_window: None,
     }
 }
 
@@ -638,6 +639,7 @@ fn active_models_fall_back_to_usable_choice_or_custom_endpoint_when_default_disa
                         "custom-model".to_string(),
                         None,
                         Some(custom_model_id.to_string()),
+                        None,
                     )],
                     schema: ai::api_keys::CustomEndpointSchema::default(),
                 },
@@ -823,6 +825,7 @@ fn reconcile_preserves_custom_models_saved_on_execution_profile() {
                         "custom-model".to_string(),
                         Some("Custom Model".to_string()),
                         Some(custom_model_id.to_string()),
+                        None,
                     )],
                     schema: ai::api_keys::CustomEndpointSchema::default(),
                 },

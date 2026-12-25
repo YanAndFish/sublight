@@ -17,6 +17,7 @@ use crate::chat_completions::wire::{
     ChatMessage, Image, PART_SEPARATOR, Reasoning, ReasoningField, ToolCall, UserContent,
 };
 use crate::command_session::Payload;
+use crate::compaction::SincePoint;
 use crate::server_data::{CliMode, ModelCall, ServerData};
 use crate::{prompt, tools};
 
@@ -46,13 +47,45 @@ const PLACEHOLDER_NAME: &str = "invalid_tool_name";
 ///
 /// Calls stored without the model's own call, by another engine or an older version, are left out
 /// together with their results.
+///
+/// From a compaction point on (see [`compaction`]), the input is the system message, the user
+/// message that carries the summary and the environment the latest input it covers recorded, and
+/// then the messages after the last one it covers, the summary excepted, in history order.
 pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> Vec<ChatMessage> {
+    let since = SincePoint::of(history);
+    alternate(walked(system_prompt, &since, &since.messages))
+}
+
+/// The input of a compaction call: that of a model call on the compaction point of `since` and
+/// `covered`, the first of the messages after it, then a user message with `prompt`. The previous
+/// input is its prefix, as the model input of a request's first call keeps that of the last
+/// request; an assistant message last stays without a cut-off reminder.
+pub(crate) fn compaction_messages(
+    system_prompt: String,
+    since: &SincePoint,
+    covered: &[&api::Message],
+    prompt: String,
+) -> Vec<ChatMessage> {
+    let mut messages = walked(system_prompt, since, covered);
+    messages.push(ChatMessage::User {
+        content: prompt.into(),
+    });
+    alternate(messages)
+}
+
+/// The messages of a model input on the compaction point of `since` and then `history`, before they
+/// alternate.
+fn walked(
+    system_prompt: String,
+    since: &SincePoint,
+    history: &[&api::Message],
+) -> Vec<ChatMessage> {
     let mut results: HashMap<&str, &api::Message> = HashMap::new();
     // The last read of each wait in the root, by the command call it waited for.
     let mut last_reads: HashMap<String, &str> = HashMap::new();
     // The Subagent call that ran each command under a subtask, by the command's call.
     let mut subagents: HashMap<String, &str> = HashMap::new();
-    for message in history {
+    for &message in history {
         if let Some(Kind::ToolCallResult(result)) = &message.message {
             results.entry(&result.tool_call_id).or_insert(message);
         } else if let Some(Kind::ToolCall(call)) = &message.message {
@@ -66,9 +99,12 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
         }
     }
     let mut walk = Walk::new(system_prompt);
+    if let Some((summary, covered)) = since.point {
+        walk.user(prompt::summary_message(summary, latest_context(covered)));
+    }
     let mut called = HashSet::new();
     let mut skipped = 0;
-    for message in history {
+    for &message in history {
         let Some(kind) = &message.message else {
             skipped += 1;
             continue;
@@ -168,7 +204,19 @@ pub(crate) fn chat_messages(system_prompt: String, history: &[api::Message]) -> 
     if skipped > 0 {
         log::debug!("Left {skipped} stored message(s) out of the model input");
     }
-    alternate(walk.finish())
+    walk.finish()
+}
+
+/// The latest input context `history` records.
+fn latest_context(history: &[api::Message]) -> Option<&api::InputContext> {
+    history
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(Kind::UserQuery(query)) => query.context.as_ref(),
+            Some(Kind::ToolCallResult(result)) => result.context.as_ref(),
+            _ => None,
+        })
 }
 
 /// The model input of a round whose calls cannot run: the round's assistant message, then the
@@ -246,7 +294,7 @@ fn outcome(result: Option<&api::Message>) -> Option<&Outcome> {
 }
 
 /// What the Subagent result `closing` says its subtask left, when the harness wrote it.
-fn closed_payload(closing: &api::Message) -> Option<Payload> {
+pub(crate) fn closed_payload(closing: &api::Message) -> Option<Payload> {
     let Some(Outcome::Subagent(result)) = outcome(Some(closing)) else {
         return None;
     };

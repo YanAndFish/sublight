@@ -5,11 +5,20 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ServerData {
     /// On a reasoning message: the delta field the reasoning arrived in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_field: Option<String>,
+    /// On the last message a main-agent model call stored, or on its first tool call when it stored
+    /// no text: how large that call's input was. On a summary the harness wrote: how large the input
+    /// that the summary shortened to is estimated to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<InputUsage>,
+    /// On a summary the harness wrote: the id of the last message of the root task that its
+    /// compaction call's input held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) covers_through: Option<String>,
     /// On a tool call message: the call as the model sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model_call: Option<ModelCall>,
@@ -34,6 +43,17 @@ pub(crate) struct ModelCall {
     pub(crate) name: String,
     /// The raw argument string.
     pub(crate) arguments: String,
+}
+
+/// The size of a model input, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InputUsage {
+    /// As the endpoint reported it, or as estimated when it reported none.
+    pub(crate) tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) estimated: bool,
+    /// The harness's own estimate of the same input, from which later inputs are projected.
+    pub(crate) estimate: u64,
 }
 
 /// One read of a wait: what the next request needs to go on waiting or stop. Times are wall-clock

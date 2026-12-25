@@ -463,6 +463,7 @@ impl FirstEndpoint {
                         FIRST_MODEL.to_owned(),
                         None,
                         Some(FIRST_MODEL_ID.to_owned()),
+                        None,
                     )],
                     schema: CustomEndpointSchema::OpenaiChatCompletions,
                 },

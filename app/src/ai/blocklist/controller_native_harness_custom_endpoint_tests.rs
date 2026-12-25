@@ -44,7 +44,12 @@ fn endpoint_params(url: &str, config_key: &str) -> CustomEndpointParams {
         name: "Fake endpoint".to_owned(),
         url: url.to_owned(),
         api_key: FAKE_KEY.to_owned(),
-        models: vec![(MODEL_NAME.to_owned(), None, Some(config_key.to_owned()))],
+        models: vec![(
+            MODEL_NAME.to_owned(),
+            None,
+            Some(config_key.to_owned()),
+            None,
+        )],
         schema: CustomEndpointSchema::AnthropicMessages,
     }
 }
@@ -230,6 +235,111 @@ fn offline_an_added_endpoint_is_listed_selectable_and_carried_by_the_request() {
         };
         assert_eq!(model.slug, MODEL_NAME);
         assert_eq!(model.config_key, CONFIG_KEY);
+    });
+}
+
+/// The request carries the window set for the model it selects as its base model's context window
+/// limit, which the harness reads; a model with none leaves the limit unset, and the harness takes
+/// its default.
+#[test]
+fn offline_a_request_carries_the_context_window_of_the_endpoint_model_it_selects() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        let large = "00000000-0000-4000-8000-00000000001a";
+        let small = "00000000-0000-4000-8000-00000000005a";
+        let unset = "00000000-0000-4000-8000-00000000000a";
+        let params = CustomEndpointParams {
+            models: vec![
+                (
+                    "large".to_owned(),
+                    None,
+                    Some(large.to_owned()),
+                    Some(400_000),
+                ),
+                (
+                    "small".to_owned(),
+                    None,
+                    Some(small.to_owned()),
+                    Some(32_000),
+                ),
+                ("unset".to_owned(), None, Some(unset.to_owned()), None),
+            ],
+            ..endpoint_params(ENDPOINT_URL, CONFIG_KEY)
+        };
+        app.update(|ctx| custom_endpoints::add(params, ctx))
+            .expect("a valid endpoint is saved");
+
+        for (selected, context_window) in
+            [(small, Some(32_000)), (large, Some(400_000)), (unset, None)]
+        {
+            select_model(&mut app, &pane, selected);
+            let params = request_params(&mut app, &pane);
+            assert_eq!(params.model.as_str(), selected);
+            assert_eq!(params.context_window_limit, context_window, "{selected}");
+        }
+    });
+}
+
+/// A hand-edited config key can equal a server model's id. While the request cannot use the
+/// endpoint, the id means the server model, whose limit the profile sets.
+#[test]
+fn a_request_for_a_server_model_ignores_the_window_of_an_endpoint_it_cannot_use() {
+    for (offline, api_key) in [(true, ""), (false, FAKE_KEY)] {
+        App::test((), |mut app| async move {
+            let _offline = override_offline(offline);
+            let pane = logged_out_pane(&mut app);
+            let params = CustomEndpointParams {
+                api_key: api_key.to_owned(),
+                models: vec![(
+                    MODEL_NAME.to_owned(),
+                    None,
+                    Some("auto".to_owned()),
+                    Some(32_000),
+                )],
+                ..endpoint_params(ENDPOINT_URL, CONFIG_KEY)
+            };
+            app.update(|ctx| custom_endpoints::add(params, ctx))
+                .expect("a valid endpoint is saved");
+
+            let params = request_params(&mut app, &pane);
+            assert_eq!(params.model.as_str(), "auto");
+            assert!(params.custom_model_providers.is_none());
+            assert_eq!(params.context_window_limit, None, "offline: {offline}");
+        });
+    }
+}
+
+/// Endpoints kept in the keychain by older versions were never checked for repeated config keys.
+#[test]
+fn offline_a_request_carries_the_window_of_the_endpoint_it_reaches_when_a_config_key_repeats() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        let pane = logged_out_pane(&mut app);
+        for (api_key, context_window) in [("", 32_000), (FAKE_KEY, 400_000)] {
+            let params = CustomEndpointParams {
+                api_key: api_key.to_owned(),
+                models: vec![(
+                    MODEL_NAME.to_owned(),
+                    None,
+                    Some(CONFIG_KEY.to_owned()),
+                    Some(context_window),
+                )],
+                ..endpoint_params(ENDPOINT_URL, CONFIG_KEY)
+            };
+            ApiKeyManager::handle(&app).update(&mut app, |manager, ctx| {
+                manager.add_custom_endpoint(params, ctx);
+            });
+        }
+
+        select_model(&mut app, &pane, CONFIG_KEY);
+        let params = request_params(&mut app, &pane);
+        let providers = params
+            .custom_model_providers
+            .expect("the request carries the endpoint with a key")
+            .providers;
+        assert_eq!(providers.len(), 1);
+        assert_eq!(params.context_window_limit, Some(400_000));
     });
 }
 
