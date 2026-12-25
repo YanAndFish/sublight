@@ -518,7 +518,8 @@ PR #29 合入 `main` 之后，用户对整个第 2 步做了一次复审。复�
 - **压缩范围的数据改成一个值。** 一次压缩盖哪些消息由 `SincePoint`（`crates/sublight_harness/src/compaction.rs`）从历史推出：压缩点、模型答过的部分、可以盖的范围、超限时更窄的范围，四个地方读同一个值；原先是四处各扫一遍历史，#67 的第 2、3、6 条都出在它们不一致上。
 - **与第 3 步合并时改的两处。** 第 3 步评审轮的"迟到结果丢弃"规则把不带输入的请求读成"没有事可做"，`/compact` 的请求正是不带输入的，合并之后 12 个压缩测试失败；现在 `/compact` 不走那条判定。回答命令提问的那一轮由子代理作答，提交时不记用量。
 - **没验的**：实机全部。应用里的 clippy 只在栈顶跑了一次（见下）。另外：总结中途退出应用再启动，占用留着旧值到下一次回答（读码）；分叉出来的对话回退到它第一个请求之前，占用显示成未知；引擎切换之后，输入框里已经打好的字的高亮要到下一次按键才更新（读码）；设置写入失败之后新的数还留在内存里的设置文档里，之后别的设置保存成功时可能把它一起写进去（读码）；斜杠菜单还在搜索的半秒里按回车，输入被清空而没有提示条（上游菜单的行为，没查到是哪一项被执行）。
-- **一个本来就不稳的测试。** `a_summary_after_an_echoed_tool_result_keeps_the_call_and_the_result` 在没改过的 #67 分支头上 40 次里失败 9 次，改过之后 40 次里 11 次：失败时第二个请求的工具结果、摘要和回答都不在任务里。没有查到原因，分不清是测试里的竞态还是产品里真会丢。**待查。**
+- **一个本来就不稳的测试。** `a_summary_after_an_echoed_tool_result_keeps_the_call_and_the_result` 在没改过的 #67 分支头上 40 次里失败 9 次，改过之后 40 次里 11 次：失败时第二个请求的工具结果、摘要和回答都不在任务里。没有查到原因，分不清是测试里的竞态还是产品里真会丢；读码看到的一个可能：客户端每次落盘的快照各由一个自己起的任务写，旧的快照可能后写。**待查。**
+- **验证（栈顶 `m4-step4-usage-and-compaction`，含第 3 步分支和 #71）。** 宽范围过滤（harness 全部；应用里 harness、子任务、排队、斜杠命令、页脚、模型、端点、钩子、输入模式、历史模型、回退与取消有关的；`settings` 包；`ai` 包的端点和 token 数解析；`warp_tui` 的选择和斜杠命令）2263 个，全部通过；`cargo clippy -p warp -p ai -p warpui_extras -p sublight_harness --all-targets --tests -- -D warnings` 通过；`check_branding`、`format --check`、`check_no_inline_test_modules`、`audit_ai_gates --check`、假端点脚本的 15 个测试通过（以上在并入 #71 之前的 `a5529400` 上）。全量（排除 `integration`）15,224 个：12 个失败，都在"测试基线"清单内（`declarations_writer_*` ×5、`standby_command_bootstrap_subprocess`、`remote_*` ×5、等落盘的 `native_harness_tests::reads_in_the_root_task_round_trip_their_snapshots_and_final_result`，后者单独重复 8 次都过）。第一次全量（并入 #71 之前）多出两个：上面那个不稳的压缩测试，和第 3 步带进来的共享会话测试崩溃（已由 #71 修掉，见第 3 步的评审修复轮）。没有单独跑 `cargo build --bin sublight`。
 
 ### M4 总验收（2026-12-19，按 landing-plan.md M4 一节的验收逐条）
 
