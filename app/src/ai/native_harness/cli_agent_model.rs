@@ -43,16 +43,24 @@ impl LLMPreferences {
         app: &'a AppContext,
         terminal_view_id: EntityId,
     ) -> &'a LLMInfo {
+        // Online the engine changes nothing, and a shared session builds its request while the
+        // history model is being updated, when it cannot be read.
+        if !is_offline() {
+            return self.get_active_cli_agent_model(scope, app, Some(terminal_view_id));
+        }
         let engine = BlocklistAIHistoryModel::as_ref(app)
             .conversation(&conversation_id)
             .map_or_else(
                 || engine_for_pane(Some(terminal_view_id), app),
                 |conversation| engine_for_conversation(conversation, app),
             );
-        if is_offline() && engine == AgentEngine::DirectModel {
-            self.harness_cli_agent_model(scope.team_uid(), app, Some(terminal_view_id))
-        } else {
-            self.get_active_cli_agent_model(scope, app, Some(terminal_view_id))
+        match engine {
+            AgentEngine::DirectModel => {
+                self.harness_cli_agent_model(scope.team_uid(), app, Some(terminal_view_id))
+            }
+            AgentEngine::ExternalAgent => {
+                self.get_active_cli_agent_model(scope, app, Some(terminal_view_id))
+            }
         }
     }
 }
