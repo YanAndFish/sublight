@@ -108,6 +108,8 @@ else
   echo "Then:"
 fi
 cat <<EOF
+  Set "Upstream base commit" in NOTICE to:
+    $(git log -1 --format='%H (%cs)' upstream-mirror)
   ./script/sublight/check_branding
   cargo build --bin sublight
   git push origin ${SYNC_BRANCH}   # open a PR into main and wait for Sublight CI
