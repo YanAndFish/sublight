@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use warp_core::channel::ChannelState;
+use warp_core::paths::bundled_resources_dir;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::ColorScheme;
 use warpui::assets::asset_cache::AssetSource;
@@ -45,9 +48,49 @@ impl View for AboutPageView {
     }
 }
 
+struct AboutLink {
+    label: &'static str,
+    /// File in the app's resources directory to open in preference to `url`.
+    bundled_file: Option<&'static str>,
+    url: &'static str,
+}
+
+const LINKS: &[AboutLink] = &[
+    AboutLink {
+        label: "License",
+        bundled_file: Some("LICENSE-AGPL"),
+        url: warp_core::brand::LICENSE_URL,
+    },
+    AboutLink {
+        label: "Third-party licenses",
+        bundled_file: Some("THIRD_PARTY_LICENSES.txt"),
+        url: warp_core::brand::NOTICE_URL,
+    },
+    AboutLink {
+        label: "Releases",
+        bundled_file: None,
+        url: warp_core::brand::RELEASES_URL,
+    },
+];
+
+impl AboutLink {
+    /// Returns the action that opens this link. Only packaged releases contain the bundled files,
+    /// so a file missing from `resources_dir` falls back to `url`.
+    fn open_action(&self, resources_dir: Option<&Path>) -> WorkspaceAction {
+        self.bundled_file
+            .and_then(|file_name| Some(resources_dir?.join(file_name)))
+            .filter(|path| path.is_file())
+            .map_or_else(
+                || WorkspaceAction::OpenLink(self.url.to_owned()),
+                |path| WorkspaceAction::OpenFilePath { path },
+            )
+    }
+}
+
 #[derive(Default)]
 struct AboutPageWidget {
     copy_version_button_mouse_state: MouseStateHandle,
+    link_mouse_states: [MouseStateHandle; LINKS.len()],
 }
 
 impl SettingsWidget for AboutPageWidget {
@@ -57,7 +100,7 @@ impl SettingsWidget for AboutPageWidget {
         concat!(
             "about ",
             warp_core::product_id!(),
-            " version license source"
+            " version licenses third-party source releases"
         )
     }
 
@@ -103,6 +146,29 @@ impl SettingsWidget for AboutPageWidget {
                     .with_padding_left(6.)
                     .finish(),
             ]);
+
+        let links_row =
+            Wrap::row()
+                .with_main_axis_alignment(MainAxisAlignment::Center)
+                .with_spacing(16.)
+                .with_run_spacing(4.)
+                .with_children(LINKS.iter().zip(&self.link_mouse_states).map(
+                    |(link, mouse_state)| {
+                        ui_builder
+                            .link(
+                                link.label.to_owned(),
+                                None,
+                                Some(Box::new(move |ctx| {
+                                    ctx.dispatch_typed_action(
+                                        link.open_action(bundled_resources_dir().as_deref()),
+                                    );
+                                })),
+                                mouse_state.clone(),
+                            )
+                            .build()
+                            .finish()
+                    },
+                ));
 
         Align::new(
             Flex::column()
@@ -153,6 +219,11 @@ impl SettingsWidget for AboutPageWidget {
                     .with_max_width(480.)
                     .finish(),
                 )
+                .with_child(
+                    Container::new(links_row.finish())
+                        .with_margin_top(16.)
+                        .finish(),
+                )
                 .finish(),
         )
         .finish()
@@ -186,3 +257,7 @@ impl From<ViewHandle<AboutPageView>> for SettingsPageViewHandle {
         SettingsPageViewHandle::About(view_handle)
     }
 }
+
+#[cfg(test)]
+#[path = "about_page_tests.rs"]
+mod tests;
