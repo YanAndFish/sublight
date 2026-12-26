@@ -177,7 +177,6 @@ def create_dmg(dmg, contents):
             "--format", "ULMO",
             "--app-drop-link", "550", "250",
             "--icon", APP_NAME, "150", "250",
-            "--hide-extension", APP_NAME,
             "--filesystem", "APFS",
             dmg, contents)
 

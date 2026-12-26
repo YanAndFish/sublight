@@ -135,13 +135,12 @@ SUBLIGHT_SIGN_IDENTITY="Developer ID Application: <名字> (<Team ID>)" \
   ./script/sublight/release build
 ```
 
-只换身份还不能公证。先给脚本补上这些步骤：
+只换身份还不能公证。先在 `main` 上做两件事。一是从 `app/assets/resources/mac/sublight_install_image.svg` 里删掉首次打开的那两行提示，重跑 `./script/sublight/generate_icons`：公证后的应用不会被拦，提示就不对了。这是一个新提交，所以对已发布的提交用 `--respin` 补发的公证版仍然带着这两行提示。二是给脚本补上这些步骤：
 
 1. 签应用时加 `--timestamp`。公证要求安全时间戳。
 2. DMG 打好后也签名。
 3. 用 `xcrun notarytool submit --wait` 提交 DMG。凭据用 `xcrun notarytool store-credentials` 存进钥匙串，不写进脚本和仓库。
 4. 用 `xcrun stapler staple` 把公证票据附到 DMG 上。这一步会改动 DMG，所以清单里的 SHA-256 要在它之后计算。
 5. 用 `spctl --assess --type execute` 确认 Gatekeeper 接受应用。
-6. 从 `app/assets/resources/mac/sublight_install_image.svg` 里删掉首次打开的那两行提示，重跑 `./script/sublight/generate_icons`。公证后的应用不会被拦，提示就不对了。
 
 给已发布的提交补发公证版时加 `--respin 1`。补发后，更新安装说明里首次打开的步骤。
