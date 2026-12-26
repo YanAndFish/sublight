@@ -60,6 +60,21 @@ fn an_empty_bundled_file_opens_the_repository() {
     );
 }
 
+/// macOS opens a link by what it points at, so the text extension of the link's own name does not
+/// keep a linked script out of Terminal. The release script copies the files and links nothing.
+#[cfg(unix)]
+#[test]
+fn a_linked_bundled_file_opens_the_repository() {
+    let resources_dir = tempfile::tempdir().unwrap();
+    let script = resources_dir.path().join("run.command");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(&script, resources_dir.path().join("LICENSE-AGPL.txt")).unwrap();
+    assert_opens_url(
+        open_action("License", Some(resources_dir.path())),
+        "https://github.com/YanAndFish/sublight/blob/main/LICENSE-AGPL",
+    );
+}
+
 /// macOS opens a file that has no extension by its mode. On a volume that stores no modes every
 /// file is executable, and such a file opens in Terminal, which runs it.
 #[test]
