@@ -17,6 +17,10 @@
 # directly and show their real peer, and a connection to a loopback port that the system proxy
 # settings name fails the check: its destination cannot be seen.
 #
+# The one request the app sends on its own, asking GitHub once a day for the latest release
+# (warp_core::offline::update_check_url), is turned off for the check in the settings file of its
+# HOME. So a connection to GitHub fails the check like any other.
+#
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
@@ -38,7 +42,8 @@
 #        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
-#   instead of a fresh one; that directory is never deleted.
+#   instead of a fresh one; that directory is never deleted. If it has a settings file already, the
+#   file is left as it is, and turning the daily update check off in it is up to you.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
 #   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
@@ -362,6 +367,15 @@ if [[ -z "${APP_HOME}" ]]; then
   mkdir -p "${APP_HOME}"
 fi
 
+# warp_core::brand::CONFIG_DIR_NAME, and the switch in app/src/sublight_update/settings.rs.
+SETTINGS_FILE="${APP_HOME}/.sublight/settings.toml"
+if [[ ! -e "${SETTINGS_FILE}" ]]; then
+  mkdir -p "$(dirname "${SETTINGS_FILE}")"
+  printf '[updates]\ncheck_automatically = false\n' >"${SETTINGS_FILE}"
+elif ! grep -Eq '^[[:space:]]*check_automatically[[:space:]]*=[[:space:]]*false' "${SETTINGS_FILE}"; then
+  echo "warning: ${SETTINGS_FILE} does not turn the daily update check off; if the app asks GitHub" \
+    "for the latest release, the check fails" >&2
+fi
 
 log_inode() {
   # shellcheck disable=SC2012 # ls is the portable way to read an inode number.
