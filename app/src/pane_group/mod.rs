@@ -182,6 +182,7 @@ use crate::workspace::{
 use crate::workspaces::user_workspaces::{ResolvedTeamScope, UserWorkspaces};
 mod ambient_pane_restoration;
 pub(crate) mod child_agent;
+mod cloud_mode_off;
 pub(crate) use child_agent::materialization::{
     ChildPaneMaterialization, decide_child_pane_materialization,
 };
@@ -1378,6 +1379,7 @@ impl PaneGroup {
                 shell,
             } => {
                 let uuid = Uuid::new_v4();
+                let (pane_mode, commands) = cloud_mode_off::available_pane(pane_mode, commands);
 
                 #[cfg(feature = "local_tty")]
                 let chosen_shell: Option<AvailableShell> = shell
@@ -1614,6 +1616,7 @@ impl PaneGroup {
         deferred_panes: &mut Vec<(PaneId, LeafSnapshot)>,
         pending_ambient_restorations: &mut Vec<(AmbientAgentTaskId, PaneId)>,
     ) -> anyhow::Result<(PaneData, InitialFocus)> {
+        let leaf = cloud_mode_off::available_leaf(leaf);
         let custom_vertical_tabs_title = leaf.custom_vertical_tabs_title.clone();
         let result = match leaf.contents {
             LeafContents::AIDocument(_) => {

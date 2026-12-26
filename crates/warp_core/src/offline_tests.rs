@@ -214,3 +214,49 @@ fn offline_computer_use_mcp_is_off() {
     let _offline = override_offline(true);
     assert!(!FeatureFlag::ComputerUseMcp.is_enabled());
 }
+
+/// The banner announces that the upstream company collects AI analytics, which this build does not
+/// send, so it must not show whatever the build's features enable.
+#[test]
+fn offline_ai_analytics_banner_is_off() {
+    let _banner = enable_globally(FeatureFlag::GlobalAIAnalyticsBanner);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::GlobalAIAnalyticsBanner.is_enabled());
+}
+
+/// The app group belongs to the upstream vendor. Offline, the lookup must not even run: its probe
+/// creates a file in their container.
+#[test]
+fn offline_the_app_group_container_is_not_looked_up() {
+    let _offline = override_offline(true);
+    let mut looked_up = false;
+    let container = app_group_container(|| {
+        looked_up = true;
+        Some(PathBuf::from("/upstream/group/container"))
+    });
+    assert_eq!(container, None);
+    assert!(!looked_up);
+}
+
+#[test]
+fn online_the_app_group_container_is_what_the_lookup_finds() {
+    let _online = override_offline(false);
+    let found = Some(PathBuf::from("/upstream/group/container"));
+    assert_eq!(app_group_container(|| found.clone()), found);
+}
+
+#[test]
+fn offline_the_agent_analytics_experiment_is_off() {
+    let _agent_mode = enable_globally(FeatureFlag::AgentModeAnalytics);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::AgentModeAnalytics.is_enabled());
+}
+
+/// With this flag off a block keeps only the last 50 rows of its output, and the correction
+/// suggested after a failed command is lost when the error scrolled out of them.
+#[test]
+fn offline_the_output_kept_for_command_corrections_is_not_cut() {
+    let _collection = enable_globally(FeatureFlag::GlobalAIAnalyticsCollection);
+    let _offline = override_offline(true);
+    assert!(FeatureFlag::GlobalAIAnalyticsCollection.is_enabled());
+}

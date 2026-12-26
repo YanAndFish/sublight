@@ -41,6 +41,23 @@ fn test_is_tab_config_toml_rejects_tomls_outside_tab_config_dirs() {
     assert!(!is_tab_config_toml(&path));
 }
 
+/// Users edit these files, so their comments must hold here: this build keeps its data outside
+/// `~/.warp`, has no skill commands offline, and is not described by upstream's documentation.
+#[test]
+fn tab_config_templates_do_not_describe_the_upstream_app() {
+    let new_tab = include_str!("../../resources/tab_configs/new_tab_config_template.toml");
+    let worktree = include_str!("../../resources/tab_configs/default_worktree.toml");
+    for template in [new_tab, worktree] {
+        for upstream in ["Warp", "Oz", ".warp", "warp.dev", "/skills", "-tab-config"] {
+            assert!(
+                !template.contains(upstream),
+                "a tab config template mentions {upstream}"
+            );
+        }
+    }
+    toml::from_str::<TabConfig>(new_tab).expect("the new tab template is a valid tab config");
+}
+
 #[cfg(feature = "local_fs")]
 #[test]
 fn test_materialize_default_worktree_config_bakes_repo_and_pane_type_only() {

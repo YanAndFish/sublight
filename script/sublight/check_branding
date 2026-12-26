@@ -79,6 +79,7 @@ ASSET_GLOBS = [
     "app/assets/bundled/**/*.txt",
     "app/assets/bundled/**/*.html",
     "app/channels/oss/**/*",
+    "app/resources/**/*",
     "script/windows/*.iss",
     "script/linux/bundle",
     "script/macos/bundle",
