@@ -94,6 +94,8 @@
 - 应用里有 `Info-macos.plist`、`InfoPlist.strings` 或 `InfoPlist.loctable`。macOS 用它们代替整个 Info.plist，或者代替里面的名称。
 - Info.plist 或 `settings_schema.json` 里有重复的键。解析器只留最后一个，前面的就没有检查到。
 
+`version` 和 `egress` 会运行包里的应用。每次都给它一个空的临时 `HOME`，运行完删除，所以它读不到你在 `HOME` 下的会话数据库（命令历史和对话）。有两处不靠 `HOME` 定位，是否也隔开了没有验证过：应用的偏好设置（`NSUserDefaults`）；上游的 App Group 目录，它可写时数据库会放在那里，条件见 `warp_core::paths::app_group_container_path`。`egress` 失败后想看应用的日志，就单独运行 `check_egress`，它失败时会保留日志。
+
 检查中途可以按 Ctrl-C、用 `kill` 结束脚本，或者关掉终端窗口。脚本会先停掉它启动的应用，再卸载 DMG，然后退出，最多需要几秒。`kill -9` 不留清理的机会，之后要手动推出映像。
 
 全部通过后，脚本再确认一次工作区干净，`HEAD`、清单和包里的 DMG 都没有变，然后在清单里写入 `checks`，内容是 DMG 的 SHA-256 和通过的时间。有一项失败就不写，以状态码 1 退出。上一次的记录已经在开始时删掉了，所以清单里有 `checks`，就说明对这个 DMG 的最近一次检查全部通过，没有跳过的项。

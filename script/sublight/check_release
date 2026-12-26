@@ -10,8 +10,8 @@ for each:
 
 The exit status is 1 if a check failed. A skipped check does not change it.
 
-The egress check launches the app with an empty HOME. The version check runs the app's binary with
---version, which opens no window.
+The egress check launches the app, and the version check runs its binary with --version, which opens
+no window. Both give it an empty HOME, which is deleted afterwards.
 
 Usage:
   ./script/sublight/check_release [--version <v>] [--skip-egress] <dmg>
@@ -169,6 +169,14 @@ def check_signature(package):
     return problems
 
 
+@contextlib.contextmanager
+def throwaway_home():
+    """An environment to run the packaged app in. Its database with the user's command history and
+    conversations is under HOME. macOS frameworks look at CFFIXED_USER_HOME instead."""
+    with tempfile.TemporaryDirectory(prefix="sublight-home-") as home:
+        yield {**os.environ, "HOME": home, "CFFIXED_USER_HOME": home}
+
+
 def check_version(package):
     info = package.info()
     stamped = info.get("WarpVersion")
@@ -178,8 +186,9 @@ def check_version(package):
     problems = []
     if stamped != expected:
         problems.append(f"WarpVersion in Info.plist is {stamped}, expected {expected}")
-    reported = subprocess.run([package.executable(), "--version"], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, timeout=60)
+    with throwaway_home() as env:
+        reported = subprocess.run([package.executable(), "--version"], env=env, text=True, timeout=60,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if reported.returncode != 0 or reported.stdout != f"{PRODUCT_NAME} {expected}\n":
         problems.append(f"the binary reports {reported.stdout!r} with exit status "
                         f"{reported.returncode}, expected '{PRODUCT_NAME} {expected}'")
@@ -322,9 +331,11 @@ def check_licenses(package):
 
 
 def check_egress(package):
-    status = exit_status(["./script/sublight/check_egress", "--duration", str(EGRESS_SECONDS),
-                          package.executable()], cwd=REPO_ROOT)
-    return [f"check_egress exited with status {status}, see its output above"] if status else []
+    with throwaway_home() as env:
+        status = exit_status(["./script/sublight/check_egress", "--duration", str(EGRESS_SECONDS),
+                              "--home", env["HOME"], package.executable()], cwd=REPO_ROOT)
+    return [f"check_egress exited with status {status}, see its output above. The HOME that it names "
+            "is deleted. To keep the app's logs, run check_egress by itself"] if status else []
 
 
 # Each check takes a Package and returns its problems.
@@ -658,6 +669,23 @@ def self_test():
                                 check_network_strings, Package(sample(binary_with(address.encode()))),
                                 address)
 
+        def run_with_other_home(check):
+            """What is wrong with the HOME that the app gets from `check`."""
+            app = sample({binary: b"""#!/bin/sh
+                printf '%s\\n' "$HOME" "$CFFIXED_USER_HOME" "$(ls -A "$HOME")" >"$0.home"
+                [ "$1" = --version ] || exec sleep 600"""})
+            with tempfile.TemporaryDirectory(dir=tmp) as callers:
+                Path(callers, "history").touch()
+                with mock.patch.dict(os.environ, HOME=callers, CFFIXED_USER_HOME=callers):
+                    problems_from(check, Package(app))
+            home, fixed, content, *_ = Path(f"{app / binary}.home").read_text().split("\n")
+            return [problem for problem, found in (
+                ("the caller's HOME", home == callers), ("not empty", content),
+                ("another CFFIXED_USER_HOME", fixed != home), ("not deleted", Path(home).exists()),
+            ) if found]
+
+        expect("the HOME of the app in the version check", run_with_other_home(check_version), [])
+
         if sys.platform != "darwin":
             print("skip signature, egress and disk image cases: they need codesign, hdiutil and "
                   "scutil, which only macOS has")
@@ -719,6 +747,7 @@ def self_test():
             expect_problems("an app that opens no connection", check_egress, Package(signed({})))
             expect_problems("an app that exits during the egress check", check_egress,
                             Package(signed({binary: compiled(3)})), "check_egress exited")
+            expect("the HOME of the app in the egress check", run_with_other_home(check_egress), [])
 
         def disk_image(app):
             dmg = app.parent.with_suffix(".dmg")
@@ -766,12 +795,12 @@ def self_test():
         slow = {"PATH": os.pathsep.join([str(slow_hdiutil.parent), os.environ["PATH"]])}
 
         def started_app(process):
-            """The pid of the app that check_egress starts, once it can stop slowly."""
+            """The pid and HOME of the app that check_egress starts, once it can stop slowly."""
             line = next(line for line in process.stdout if "Watching" in line)
             pid, home = re.search(r"\(pid (\d+)\) .* with HOME=(.+)", line).groups()
             while process.poll() is None and not Path(home, "ready").exists():
                 time.sleep(0.05)
-            return pid
+            return pid, Path(home)
 
         def stop_app(pid):
             """Stops the app if it still runs, and returns whether it did."""
@@ -783,7 +812,7 @@ def self_test():
                 ["./script/sublight/check_egress", "--duration", "20", signed({}) / binary],
                 cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                 start_new_session=True)
-            pid = started_app(process)
+            pid, _ = started_app(process)
             os.killpg(process.pid, signal.SIGINT)
             time.sleep(0.3)
             process.terminate()
@@ -801,9 +830,9 @@ def self_test():
                                        stderr=subprocess.STDOUT, text=True, start_new_session=True)
             if until:
                 next(line for line in process.stdout if until in line)
-                pid = None
+                pid, home = None, Path(tmp, "none")
             else:
-                pid = started_app(process)
+                pid, home = started_app(process)
             for number in signals:
                 time.sleep(0.5)
                 with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -812,6 +841,8 @@ def self_test():
             left = []
             if pid and stop_app(pid):
                 left.append("the app")
+            if home.exists():
+                left.append("the app's HOME")
             # Until every command that it started has ended.
             process.stdout.read()
             for mount_point in mount_points(dmg):

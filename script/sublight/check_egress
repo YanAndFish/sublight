@@ -493,7 +493,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" \
+  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" \
   "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
