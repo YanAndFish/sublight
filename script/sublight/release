@@ -13,7 +13,8 @@
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
 
 `check` runs the release checks on the package built from the checked-out commit, and records in
-manifest.json that its DMG passed. It records nothing if a check fails or is skipped.
+manifest.json that its DMG passed. It records nothing if a check fails or is skipped, or if the
+working tree is not clean.
 
 docs/fork/release.md describes the whole release.
 
@@ -99,11 +100,11 @@ def releasable_commit(repo):
 
 
 def require_still_at(repo, commit):
-    """The bundle step takes about half an hour; the checkout must not have moved under it."""
+    """For after a step that takes minutes and reads the checkout, which must not have changed."""
     require_clean_tree(repo)
     head = git(repo, "rev-parse", "HEAD")
     if head != commit:
-        raise Refusal(f"HEAD moved from {commit} to {head} during the build")
+        raise Refusal(f"HEAD moved from {commit} to {head} in the meantime")
 
 
 def require_tools():
@@ -252,6 +253,8 @@ def notice_names_upstream_base():
 
 
 def check(respin, skip_egress):
+    # The checks read their allowlists from the working tree.
+    require_clean_tree(REPO_ROOT)
     path, manifest = built_package(respin)
     results = {
         "check_release": succeeds(
@@ -268,6 +271,7 @@ def check(respin, skip_egress):
         raise Refusal("no pass recorded, because a check failed")
     if skip_egress:
         raise Refusal("no pass recorded, because the egress check was skipped")
+    require_still_at(REPO_ROOT, manifest["commit"])
     write_manifest(path, {**manifest, "checks": {
         "dmg_sha256": manifest["dmg_sha256"],
         "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -371,21 +375,25 @@ def self_test():
 
         version = "v0.2026.12.25.17.04.sublight_00"
 
-        def built(failing=None):
-            """A checkout with a built package. Its checks are stubs, and only `failing` fails."""
+        def built(failing=None, meanwhile="", notice_base=None):
+            """A checkout with a built package. Its checks are stubs, and only `failing` fails.
+            check_release also runs the shell command `meanwhile`."""
             repo = Path(tempfile.mkdtemp(dir=tmp))
             git(repo, "init", "--quiet")
             commit(repo)
             git(repo, "branch", "upstream-mirror")
-            base = git(repo, "rev-parse", "HEAD")
-            commit(repo)
+            base = notice_base or git(repo, "rev-parse", "HEAD")
             for stub in ("script/sublight/check_release", "script/check_license_config_sync",
                          "bin/cargo"):
                 (repo / stub).parent.mkdir(parents=True, exist_ok=True)
-                (repo / stub).write_text(f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n"
+                extra = meanwhile if stub.endswith("check_release") else ""
+                (repo / stub).write_text(f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n{extra}\n"
                                          f"exit {int(stub == failing)}\n")
                 (repo / stub).chmod(0o755)
             (repo / "NOTICE").write_text(f"  Upstream base commit:  {base} (2026-12-01)\n")
+            (repo / ".gitignore").write_text("/target/\n*.args\n")
+            git(repo, "add", "--all")
+            commit(repo)
             package = repo / "target/sublight-release" / version
             package.mkdir(parents=True)
             (package / "Sublight.dmg").write_text("image")
@@ -398,6 +406,7 @@ def self_test():
             return repo, package
 
         def check_outcome(repo, *flags):
+            """"refused" is an error before the checks ran, "not recorded" an error after them."""
             path = os.pathsep.join([str(repo / "bin"), os.environ["PATH"]])
             result = subprocess.run([sys.executable, __file__, "check", *flags], cwd=repo,
                                     env={**os.environ, "PATH": path}, stdout=subprocess.DEVNULL,
@@ -406,7 +415,8 @@ def self_test():
                                   .read_text())
             if result.stderr.startswith("error: ") and result.returncode == 1 \
                     and "checks" not in manifest:
-                return "refused"
+                ran = (repo / "script/sublight/check_release.args").exists()
+                return "not recorded" if ran else "refused"
             checks = manifest.get("checks", {})
             recorded = (checks.get("dmg_sha256"), checks.get("skipped"), "passed_at" in checks)
             if result.returncode == 0 and recorded == (manifest["dmg_sha256"], [], True):
@@ -420,7 +430,7 @@ def self_test():
                       ["--version", version, str((package / "Sublight.dmg").resolve())]))
         skipping, _ = built()
         cases.append(("release check --skip-egress", check_outcome(skipping, "--skip-egress"),
-                      "refused"))
+                      "not recorded"))
         cases.append(("check_release is told to skip the egress check",
                       "--skip-egress" in (skipping / "script/sublight/check_release.args")
                       .read_text().split(), True))
@@ -433,14 +443,24 @@ def self_test():
         changed, package = built()
         (package / "Sublight.dmg").write_text("other image")
         cases.append(("release check when the DMG changed", check_outcome(changed), "refused"))
-        stale, _ = built()
-        (stale / "NOTICE").write_text(f"  Upstream base commit:  {'0' * 40} (2026-12-01)\n")
-        cases.append(("release check when NOTICE names another upstream base", check_outcome(stale),
-                      "refused"))
+        cases.append(("release check when NOTICE names another upstream base",
+                      check_outcome(built(notice_base="0" * 40)[0]), "not recorded"))
+        edited, _ = built()
+        with (edited / "NOTICE").open("a") as notice:
+            notice.write("edited\n")
+        cases.append(("release check with an edited file", check_outcome(edited), "refused"))
+        untracked, _ = built()
+        (untracked / "new").touch()
+        cases.append(("release check with an untracked file", check_outcome(untracked), "refused"))
+        cases.append(("release check when a file is edited during the checks",
+                      check_outcome(built(meanwhile="echo edited >>NOTICE")[0]), "not recorded"))
+        cases.append(("release check when HEAD moves during the checks",
+                      check_outcome(built(meanwhile="git commit -q --allow-empty -m change")[0]),
+                      "not recorded"))
         for stub in ("script/sublight/check_release", "script/check_license_config_sync",
                      "bin/cargo"):
             cases.append((f"release check when {Path(stub).name} fails",
-                          check_outcome(built(failing=stub)[0]), "refused"))
+                          check_outcome(built(failing=stub)[0]), "not recorded"))
 
     failures = 0
     for name, got, expected in cases:
