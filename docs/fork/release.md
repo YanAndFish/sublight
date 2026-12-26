@@ -2,7 +2,7 @@
 
 `script/sublight/release` 把 `origin/main` 上的一个提交做成签好名的 DMG，附一份清单。只出 Apple Silicon（arm64）版，用 ad-hoc 签名，不公证。
 
-脚本现在只有 `build` 这一步。检查（`check`）、验收记录（`accept`）和上传草稿（`draft`）还没有实现，下文的状态图和规则表包含它们，表里标了哪些约束已经生效。
+脚本现在有 `build` 和 `check` 两步。验收记录（`accept`）和上传草稿（`draft`）还没有实现，下文的状态图和规则表包含它们，表里标了哪些约束已经生效。
 
 ## 准备
 
@@ -52,7 +52,37 @@
 
 清单最后才写。目录里没有 `manifest.json`，就说明这次构建没有做完，里面的 DMG 不能用。预检通过后，脚本会先删掉同一版本号的旧目录，所以重新构建失败时旧包也不在了。
 
-修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导和预检的拒绝路径，不构建应用。
+修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导，以及 `build` 和 `check` 的拒绝路径，不构建应用。
+
+## 检查
+
+```bash
+./script/sublight/release check
+```
+
+在构建用的那个检出里运行，`HEAD` 要停在构建时的提交上。构建时加过 `--respin`，这里也加同样的参数。先装好 `cargo-deny`，并确认本地有 `upstream-mirror` 分支。
+
+脚本先核对清单。`HEAD` 不是清单里的提交，或者 DMG 的 SHA-256 和清单对不上，就拒绝检查。然后它运行这些检查，一项失败不影响后面的项：
+
+| 检查 | 通过的条件 |
+|---|---|
+| `signature` | 整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
+| `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
+| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key |
+| `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同 |
+| `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
+| `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |
+| 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
+| `NOTICE` 的上游基线 | 等于 `git merge-base HEAD upstream-mirror` |
+
+前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束或中断时都会卸载。
+
+全部通过后，脚本在清单里写入 `checks`，内容是 DMG 的 SHA-256 和通过的时间。有一项失败就不写，以状态码 1 退出。
+
+- **网络字符串有命中时**，先查清它在代码的什么地方、会不会真的发请求。确认无害的写进 `script/sublight/release_strings_allowlist.txt`，注明理由。改动合入 `main` 后 `HEAD` 变了，要重新构建再检查。所以先用 `check_release` 把一个包的命中全部处理完，再做最后一次构建。
+- **不想启动应用时**，加 `--skip-egress`。这一项会显示为 `SKIP`，其余检查照常运行，但清单里不会记下通过，状态码也是 1。
+
+修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口和挂载 DMG 的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。
 
 ### 参考数字
 
@@ -87,7 +117,7 @@
 
 ## 状态图和规则
 
-一次发布有六个状态。现在的脚本只实现了通向 "Package built" 的 `release build`。
+一次发布有六个状态。现在的脚本实现了通向 "Package built" 的 `release build` 和通向 "Package checked" 的 `release check`。
 
 ```mermaid
 stateDiagram-v2
@@ -114,7 +144,7 @@ stateDiagram-v2
 |---|---|---|
 | 源码包和应用出自同一个提交 | `release draft` 用清单里记的提交生成源码包，不用当时的 `main` | 清单已记提交，`draft` 未实现 |
 | 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签 | 未实现 |
-| 发布检查跑在发出去的那个包上 | 检查结果按 DMG 的 SHA-256 记进清单，重新构建后旧记录对不上 | 清单已记 SHA-256，`check` 未实现 |
+| 发布检查跑在发出去的那个包上 | 检查结果按 DMG 的 SHA-256 记进清单，重新构建后旧记录对不上 | 已实现。`draft` 起草前还要核对这条记录 |
 | 验收场景跑在发出去的那个包上 | 验收记录也按 DMG 的 SHA-256 记 | 清单已记 SHA-256，`accept` 未实现 |
 | 发出去的应用签名完整 | 构建、改 plist、放许可证文件、签名、打 DMG 在一次 `release build` 里完成，签名之后不再写入应用 | 已实现 |
 | 草稿里永远是当前的包 | `release build` 先删掉脚本留下的旧草稿 | 未实现，随 `draft` 一起加 |
