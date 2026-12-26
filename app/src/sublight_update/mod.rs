@@ -20,8 +20,8 @@ use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity, id}
 
 pub(crate) use self::release::ReleaseVersion;
 use self::release::{Endpoint, latest};
-use self::settings::CheckForUpdatesAutomatically;
 pub(crate) use self::settings::UpdateSettings;
+use self::settings::{CheckForUpdatesAutomatically, LastAutomaticUpdateCheck};
 use crate::GlobalResourceHandlesProvider;
 use crate::settings::SettingsFileError;
 use crate::user_config::{WarpConfig, WarpConfigUpdateEvent};
@@ -176,11 +176,14 @@ impl UpdateCheck {
     }
 
     fn check_daily(&mut self, today: NaiveDate, ctx: &mut ModelContext<Self>) {
-        let settings = UpdateSettings::as_ref(ctx);
+        // Read again, because another instance may have checked since this one started.
+        let last_check = LastAutomaticUpdateCheck::read_from_preferences(
+            LastAutomaticUpdateCheck::preferences_for_setting(ctx),
+        );
         if self.in_flight.is_some()
             || ChannelState::app_version().is_none()
-            || !*settings.check_automatically.value()
-            || *settings.last_automatic_check.value() == Some(today)
+            || !*UpdateSettings::as_ref(ctx).check_automatically.value()
+            || last_check.flatten() == Some(today)
         {
             return;
         }

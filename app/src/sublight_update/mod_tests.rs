@@ -358,6 +358,25 @@ fn no_daily_check_is_sent_while_the_switch_is_off() {
     })
 }
 
+/// Two instances can run at once, for example a release and a debug build.
+#[test]
+fn a_check_that_another_instance_sent_today_counts() {
+    App::test((), |mut app| async move {
+        let updates = Updates::launch(&mut app, Some(INSTALLED));
+        app.update(|ctx| {
+            let preferences = LastAutomaticUpdateCheck::preferences_for_setting(ctx);
+            LastAutomaticUpdateCheck::write_to_preferences(&Some(day(26)), preferences)
+                .expect("the date is stored");
+        });
+        updates.check_daily(&mut app, day(26));
+        assert_eq!(updates.in_flight(&app), None);
+        updates.no_more_requests_than(&mut app, 0).await;
+
+        updates.check_daily(&mut app, day(27));
+        updates.requests_arrive(&mut app, 1).await;
+    })
+}
+
 /// What `settings.toml` holds, and whether the daily check is sent then.
 const SETTINGS_FILES: [(Option<&str>, bool); 20] = [
     // Nothing about the switch.
