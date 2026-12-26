@@ -173,6 +173,10 @@ def release_version(repo, commit, respin):
     return f"v0.{stamp}.sublight_{respin:02}"
 
 
+def dmg_name(version):
+    return f"{PRODUCT_NAME}-{version}-arm64.dmg"
+
+
 def nonblank(text):
     if not text.strip():
         raise argparse.ArgumentTypeError("the text is empty")
@@ -339,7 +343,7 @@ def build(respin):
     copy_app(contents / APP_NAME)
     strip_and_sign(contents / APP_NAME, identity)
 
-    dmg = package / f"Sublight-{version}-arm64.dmg"
+    dmg = package / dmg_name(version)
     create_dmg(dmg, contents)
 
     write_manifest(package / "manifest.json", {
@@ -352,19 +356,38 @@ def build(respin):
     print(f"Built {dmg}")
 
 
+def read_manifest(path, version):
+    """The content of the manifest at `path`, which `build` must have written for `version`. The file
+    may have been edited, or copied from the package of another version."""
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Refusal(f"cannot read {path}: {error}") from error
+    if not isinstance(manifest, dict):
+        raise Refusal(f"{path} is not a manifest")
+    for name, expected in (("version", version), ("dmg", dmg_name(version))):
+        if manifest.get(name) != expected:
+            raise Refusal(f"{path} has {manifest.get(name)!r} as its {name!r}, not {expected!r}")
+    for name in ("checks", "acceptance"):
+        if not isinstance(manifest.get(name, {}), dict):
+            raise Refusal(f"{path} has {manifest[name]!r} as its {name!r} record")
+    return manifest
+
+
 def built_package(respin):
-    """The path and content of the manifest of the package built from HEAD."""
+    """The path and content of the manifest of the package built from HEAD. The version, the commit,
+    and the name and SHA-256 of the DMG in it are true for the checkout and the package."""
     commit = git(REPO_ROOT, "rev-parse", "HEAD")
     version = release_version(REPO_ROOT, commit, respin)
     path = RELEASES_DIR / version / "manifest.json"
     if not path.is_file():
         raise Refusal(f"{version} is not built: {path} does not exist")
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest = read_manifest(path, version)
     # Two commits made in the same minute have the same version.
-    if manifest["commit"] != commit:
-        raise Refusal(f"HEAD is {commit}, but {version} was built from {manifest['commit']}")
+    if manifest.get("commit") != commit:
+        raise Refusal(f"HEAD is {commit}, but {version} was built from {manifest.get('commit')}")
     dmg = path.with_name(manifest["dmg"])
-    if not dmg.is_file() or sha256(dmg) != manifest["dmg_sha256"]:
+    if not dmg.is_file() or sha256(dmg) != manifest.get("dmg_sha256"):
         raise Refusal(f"{dmg} is missing or has changed since it was built")
     return path, manifest
 
@@ -529,9 +552,9 @@ def draft(respin):
     path, manifest = built_package(respin)
     require_record(manifest, "checks", "check")
     require_record(manifest, "acceptance", "accept")
-    if manifest["sign_identity"] != "-":
+    if manifest.get("sign_identity") != "-":
         raise Refusal("the release notes describe an ad-hoc signed app, but this one is signed as "
-                      f"{manifest['sign_identity']!r}")
+                      f"{manifest.get('sign_identity')!r}")
     require_push_access()
     version, commit = manifest["version"], manifest["commit"]
     with tempfile.TemporaryDirectory(dir=path.parent, prefix="drafting-") as private:
@@ -774,6 +797,7 @@ def self_test():
             print("skip stripping cases: they need strip and codesign, which only macOS has")
 
         version = "v0.2026.12.25.17.04.sublight_00"
+        image = f"Sublight-{version}-arm64.dmg"
 
         # What the Git LFS file in the repositories below holds, and what git holds in its place.
         model = b"the content of the model\n"
@@ -813,12 +837,12 @@ def self_test():
             git(repo, "config", "filter.lfs.smudge", f"cat '{repo}/target/model'")
             package = repo / "target/sublight-release" / version
             package.mkdir(parents=True)
-            (package / "Sublight.dmg").write_text("image")
-            dmg_sha256 = sha256(package / "Sublight.dmg")
+            (package / image).write_text("image")
+            dmg_sha256 = sha256(package / image)
             write_manifest(package / "manifest.json", {
                 "version": version,
                 "commit": git(repo, "rev-parse", "HEAD"),
-                "dmg": "Sublight.dmg",
+                "dmg": image,
                 "dmg_sha256": dmg_sha256,
                 "sign_identity": identity,
                 **{name: {"dmg_sha256": dmg_sha256} for name in records},
@@ -855,12 +879,12 @@ def self_test():
 
         passing, package = built()
         cases.append(("release check when every check passes", check_outcome(passing), "recorded"))
-        *options, image = (passing / "script/sublight/check_release.args").read_text().split()
-        cases.append(("what check_release is given", (options, Path(image).name),
-                      (["--version", version], "Sublight.dmg")))
+        *options, checked = (passing / "script/sublight/check_release.args").read_text().split()
+        cases.append(("what check_release is given", (options, Path(checked).name),
+                      (["--version", version], image)))
         cases.append(("release check removes its copy of the DMG",
                       sorted(path.name for path in package.iterdir()),
-                      ["Sublight.dmg", "manifest.json"]))
+                      [image, "manifest.json"]))
         cases.append(("release check of a package that has passed before",
                       check_outcome(built(records=("checks",))[0]), "recorded"))
         cases.append(("a failed check removes the record of an earlier pass", check_outcome(
@@ -868,7 +892,7 @@ def self_test():
         cases.append(("a skipped check removes the record of an earlier pass", check_outcome(
             built(records=("checks",))[0], "--skip-egress"), "not recorded"))
         folder = f"target/sublight-release/{version}"
-        dmg = f"{folder}/Sublight.dmg"
+        dmg = f"{folder}/{image}"
         cases.append(("release check when the DMG is replaced during the checks",
                       check_outcome(built(meanwhile=f"echo other >{dmg}")[0]), "not recorded"))
         # This check_release passes only if the image that it gets as its last argument is good.
@@ -883,10 +907,10 @@ def self_test():
         def prepare_rebuild(repo, package):
             """After this, the shell command `build_again` puts another package in place."""
             (repo / "rebuilt.args").mkdir()
-            (repo / "rebuilt.args/Sublight.dmg").write_text("other image")
+            (repo / "rebuilt.args" / image).write_text("other image")
             write_manifest(repo / "rebuilt.args/manifest.json", {
                 **json.loads((package / "manifest.json").read_text()),
-                "dmg_sha256": sha256(repo / "rebuilt.args/Sublight.dmg")})
+                "dmg_sha256": sha256(repo / "rebuilt.args" / image)})
             return repo
 
         cases.append(("release check when the package is built again during the checks",
@@ -904,7 +928,7 @@ def self_test():
         cases.append(("release check when HEAD is not the built commit", check_outcome(moved),
                       "refused"))
         changed, package = built()
-        (package / "Sublight.dmg").write_text("other image")
+        (package / image).write_text("other image")
         cases.append(("release check when the DMG changed", check_outcome(changed), "refused"))
         cases.append(("release check when NOTICE names another upstream base",
                       check_outcome(built(notice_base="0" * 40)[0]), "not recorded"))
@@ -965,14 +989,16 @@ def self_test():
             return {name: record for name, record in manifest.items() if isinstance(record, dict)}
 
         def replace_dmg(package):
-            (package / "Sublight.dmg").write_text("other image")
+            (package / image).write_text("other image")
 
-        def of_another_image(record):
+        def with_manifest(**fields):
             def change(package):
                 manifest = json.loads((package / "manifest.json").read_text())
-                manifest[record]["dmg_sha256"] = "0" * 64
-                write_manifest(package / "manifest.json", manifest)
+                write_manifest(package / "manifest.json", {**manifest, **fields})
             return change
+
+        def of_another_image(record):
+            return with_manifest(**{record: {"dmg_sha256": "0" * 64}})
 
         accept_it = ("accept", "--notes", "Ran the scenarios.")
         accepting, package = built(records=("checks",))
@@ -982,7 +1008,7 @@ def self_test():
         cases.append(("an acceptance names the DMG, the time and what was run",
                       (acceptance.get("dmg_sha256"), acceptance.get("notes"),
                        "accepted_at" in acceptance),
-                      (sha256(package / "Sublight.dmg"), "Ran the scenarios.", True)))
+                      (sha256(package / image), "Ran the scenarios.", True)))
         cases.append(("release accept keeps the record of the check",
                       records(package).get("checks"), before["checks"]))
         cases.append(("release check of an accepted package",
@@ -1025,10 +1051,10 @@ def self_test():
             calls = repo / "target/github/calls"
             return list(map(json.loads, calls.read_text().splitlines())) if calls.exists() else []
 
-        def draft_outcome(repo, **env):
+        def draft_outcome(repo, *flags, **env):
             """"withdrawn" is an error after a draft was made, and that draft is gone."""
             before = releases(repo)
-            result = release(repo, "draft", **env)
+            result = release(repo, "draft", *flags, **env)
             created = any(args[:2] == ["release", "create"] for _, *args in gh_calls(repo))
             if result == "refused" and releases(repo) == before:
                 return "withdrawn" if created else "refused"
@@ -1053,12 +1079,12 @@ def self_test():
         files = {Path(file).name: Path(file).read_bytes() for file in made["files"]}
         source_name = f"Sublight-{version}-source"
         cases.append(("the files of the draft", sorted(files),
-                      ["SHA256SUMS", f"{source_name}.tar.gz", "Sublight.dmg"]))
-        cases.append(("the draft has the DMG that was accepted", files["Sublight.dmg"], b"image"))
+                      ["SHA256SUMS", image, f"{source_name}.tar.gz"]))
+        cases.append(("the draft has the DMG that was accepted", files[image], b"image"))
         cases.append(("SHA256SUMS covers the DMG and the source archive",
                       files["SHA256SUMS"].decode().splitlines(),
                       [f"{hashlib.sha256(files[name]).hexdigest()}  {name}"
-                       for name in ("Sublight.dmg", f"{source_name}.tar.gz")]))
+                       for name in (image, f"{source_name}.tar.gz")]))
         with tarfile.open(drafting / "target/github" / f"{source_name}.tar.gz") as tar:
             contents = {member.name.removeprefix(f"{source_name}/"):
                         member.linkname if member.issym() else tar.extractfile(member).read()
@@ -1072,7 +1098,7 @@ def self_test():
             cases.append((f"the release notes say {text!r}", text in made["body"], True))
         cases.append(("release draft leaves only the package behind",
                       sorted(path.name for path in package.iterdir()),
-                      ["Sublight.dmg", "manifest.json"]))
+                      [image, "manifest.json"]))
         cases.append(("release draft again", draft_outcome(drafting), "drafted"))
         again = releases(drafting)
         cases.append(("release draft again replaces the first draft",
@@ -1119,6 +1145,23 @@ def self_test():
         commit(moved)
         cases.append(("release draft when HEAD is not the built commit", draft_outcome(moved),
                       "refused"))
+        for name, change in (
+                ("names another version", with_manifest(version=other_version)),
+                ("has an option of gh as its version", with_manifest(version="--draft=false")),
+                ("names a DMG outside the package", with_manifest(dmg=f"../{version}/{image}")),
+                ("has no name for the DMG", with_manifest(dmg="")),
+                ("has a check that is not a record", with_manifest(checks="passed")),
+                ("is a list", lambda package: write_manifest(package / "manifest.json", [])),
+                ("is cut off", lambda package: (package / "manifest.json").write_text('{"version"'))):
+            repo, package = built(records=both)
+            on_github(repo, others)
+            change(package)
+            cases.append((f"release draft when the manifest {name}",
+                          (draft_outcome(repo), gh_calls(repo)), ("refused", [])))
+        copied, package = built(records=both)
+        shutil.copytree(package, package.with_name(version.removesuffix("00") + "01"))
+        cases.append(("release draft of a respin that is a copy of the first package",
+                      (draft_outcome(copied, "--respin", "1"), gh_calls(copied)), ("refused", [])))
         for name, smudge in (("the Git LFS filter is not set up", None),
                              ("Git LFS writes other content", "echo other")):
             repo, _ = built(records=both)
