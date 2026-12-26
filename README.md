@@ -50,7 +50,7 @@ Sublight is in early development. The table is a summary. The [progress log](doc
 | M4 | **Model endpoint** engine | Merged, partially verified with a mock endpoint and one hosted endpoint |
 | M5 | First macOS release | In preparation |
 
-So far, all hands-on checks used debug builds.
+So far, hands-on checks used debug builds. The exception is the first-open steps under [Install](#install), which were run once on a release build.
 
 ## Install
 

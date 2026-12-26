@@ -166,7 +166,7 @@ With the **External agent** engine, the models come from OpenCode's own provider
 5. Start a new conversation and send a prompt.
 6. To use another model, pick it from the model menu. The menu lists the models that OpenCode offers, and it appears after the first conversation opens.
 
-Sublight finds `opencode` through the `PATH` of your interactive shell. It does not pass on other variables that only your shell configuration sets. If you export a provider key in `.zshrc`, OpenCode does not receive the key from Sublight. Sign in with `opencode auth login` instead.
+Sublight finds `opencode` through the `PATH` of your interactive shell. OpenCode otherwise gets the environment that Sublight itself started with. When you open Sublight from Finder or the Dock, that environment does not include variables that only your shell configuration sets, so a provider key that you export in `.zshrc` does not reach OpenCode. Sign in with `opencode auth login` instead, which works however you start Sublight.
 
 The external agent works in local sessions only, not over SSH.
 
