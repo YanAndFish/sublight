@@ -1133,7 +1133,9 @@ def self_test():
         for name, names, change in (
                 ("without a check", (), None),
                 ("when the DMG changed after the check", ("checks",), replace_dmg),
-                ("when the check was of another image", ("checks",), of_another_image("checks"))):
+                ("when the check was of another image", ("checks",), of_another_image("checks")),
+                ("when HEAD is not the built commit", ("checks",),
+                 lambda package: commit(package.parents[2]))):
             repo, package = built(records=names)
             if change:
                 change(package)
@@ -1144,6 +1146,14 @@ def self_test():
         cases.append(("release accept with blank notes",
                       (release(blank, "accept", "--notes", " "), "acceptance" in records(package)),
                       ("refused", False)))
+
+        full, package = built(records=("checks",))
+        before = (package / "manifest.json").read_text()
+        # No file can get larger than 8 blocks, as if the disk were full.
+        result = subprocess.run(["sh", "-c", 'ulimit -f 8; exec "$@"', "sh", sys.executable, __file__,
+                                 "accept", "--notes", "x" * 50_000], **with_stubs(full))
+        cases.append(("release accept keeps the manifest when it cannot write the new one",
+                      (result.returncode, (package / "manifest.json").read_text() == before), (1, True)))
 
         both = ("checks", "acceptance")
         no_gh = str(Path(tmp, "only-git"))
@@ -1217,6 +1227,25 @@ def self_test():
         on_github(separators, [{"id": 5, "tag_name": "by hand\u0085\u2028\u2029", "draft": True}])
         cases.append(("release draft when the tag of another draft has Unicode line separators",
                       draft_outcome(separators), "drafted"))
+        swap, put_back = f"mv {dmg} kept.args; echo other >{dmg}", f"mv kept.args {dmg}"
+        swapped, _ = built(records=both)
+        on_github(swapped, hooks={"view": swap})
+        # Git runs this filter for the source archive, which is made after the copy of the DMG.
+        git(swapped, "config", "filter.lfs.smudge", f"{put_back}; cat target/model")
+        cases.append(("release draft when another DMG is in the package while it copies the DMG",
+                      draft_outcome(swapped), "refused"))
+        swapped, _ = built(records=both)
+        on_github(swapped, hooks={"upload": swap, "uploaded": put_back})
+        cases.append(("release draft uploads the accepted DMG when the package has another one "
+                      "during the upload",
+                      (draft_outcome(swapped), (swapped / "target/github" / image).read_bytes()),
+                      ("drafted", b"image")))
+        small_disk, _ = built(records=both)
+        (small_disk / "tmp.args").mkdir()
+        on_github(small_disk, hooks={"upload": "find tmp.args -name 'Sublight*' >found.args"})
+        cases.append(("release draft puts neither the DMG nor the source in the system's temporary "
+                      "directory", (draft_outcome(small_disk, TMPDIR=str(small_disk / "tmp.args")),
+                                    (small_disk / "found.args").read_text()), ("drafted", "")))
         cases.append(("release draft again", draft_outcome(drafting), "drafted"))
         again = releases(drafting)
         cases.append(("release draft again replaces the first draft",
