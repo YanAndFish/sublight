@@ -2,7 +2,15 @@
 
 `script/sublight/release` 把 `origin/main` 上的一个提交做成签好名的 DMG，附一份清单。只出 Apple Silicon（arm64）版，用 ad-hoc 签名，不公证。
 
-脚本现在有 `build` 和 `check` 两步。验收记录（`accept`）和上传草稿（`draft`）还没有实现，下文的状态图和规则表包含它们，表里标了哪些约束已经生效。
+一次发布按这个顺序走：
+
+1. `release build` 构建安装包。
+2. `release check` 检查它。
+3. 你在这个包上跑验收场景，通过后用 `release accept` 记下来。
+4. `release draft` 把它连同源码包上传成草稿。
+5. 你在 GitHub 的发布页上点发布。脚本不做这一步。
+
+四条命令都在同一个检出里运行，`HEAD` 停在要发布的提交上。
 
 ## 准备
 
@@ -15,15 +23,24 @@
    ./script/install_cargo_release_deps --no-build-deps
    ```
 
-3. 找一个构建期间没有人改动的检出，切到要发布的提交：
+3. 安装 `gh`，用能推送到 `YanAndFish/sublight` 的账号登录：
+
+   ```bash
+   brew install gh
+   gh auth login
+   ```
+
+   登录过几个账号时，用 `gh auth switch` 切过去。脚本自己不读令牌，和 GitHub 的往来都通过 `gh`。
+
+4. 找一个构建期间没有人改动的检出，切到要发布的提交：
 
    ```bash
    git fetch origin main
    git switch --detach origin/main
    ```
 
-4. 运行 `git lfs ls-files`，确认每行的第二列都是 `*`。`-` 表示这个文件还是 LFS 指针，要先运行 `git lfs pull`。脚本不检查这一项。
-5. 推出已挂载的 Sublight 或 Warp 磁盘映像。上游的打包脚本退出时会强制推出名字以它们开头的宗卷。
+5. 运行 `git lfs ls-files`，确认每行的第二列都是 `*`。`-` 表示这个文件还是 LFS 指针，要先运行 `git lfs pull`。`release build` 不检查这一项。
+6. 推出已挂载的 Sublight 或 Warp 磁盘映像。上游的打包脚本退出时会强制推出名字以它们开头的宗卷。
 
 ## 构建
 
@@ -35,7 +52,7 @@
 
 脚本依次做六件事，任何一步失败就停下：
 
-1. 预检。下面六种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具；设了 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，或者用户目录、检出的路径里有空格（下面改写路径的参数会失效）。
+1. 预检。下面这些情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具；设了 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，或者用户目录、检出的路径里有空格（下面改写路径的参数会失效）；GitHub 上已经有这个版本，见[旧草稿](#旧草稿)。
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
 3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。两个只对上游云端有用的随包技能（`factory-files`、`oz-platform`）不放进应用，它们的说明让代理去调用上游的主机；应用靠列目录找随包技能，不在目录里的就不会提供给任何代理。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
 4. 用 `strip -S` 去掉每个 Mach-O 文件里的调试符号，用 `script/sublight/Entitlements.plist` 签名，再校验签名。
@@ -52,12 +69,29 @@
 | 文件 | 内容 |
 |---|---|
 | `Sublight-<版本号>-arm64.dmg` | 要发布的安装包 |
-| `manifest.json` | 版本号、提交、DMG 的文件名和 SHA-256、签名身份 |
+| `manifest.json` | 版本号、提交、DMG 的文件名和 SHA-256、签名身份。检查和验收的记录之后也写在这里 |
 | `dmg-contents/Sublight.app` | 签好名的应用，和 DMG 里的是同一份 |
 
-清单最后才写。目录里没有 `manifest.json`，就说明这次构建没有做完，里面的 DMG 不能用。预检通过后，脚本会先删掉同一版本号的旧目录，所以重新构建失败时旧包也不在了。
+清单最后才写。目录里没有 `manifest.json`，就说明这次构建没有做完，里面的 DMG 不能用。预检通过后，脚本会先删掉同一版本号的旧草稿和旧目录，所以重新构建失败时旧包也不在了。
 
-修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导，`build` 和 `check` 的拒绝路径，以及中断后的清理，不构建应用。去调试符号和签名的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们。
+修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库和一个假的 `gh` 检查版本号的推导，四条命令的拒绝路径，草稿的内容，以及中断后的清理。它不构建应用，也不连 GitHub。去调试符号和签名的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们。
+
+### 旧草稿
+
+`release build` 和 `release draft` 都先看 GitHub 上有没有同一版本号的发布。只有这个脚本自己传的草稿会被删掉，这样发布页上的草稿不会是旧包。认的办法是发布说明末尾的一行 HTML 注释，里面有版本号，网页上看不见。它不靠本地文件，所以包目录删掉以后，或者换了一台机器，脚本仍然认得。
+
+下面几种情况，脚本什么都不删，直接拒绝：
+
+| 提示 | 意思和做法 |
+|---|---|
+| `is already published` | 这个版本已经公开。要再发一次同一个提交，加 `--respin` |
+| `a draft … that this script did not make` | 同一版本号的草稿里没有那行注释，或者注释里是别的版本号。自己到发布页上看清楚，不要的就手动删掉 |
+| `the tag … already exists` | 有人手工推了这个标签。发布时 GitHub 会沿用它，不管草稿里写的提交，标签可能指向别的代码。删掉标签再来 |
+| `not found on PATH: gh`、`gh is not signed in …` | 没装 `gh`、没有登录，或者登录的账号没有推送权限。GitHub 不给没有推送权限的账号看草稿，这时"没看到草稿"不等于没有 |
+
+- 你在网页上改过说明的草稿，只要那行注释还在，也会被删掉，改动不保留。
+- 别的版本号的草稿不受影响。不想要的旧草稿要自己删。
+- 脚本先查后删，中间隔着一次请求的时间。`release build` 刚启动时不要去点发布，否则可能删掉刚公开的版本。
 
 ## 检查
 
@@ -69,7 +103,7 @@
 
 脚本先核对检出和清单。下面三种情况都拒绝检查：工作区不干净，标准和 `build` 的预检相同；`HEAD` 不是清单里的提交；DMG 的 SHA-256 和清单对不上。检查用的白名单和 `NOTICE` 都读自工作区，所以没提交的改动不能换来一次通过。
 
-核对之后，脚本先删掉清单里上一次通过的记录，再把 DMG 复制一份，检查这份副本。副本的 SHA-256 要和清单一致。这样在检查途中换掉包里的 DMG，换上去的文件也不会被当成检查过的。副本放在包目录的 `checking-…` 里，检查结束后删除。
+核对之后，脚本先删掉清单里上一次通过的记录和验收记录，再把 DMG 复制一份，检查这份副本。副本的 SHA-256 要和清单一致。这样在检查途中换掉包里的 DMG，换上去的文件也不会被当成检查过的。副本放在包目录的 `checking-…` 里，检查结束后删除。
 
 然后它运行这些检查，一项失败不影响后面的项：
 
@@ -131,7 +165,71 @@
 
 修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口、挂载 DMG 和中断的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。两个脚本共用的部分在 `release_common.py`，改了它就两个都跑。
 
-### 参考数字
+## 验收
+
+从 `release check` 通过的那个 DMG 安装应用，跑验收场景。全部通过后记下来：
+
+```bash
+./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS 27.2，记录在 progress.md 的 M5 一节"
+```
+
+`--notes` 必填，写清楚跑了什么、在哪里跑的。内容长的话写进文件，用 `--notes "$(cat <文件>)"`。
+
+脚本在清单里写入 `acceptance`，有三个字段：
+
+| 字段 | 内容 |
+|---|---|
+| `dmg_sha256` | 验收的 DMG 的 SHA-256。提交和版本号在清单的开头 |
+| `accepted_at` | 记录的时间（UTC） |
+| `notes` | 你写的说明。它留在本机的清单里，不上传 |
+
+下面几种情况拒绝记录：`HEAD` 不是清单里的提交；DMG 不在了，或者 SHA-256 和清单对不上；清单里没有对这个 DMG 的检查记录；说明是空的。
+
+脚本不知道你实际安装的是哪个文件，它记的是包目录里现在的那一个。命令会打印它的 SHA-256，和你安装的 DMG 对一下。
+
+验收没有通过就不要运行这条命令。记录之后重新构建，或者重新检查，不论结果如何，验收记录都会删掉。重新检查通过、DMG 也没有变时，不必再跑一遍场景，再运行一次 `release accept` 就行。
+
+## 起草
+
+```bash
+./script/sublight/release draft
+```
+
+脚本依次做这些事：
+
+1. 重新计算 DMG 的 SHA-256，要求检查记录和验收记录都是对它的。然后复制一份，后面都用副本。
+2. 用清单里的提交生成源码包 `Sublight-<版本号>-source.tar.gz`，Git LFS 的文件放真实内容。工作区里没提交的改动进不去。
+3. 把源码包里的每个文件和提交逐一比对，LFS 文件比对 SHA-256。
+4. 写 `SHA256SUMS`，包含 DMG 和源码包。再写英文的发布说明：版本号、提交、`NOTICE` 里的上游基线、首次打开的步骤、源码在哪里。首次打开的步骤和 `README.md` 的安装一节是同一套，改了一边就改另一边。
+5. 删掉自己传过的同一版本的[旧草稿](#旧草稿)，创建新草稿，上传 DMG、源码包和 `SHA256SUMS`。
+6. 再确认一次清单和 DMG 没有变。
+
+重复运行得到的还是一个草稿。上传失败，或者中途按了 Ctrl-C，脚本会把传了一半的草稿删掉。删不掉时它提示 `an unusable draft … may be left`，不要发布那个草稿，再运行一次 `release draft`。`kill -9` 或断电之后没有提示，也一样处理。只有看到 `Uploaded the draft`，草稿才是完整的。
+
+除了"旧草稿"一节列的，它还拒绝这些情况：
+
+| 提示 | 意思和做法 |
+|---|---|
+| `is not built`、`HEAD is …` | 当前提交没有构建过，或者清单是另一个提交的。切到构建时的提交；构建时加过 `--respin` 的，这里也加 |
+| `is missing or has changed since it was built` | DMG 不是构建出来的那个。重新构建 |
+| `has no 'checks' record …` | 没有对这个 DMG 的检查记录。运行 `release check`，再验收 |
+| `has no 'acceptance' record …` | 没有对这个 DMG 的验收记录 |
+| `the release notes describe an ad-hoc signed app …` | 包用别的身份签了名，发布说明里"未公证、会被拦下"的说法可能不对，见[有了 Developer ID 证书以后](#有了-developer-id-证书以后) |
+| `missing from the source archive or differ …` | 源码包和提交不一致。列出的是 LFS 文件时，运行 `git lfs install --local` 和 `git lfs pull`。是别的文件时，查 git 属性里的 `export-ignore` 和换行转换 |
+
+2026-12-26 用提交 `496c82741` 的真实包试过，`gh` 换成了假的：源码包 200,136,097 字节，解开后 444 MB，其中 7 个 LFS 文件共 130 MB。从头到尾 16 秒，不含上传。真实的上传还没有试过。
+
+## 发布
+
+发布只能由你在网页上点，脚本没有这个命令。
+
+1. 打开[发布页](https://github.com/YanAndFish/sublight/releases)，进入草稿。核对版本号、目标提交和三个文件。
+2. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
+3. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
+
+起草之后又对这个包运行 `release check` 却失败了，草稿仍然在发布页上，脚本不会删它。不要发布，手动删掉，或者修好后重新构建。
+
+## 参考数字
 
 2026-12-26 在一台 8 核的 Apple Silicon Mac 上，对提交 `7adef87bc` 量到的。这个包没有去掉调试符号；在它的副本上运行 `strip -S` 并重新签名后，可执行文件是 400,113,920 字节：
 
@@ -164,7 +262,7 @@
 
 ## 状态图和规则
 
-一次发布有六个状态。现在的脚本实现了通向 "Package built" 的 `release build` 和通向 "Package checked" 的 `release check`。
+一次发布有六个状态。前四个由包目录里的清单决定：没有清单、只有清单、多了 `checks`、又多了 `acceptance`。后两个在 GitHub 上。
 
 ```mermaid
 stateDiagram-v2
@@ -177,26 +275,27 @@ stateDiagram-v2
   [*] --> s0
   s0 --> s1: release build
   s1 --> s2: release check passes
-  s2 --> s3: acceptance run passes
+  s2 --> s3: acceptance run passes, release accept
   s2 --> s1: release build, or a later check fails
-  s3 --> s1: release build
+  s3 --> s1: release build, or a later check fails
+  s3 --> s2: a later check passes
   s3 --> s4: release draft
   s4 --> s1: release build
   s4 --> s5: you publish the draft
 ```
 
-在 "Package built" 时检查失败，或者验收失败，状态不变。已经通过的包再检查一次却失败，或者跳过了某一项，就回到 "Package built"。把修复合入 `main`，再从 `release build` 开始。
+在 "Package built" 时检查失败，或者验收失败，状态不变。已经通过的包再检查一次却失败，或者跳过了某一项，就回到 "Package built"，验收过的也一样。把修复合入 `main`，再从 `release build` 开始。
 
 | 规则 | 保证它的约束 | 现状 |
 |---|---|---|
-| 源码包和应用出自同一个提交 | `release draft` 用清单里记的提交生成源码包，不用当时的 `main` | 清单已记提交，`draft` 未实现 |
-| 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签 | 未实现 |
-| 发布检查跑在发出去的那个包上 | 检查跑在 DMG 的副本上，结果按它的 SHA-256 记进清单。重新构建会换掉清单，重新检查会先删掉旧记录 | 已实现。`draft` 起草前还要核对这条记录和 DMG 的 SHA-256 |
-| 验收场景跑在发出去的那个包上 | 验收记录也按 DMG 的 SHA-256 记 | 清单已记 SHA-256，`accept` 未实现 |
+| 源码包和应用出自同一个提交 | `release draft` 用清单里记的提交生成源码包，不用当时的 `main`，上传前和提交逐个文件比对 | 已实现 |
+| 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签。标签已经存在就拒绝起草 | 已实现，没有对真实的 GitHub 验证 |
+| 发布检查跑在发出去的那个包上 | 检查跑在 DMG 的副本上，结果按它的 SHA-256 记进清单。重新构建会换掉清单，重新检查会先删掉旧记录。`draft` 起草前核对记录和 DMG 的 SHA-256，上传的是核对过的副本 | 已实现 |
+| 验收场景跑在发出去的那个包上 | 验收记录也按 DMG 的 SHA-256 记，要先有检查记录。重新构建和重新检查都会删掉它 | 已实现 |
 | 发出去的应用签名完整 | 构建、改 plist、放许可证文件、签名、打 DMG 在一次 `release build` 里完成，签名之后不再写入应用 | 已实现 |
-| 草稿里永远是当前的包 | `release build` 先删掉脚本留下的旧草稿 | 未实现，随 `draft` 一起加 |
+| 草稿里永远是当前的包 | `release build` 先删掉脚本留下的同一版本的旧草稿。传了一半的草稿也会删掉 | 已实现，没有对真实的 GitHub 验证。别的版本号的旧草稿不删 |
 
-图和规则来自对发布流程的模型检查。模型没有包含公证，也没有包含两个人同时运行脚本的情况。
+图和规则来自对发布流程的模型检查。模型没有包含公证，也没有包含两个人同时运行脚本的情况。从 "Package checked and accepted" 出发的两条 "later check" 边是实现 `accept` 时加的，它们只删记录，没有重新跑模型。
 
 ## ad-hoc 签名对用户的影响
 
@@ -219,5 +318,6 @@ SUBLIGHT_SIGN_IDENTITY="Developer ID Application: <名字> (<Team ID>)" \
 3. 用 `xcrun notarytool submit --wait` 提交 DMG。凭据用 `xcrun notarytool store-credentials` 存进钥匙串，不写进脚本和仓库。
 4. 用 `xcrun stapler staple` 把公证票据附到 DMG 上。这一步会改动 DMG，所以清单里的 SHA-256 要在它之后计算。
 5. 用 `spctl --assess --type execute` 确认 Gatekeeper 接受应用。
+6. `release draft` 现在拒绝不是 ad-hoc 签名的包。改掉这条拒绝，并从发布说明（`release_notes`）里删掉首次打开的步骤。
 
 给已发布的提交补发公证版时加 `--respin 1`。补发后，更新安装说明里首次打开的步骤。
