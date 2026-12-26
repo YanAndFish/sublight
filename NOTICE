@@ -4,7 +4,7 @@ Sublight
 Sublight is a modified version of the open-source Warp terminal client.
 
   Upstream project:      https://github.com/warpdotdev/warp
-  Upstream base commit:  686a64a2663d9d9b19414cb287b03f0f15cbdffd (2026-12-01)
+  Upstream base commit:  8eaa8d44e404f48bfafc0cdadd49c76ccd112eaf (2026-12-16)
   Modifications began:   2026-12-01
   Sublight source code:  https://github.com/YanAndFish/sublight
 
