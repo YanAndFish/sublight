@@ -128,9 +128,9 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::OpenCodeNotifications,
     // Announces that Warp collects AI analytics.
     FeatureFlag::GlobalAIAnalyticsBanner,
-    // Gather prompts and commands for those analytics. Nothing is sent offline, and with these
-    // off nothing is gathered either.
-    FeatureFlag::GlobalAIAnalyticsCollection,
+    // A server experiment that overrides the user's choice not to send telemetry.
+    // `GlobalAIAnalyticsCollection` is not listed: it also decides how much of a command's output
+    // the command corrections get to read.
     FeatureFlag::AgentModeAnalytics,
     // Debug-only telemetry sinks.
     FeatureFlag::WithSandboxTelemetry,
