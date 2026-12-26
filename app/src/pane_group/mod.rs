@@ -1379,7 +1379,7 @@ impl PaneGroup {
                 shell,
             } => {
                 let uuid = Uuid::new_v4();
-                let pane_mode = cloud_mode_off::available_pane_mode(pane_mode);
+                let (pane_mode, commands) = cloud_mode_off::available_pane(pane_mode, commands);
 
                 #[cfg(feature = "local_tty")]
                 let chosen_shell: Option<AvailableShell> = shell

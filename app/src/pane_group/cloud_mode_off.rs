@@ -4,12 +4,17 @@
 use warp_features::FeatureFlag;
 
 use crate::app_state::{LeafContents, LeafSnapshot, TerminalPaneSnapshot};
-use crate::launch_configs::launch_config::PaneMode;
+use crate::launch_configs::launch_config::{CommandTemplate, PaneMode};
 
-pub(super) fn available_pane_mode(pane_mode: PaneMode) -> PaneMode {
+/// The mode and start-up commands a templated pane opens with. The terminal that stands in for a
+/// cloud pane gets none of its commands: they were not written to run on this machine.
+pub(super) fn available_pane(
+    pane_mode: PaneMode,
+    commands: Vec<CommandTemplate>,
+) -> (PaneMode, Vec<CommandTemplate>) {
     match pane_mode {
-        PaneMode::Cloud if !FeatureFlag::CloudMode.is_enabled() => PaneMode::Terminal,
-        PaneMode::Terminal | PaneMode::Agent | PaneMode::Cloud => pane_mode,
+        PaneMode::Cloud if !FeatureFlag::CloudMode.is_enabled() => (PaneMode::Terminal, Vec::new()),
+        PaneMode::Terminal | PaneMode::Agent | PaneMode::Cloud => (pane_mode, commands),
     }
 }
 

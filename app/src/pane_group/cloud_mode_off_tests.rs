@@ -86,3 +86,45 @@ fn offline_a_saved_cloud_pane_is_restored_as_a_terminal() {
         }
     });
 }
+
+/// Whether the only pane of a tab config with a pane of `pane_type` has commands waiting to run.
+fn queues_commands(app: &mut App, pane_type: &str) -> bool {
+    let config: TabConfig = toml::from_str(&format!(
+        r#"
+        name = "With commands"
+
+        [[panes]]
+        id = "main"
+        type = "{pane_type}"
+        commands = ["echo written-for-this-pane-type"]
+        "#
+    ))
+    .expect("the tab config parses");
+    let (_, layout) = render_tab_config(&config, &HashMap::new(), None);
+    let panes = mock_pane_group(
+        app,
+        MockOptions {
+            layout: PanesLayout::Template(layout),
+            ..Default::default()
+        },
+    );
+    panes.read(app, |panes, ctx| {
+        panes.terminal_views(ctx)[0]
+            .as_ref(ctx)
+            .has_pending_command_or_awaiting_completion(ctx)
+    })
+}
+
+/// A cloud pane has no local shell, so whoever wrote its commands did not mean them to run on this
+/// machine. The terminal that stands in for it opens idle.
+#[test]
+fn offline_the_commands_of_a_cloud_pane_do_not_run_locally() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        FeatureFlag::AgentView.set_enabled(true);
+        FeatureFlag::CloudMode.set_enabled(true);
+        let _offline = override_offline(true);
+        assert!(queues_commands(&mut app, "terminal"));
+        assert!(!queues_commands(&mut app, "cloud"));
+    });
+}
