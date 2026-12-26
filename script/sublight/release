@@ -4,7 +4,7 @@
 `build` runs these stages in order and stops at the first one that fails:
 
   1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present, no release of
-     this version on GitHub. A draft that `draft` made earlier is deleted.
+     this version on GitHub. The draft that `draft` made from an earlier package is deleted.
   2. ./script/bundle, unsigned
   3. copy the app and add the license files
   4. strip debug symbols and sign the app; nothing may write into it after this
@@ -14,13 +14,15 @@
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
 
 `check` runs the release checks on a copy of the DMG built from the checked-out commit, and records in
-manifest.json that it passed. The records of an earlier pass and of its acceptance are removed first.
-Nothing is recorded if a check fails or is skipped, or if the package or the checkout changes meanwhile.
+manifest.json that it passed. The records of an earlier pass and of its acceptance, and the draft that
+was made from them, are removed first. Nothing is recorded if a check fails or is skipped, or if the
+package or the checkout changes meanwhile.
 
 `accept` records in manifest.json that the acceptance scenarios passed on the checked DMG.
 
 `draft` uploads a draft release with the DMG, the source of its commit, and SHA256SUMS. The DMG must
-have a passing check and an acceptance on record. You publish the draft by hand, and GitHub then
+have a passing check and an acceptance on record. A draft that does not get all of its files is
+deleted, or the script says that it may be left. You publish the draft by hand, and GitHub then
 creates the tag.
 
 docs/fork/release.md describes the whole release.
