@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -36,11 +37,14 @@ from unittest import mock
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
 )
-APP_NAME = "Sublight.app"
+PRODUCT_NAME = "Sublight"
+APP_NAME = f"{PRODUCT_NAME}.app"
 BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
 RELEASES_DIR = REPO_ROOT / "target/sublight-release"
 TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil")
 LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
+# script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
+COPIED_WHOLE = "resources/bundled"
 
 
 class Refusal(Exception):
@@ -59,15 +63,19 @@ def git(repo, *args):
 
 
 def require_clean_tree(repo):
-    # Untracked files count: script/prepare_bundled_resources copies whole directories.
     changes = git(repo, "status", "--porcelain", "--untracked-files=normal")
     if changes:
         raise Refusal(f"the working tree is not clean:\n{changes}")
+    ignored = git(repo, "status", "--porcelain", "--ignored", "--", COPIED_WHOLE)
+    if ignored:
+        raise Refusal(f"{COPIED_WHOLE} holds files that are not in the commit:\n{ignored}")
 
 
 def releasable_commit(repo):
     require_clean_tree(repo)
-    git(repo, "fetch", "--quiet", "origin", "main")
+    # The full refspec: a tag named main would otherwise win, and a narrowed remote.origin.fetch
+    # would leave origin/main where it was.
+    git(repo, "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
     head = git(repo, "rev-parse", "HEAD")
     main = git(repo, "rev-parse", "refs/remotes/origin/main")
     if head != main:
@@ -102,6 +110,31 @@ def respin_number(text):
     return int(text)
 
 
+def with_product_name(info):
+    """macOS shows the usage descriptions in its permission prompts, and upstream's
+    script/update_plist writes its own product name into them."""
+    return {
+        key: value.replace("Warp", PRODUCT_NAME) if key.endswith("UsageDescription") else value
+        for key, value in info.items()
+    }
+
+
+def rewrite_info_plist(app):
+    path = app / "Contents/Info.plist"
+    data = path.read_bytes()
+    fmt = plistlib.FMT_BINARY if data.startswith(b"bplist") else plistlib.FMT_XML
+    path.write_bytes(plistlib.dumps(with_product_name(plistlib.loads(data)), fmt=fmt,
+                                    sort_keys=False))
+
+
+def make_readable_by_all(app):
+    """Upstream's bundle step leaves settings_schema.json readable by its owner only. Another
+    account on the Mac then cannot read a sealed file, and the signature does not verify for it."""
+    for path in (app, *app.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | (0o055 if path.is_dir() else 0o044))
+
+
 def copy_app(app):
     third_party = BUNDLED_APP / "Contents/Resources/THIRD_PARTY_LICENSES.txt"
     if not third_party.is_file() or third_party.stat().st_size == 0:
@@ -110,6 +143,8 @@ def copy_app(app):
     shutil.copytree(BUNDLED_APP, app, symlinks=True)
     for name in LICENSE_FILES:
         shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name)
+    rewrite_info_plist(app)
+    make_readable_by_all(app)
 
 
 def sign(app, identity):
@@ -205,7 +240,8 @@ def self_test():
 
         git(tmp, "init", "--quiet", "--initial-branch=main", origin)
         (origin / "tracked").write_text("released\n")
-        git(origin, "add", "tracked")
+        (origin / ".gitignore").write_text("__pycache__/\n")
+        git(origin, "add", "tracked", ".gitignore")
         commit(origin)
 
         clean = clone("clean")
@@ -215,6 +251,13 @@ def self_test():
         (untracked / "new").touch()
         ahead = clone("ahead")
         commit(ahead)
+        ignoring = clone("ignoring")
+        (ignoring / COPIED_WHOLE / "skill/__pycache__").mkdir(parents=True)
+        (ignoring / COPIED_WHOLE / "skill/__pycache__/run.pyc").touch()
+        elsewhere = clone("elsewhere")
+        (elsewhere / "tools/__pycache__").mkdir(parents=True)
+        (elsewhere / "tools/__pycache__/run.pyc").touch()
+        tagged = clone("tagged")
 
         cases = [
             ("version of a commit made at 01:04 on the 26th in UTC+8",
@@ -228,7 +271,15 @@ def self_test():
             ("an edited file", outcome(releasable_commit, edited), "refused"),
             ("an untracked file", outcome(releasable_commit, untracked), "refused"),
             ("a commit that is not on origin/main", outcome(releasable_commit, ahead), "refused"),
+            ("an ignored file in the directory that is copied whole",
+             outcome(releasable_commit, ignoring), "refused"),
+            ("an ignored file elsewhere", outcome(releasable_commit, elsewhere), "accepted"),
         ]
+        cases.append(("permission prompts name this product, other keys are untouched",
+                      with_product_name({"NSCameraUsageDescription": "A program in Warp wants it.",
+                                         "CFBundleGetInfoString": "Warp", "LSMinimumSystemVersion": 11}),
+                      {"NSCameraUsageDescription": f"A program in {PRODUCT_NAME} wants it.",
+                       "CFBundleGetInfoString": "Warp", "LSMinimumSystemVersion": 11}))
         built = git(clean, "rev-parse", "HEAD")
         cases.append(("the checkout is unchanged after the build",
                       outcome(require_still_at, clean, built), "accepted"))
@@ -239,6 +290,9 @@ def self_test():
         commit(origin)
         cases.append(("origin/main moved since the last fetch", outcome(releasable_commit, clean),
                       "refused"))
+        git(origin, "tag", "main", git(tagged, "rev-parse", "HEAD"))
+        cases.append(("origin/main moved and a tag named main still points at HEAD",
+                      outcome(releasable_commit, tagged), "refused"))
         with mock.patch.dict(os.environ, {"PATH": tmp}):
             cases.append(("no release tools on PATH", outcome(require_tools), "refused"))
 
