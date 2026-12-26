@@ -7,6 +7,7 @@
 mod release;
 mod settings;
 
+use std::mem;
 use std::time::Duration;
 
 use ::settings::Setting as _;
@@ -65,17 +66,17 @@ pub(crate) enum Shown {
     Failed,
 }
 
-/// The notice of a newer version. A launch gives at most one, and only a daily check brings it.
+/// The notice of the newer version in [`UpdateCheck::shown`]. Only a daily check brings it.
 enum Notice {
     NotDue,
     /// Waits for a window to be shown in.
-    Due,
+    Due {
+        version: ReleaseVersion,
+    },
     /// The user may have closed it since.
     Given {
-        version: ReleaseVersion,
         window_id: WindowId,
     },
-    Withdrawn,
 }
 
 pub(crate) struct UpdateCheck {
@@ -88,6 +89,8 @@ pub(crate) struct UpdateCheck {
     /// The day of the last warning about [`Self::switch_unreadable`].
     held_back_on: Option<NaiveDate>,
     notice: Notice,
+    /// The versions that this launch gave a notice of. Each gets at most one.
+    told: Vec<ReleaseVersion>,
 }
 
 impl Entity for UpdateCheck {
@@ -153,7 +156,7 @@ impl UpdateCheck {
             },
         );
         ctx.observe(&WindowManager::handle(ctx), |update_check, _, ctx| {
-            update_check.update_notice(ctx);
+            update_check.give_due_notice(ctx);
         });
         Self {
             endpoint,
@@ -162,6 +165,7 @@ impl UpdateCheck {
             switch_unreadable,
             held_back_on: None,
             notice: Notice::NotDue,
+            told: Vec::new(),
         }
     }
 
@@ -245,61 +249,65 @@ impl UpdateCheck {
             return;
         };
         match (answer, origin) {
-            (Ok(latest), CheckOrigin::Manual) => self.shown = Shown::of(latest, installed),
+            (Ok(latest), CheckOrigin::Manual) => self.show(Shown::of(latest, installed), ctx),
             (Ok(latest), CheckOrigin::Daily) => {
-                self.shown = Shown::of(latest, installed);
-                if matches!(self.notice, Notice::NotDue) {
-                    self.notice = Notice::Due;
+                self.show(Shown::of(latest, installed), ctx);
+                if let Shown::Newer { version } = &self.shown
+                    && !self.told.contains(version)
+                {
+                    self.notice = Notice::Due {
+                        version: version.clone(),
+                    };
+                    self.give_due_notice(ctx);
                 }
             }
             (Err(error), CheckOrigin::Manual) => {
                 log::warn!("Could not check for updates: {error:#}");
-                self.shown = Shown::Failed;
+                self.show(Shown::Failed, ctx);
             }
             (Err(error), CheckOrigin::Daily) => {
                 log::warn!("The daily update check failed: {error:#}");
             }
         }
-        self.update_notice(ctx);
         ctx.notify();
     }
 
-    /// Shows the notice once it is due and there is a window, and withdraws it once
-    /// [`Self::shown`] no longer tells of its version.
-    fn update_notice(&mut self, ctx: &mut ModelContext<Self>) {
-        let newer = match &self.shown {
-            Shown::Newer { version } => Some(version),
-            Shown::Nothing | Shown::UpToDate | Shown::Latest { .. } | Shown::Failed => None,
-        };
-        match (&self.notice, newer) {
-            (Notice::Due, None) => self.notice = Notice::NotDue,
-            (Notice::Due, Some(version)) => {
-                let Some(window_id) = window_for_notice(ctx) else {
-                    return;
-                };
-                let toast = DismissibleToast::default(newer_version_text(version))
-                    .with_object_id(NOTICE_ID.to_owned())
-                    .with_link(
-                        ToastLink::new(OPEN_RELEASE_PAGE_LABEL.to_owned())
-                            .with_onclick_action(WorkspaceAction::OpenLink(version.page_url())),
-                    );
-                self.notice = Notice::Given {
-                    version: version.clone(),
-                    window_id,
-                };
-                ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
-                    toasts.add_persistent_toast(toast, window_id, ctx);
-                });
-            }
-            (Notice::Given { version, window_id }, newer) if newer != Some(version) => {
-                let window_id = *window_id;
-                self.notice = Notice::Withdrawn;
+    /// Changes [`Self::shown`], and withdraws the notice of what it told before.
+    fn show(&mut self, shown: Shown, ctx: &mut ModelContext<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        match mem::replace(&mut self.notice, Notice::NotDue) {
+            Notice::Given { window_id } => {
                 ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
                     toasts.remove_toast_by_identifier(NOTICE_ID.to_owned(), window_id, ctx);
                 });
             }
-            (Notice::NotDue | Notice::Given { .. } | Notice::Withdrawn, _) => {}
+            Notice::NotDue | Notice::Due { .. } => {}
         }
+    }
+
+    /// Shows the notice that is due, if there is a window for it.
+    fn give_due_notice(&mut self, ctx: &mut ModelContext<Self>) {
+        let version = match &self.notice {
+            Notice::Due { version } => version.clone(),
+            Notice::NotDue | Notice::Given { .. } => return,
+        };
+        let Some(window_id) = window_for_notice(ctx) else {
+            return;
+        };
+        let toast = DismissibleToast::default(newer_version_text(&version))
+            .with_object_id(NOTICE_ID.to_owned())
+            .with_link(
+                ToastLink::new(OPEN_RELEASE_PAGE_LABEL.to_owned())
+                    .with_onclick_action(WorkspaceAction::OpenLink(version.page_url())),
+            );
+        self.notice = Notice::Given { window_id };
+        self.told.push(version);
+        ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+            toasts.add_persistent_toast(toast, window_id, ctx);
+        });
     }
 }
 
