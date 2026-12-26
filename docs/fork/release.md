@@ -57,7 +57,7 @@
 
 清单最后才写。目录里没有 `manifest.json`，就说明这次构建没有做完，里面的 DMG 不能用。预检通过后，脚本会先删掉同一版本号的旧目录，所以重新构建失败时旧包也不在了。
 
-修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导，以及 `build` 和 `check` 的拒绝路径，不构建应用。
+修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导，`build` 和 `check` 的拒绝路径，以及中断后的清理，不构建应用。去调试符号和签名的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们。
 
 ## 检查
 
@@ -85,7 +85,7 @@
 | 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
 | `NOTICE` 的上游基线 | 等于 `git merge-base HEAD upstream-mirror` |
 
-前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。DMG 的根目录里只能有一个应用，就是 `Sublight.app`，而且不能是符号链接。
+前七项由 `./script/sublight/check_release <dmg>` 完成，后两项由 `release check` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。DMG 的根目录里只能有一个应用，就是 `Sublight.app`，而且不能是符号链接。
 
 被检查的必须是 macOS 实际采用的那一份，所以下面这些情况也算失败：
 
@@ -127,11 +127,11 @@
 
 反过来也会误报：相邻的字面量正好以 `/`、`-` 之类的字符开头或结尾时，看上去像更长的地址。命中里会列出前后的文字。核对源码确认是两个字面量之后，把连在一起的那段文字另记一条。
 
-修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口和挂载 DMG 的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。
+修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口、挂载 DMG 和中断的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。两个脚本共用的部分在 `release_common.py`，改了它就两个都跑。
 
 ### 参考数字
 
-2026-12-26 在一台 8 核的 Apple Silicon Mac 上，对提交 `7adef87bc` 量到的：
+2026-12-26 在一台 8 核的 Apple Silicon Mac 上，对提交 `7adef87bc` 量到的。这个包没有去掉调试符号；在它的副本上运行 `strip -S` 并重新签名后，可执行文件是 400,113,920 字节：
 
 | 项目 | 数值 |
 |---|---|
