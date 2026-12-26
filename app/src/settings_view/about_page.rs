@@ -58,7 +58,7 @@ struct AboutLink {
 const LINKS: &[AboutLink] = &[
     AboutLink {
         label: "License",
-        bundled_file: Some("LICENSE-AGPL"),
+        bundled_file: Some("LICENSE-AGPL.txt"),
         url: warp_core::brand::LICENSE_URL,
     },
     AboutLink {
@@ -75,11 +75,12 @@ const LINKS: &[AboutLink] = &[
 
 impl AboutLink {
     /// Returns the action that opens this link. Only packaged releases contain the bundled files,
-    /// so a file missing from `resources_dir` falls back to `url`.
+    /// so a file that is missing from `resources_dir`, or empty, falls back to `url`.
     fn open_action(&self, resources_dir: Option<&Path>) -> WorkspaceAction {
         self.bundled_file
             .and_then(|file_name| Some(resources_dir?.join(file_name)))
             .filter(|path| path.is_file())
+            .filter(|path| path.metadata().is_ok_and(|file| file.len() > 0))
             .map_or_else(
                 || WorkspaceAction::OpenLink(self.url.to_owned()),
                 |path| WorkspaceAction::OpenFilePath { path },

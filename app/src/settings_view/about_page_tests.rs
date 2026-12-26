@@ -22,7 +22,7 @@ fn assert_opens_url(action: WorkspaceAction, expected: &str) {
 fn license_links_open_the_bundled_files() {
     let resources_dir = tempfile::tempdir().unwrap();
     for (label, file_name) in [
-        ("License", "LICENSE-AGPL"),
+        ("License", "LICENSE-AGPL.txt"),
         ("Third-party licenses", "THIRD_PARTY_LICENSES.txt"),
     ] {
         let expected = resources_dir.path().join(file_name);
@@ -47,6 +47,25 @@ fn license_links_open_the_repository_without_bundled_files() {
             open_action("Third-party licenses", resources_dir),
             "https://github.com/YanAndFish/sublight/blob/main/NOTICE",
         );
+    }
+}
+
+#[test]
+fn an_empty_bundled_file_opens_the_repository() {
+    let resources_dir = tempfile::tempdir().unwrap();
+    fs::write(resources_dir.path().join("LICENSE-AGPL.txt"), "").unwrap();
+    assert_opens_url(
+        open_action("License", Some(resources_dir.path())),
+        "https://github.com/YanAndFish/sublight/blob/main/LICENSE-AGPL",
+    );
+}
+
+/// macOS opens a file that has no extension by its mode. On a volume that stores no modes every
+/// file is executable, and such a file opens in Terminal, which runs it.
+#[test]
+fn bundled_files_have_a_text_extension() {
+    for file_name in LINKS.iter().filter_map(|link| link.bundled_file) {
+        assert!(file_name.ends_with(".txt"), "{file_name}");
     }
 }
 
