@@ -4,7 +4,8 @@
 # raster formats the bundling scripts expect:
 #   app/channels/oss/icon/no-padding/{16,32,48,64,128,256,512}x*.png
 #   app/channels/oss/icon/no-padding/icon.ico
-# and the macOS DMG background (app/assets/resources/mac/sublight_install_image.png).
+# and the macOS DMG background (app/assets/resources/mac/sublight_install_image.png and its
+# @2x version; script/sublight/release joins the two into one image for Retina displays).
 #
 # Requires rsvg-convert (brew install librsvg) and python3.
 
@@ -49,5 +50,6 @@ EOF
 # macOS DMG background.
 MAC_RES="${REPO_ROOT}/app/assets/resources/mac"
 rsvg-convert -w 700 -h 500 "${MAC_RES}/sublight_install_image.svg" -o "${MAC_RES}/sublight_install_image.png"
+rsvg-convert -w 1400 -h 1000 "${MAC_RES}/sublight_install_image.svg" -o "${MAC_RES}/sublight_install_image@2x.png"
 
 echo "Icons written to ${OUT}; DMG background written to ${MAC_RES}"
