@@ -62,8 +62,20 @@ def exit_on_stop_signals():
 
 @contextmanager
 def stop_signals_held():
-    """Deliver a stop signal only after the block. Commands started in the block never get it."""
+    """Deliver a stop signal only after the block. Commands started in the block do not get it
+    either, unless they unblock it, as gh does."""
     before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+@contextmanager
+def stop_signals_delivered():
+    """Within stop_signals_held, deliver a stop signal during this block, or one that is waiting at
+    its start."""
+    before = signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
     try:
         yield
     finally:

@@ -55,7 +55,8 @@ from pathlib import Path
 from unittest import mock
 
 from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
-                            is_mach_o, name_in_app, reset_stop_signals)
+                            ignore_stop_signals, is_mach_o, name_in_app, reset_stop_signals,
+                            stop_signals_delivered, stop_signals_held)
 
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
@@ -72,6 +73,9 @@ LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 COPIED_WHOLE = "resources/bundled"
 GITHUB_REPOSITORY = "YanAndFish/sublight"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPOSITORY}/releases"
+# For each request to GitHub other than an upload. The script cannot be stopped while it creates a
+# draft, or while it deletes one that is not complete, so these must end by themselves.
+ANSWER_SECONDS = 60
 # Replaces what the environment says for this script and every command that it starts.
 PINNED_ENVIRONMENT = {
     # Without it, gh may talk to another server: the one in GH_HOST, or the only one it is signed in to.
@@ -89,6 +93,22 @@ LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n(?:.+\
 
 class Refusal(Exception):
     """A release cannot be made from the current state."""
+
+
+def report(message, *streams):
+    """Print to the first of `streams` that takes it. The pipe or the terminal behind a stream may be
+    gone, which must not end the script while GitHub has a draft that is not complete."""
+    for stream in streams:
+        try:
+            print(message, file=stream, flush=True)
+            return
+        except OSError:
+            # Python flushes the stream once more at the exit, and would fail there.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def report_error(message):
+    report(f"error: {message}", sys.stderr, sys.stdout)
 
 
 def succeeds(*command, env=None):
@@ -281,7 +301,10 @@ def write_manifest(path, manifest):
 
 
 def gh(*args):
-    return subprocess.run(["gh", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+    # In a session of its own, gh does not get Ctrl-C or the hangup of the terminal. It unblocks these
+    # signals when they are blocked, so stop_signals_held alone does not keep them away.
+    return subprocess.run(["gh", *args], check=True, stdout=subprocess.PIPE, text=True,
+                          timeout=ANSWER_SECONDS, start_new_session=True).stdout
 
 
 def require_push_access():
@@ -289,9 +312,12 @@ def require_push_access():
     an old draft looks the same as one without."""
     if shutil.which("gh") is None:
         raise Refusal("not found on PATH: gh")
-    result = subprocess.run(["gh", "repo", "view", GITHUB_REPOSITORY, "--json", "viewerPermission",
-                             "--jq", ".viewerPermission"], stdout=subprocess.PIPE, text=True)
-    if result.stdout.strip() not in ("ADMIN", "MAINTAIN", "WRITE"):
+    try:
+        permission = gh("repo", "view", GITHUB_REPOSITORY, "--json", "viewerPermission",
+                        "--jq", ".viewerPermission").strip()
+    except subprocess.CalledProcessError:
+        permission = None
+    if permission not in ("ADMIN", "MAINTAIN", "WRITE"):
         raise Refusal(f"gh is not signed in with an account that can push to {GITHUB_REPOSITORY}, "
                       "see `gh auth status`")
 
@@ -414,6 +440,15 @@ def built_package(respin):
     return path, manifest
 
 
+@contextlib.contextmanager
+def private_folder(package, prefix):
+    """A folder for the block, in the package because the system disk may have no room for a DMG. A
+    stop signal cannot leave it behind."""
+    with stop_signals_held(), tempfile.TemporaryDirectory(dir=package, prefix=prefix) as folder:
+        with stop_signals_delivered():
+            yield folder
+
+
 def copy_dmg(path, manifest, folder):
     # The package can be replaced while this script uses it, and even be put back.
     dmg = Path(shutil.copy(path.with_name(manifest["dmg"]), folder))
@@ -461,7 +496,7 @@ def check(respin, skip_egress):
     for name in ("checks", "acceptance", "draft"):
         manifest.pop(name, None)
     write_manifest(path, manifest)
-    with tempfile.TemporaryDirectory(dir=path.parent, prefix="checking-") as private:
+    with private_folder(path.parent, "checking-") as private:
         dmg = copy_dmg(path, manifest, private)
         results = {
             "check_release": succeeds(
@@ -578,25 +613,44 @@ keeps in Git LFS with pointers. Cargo downloads the dependencies that `Cargo.loc
 
 def upload_draft(respin, path, manifest, request, files):
     """Make the draft that `request` describes, put its release id on record in the manifest at
-    `path`, and upload `files` to it. A draft that does not get all of them is deleted."""
+    `path`, and upload `files` to it. If this does not finish, it deletes the draft, or says which one
+    may be left."""
     version = manifest["version"]
-    # On record before GitHub is asked, for a run that ends before it has the answer.
-    write_manifest(path, {**manifest, "draft": {"release_id": None}})
-    # `gh release create` does not print the release id.
-    release_id = int(gh("api", "--method", "POST", f"repos/{GITHUB_REPOSITORY}/releases",
-                        "--input", request, "--jq", ".id"))
-    try:
-        drafted = {**manifest, "draft": {"release_id": release_id}}
-        write_manifest(path, drafted)
-        run("gh", "release", "upload", version, "--repo", GITHUB_REPOSITORY, *files)
-        require_unchanged(respin, path, drafted)
-    except BaseException:
+    with stop_signals_held():
+        # On record before GitHub is asked, for a run that is killed before it has the answer.
+        write_manifest(path, {**manifest, "draft": {"release_id": None}})
         try:
-            delete_release(release_id)
-        except subprocess.CalledProcessError as error:
-            print(f"error: an unusable draft of {version} may be left on GitHub, do not publish it: "
-                  f"{error}", file=sys.stderr)
-        raise
+            # `gh release create` does not print the release id.
+            release_id = int(gh("api", "--method", "POST", f"repos/{GITHUB_REPOSITORY}/releases",
+                                "--input", request, "--jq", ".id"))
+        except Exception as error:
+            # Reported here, because a stop signal that was held takes the place of the exception.
+            report_error(f"GitHub did not confirm the new draft. A draft of {version} without files may "
+                         f"be left, or may still appear. Look on {RELEASES_PAGE}, and delete it there. "
+                         f"The request ended with: {error}")
+            raise Refusal("nothing was uploaded") from error
+        try:
+            drafted = {**manifest, "draft": {"release_id": release_id}}
+            write_manifest(path, drafted)
+            with stop_signals_delivered():
+                run("gh", "release", "upload", version, "--repo", GITHUB_REPOSITORY, *files)
+                require_unchanged(respin, path, drafted)
+        except BaseException:
+            # Before anything is printed: a terminal or a pipe that nobody reads can block the script.
+            try:
+                delete_release(release_id)
+            except Exception as error:
+                report_error(f"a draft of {version} that is not complete, release id {release_id}, may "
+                             f"be left on GitHub. Do not publish it. Delete it on {RELEASES_PAGE}. The "
+                             f"request ended with: {error}")
+            else:
+                report(f"Deleted the draft of {version}, because it was not complete", sys.stderr,
+                       sys.stdout)
+            raise
+        # The draft is complete, and a stop signal has nothing left to stop.
+        ignore_stop_signals()
+        report(f"Uploaded the draft of {version}. To release it, publish it on {RELEASES_PAGE}",
+               sys.stdout, sys.stderr)
 
 
 def draft(respin):
@@ -608,7 +662,7 @@ def draft(respin):
                       f"{manifest.get('sign_identity')!r}")
     require_push_access()
     version, commit = manifest["version"], manifest["commit"]
-    with tempfile.TemporaryDirectory(dir=path.parent, prefix="drafting-") as private:
+    with private_folder(path.parent, "drafting-") as private:
         dmg = copy_dmg(path, manifest, private)
         source = Path(private, f"{PRODUCT_NAME}-{version}-source.tar.gz")
         create_source_archive(commit, source)
@@ -627,16 +681,18 @@ def draft(respin):
         delete_own_draft(version, recorded_draft(manifest))
         require_unchanged(respin, path, manifest)
         upload_draft(respin, path, manifest, request, (dmg, source, sums))
-    print(f"Uploaded the draft of {version}. To release it, publish it on {RELEASES_PAGE}")
 
 
 # Stands in for gh in self_test. GitHub is the folder $FAKE_GITHUB, and its file `state` has the keys
 # permission, tags, releases, hooks and fails. `hooks` has a shell command for some of the steps view,
 # create, upload, uploaded and delete, which runs when gh gets there. A step in `fails` fails after it.
 FAKE_GH = "#!" + sys.executable + """
-import json, os, shutil, subprocess, sys
+import json, os, shutil, signal, subprocess, sys
 from pathlib import Path
 
+# Go does the same with blocked signals, and with SIGTERM when it is ignored.
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 github, args = Path(os.environ["FAKE_GITHUB"]), sys.argv[1:]
 releases = "repos/REPOSITORY/releases"
 tags = "repos/REPOSITORY/git/matching-refs/tags/"
@@ -1107,9 +1163,9 @@ def self_test():
 
         def draft_outcome(repo, *flags, **env):
             """"withdrawn" is an error after a draft was made, and that draft is gone."""
-            before = releases(repo)
+            before, calls_before = releases(repo), len(gh_calls(repo))
             result = release(repo, "draft", *flags, **env)
-            created = any("POST" in args for _, *args in gh_calls(repo))
+            created = any("POST" in args for _, *args in gh_calls(repo)[calls_before:])
             if result == "refused" and releases(repo) == before:
                 return "withdrawn" if created else "refused"
             if result == "ok" and created:
@@ -1319,26 +1375,124 @@ def self_test():
         cases.append(("release draft when an upload fails",
                       draft_outcome(on_github_now({"releases": others, "fails": ["upload"]})),
                       "withdrawn"))
-        unreachable = on_github_now({"fails": ["upload", "delete"]})
-        result = subprocess.run([sys.executable, __file__, "draft"], **with_stubs(unreachable))
-        cases.append(("release draft when an upload fails and its draft cannot be deleted",
-                      (result.returncode, "an unusable draft" in result.stderr), (1, True)))
+        def patched(repo, patch, *args):
+            """`release` with `args`, after the Python code `patch` has changed its module."""
+            return subprocess.run([sys.executable, "-c", f"""
+import importlib.machinery, importlib.util, os, shutil, signal, sys
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+loader = importlib.machinery.SourceFileLoader("release", sys.argv[0])
+release = importlib.util.module_from_spec(importlib.util.spec_from_loader("release", loader))
+loader.exec_module(release)
+{patch}
+sys.exit(release.main())""", __file__, *args], **{**with_stubs(repo), "stdout": subprocess.PIPE})
+
+        def warned(result, *parts):
+            return result.returncode, [part for part in parts if part not in result.stderr]
+
+        # Only the request with this method runs out of time, however slow the machine is.
+        no_time_for = """
+gh = release.gh
+def hurried(*args):
+    release.ANSWER_SECONDS = 1 if {method!r} in args else 600
+    return gh(*args)
+release.gh = hurried"""
+        no_answer = "exec >&- 2>&-; sleep 5"
+        for name, github, patch, *parts in (
+                ("GitHub does not confirm the draft", {"fails": ["create"]}, "",
+                 "without files may be left"),
+                ("GitHub does not answer in time", {"hooks": {"create": no_answer}},
+                 no_time_for.format(method="POST"), "without files may be left"),
+                ("the incomplete draft cannot be deleted", {"fails": ["upload", "delete"]}, "",
+                 "that is not complete, release id 100", "Do not publish it"),
+                ("GitHub does not answer the deletion in time",
+                 {"fails": ["upload"], "hooks": {"delete": no_answer}},
+                 no_time_for.format(method="DELETE"),
+                 "that is not complete, release id 100", "Do not publish it")):
+            repo = on_github_now(github, None)
+            cases.append((f"release draft says which draft may be left when {name}",
+                          warned(patched(repo, patch, "draft"), version, RELEASES_PAGE, *parts),
+                          (1, [])))
+        unconfirmed = on_github_now({"fails": ["create"]}, None)
+        release(unconfirmed, "draft")
+        left = releases(unconfirmed)
+        on_github(unconfirmed, left)
+        cases.append(("a draft that GitHub did not confirm is on record as one, and is not deleted",
+                      (len(left), records(unconfirmed / folder).get("draft"), draft_outcome(unconfirmed),
+                       release(unconfirmed, "check")),
+                      (1, {"release_id": None}, "refused", "refused")))
+
         rebuilt, package = built(records=both)
         on_github(rebuilt, hooks={"upload": build_again})
         cases.append(("release draft when the package is built again during the upload",
                       draft_outcome(prepare_rebuild(rebuilt, package)), "withdrawn"))
-        stopped = on_github_now({"hooks": {"upload": "touch started.args; sleep 30"}})
-        process = subprocess.Popen([sys.executable, __file__, "draft"], start_new_session=True,
-                                   **with_stubs(stopped))
-        while process.poll() is None and not (stopped / "started.args").exists():
-            time.sleep(0.05)
-        uploading = len(releases(stopped))
-        process.terminate()
-        process.wait()
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-        cases.append(("release draft that is stopped during the upload leaves no draft",
-                      (uploading, len(releases(stopped))), (1, 0)))
+        def stopped_draft(*steps, number=signal.SIGTERM, send=os.killpg, closed=(),
+                          stderr=subprocess.DEVNULL, **github):
+            """What is left when `release draft` gets a signal while gh is at each of `steps`: the
+            drafts, the files in the package, and whether the script succeeded. gh goes on a second
+            after the signal. `closed` lists the outputs whose reader is gone by then."""
+            repo, package = built(records=both)
+            on_github(repo, **github, hooks={
+                step: f"touch {step}.args; until [ -e {step}-sent.args ]; do sleep 0.05; done; sleep 1"
+                for step in steps})
+            reader, writer = os.pipe()
+            process = subprocess.Popen(
+                [sys.executable, __file__, "draft"], start_new_session=True,
+                **{**with_stubs(repo), "stderr": stderr, **dict.fromkeys(closed, writer)})
+            os.close(writer)
+            for step in steps:
+                while process.poll() is None and not (repo / f"{step}.args").exists():
+                    time.sleep(0.05)
+                if step == steps[0]:
+                    os.close(reader)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    send(process.pid, number)
+                (repo / f"{step}-sent.args").touch()
+            process.wait()
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            return (releases(repo), sorted(path.name for path in package.iterdir()),
+                    process.returncode == 0)
+
+        nothing_left = ([], [image, "manifest.json"], False)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for send, receiver in ((os.kill, "release"), (os.killpg, "every process")):
+                options = {"number": number, "send": send}
+                for when, steps, github in (
+                        ("GitHub creates the draft", ["create"], {}),
+                        ("the draft of a failed upload is deleted", ["delete"], {"fails": ["upload"]})):
+                    cases.append((f"release draft leaves nothing when {receiver} gets {number.name} "
+                                  f"while {when}", stopped_draft(*steps, **options, **github),
+                                  nothing_left))
+        cases.append(("release draft leaves nothing when it is stopped during the upload, and again "
+                      "while it deletes the draft", stopped_draft("upload", "delete"), nothing_left))
+        for closed in (["stdout"], ["stdout", "stderr"]):
+            cases.append((f"release draft leaves nothing when it is stopped and {' and '.join(closed)} "
+                          "cannot be written to", stopped_draft("upload", closed=closed),
+                          nothing_left))
+
+        # Earlier than this, tempfile would still delete the folder at the exit.
+        late_signal = """
+remove = shutil.rmtree
+def signalled(*args, **options):
+    os.kill(os.getpid(), signal.SIGTERM)
+    remove(*args, **options)
+shutil.rmtree = signalled"""
+        for command, expected in (("draft", (0, True, 3)), ("check", (128 + signal.SIGTERM, False, 0))):
+            late, package = built(records=both)
+            result = patched(late, late_signal, command)
+            uploaded = releases(late)[0]["files"] if releases(late) else []
+            cases.append((f"release {command} that is stopped while it deletes its folder",
+                          (result.returncode, "Uploaded the draft" in result.stdout, len(uploaded),
+                           sorted(path.name for path in package.iterdir())),
+                          (*expected, [image, "manifest.json"])))
+        with Path(tmp, "stderr").open("w+") as errors:
+            left, _, succeeded = stopped_draft("upload", send=lambda *_: None, closed=["stdout"],
+                                               stderr=errors)
+            errors.seek(0)
+            cases.append(("release draft reports a complete draft when stdout cannot be written to",
+                          (len(left[0]["files"]) if left else 0, succeeded,
+                           "Uploaded the draft" in errors.read()), (3, True, True)))
 
         whole, _ = built()
         cases.append(("check, accept and draft in a row",
@@ -1382,14 +1536,13 @@ def main():
             accept(args.respin, args.notes)
         else:
             draft(args.respin)
-    except Refusal as refusal:
-        print(f"error: {refusal}", file=sys.stderr)
-        return 1
     except subprocess.CalledProcessError as error:
-        command = " ".join(map(str, error.cmd))
-        print(f"error: exit status {error.returncode} from: {command}", file=sys.stderr)
-        return 1
-    return 0
+        report_error(f"exit status {error.returncode} from: {' '.join(map(str, error.cmd))}")
+    except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+        report_error(error)
+    else:
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
