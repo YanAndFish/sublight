@@ -85,13 +85,43 @@ fn a_tag_that_is_not_a_release_of_this_product_is_no_release() {
         "v0.2026.12.25.17.04.sublight_00?x=y",
         // The right shape, but no such date.
         "v0.2026.13.45.17.04.sublight_00",
+        // Another major version, and other numbers of digits.
+        "v7.2026.12.25.17.04.sublight_00",
+        "v00.2026.12.25.17.04.sublight_00",
+        "v0.26.12.25.17.04.sublight_00",
+        "v0.02026.12.25.17.04.sublight_00",
+        "v0.2026.1.2.3.4.sublight_00",
+        "v0.2026.012.25.17.04.sublight_00",
+        "v0.2026.12.25.17.sublight_00",
+        "v0.2026.12.25.17.04.05.sublight_00",
+        "v0.2026.12.25.17.04.sublight_0",
+        "v0.2026.12.25.17.04.sublight_000",
+        "v0.2026.12.25.17.04.sublight_\u{0660}\u{0660}",
+        &format!("v0.2026.12.25.17.04.sublight_{}", "0".repeat(200_000)),
     ] {
-        assert_eq!(ReleaseVersion::from_tag(tag), None, "{tag:?}");
+        assert_eq!(
+            ReleaseVersion::from_tag(tag),
+            None,
+            "{:?}",
+            tag.chars().take(60).collect::<String>()
+        );
     }
 
     let github = FakeGitHub::start();
     github.answer_with_release("nightly");
     assert_eq!(ask_for_latest(&github).unwrap(), None);
+}
+
+/// The release script counts the builds of one commit from 00 to 99.
+#[test]
+fn every_tag_the_release_script_makes_is_a_release() {
+    for tag in [
+        "v0.2026.12.25.17.04.sublight_00",
+        "v0.2026.12.25.17.04.sublight_99",
+        "v0.2027.01.01.00.00.sublight_01",
+    ] {
+        assert_eq!(version(tag).as_str(), tag);
+    }
 }
 
 #[test]

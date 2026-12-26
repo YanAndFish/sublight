@@ -22,9 +22,9 @@ const URL_OVERRIDE_VAR: &str = "SUBLIGHT_UPDATE_CHECK_URL";
 /// The tags the release script makes, such as `v0.2026.12.25.17.04.sublight_00`.
 static RELEASE_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"^v[0-9]+(\.[0-9]+){5}\.",
+        r"^v0\.[0-9]{4}(\.[0-9]{2}){4}\.",
         warp_core::product_id!(),
-        r"_[0-9]+$"
+        r"_[0-9]{2}$"
     ))
     .expect("the release tag pattern is valid")
 });
