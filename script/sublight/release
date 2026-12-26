@@ -75,6 +75,11 @@ GITHUB_REPOSITORY = "YanAndFish/sublight"
 PINNED_ENVIRONMENT = {
     # Without it, gh may talk to another server: the one in GH_HOST, or the only one it is signed in to.
     "GH_HOST": "github.com",
+    # A replace ref or a graft makes git read another commit, tree or parent in place of the one that
+    # an object id names.
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    # A path that cannot exist. git prints a hint for any file that it can open.
+    "GIT_GRAFT_FILE": f"{os.devnull}/none",
 }
 # https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
 LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n(?:.+\n)*?"
@@ -903,6 +908,15 @@ def self_test():
         cases.append(("release check when the DMG changed", check_outcome(changed), "refused"))
         cases.append(("release check when NOTICE names another upstream base",
                       check_outcome(built(notice_base="0" * 40)[0]), "not recorded"))
+        stranger = git(origin, "rev-parse", "HEAD")
+        grafted, _ = built(notice_base=stranger)
+        git(grafted, "fetch", "--quiet", origin, "HEAD")
+        (grafted / ".git/info/grafts").write_text("".join(
+            f"{git(grafted, 'rev-parse', child)} {stranger}\n" for child in ("HEAD", "upstream-mirror")))
+        git(grafted, "config", "advice.graftFileDeprecated", "false")
+        cases.append(("release check when only a graft makes NOTICE name the upstream base",
+                      (git(grafted, "merge-base", "HEAD", "upstream-mirror"), check_outcome(grafted)),
+                      (stranger, "not recorded")))
         edited, _ = built()
         with (edited / "NOTICE").open("a") as notice:
             notice.write("edited\n")
@@ -1063,6 +1077,27 @@ def self_test():
         again = releases(drafting)
         cases.append(("release draft again replaces the first draft",
                       (len(again), again[:2], again[-1]["id"] != made["id"]), (3, others, True)))
+
+        def drafted_notice(repo):
+            """What `release draft` did, and the NOTICE in the source archive that it uploaded."""
+            did = draft_outcome(repo)
+            archive = repo / "target/github" / f"{source_name}.tar.gz"
+            if not archive.exists():
+                return did, None
+            with tarfile.open(archive) as tar:
+                return did, tar.extractfile(f"{source_name}/NOTICE").read()
+
+        for kind, suffix in (("commit", ""), ("tree", "^{tree}")):
+            replaced, _ = built(records=both)
+            notice = (replaced / "NOTICE").read_bytes()
+            head = git(replaced, "rev-parse", "HEAD")
+            git(replaced, "switch", "--quiet", "--create", "other")
+            (replaced / "NOTICE").write_text("not the source of the app\n")
+            git(replaced, "commit", "--quiet", "--all", "--message", "change")
+            git(replaced, "switch", "--quiet", "main")
+            git(replaced, "replace", head + suffix, "other" + suffix)
+            cases.append((f"release draft when the {kind} is replaced with git replace",
+                          drafted_notice(replaced), ("drafted", notice)))
 
         for name, options in (
                 ("without a check", {"records": ("acceptance",)}),
