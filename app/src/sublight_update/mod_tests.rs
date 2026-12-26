@@ -8,7 +8,8 @@ use warp_core::offline::override_offline;
 use warp_features::FeatureFlag;
 use warpui::elements::Empty;
 use warpui::platform::WindowStyle;
-use warpui::{App, Element, TypedActionView, View};
+use warpui::windowing::WindowManager;
+use warpui::{App, Element, TypedActionView, View, WindowId};
 use warpui_extras::secure_storage;
 use warpui_extras::user_preferences::in_memory::InMemoryPreferences;
 use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
@@ -22,6 +23,7 @@ use crate::settings_view::pane_manager::SettingsPaneManager;
 use crate::settings_view::{SettingsSection, SettingsView};
 use crate::test_util::settings::initialize_history_persistence_for_tests;
 use crate::user_config::{WarpConfig, WarpConfigUpdateEvent};
+use crate::view_components::DismissibleToastStack;
 use crate::workspace::view::tests::{initialize_app, mock_workspace};
 use crate::{GlobalResourceHandles, GlobalResourceHandlesProvider};
 
@@ -42,6 +44,7 @@ fn newer(tag: &str) -> Shown {
 struct Updates {
     github: FakeGitHub,
     check: ModelHandle<UpdateCheck>,
+    /// The text of every toast since the launch, on screen or not.
     toasts: Rc<RefCell<Vec<String>>>,
 }
 
@@ -52,6 +55,13 @@ impl Updates {
         let toasts = record_toasts(app);
         app.add_window(WindowStyle::NotStealFocus, |_| WorkspaceContext);
         Self::start(app, installed, toasts)
+    }
+
+    /// An app that has just started with version `installed` and no window. It shows its toasts in
+    /// the windows that [`open_workspace`] opens.
+    fn launch_without_window(app: &mut App, installed: &'static str) -> Self {
+        initialize_app(app);
+        Self::start(app, Some(installed), Rc::default())
     }
 
     /// An app that has just started with the settings file at `path`, the way `initialize_app`
@@ -163,6 +173,29 @@ impl TypedActionView for WorkspaceContext {
     type Action = ();
 }
 
+/// Opens a window with a workspace.
+fn open_workspace(app: &mut App) -> WindowId {
+    let workspace = mock_workspace(app);
+    windows_changed(app);
+    app.read(|ctx| workspace.window_id(ctx))
+}
+
+/// Tells the app that its windows changed, as the operating system does.
+fn windows_changed(app: &mut App) {
+    WindowManager::handle(&*app).update(app, |_, ctx| ctx.notify());
+}
+
+/// The text of the toasts on screen in `window`.
+fn toasts_on_screen(app: &App, window: WindowId) -> String {
+    app.read(|ctx| {
+        ctx.views_of_type::<DismissibleToastStack<WorkspaceAction>>(window)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|stack| stack.as_ref(ctx).render(ctx).debug_text_content())
+            .collect()
+    })
+}
+
 fn set_automatic(app: &mut App, automatic: bool) {
     UpdateSettings::handle(&*app).update(app, |settings, ctx| {
         settings
@@ -221,6 +254,8 @@ fn a_check_the_user_asked_for_shows_its_failure() {
 fn a_check_the_user_asked_for_shows_a_newer_release_without_a_notice() {
     App::test((), |mut app| async move {
         let updates = Updates::launch(&mut app, Some(INSTALLED));
+        updates.check_daily(&mut app, day(26));
+        updates.finish_with_release(&mut app, INSTALLED).await;
         updates.check_now(&mut app);
         updates.finish_with_release(&mut app, NEWER).await;
         assert_eq!(updates.shown(&app), newer(NEWER));
@@ -572,6 +607,82 @@ fn a_launch_shows_one_notice() {
         updates.finish_with_release(&mut app, NEWER).await;
         assert_eq!(updates.toasts.borrow().len(), 1);
     })
+}
+
+#[test]
+fn a_notice_waits_for_a_window() {
+    App::test((), |mut app| async move {
+        let updates = Updates::launch_without_window(&mut app, INSTALLED);
+        updates.check_daily(&mut app, day(26));
+        updates.finish_with_release(&mut app, NEWER).await;
+
+        let window = open_workspace(&mut app);
+        assert!(
+            toasts_on_screen(&app, window).contains(&format!("Version {NEWER} is available")),
+            "the first window shows the notice"
+        );
+        let window = open_workspace(&mut app);
+        assert_eq!(toasts_on_screen(&app, window), "");
+    })
+}
+
+#[test]
+fn a_notice_that_waits_is_dropped_when_nothing_is_newer_any_more() {
+    App::test((), |mut app| async move {
+        let updates = Updates::launch_without_window(&mut app, INSTALLED);
+        updates.check_daily(&mut app, day(25));
+        updates.finish_with_release(&mut app, NEWER).await;
+        updates.check_daily(&mut app, day(26));
+        updates.finish_with_release(&mut app, INSTALLED).await;
+
+        let window = open_workspace(&mut app);
+        assert_eq!(toasts_on_screen(&app, window), "");
+
+        // It was never shown, so this launch still has its one notice.
+        updates.check_daily(&mut app, day(27));
+        updates.finish_with_release(&mut app, NEWER).await;
+        assert!(toasts_on_screen(&app, window).contains("is available"));
+    })
+}
+
+#[test]
+fn the_notice_stays_only_while_the_page_shows_its_version() {
+    for (origin, release, stays) in [
+        (CheckOrigin::Manual, Some(NEWER), true),
+        (CheckOrigin::Manual, Some(INSTALLED), false),
+        (CheckOrigin::Manual, Some(EVEN_NEWER), false),
+        (CheckOrigin::Manual, None, false),
+        (CheckOrigin::Daily, Some(NEWER), true),
+        (CheckOrigin::Daily, Some(INSTALLED), false),
+        (CheckOrigin::Daily, Some(EVEN_NEWER), false),
+        // A daily check that fails keeps what the page shows.
+        (CheckOrigin::Daily, None, true),
+    ] {
+        App::test((), move |mut app| async move {
+            let updates = Updates::launch_without_window(&mut app, INSTALLED);
+            let window = open_workspace(&mut app);
+            updates.check_daily(&mut app, day(25));
+            updates.finish_with_release(&mut app, NEWER).await;
+            assert!(toasts_on_screen(&app, window).contains(NEWER));
+
+            match origin {
+                CheckOrigin::Daily => updates.check_daily(&mut app, day(26)),
+                CheckOrigin::Manual => updates.check_now(&mut app),
+            }
+            match release {
+                Some(tag) => updates.finish_with_release(&mut app, tag).await,
+                None => updates.finish_with_failure(&mut app).await,
+            }
+            windows_changed(&mut app);
+            let on_screen = toasts_on_screen(&app, window);
+            assert_eq!(
+                on_screen.contains(NEWER),
+                stays,
+                "{origin:?} {release:?}: {on_screen:?}"
+            );
+            assert!(!on_screen.contains(EVEN_NEWER), "a launch shows one notice");
+        });
+    }
 }
 
 #[test]

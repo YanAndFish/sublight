@@ -16,7 +16,8 @@ use warp_core::channel::ChannelState;
 use warp_core::offline::update_check_url;
 use warpui::r#async::Timer;
 use warpui::keymap::FixedBinding;
-use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity, id};
+use warpui::windowing::WindowManager;
+use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity, WindowId, id};
 
 pub(crate) use self::release::ReleaseVersion;
 use self::release::{Endpoint, latest};
@@ -32,6 +33,9 @@ use crate::workspace::{ToastStack, WorkspaceAction};
 /// How often a running app looks whether today's check is still to be sent. The app may stay open
 /// for days.
 const DAILY_CHECK_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Finds the notice of a newer version among the toasts.
+const NOTICE_ID: &str = "newer_version";
 
 /// The label of everything that opens [`ReleaseVersion::page_url`].
 pub(crate) const OPEN_RELEASE_PAGE_LABEL: &str = "Open release page";
@@ -61,6 +65,19 @@ pub(crate) enum Shown {
     Failed,
 }
 
+/// The notice of a newer version. A launch gives at most one, and only a daily check brings it.
+enum Notice {
+    NotDue,
+    /// Waits for a window to be shown in.
+    Due,
+    /// The user may have closed it since.
+    Given {
+        version: ReleaseVersion,
+        window_id: WindowId,
+    },
+    Withdrawn,
+}
+
 pub(crate) struct UpdateCheck {
     endpoint: Endpoint,
     in_flight: Option<CheckOrigin>,
@@ -70,8 +87,7 @@ pub(crate) struct UpdateCheck {
     switch_unreadable: Option<SettingsFileError>,
     /// The day of the last warning about [`Self::switch_unreadable`].
     held_back_on: Option<NaiveDate>,
-    /// Whether this launch has had its one notice of a newer version.
-    notice_shown: bool,
+    notice: Notice,
 }
 
 impl Entity for UpdateCheck {
@@ -136,13 +152,16 @@ impl UpdateCheck {
                 | WarpConfigUpdateEvent::Settings => {}
             },
         );
+        ctx.observe(&WindowManager::handle(ctx), |update_check, _, ctx| {
+            update_check.update_notice(ctx);
+        });
         Self {
             endpoint,
             in_flight: None,
             shown: Shown::Nothing,
             switch_unreadable,
             held_back_on: None,
-            notice_shown: false,
+            notice: Notice::NotDue,
         }
     }
 
@@ -229,7 +248,9 @@ impl UpdateCheck {
             (Ok(latest), CheckOrigin::Manual) => self.shown = Shown::of(latest, installed),
             (Ok(latest), CheckOrigin::Daily) => {
                 self.shown = Shown::of(latest, installed);
-                self.show_notice(ctx);
+                if matches!(self.notice, Notice::NotDue) {
+                    self.notice = Notice::Due;
+                }
             }
             (Err(error), CheckOrigin::Manual) => {
                 log::warn!("Could not check for updates: {error:#}");
@@ -239,34 +260,56 @@ impl UpdateCheck {
                 log::warn!("The daily update check failed: {error:#}");
             }
         }
+        self.update_notice(ctx);
         ctx.notify();
     }
 
-    /// Says in a window that a newer version exists, if one does and this launch has not said so.
-    fn show_notice(&mut self, ctx: &mut ModelContext<Self>) {
-        let Shown::Newer { version } = &self.shown else {
-            return;
+    /// Shows the notice once it is due and there is a window, and withdraws it once
+    /// [`Self::shown`] no longer tells of its version.
+    fn update_notice(&mut self, ctx: &mut ModelContext<Self>) {
+        let newer = match &self.shown {
+            Shown::Newer { version } => Some(version),
+            Shown::Nothing | Shown::UpToDate | Shown::Latest { .. } | Shown::Failed => None,
         };
-        if self.notice_shown {
-            return;
+        match (&self.notice, newer) {
+            (Notice::Due, None) => self.notice = Notice::NotDue,
+            (Notice::Due, Some(version)) => {
+                let Some(window_id) = window_for_notice(ctx) else {
+                    return;
+                };
+                let toast = DismissibleToast::default(newer_version_text(version))
+                    .with_object_id(NOTICE_ID.to_owned())
+                    .with_link(
+                        ToastLink::new(OPEN_RELEASE_PAGE_LABEL.to_owned())
+                            .with_onclick_action(WorkspaceAction::OpenLink(version.page_url())),
+                    );
+                self.notice = Notice::Given {
+                    version: version.clone(),
+                    window_id,
+                };
+                ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+                    toasts.add_persistent_toast(toast, window_id, ctx);
+                });
+            }
+            (Notice::Given { version, window_id }, newer) if newer != Some(version) => {
+                let window_id = *window_id;
+                self.notice = Notice::Withdrawn;
+                ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
+                    toasts.remove_toast_by_identifier(NOTICE_ID.to_owned(), window_id, ctx);
+                });
+            }
+            (Notice::NotDue | Notice::Given { .. } | Notice::Withdrawn, _) => {}
         }
-        let windows = ctx.windows();
-        let Some(window_id) = windows
-            .active_window()
-            .or_else(|| windows.ordered_window_ids().first().copied())
-            .or_else(|| ctx.window_ids().next())
-        else {
-            return;
-        };
-        let toast = DismissibleToast::default(newer_version_text(version)).with_link(
-            ToastLink::new(OPEN_RELEASE_PAGE_LABEL.to_owned())
-                .with_onclick_action(WorkspaceAction::OpenLink(version.page_url())),
-        );
-        self.notice_shown = true;
-        ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
-            toasts.add_persistent_toast(toast, window_id, ctx);
-        });
     }
+}
+
+/// The window the user looks at, or else any window.
+fn window_for_notice(ctx: &AppContext) -> Option<WindowId> {
+    let windows = ctx.windows();
+    windows
+        .active_window()
+        .or_else(|| windows.ordered_window_ids().first().copied())
+        .or_else(|| ctx.window_ids().next())
 }
 
 impl Shown {
