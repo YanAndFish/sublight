@@ -223,3 +223,12 @@ fn offline_ai_analytics_banner_is_off() {
     let _offline = override_offline(true);
     assert!(!FeatureFlag::GlobalAIAnalyticsBanner.is_enabled());
 }
+
+#[test]
+fn offline_ai_content_collection_is_off() {
+    let _collection = enable_globally(FeatureFlag::GlobalAIAnalyticsCollection);
+    let _agent_mode = enable_globally(FeatureFlag::AgentModeAnalytics);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::GlobalAIAnalyticsCollection.is_enabled());
+    assert!(!FeatureFlag::AgentModeAnalytics.is_enabled());
+}
