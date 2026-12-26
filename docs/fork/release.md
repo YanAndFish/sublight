@@ -35,12 +35,17 @@
 
 脚本依次做六件事，任何一步失败就停下：
 
-1. 预检。下面五种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具。
+1. 预检。下面六种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具；设了 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，或者用户目录、检出的路径里有空格（下面改写路径的参数会失效）。
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
 3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
-4. 用 `script/sublight/Entitlements.plist` 签名，再校验签名。
+4. 用 `strip -S` 去掉每个 Mach-O 文件里的调试符号，用 `script/sublight/Entitlements.plist` 签名，再校验签名。
 5. 打 DMG。
 6. 写清单。
+
+发布的二进制里不能有构建机的路径，因为用户目录的路径里有构建者的用户名。这些路径有两个来源，各用一种办法去掉：
+
+- 依赖库的 panic 信息带着源码路径。编译时用 `--remap-path-prefix` 把用户目录改写成 `/build/home`，把检出改写成 `/build/source`。
+- 链接器在调试符号里记下每个目标文件和源码目录的路径，包括 Objective-C 文件所在的检出目录。上面的参数改不到它们，所以第 4 步把调试符号整个去掉。
 
 产物在 `target/sublight-release/<版本号>/`：
 
@@ -69,7 +74,7 @@
 | `signature` | 整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
 | `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
 | `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
-| `build paths` | Mach-O 文件里没有构建机的用户目录（形如 `/Users/<名字>/.cargo/`）。依赖库的 panic 信息带着源码路径，不改写的话发布出去的二进制里就有构建者的用户名。`release build` 构建时把用户目录改写成 `/build/home` |
+| `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。`check_branding` 在源码里放行的同一段文字也放行，标了 `hidden` 的除外 |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
 | `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |

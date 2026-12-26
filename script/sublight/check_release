@@ -37,17 +37,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
+from release_common import files_in, is_mach_o
+
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
 )
 STRINGS_ALLOWLIST = REPO_ROOT / "script/sublight/release_strings_allowlist.txt"
 COPIED_LICENSES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 EGRESS_SECONDS = 60
-
-MACH_O_MAGICS = {
-    bytes.fromhex(magic)
-    for magic in ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "cafebabf")
-}
 
 # The tags that script/update_plist converts to a digits-only version.
 RELEASE_TAG = re.compile(r"v(\d+)\.(\d{4})\.(\d{2})\.(\d{2})\.(\d{2})\.(\d{2})\.[a-z]+_(\d{2})")
@@ -83,13 +80,7 @@ class Package:
         return self.app / "Contents/MacOS" / self.info()["CFBundleExecutable"]
 
     def mach_o_files(self):
-        for folder, _, names in os.walk(self.app):
-            for path in (Path(folder, name) for name in sorted(names)):
-                if path.is_symlink() or not path.is_file():
-                    continue
-                with path.open("rb") as file:
-                    if file.read(4) in MACH_O_MAGICS:
-                        yield path
+        return filter(is_mach_o, files_in(self.app))
 
 
 def codesign(*args):
@@ -228,18 +219,21 @@ def check_generated_files(package):
     return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits if hit.text not in accepted]
 
 
-# A compiler or package manager directory under someone's home directory. Panic messages carry the
-# source paths of dependencies, so a build without path remapping names its builder.
-BUILD_PATH = re.compile(rb"/(?:Users|home)/[^/\x00-\x20]+/\.(?:cargo|rustup)/")
+# A compiler or package manager directory under someone's home directory. It gives away a build on
+# another computer, whose directories are not known here. Completions and help texts name home
+# directories as examples, so other paths under one prove nothing.
+FOREIGN_BUILD_PATH = rb"/(?:Users|home)/[^/\x00-\x20]+/\.(?:cargo|rustup)/"
 
 
 def check_build_paths(package):
+    here = b"|".join(re.escape(os.fsencode(path)) for path in (Path.home(), REPO_ROOT))
+    build_path = re.compile(FOREIGN_BUILD_PATH + rb"|(?:" + here + rb")(?![\w.-])")
     problems = []
-    for path in package.mach_o_files():
-        places = BUILD_PATH.findall(path.read_bytes())
+    for path in files_in(package.app):
+        places = build_path.findall(path.read_bytes())
         if places:
-            problems.append(f"{path.relative_to(package.app)} names a home directory of the build "
-                            f"machine {len(places)} times, first as {places[0].decode()}")
+            problems.append(f"{path.relative_to(package.app)} names a directory of the build "
+                            f"machine {len(places)} times, first as {os.fsdecode(places[0])}")
     return problems
 
 
@@ -423,15 +417,6 @@ def self_test():
              {plist: info(WarpVersion="v1.0.0"), binary: reports("v1.0.0")}, ("update_plist",)),
             ("a build without a release tag", check_version, {plist: info(WarpVersion=None)},
              ("no WarpVersion",)),
-            ("a binary with remapped source paths", check_build_paths,
-             {binary: mach_o + b"/build/home/.cargo/registry/src/x/lib.rs /Users/me/project/src"},
-             ()),
-            ("a binary that names its builder's home directory", check_build_paths,
-             {binary: mach_o + b"at /Users/someone/.cargo/registry/src/x/lib.rs"},
-             ("/Users/someone/.cargo/",)),
-            ("a Linux build that names its builder's home directory", check_build_paths,
-             {binary: mach_o + b"at /home/someone/.rustup/toolchains/x/lib.rs"},
-             ("/home/someone/.rustup/",)),
             ("all license files", check_licenses, {}, ()),
             ("a missing license file", check_licenses, {f"{resources}/NOTICE": None},
              ("NOTICE is missing",)),
@@ -447,6 +432,33 @@ def self_test():
 
         def binary_with(text):
             return {binary: mach_o + text}
+
+        # A checkout under the home directory would not show which of the two a path was found by.
+        this_computer = mock.patch.dict(globals(), REPO_ROOT=Path("/Volumes/work/sublight"))
+        for name, files, expected in (
+            ("a binary with remapped source paths and an example path",
+             binary_with(b"/build/home/.cargo/registry/src/x/lib.rs /Users/me/project/src"), ()),
+            ("a binary with a cargo directory of another computer",
+             binary_with(b"at /Users/someone/.cargo/registry/src/x/lib.rs"),
+             ("/Users/someone/.cargo/",)),
+            ("a binary with a rustup directory of a Linux computer",
+             binary_with(b"at /home/someone/.rustup/toolchains/x/lib.rs"),
+             ("/home/someone/.rustup/",)),
+            ("a binary with another directory in the builder's home directory",
+             binary_with(b"/Users/builder/Library/Caches/x /Users/builder/src/app.m"),
+             ("2 times, first as /Users/builder",)),
+            ("a binary with the home directory of a user whose name starts with the builder's",
+             binary_with(b"/Users/builder2/project /Users/builder.old/x"), ()),
+            ("a binary with the checkout it was built in",
+             binary_with(b"/Volumes/work/sublight/crates/warpui/src/platform/mac/objc/"),
+             ("1 times, first as /Volumes/work/sublight",)),
+            ("a text file with the builder's home directory",
+             {f"{resources}/bundled/skill.md": b"cd /Users/builder/src"},
+             (f"{resources}/bundled/skill.md",)),
+        ):
+            package = Package(sample(files))
+            with this_computer, mock.patch.dict(os.environ, HOME="/Users/builder"):
+                expect_problems(name, check_build_paths, package, *expected)
 
         page, host = "https://app.warp.dev/page  # a link\n", "https://app.warp.dev  # a link\n"
         domain, mail = "warp.dev  # a name\n", "help@warp.dev  # an address\n"

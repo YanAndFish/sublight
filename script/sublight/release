@@ -6,7 +6,7 @@
   1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present
   2. ./script/bundle, unsigned
   3. copy the app and add the license files
-  4. sign the app; nothing may write into it after this
+  4. strip debug symbols and sign the app; nothing may write into it after this
   5. create the DMG
   6. write manifest.json
 
@@ -41,6 +41,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from release_common import files_in, is_mach_o
+
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
 )
@@ -48,7 +50,7 @@ PRODUCT_NAME = "Sublight"
 APP_NAME = f"{PRODUCT_NAME}.app"
 BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
 RELEASES_DIR = REPO_ROOT / "target/sublight-release"
-TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil")
+TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "strip", "codesign", "hdiutil")
 LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
 COPIED_WHOLE = "resources/bundled"
@@ -63,17 +65,24 @@ def run(*command, env=None):
     subprocess.run(command, cwd=REPO_ROOT, check=True, env=env)
 
 
-# Cargo joins this variable with the rustflags in .cargo/config.toml. RUSTFLAGS would replace them.
+# Cargo joins this variable with the rustflags in .cargo/config.toml.
 TARGET_RUSTFLAGS = "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"
 
 
-def without_home_paths(env, home):
-    """Panic messages carry the source paths of dependencies, which sit under the builder's home
-    directory. The app is public, so the compiler is told to write another prefix."""
-    if " " in str(home):
-        raise Refusal(f"the home directory {home} has a space, which a rustflags variable cannot carry")
-    flags = f"{env.get(TARGET_RUSTFLAGS, '')} --remap-path-prefix={home}=/build/home".strip()
-    return {**env, TARGET_RUSTFLAGS: flags}
+def without_build_paths(env, home, checkout):
+    """Panic messages carry the source paths of dependencies, under the home directory, and of
+    generated code, which may be under the checkout. The app is public, so the compiler is told to
+    write other prefixes. The debug symbols are not covered, see strip_and_sign."""
+    replacing = [name for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS") if name in env]
+    if replacing:
+        raise Refusal(f"{replacing[0]} is set, so cargo would ignore {TARGET_RUSTFLAGS}")
+    flags = [env[TARGET_RUSTFLAGS]] if env.get(TARGET_RUSTFLAGS) else []
+    # The compiler applies the last prefix that matches, and the checkout may be in the home directory.
+    for directory, prefix in ((home, "/build/home"), (checkout, "/build/source")):
+        if " " in str(directory):
+            raise Refusal(f"{directory} has a space, which a rustflags variable cannot carry")
+        flags.append(f"--remap-path-prefix={directory}={prefix}")
+    return {**env, TARGET_RUSTFLAGS: " ".join(flags)}
 
 
 def succeeds(*command):
@@ -176,7 +185,10 @@ def copy_app(app):
     make_readable_by_all(app)
 
 
-def sign(app, identity):
+def strip_and_sign(app, identity):
+    # The linker lists every object file and source directory of the build in the debug symbols.
+    for path in filter(is_mach_o, files_in(app)):
+        run("strip", "-S", path)
     run("codesign", "--force", "--deep", "--options", "runtime",
         "--entitlements", "script/sublight/Entitlements.plist", "--sign", identity, app)
     run("codesign", "--verify", "--deep", "--strict", app)
@@ -210,6 +222,7 @@ def write_manifest(path, manifest):
 def build(respin):
     commit = releasable_commit(REPO_ROOT)
     require_tools()
+    bundle_env = without_build_paths(os.environ, Path.home(), REPO_ROOT)
     version = release_version(REPO_ROOT, commit, respin)
     identity = os.environ.get("SUBLIGHT_SIGN_IDENTITY") or "-"
     print(f"Building {version} from {commit}", flush=True)
@@ -219,13 +232,13 @@ def build(respin):
         shutil.rmtree(package)
 
     run("./script/bundle", "--channel", "oss", "--arch", "aarch64", "--nosign",
-        "--release-tag", version, env=without_home_paths(os.environ, Path.home()))
+        "--release-tag", version, env=bundle_env)
     require_still_at(REPO_ROOT, commit)
 
     # create-dmg packs everything in the folder it is given, so the app gets a folder of its own.
     contents = package / "dmg-contents"
     copy_app(contents / APP_NAME)
-    sign(contents / APP_NAME, identity)
+    strip_and_sign(contents / APP_NAME, identity)
 
     dmg = package / f"Sublight-{version}-arm64.dmg"
     create_dmg(dmg, contents)
@@ -365,16 +378,23 @@ def self_test():
             ("an ignored file elsewhere", outcome(releasable_commit, elsewhere), "accepted"),
             ("an edit hidden with skip-worktree", outcome(releasable_commit, hidden), "refused"),
         ]
-        cases.append(("the build writes another prefix for the home directory",
-                      without_home_paths({"PATH": "/bin"}, Path("/Users/someone")),
-                      {"PATH": "/bin",
-                       TARGET_RUSTFLAGS: "--remap-path-prefix=/Users/someone=/build/home"}))
+        home, checkout = Path("/Users/someone"), Path("/Volumes/work/sublight")
+        remap = ("--remap-path-prefix=/Users/someone=/build/home "
+                 "--remap-path-prefix=/Volumes/work/sublight=/build/source")
+        cases.append(("the build writes other prefixes for the home directory and the checkout",
+                      without_build_paths({"PATH": "/bin"}, home, checkout),
+                      {"PATH": "/bin", TARGET_RUSTFLAGS: remap}))
         cases.append(("rustflags that are already set for the target are kept",
-                      without_home_paths({TARGET_RUSTFLAGS: "-C opt-level=3"},
-                                         Path("/Users/someone"))[TARGET_RUSTFLAGS],
-                      "-C opt-level=3 --remap-path-prefix=/Users/someone=/build/home"))
+                      without_build_paths({TARGET_RUSTFLAGS: "-C opt-level=3"}, home, checkout),
+                      {TARGET_RUSTFLAGS: f"-C opt-level=3 {remap}"}))
+        cases.append(("rustflags that would replace those of the target",
+                      outcome(without_build_paths, {"RUSTFLAGS": ""}, home, checkout), "refused"))
         cases.append(("a home directory with a space",
-                      outcome(without_home_paths, {}, Path("/Users/some one")), "refused"))
+                      outcome(without_build_paths, {}, Path("/Users/some one"), checkout),
+                      "refused"))
+        cases.append(("a checkout with a space",
+                      outcome(without_build_paths, {}, home, Path("/Volumes/my work/sublight")),
+                      "refused"))
         cases.append(("permission prompts name this product, other keys are untouched",
                       with_product_name({"NSCameraUsageDescription": "A program in Warp wants it.",
                                          "CFBundleGetInfoString": "Warp", "LSMinimumSystemVersion": 11}),
@@ -395,6 +415,32 @@ def self_test():
                       outcome(releasable_commit, tagged), "refused"))
         with mock.patch.dict(os.environ, {"PATH": tmp}):
             cases.append(("no release tools on PATH", outcome(require_tools), "refused"))
+
+        if sys.platform == "darwin":
+            source = Path(tmp, "objects/main.c")
+            source.parent.mkdir()
+            source.write_text("int main(void) { return 0; }")
+            subprocess.run(["cc", "-g", "-c", source, "-o", source.with_suffix(".o")], check=True)
+            app = Path(tmp, APP_NAME)
+            for binary in (app / "Contents/MacOS/sublight", app / "Contents/Resources/bin/helper"):
+                binary.parent.mkdir(parents=True)
+                subprocess.run(["cc", source.with_suffix(".o"), "-o", binary], check=True)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(
+                {"CFBundleExecutable": "sublight", "CFBundleIdentifier": "io.github.yanandfish.Test"}))
+            (app / "Contents/Resources/run.sh").write_text("#!/bin/sh\n")
+
+            def naming_objects():
+                return sorted(path.name for path in files_in(app)
+                              if os.fsencode(source.parent) in path.read_bytes())
+
+            cases.append(("linked binaries name the directory of their object files",
+                          naming_objects(), ["helper", "sublight"]))
+            strip_and_sign(app, "-")
+            cases.append(("binaries that are stripped and signed do not", naming_objects(), []))
+            cases.append(("the signature is valid after stripping", subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", app]).returncode, 0))
+        else:
+            print("skip stripping cases: they need strip and codesign, which only macOS has")
 
         version = "v0.2026.12.25.17.04.sublight_00"
 
