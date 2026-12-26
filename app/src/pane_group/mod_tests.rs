@@ -4724,3 +4724,6 @@ fn test_undo_close_keeps_a_file_pane_watching_its_file() {
 
 #[path = "local_child_restoration_tests.rs"]
 mod local_child_restoration;
+
+#[path = "cloud_mode_off_tests.rs"]
+mod cloud_mode_off;

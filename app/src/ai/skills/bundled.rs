@@ -17,6 +17,7 @@ use warpui::{AppContext, SingletonEntity};
 use super::SkillDescriptor;
 use crate::ai::mcp::{McpIntegration, TemplatableMCPServerManager};
 use crate::keyboard::keybinding_file_path;
+use crate::offline_ui;
 use crate::settings::user_preferences_toml_file_path;
 
 /// Activation condition for a bundled skill.
@@ -360,7 +361,9 @@ async fn load_bundled_skill_definitions(
     read_bundled_skills(&skills_dir, resources_dir)
         .await
         .into_iter()
-        .filter(|(id, _)| id != FACTORY_DEFERRED_REPOSITORIES_SKILL)
+        .filter(|(id, _)| {
+            id != FACTORY_DEFERRED_REPOSITORIES_SKILL && !offline_ui::hides_bundled_skill(id)
+        })
         .map(|(id, skill)| {
             let icon = icon_for_bundled_skill(&id);
             let activation = activation_for_bundled_skill(&id, resources_dir);
@@ -582,3 +585,7 @@ pub(crate) fn activation_for_bundled_skill(
 #[cfg(test)]
 #[path = "bundled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bundled_offline_tests.rs"]
+mod offline_tests;

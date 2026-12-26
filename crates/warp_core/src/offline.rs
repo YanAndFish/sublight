@@ -3,6 +3,7 @@
 //! Server URLs point at the loopback discard port so that any request that slips past the
 //! runtime gates fails immediately without leaving the machine.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use warp_features::FeatureFlag;
@@ -125,6 +126,12 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
     FeatureFlag::OpenCodeNotifications,
+    // Announces that Warp collects AI analytics.
+    FeatureFlag::GlobalAIAnalyticsBanner,
+    // A server experiment that overrides the user's choice not to send telemetry.
+    // `GlobalAIAnalyticsCollection` is not listed: it also decides how much of a command's output
+    // the command corrections get to read.
+    FeatureFlag::AgentModeAnalytics,
     // Debug-only telemetry sinks.
     FeatureFlag::WithSandboxTelemetry,
 ];
@@ -142,6 +149,14 @@ pub fn is_offline() -> bool {
         return overridden;
     }
     OFFLINE.load(Ordering::Relaxed)
+}
+
+/// The macOS app group container to keep state in: what `lookup` finds, or `None` offline.
+///
+/// The app group is the upstream vendor's, and this build holds no entitlement for it. Offline,
+/// `lookup` does not run, because finding out whether the container is usable creates a file in it.
+pub fn app_group_container(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if is_offline() { None } else { lookup() }
 }
 
 /// Overrides [`is_offline`] and the forced-off state of [`DISABLED_FEATURES`] on the current thread
