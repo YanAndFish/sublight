@@ -125,6 +125,8 @@ pub const DISABLED_FEATURES: &[FeatureFlag] = &[
     FeatureFlag::CustomModelRouters,
     // Offers a Warp-branded plugin for OpenCode.
     FeatureFlag::OpenCodeNotifications,
+    // Announces that Warp collects AI analytics.
+    FeatureFlag::GlobalAIAnalyticsBanner,
     // Debug-only telemetry sinks.
     FeatureFlag::WithSandboxTelemetry,
 ];

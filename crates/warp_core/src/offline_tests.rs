@@ -214,3 +214,12 @@ fn offline_computer_use_mcp_is_off() {
     let _offline = override_offline(true);
     assert!(!FeatureFlag::ComputerUseMcp.is_enabled());
 }
+
+/// The banner announces that the upstream company collects AI analytics, which this build does not
+/// send, so it must not show whatever the build's features enable.
+#[test]
+fn offline_ai_analytics_banner_is_off() {
+    let _banner = enable_globally(FeatureFlag::GlobalAIAnalyticsBanner);
+    let _offline = override_offline(true);
+    assert!(!FeatureFlag::GlobalAIAnalyticsBanner.is_enabled());
+}
