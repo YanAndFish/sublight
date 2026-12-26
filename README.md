@@ -70,7 +70,7 @@ To install Sublight:
 4. Open **System Settings > Privacy & Security** and scroll to **Security**. Next to the message about Sublight, click **Open Anyway**, then confirm. macOS offers this button for about an hour after the blocked attempt.
 5. Open **Sublight** again if it did not start.
 
-You do this once for each release that you download. [Apple describes these steps](https://support.apple.com/en-us/102445) in more detail.
+You do this once for each release that you download. Apple describes these steps, and the one-hour limit, in [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
 
 Sublight does not download or install updates. To update, download the newer release and replace the app. After an update, macOS may ask again whether Sublight may read your saved API keys from the keychain, because each ad-hoc signed release is a different app to macOS.
 
