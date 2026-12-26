@@ -151,9 +151,6 @@ pub fn is_offline() -> bool {
     OFFLINE.load(Ordering::Relaxed)
 }
 
-/// Overrides [`is_offline`] and the forced-off state of [`DISABLED_FEATURES`] on the current thread
-/// until the returned guard is dropped. Like [`FeatureFlag::override_enabled`], it does not reach
-/// other threads.
 /// The macOS app group container to keep state in: what `lookup` finds, or `None` offline.
 ///
 /// The app group is the upstream vendor's, and this build holds no entitlement for it. Offline,
@@ -162,6 +159,9 @@ pub fn app_group_container(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<P
     if is_offline() { None } else { lookup() }
 }
 
+/// Overrides [`is_offline`] and the forced-off state of [`DISABLED_FEATURES`] on the current thread
+/// until the returned guard is dropped. Like [`FeatureFlag::override_enabled`], it does not reach
+/// other threads.
 #[cfg(any(test, feature = "test-util"))]
 pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
     test_override::set(offline)
