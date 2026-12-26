@@ -65,6 +65,18 @@ ADDRESS_START = re.compile(rb"(?:mailto:[\w.+-]*@|@|//|\.)?(?P<subdomains>(?:[a-
 ADDRESS_GOES_ON = re.compile(rb"[/?#]|:\d")
 MAX_HOSTNAME = 253
 
+INFO_PLIST = "Contents/Info.plist"
+SETTINGS_SCHEMA = "Contents/Resources/settings_schema.json"
+# The source files whose texts go into each generated file. A name that check_branding accepts in one
+# of them is accepted in that generated file and nowhere else.
+GENERATED_FROM = {
+    INFO_PLIST: (),
+    SETTINGS_SCHEMA: (
+        "app/src/settings/*",
+        "app/src/terminal/warpify/settings.rs",
+        "crates/secret_redaction/src/lib.rs",
+    ),
+}
 SETTINGS_PATH = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
 
 
@@ -74,7 +86,7 @@ class Package:
     version: str | None = None
 
     def info(self):
-        return plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
+        return plistlib.loads((self.app / INFO_PLIST).read_bytes())
 
     def executable(self):
         return self.app / "Contents/MacOS" / self.info()["CFBundleExecutable"]
@@ -192,31 +204,32 @@ def strings_in(value):
 
 
 def accepted_in_source(branding):
-    """The upstream names that check_branding accepts in the source and that users may see."""
+    """For each generated file, the upstream names that check_branding accepts in its sources."""
     # Offline mode hides the code that has a "hidden" name. It does not hide a generated file.
     allowlist = [entry for entry in branding.load_allowlist() if not entry[2].startswith("hidden")]
-    accepted = set()
+    accepted = {generated: set() for generated in GENERATED_FROM}
     for hit in branding.scan():
-        if branding.is_allowed(hit, allowlist):
-            accepted.add(hit.text)
-            # The schema has a settings path such as warpify.ssh.enabled as nested keys.
-            if SETTINGS_PATH.fullmatch(hit.text):
-                accepted.update(hit.text.split("."))
+        for generated, sources in GENERATED_FROM.items():
+            if branding.matches_any(hit.path, sources) and branding.is_allowed(hit, allowlist):
+                accepted[generated].add(hit.text)
+                # The schema has a settings path such as warpify.ssh.enabled as nested keys.
+                if SETTINGS_PATH.fullmatch(hit.text):
+                    accepted[generated].update(hit.text.split("."))
     return accepted
 
 
 def check_generated_files(package):
     branding = load_check_branding()
-    schema = "Contents/Resources/settings_schema.json"
-    generated = {
-        "Contents/Info.plist": package.info(),
-        schema: json.loads((package.app / schema).read_text(encoding="utf-8")),
+    contents = {
+        INFO_PLIST: package.info(),
+        SETTINGS_SCHEMA: json.loads((package.app / SETTINGS_SCHEMA).read_text(encoding="utf-8")),
     }
-    hits = [hit for name, content in generated.items() for hit in branding.scan_text(
-        f"{package.app.name}/{name}", "\n".join(strings_in(content)))]
+    hits = [hit for generated, content in contents.items()
+            for hit in branding.scan_text(generated, "\n".join(strings_in(content)))]
     # The scan of the source takes about 20 seconds.
-    accepted = accepted_in_source(branding) if hits else set()
-    return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits if hit.text not in accepted]
+    accepted = accepted_in_source(branding) if hits else {}
+    return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits
+            if hit.text not in accepted[hit.path]]
 
 
 # A compiler or package manager directory under someone's home directory. It gives away a build on
@@ -312,7 +325,7 @@ def self_test():
     """Proves that each check passes on a good sample and fails on bad ones."""
     version = "v0.2026.12.25.17.04.sublight_00"
     mach_o = bytes.fromhex("cffaedfe")
-    plist, schema = "Contents/Info.plist", "Contents/Resources/settings_schema.json"
+    plist, schema = INFO_PLIST, SETTINGS_SCHEMA
     binary, resources = "Contents/MacOS/sublight", "Contents/Resources"
     failures = 0
 
@@ -368,14 +381,15 @@ def self_test():
             return mock.patch.dict(globals(), STRINGS_ALLOWLIST=path)
 
         source = Path(tmp, "source")
-        (source / "app/src").mkdir(parents=True)
+        (source / "app/src/settings").mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", source], check=True)
-        (source / "app/src/settings.rs").write_text(
+        (source / "app/src/settings/names.rs").write_text(
             'const NAMES: [&str; 4] = ["warpify.ssh.enabled", "Warp API Key", "Warp Drive", '
             '"Warp Pro"];')
+        (source / "app/src/window.rs").write_text('const TITLE: &str = "Warp Window";')
         (source / "allowlist.txt").write_text(
             "app/src/*\t^warpify\\.ssh\\.  # a persisted settings path\n"
-            "app/src/*\t^Warp API Key$  # names a key format\n"
+            "app/src/*\t^Warp (API Key|Window)$  # names a key format\n"
             "app/src/*\t^Warp Drive$  # hidden: the panel is off\n")
         small_source = mock.patch.multiple(load_check_branding(), REPO_ROOT=source,
                                            ALLOWLIST_FILE=source / "allowlist.txt",
@@ -392,8 +406,12 @@ def self_test():
             ("a settings schema that names Warp at the start of a line",
              schema_with({"$defs": [{"description": "Theme.\nWarp only."}]}), ("Warp only.",)),
             ("no settings schema", {schema: None}, ("settings_schema.json",)),
-            ("a name that check_branding accepts in the source",
+            ("a name that check_branding accepts in the settings definitions",
              schema_with({"default": "Warp API Key"}), ()),
+            ("the same name in Info.plist", {plist: info(CFBundleName="Warp API Key")},
+             ("Info.plist: [product name] Warp API Key",)),
+            ("a name that check_branding accepts in another source file",
+             schema_with({"default": "Warp Window"}), ("Warp Window",)),
             ("a longer text with a name that check_branding accepts",
              schema_with({"default": "Your Warp API Key"}), ("Your Warp API Key",)),
             ("the keys of a settings path that check_branding accepts",
@@ -405,6 +423,18 @@ def self_test():
         ):
             with small_source:
                 expect_problems(name, check_generated_files, Package(sample(files)), *expected)
+        # The small source cannot show what the real allowlists let through.
+        expect_problems(
+            "upstream's names checked against the real source and allowlists", check_generated_files,
+            Package(sample({
+                plist: info(CFBundleName="Warp", CFBundleDisplayName="WarpDev",
+                            CFBundleGetInfoString="Warp API Key"),
+                **schema_with({"title": "Oz", "description": "Warp Drive", "warpify": {},
+                               "default": "Warp API Key"}),
+            })),
+            "Info.plist: [app identity] WarpDev", "Info.plist: [product name] Warp API Key",
+            "Info.plist: [product name] Warp", "settings_schema.json: [feature name] Oz",
+            "settings_schema.json: [product name] Warp Drive")
 
         for name, check, files, expected in (
             ("one version everywhere", check_version, {}, ()),

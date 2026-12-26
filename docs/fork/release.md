@@ -75,7 +75,7 @@
 | `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
 | `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
 | `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
-| `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。`check_branding` 在源码里放行的同一段文字也放行，标了 `hidden` 的除外 |
+| `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。Info.plist 没有例外。schema 由设置的定义生成，`check_branding` 在这些源文件里放行的同一段文字在 schema 里也放行，标了 `hidden` 的除外。源文件的清单是 `check_release` 里的 `GENERATED_FROM` |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
 | `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |
 | 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
