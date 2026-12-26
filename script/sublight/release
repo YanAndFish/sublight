@@ -58,17 +58,29 @@ def git(repo, *args):
     ).stdout.rstrip()
 
 
-def releasable_commit(repo):
+def require_clean_tree(repo):
     # Untracked files count: script/prepare_bundled_resources copies whole directories.
     changes = git(repo, "status", "--porcelain", "--untracked-files=normal")
     if changes:
         raise Refusal(f"the working tree is not clean:\n{changes}")
+
+
+def releasable_commit(repo):
+    require_clean_tree(repo)
     git(repo, "fetch", "--quiet", "origin", "main")
     head = git(repo, "rev-parse", "HEAD")
     main = git(repo, "rev-parse", "refs/remotes/origin/main")
     if head != main:
         raise Refusal(f"HEAD is {head}, but origin/main is {main}")
     return head
+
+
+def require_still_at(repo, commit):
+    """The bundle step takes about half an hour; the checkout must not have moved under it."""
+    require_clean_tree(repo)
+    head = git(repo, "rev-parse", "HEAD")
+    if head != commit:
+        raise Refusal(f"HEAD moved from {commit} to {head} during the build")
 
 
 def require_tools():
@@ -140,6 +152,7 @@ def build(respin):
 
     run("./script/bundle", "--channel", "oss", "--arch", "aarch64", "--nosign",
         "--release-tag", version)
+    require_still_at(REPO_ROOT, commit)
 
     # create-dmg packs everything in the folder it is given, so the app gets a folder of its own.
     contents = package / "dmg-contents"
@@ -216,6 +229,13 @@ def self_test():
             ("an untracked file", outcome(releasable_commit, untracked), "refused"),
             ("a commit that is not on origin/main", outcome(releasable_commit, ahead), "refused"),
         ]
+        built = git(clean, "rev-parse", "HEAD")
+        cases.append(("the checkout is unchanged after the build",
+                      outcome(require_still_at, clean, built), "accepted"))
+        cases.append(("a file was edited during the build",
+                      outcome(require_still_at, edited, built), "refused"))
+        cases.append(("HEAD moved during the build",
+                      outcome(require_still_at, ahead, built), "refused"))
         commit(origin)
         cases.append(("origin/main moved since the last fetch", outcome(releasable_commit, clean),
                       "refused"))
