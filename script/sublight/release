@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Turn the checked-out commit of origin/main into a signed macOS release package.
+"""Turn the checked-out commit of origin/main into a signed macOS release package and a draft release.
 
 `build` runs these stages in order and stops at the first one that fails:
 
-  1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present
+  1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present, no release of
+     this version on GitHub. A draft that `draft` made earlier is deleted.
   2. ./script/bundle, unsigned
   3. copy the app and add the license files
   4. strip debug symbols and sign the app; nothing may write into it after this
@@ -13,14 +14,22 @@
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
 
 `check` runs the release checks on a copy of the DMG built from the checked-out commit, and records in
-manifest.json that it passed. The record of an earlier pass is removed first. Nothing is recorded if a
-check fails or is skipped, or if the package or the checkout changes meanwhile.
+manifest.json that it passed. The records of an earlier pass and of its acceptance are removed first.
+Nothing is recorded if a check fails or is skipped, or if the package or the checkout changes meanwhile.
+
+`accept` records in manifest.json that the acceptance scenarios passed on the checked DMG.
+
+`draft` uploads a draft release with the DMG, the source of its commit, and SHA256SUMS. The DMG must
+have a passing check and an acceptance on record. You publish the draft by hand, and GitHub then
+creates the tag.
 
 docs/fork/release.md describes the whole release.
 
 Usage:
   ./script/sublight/release build [--respin <n>]
   ./script/sublight/release check [--respin <n>] [--skip-egress]
+  ./script/sublight/release accept [--respin <n>] --notes <text>
+  ./script/sublight/release draft [--respin <n>]
   ./script/sublight/release --self-test
 
 Environment:
@@ -38,6 +47,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -60,6 +70,10 @@ DMG_BACKGROUND = "app/assets/resources/mac/sublight_install_image"
 LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
 COPIED_WHOLE = "resources/bundled"
+GITHUB_REPOSITORY = "YanAndFish/sublight"
+# https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
+LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n(?:.+\n)*?"
+                         rb"oid sha256:([0-9a-f]{64})\n")
 
 
 class Refusal(Exception):
@@ -147,6 +161,12 @@ def release_version(repo, commit, respin):
     committed = int(git(repo, "show", "--no-patch", "--format=%ct", commit))
     stamp = datetime.fromtimestamp(committed, timezone.utc).strftime("%Y.%m.%d.%H.%M")
     return f"v0.{stamp}.sublight_{respin:02}"
+
+
+def nonblank(text):
+    if not text.strip():
+        raise argparse.ArgumentTypeError("the text is empty")
+    return text
 
 
 def respin_number(text):
@@ -245,14 +265,57 @@ def write_manifest(path, manifest):
     partial.replace(path)
 
 
+def gh(*args):
+    return subprocess.run(["gh", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def require_push_access():
+    """GitHub shows drafts only to accounts that can push. For any other account, a releases page with
+    an old draft looks the same as one without."""
+    if shutil.which("gh") is None:
+        raise Refusal("not found on PATH: gh")
+    result = subprocess.run(["gh", "repo", "view", GITHUB_REPOSITORY, "--json", "viewerPermission",
+                             "--jq", ".viewerPermission"], stdout=subprocess.PIPE, text=True)
+    if result.stdout.strip() not in ("ADMIN", "MAINTAIN", "WRITE"):
+        raise Refusal(f"gh is not signed in with an account that can push to {GITHUB_REPOSITORY}, "
+                      "see `gh auth status`")
+
+
+def draft_marker(version):
+    """An HTML comment in the notes of every draft that this script makes. It is on GitHub and not in
+    the package, because the package may be gone when the draft has to be deleted."""
+    return f"<!-- Made by script/sublight/release for {version} -->"
+
+
+def delete_own_draft(version):
+    """Make sure that GitHub has no release of this version. The only one that may be deleted is a
+    draft that this script made."""
+    found = gh("api", "--paginate", f"repos/{GITHUB_REPOSITORY}/releases?per_page=100",
+               "--jq", ".[] | {id, tag_name, draft, body}")
+    releases = [release for release in map(json.loads, found.splitlines())
+                if release["tag_name"] == version]
+    if not all(release["draft"] for release in releases):
+        raise Refusal(f"{version} is already published")
+    if not all(draft_marker(version) in (release["body"] or "") for release in releases):
+        raise Refusal(f"GitHub has a draft of {version} that this script did not make")
+    if gh("api", f"repos/{GITHUB_REPOSITORY}/git/matching-refs/tags/{version}", "--jq", ".[].ref"):
+        raise Refusal(f"the tag {version} already exists, and GitHub would not move it to this commit")
+    for release in releases:
+        print(f"Deleting the draft of {version} that this script made", flush=True)
+        # Not `gh release delete`, which looks the tag up again and may find a published release.
+        gh("api", "--method", "DELETE", f"repos/{GITHUB_REPOSITORY}/releases/{release['id']}")
+
+
 def build(respin):
     commit = releasable_commit(REPO_ROOT)
     require_tools()
+    require_push_access()
     bundle_env = without_build_paths(os.environ, Path.home(), REPO_ROOT)
     version = release_version(REPO_ROOT, commit, respin)
     identity = os.environ.get("SUBLIGHT_SIGN_IDENTITY") or "-"
     print(f"Building {version} from {commit}", flush=True)
 
+    delete_own_draft(version)
     package = RELEASES_DIR / version
     if package.exists():
         shutil.rmtree(package)
@@ -296,26 +359,46 @@ def built_package(respin):
     return path, manifest
 
 
+def copy_dmg(path, manifest, folder):
+    # The package can be replaced while this script uses it, and even be put back.
+    dmg = Path(shutil.copy(path.with_name(manifest["dmg"]), folder))
+    if sha256(dmg) != manifest["dmg_sha256"]:
+        raise Refusal(f"{manifest['dmg']} changed while it was copied")
+    return dmg
+
+
+def require_record(manifest, name, command):
+    if manifest.get(name, {}).get("dmg_sha256") != manifest["dmg_sha256"]:
+        raise Refusal(f"{manifest['dmg']} has no {name!r} record for its SHA-256, run "
+                      f"`release {command}` first")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def upstream_base(notice):
+    named = re.search(r"Upstream base commit:\s*(\w+)", notice)
+    return named and named[1]
+
+
 def notice_names_upstream_base():
     base = git(REPO_ROOT, "merge-base", "HEAD", "upstream-mirror")
-    named = re.search(r"Upstream base commit:\s*(\w+)",
-                      (REPO_ROOT / "NOTICE").read_text(encoding="utf-8"))
-    print(f"NOTICE names {named and named[1]} as the upstream base commit, git finds {base}")
-    return named is not None and named[1] == base
+    named = upstream_base((REPO_ROOT / "NOTICE").read_text(encoding="utf-8"))
+    print(f"NOTICE names {named} as the upstream base commit, git finds {base}")
+    return named == base
 
 
 def check(respin, skip_egress):
     # The checks read their allowlists from the working tree.
     require_clean_tree(REPO_ROOT)
     path, manifest = built_package(respin)
-    # Only the latest check of an image counts.
+    # Only the latest check of an image counts, and an acceptance follows a check.
     manifest.pop("checks", None)
+    manifest.pop("acceptance", None)
     write_manifest(path, manifest)
     with tempfile.TemporaryDirectory(dir=path.parent, prefix="checking-") as private:
-        # The package can be replaced while it is checked, and even be put back.
-        dmg = Path(shutil.copy(path.with_name(manifest["dmg"]), private))
-        if sha256(dmg) != manifest["dmg_sha256"]:
-            raise Refusal(f"{manifest['dmg']} changed while it was copied")
+        dmg = copy_dmg(path, manifest, private)
         results = {
             "check_release": succeeds(
                 "./script/sublight/check_release", "--version", manifest["version"],
@@ -336,17 +419,200 @@ def check(respin, skip_egress):
         raise Refusal(f"{path} was written by another run in the meantime")
     write_manifest(path, {**manifest, "checks": {
         "dmg_sha256": manifest["dmg_sha256"],
-        "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "passed_at": now(),
         "skipped": [],
     }})
     print(f"Recorded the pass in {path}")
 
 
+def accept(respin, notes):
+    path, manifest = built_package(respin)
+    require_record(manifest, "checks", "check")
+    write_manifest(path, {**manifest, "acceptance": {
+        "dmg_sha256": manifest["dmg_sha256"],
+        "accepted_at": now(),
+        "notes": notes,
+    }})
+    print(f"Recorded in {path} that {manifest['dmg']} is accepted, SHA-256 {manifest['dmg_sha256']}")
+
+
+def require_files_of(commit, archive, prefix):
+    """`git archive` writes a pointer in place of a Git LFS file when the LFS filter is not set up.
+    Git attributes can also make it leave files out or change them."""
+    blobs = {}
+    for entry in git(REPO_ROOT, "ls-tree", "-r", "-z", commit).split("\0")[:-1]:
+        fields, name = entry.split("\t", 1)
+        blobs[prefix + name] = fields.split()[2]
+
+    def differs(data, blob):
+        if LFS_POINTER.match(data):
+            return True
+        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == blob:
+            return False
+        committed = subprocess.run(["git", "cat-file", "blob", blob], cwd=REPO_ROOT, check=True,
+                                   stdout=subprocess.PIPE).stdout
+        pointer = LFS_POINTER.match(committed)
+        return pointer is None or pointer[1].decode() != hashlib.sha256(data).hexdigest()
+
+    different = []
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            data = member.linkname.encode() if member.issym() else tar.extractfile(member).read()
+            if differs(data, blobs.pop(member.name)):
+                different.append(member.name)
+    different += blobs
+    if different:
+        raise Refusal(f"these files are missing from the source archive or differ from {commit}. For "
+                      "Git LFS files, run `git lfs install --local` and `git lfs pull`:\n"
+                      + "\n".join(different[:20]))
+
+
+def create_source_archive(commit, archive):
+    prefix = archive.name.removesuffix(".tar.gz") + "/"
+    run("git", "archive", "--format=tar.gz", f"--prefix={prefix}", f"--output={archive}", commit)
+    require_files_of(commit, archive, prefix)
+
+
+def release_notes(version, commit, base, dmg, source):
+    repository = f"https://github.com/{GITHUB_REPOSITORY}"
+    return f"""\
+{PRODUCT_NAME} {version} for Macs with Apple Silicon.
+
+{PRODUCT_NAME} is an independent, modified version of the open-source \
+[Warp](https://github.com/warpdotdev/warp) client. It is not affiliated with, endorsed by, or \
+sponsored by Warp (Denver Technologies, Inc.).
+
+## Install
+
+This build is ad-hoc signed and not notarized by Apple. macOS blocks it until you allow it:
+
+1. Open `{dmg}` and drag **{PRODUCT_NAME}** to **Applications**.
+2. Open **{PRODUCT_NAME}** from **Applications**. macOS shows a warning. Close the warning. Do not \
+move the app to the Trash.
+3. Open **System Settings > Privacy & Security** and scroll to **Security**. Next to the message about \
+{PRODUCT_NAME}, click **Open Anyway**, then confirm. macOS offers this button for about an hour after \
+step 2.
+4. Open **{PRODUCT_NAME}** again if it did not start.
+
+To check your downloads, put them in one folder with `SHA256SUMS` and run \
+`shasum -a 256 --ignore-missing -c SHA256SUMS` there.
+
+## Source code
+
+`{source}` has every file of the commit that this app was built from. Use it instead of the **Source \
+code** archives that GitHub adds to this page. In those, GitHub replaces the files that the repository \
+keeps in Git LFS with pointers. Cargo downloads the dependencies that `Cargo.lock` names.
+
+- Version: {version}
+- Commit: [{commit}]({repository}/commit/{commit})
+- Upstream base: [{base}](https://github.com/warpdotdev/warp/commit/{base})
+- License: [GNU AGPL v3]({repository}/blob/{commit}/LICENSE-AGPL), with the copyright in \
+[NOTICE]({repository}/blob/{commit}/NOTICE)
+
+{draft_marker(version)}
+"""
+
+
+def draft(respin):
+    path, manifest = built_package(respin)
+    require_record(manifest, "checks", "check")
+    require_record(manifest, "acceptance", "accept")
+    if manifest["sign_identity"] != "-":
+        raise Refusal("the release notes describe an ad-hoc signed app, but this one is signed as "
+                      f"{manifest['sign_identity']!r}")
+    require_push_access()
+    version, commit = manifest["version"], manifest["commit"]
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix="drafting-") as private:
+        dmg = copy_dmg(path, manifest, private)
+        source = Path(private, f"{PRODUCT_NAME}-{version}-source.tar.gz")
+        create_source_archive(commit, source)
+        sums = Path(private, "SHA256SUMS")
+        sums.write_text("".join(f"{sha256(file)}  {file.name}\n" for file in (dmg, source)))
+        notes = Path(private, "notes.md")
+        notes.write_text(release_notes(version, commit,
+                                       upstream_base(git(REPO_ROOT, "show", f"{commit}:NOTICE")),
+                                       dmg.name, source.name), encoding="utf-8")
+        delete_own_draft(version)
+        try:
+            run("gh", "release", "create", version, "--draft", "--target", commit,
+                "--repo", GITHUB_REPOSITORY, "--title", f"{PRODUCT_NAME} {version}",
+                "--notes-file", notes, dmg, source, sums)
+            if built_package(respin) != (path, manifest):
+                raise Refusal(f"{path} was written by another run in the meantime")
+        except BaseException:
+            # gh leaves a draft without all its files when an upload fails.
+            try:
+                delete_own_draft(version)
+            except (Refusal, subprocess.CalledProcessError) as error:
+                print(f"error: an unusable draft of {version} may be left on GitHub, do not publish it: "
+                      f"{error}", file=sys.stderr)
+            raise
+    print(f"Uploaded the draft of {version}. To release it, publish it on "
+          f"https://github.com/{GITHUB_REPOSITORY}/releases")
+
+
+# Stands in for gh in self_test. GitHub is the folder $FAKE_GITHUB, and its file `state` has the keys
+# permission, tags, releases, upload_fails and during_upload.
+FAKE_GH = f"""#!{sys.executable}
+import argparse, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+github, args = Path(os.environ["FAKE_GITHUB"]), sys.argv[1:]
+state = json.loads((github / "state").read_text())
+repository = "repos/{GITHUB_REPOSITORY}"
+with (github / "calls").open("a") as calls:
+    print(json.dumps(args), file=calls)
+if state["permission"] is None:
+    sys.exit("To get started with GitHub CLI, please run:  gh auth login")
+if args[:3] == ["repo", "view", "{GITHUB_REPOSITORY}"]:
+    print(state["permission"])
+elif args[:3] == ["api", "--paginate", repository + "/releases?per_page=100"]:
+    for release in state["releases"]:
+        if release["draft"] is False or state["permission"] != "READ":
+            print(json.dumps(release))
+elif args[:2] == ["api", repository + "/git/matching-refs/tags/" + args[1].split("/")[-1]]:
+    for tag in state["tags"]:
+        if tag.startswith(args[1].split("/")[-1]):
+            print("refs/tags/" + tag)
+elif args[:3] == ["api", "--method", "DELETE"]:
+    kept = [r for r in state["releases"] if args[3:] != [repository + "/releases/" + str(r["id"])]]
+    if kept == state["releases"]:
+        sys.exit("gh: Not Found (HTTP 404)")
+    (github / "state").write_text(json.dumps(dict(state, releases=kept)))
+elif args[:2] == ["release", "create"]:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tag_name")
+    parser.add_argument("files", nargs="*")
+    parser.add_argument("--draft", action="store_true")
+    for flag in ("--target", "--repo", "--title", "--notes-file"):
+        parser.add_argument(flag, required=True)
+    release = vars(parser.parse_args(args[2:]))
+    release["id"] = 1000 + len((github / "calls").read_text().splitlines())
+    release["body"] = Path(release.pop("notes_file")).read_text()
+    files, release["files"] = release["files"], []
+    state["releases"].append(release)
+    (github / "state").write_text(json.dumps(state))
+    subprocess.run(state["during_upload"], shell=True)
+    if state["upload_fails"]:
+        sys.exit("HTTP 502")
+    for file in files:
+        release["files"].append(shutil.copy(file, github))
+    (github / "state").write_text(json.dumps(state))
+else:
+    sys.exit("self_test has no answer for gh " + " ".join(args))
+"""
+
+
 def self_test():
-    """Checks versions, preflight refusals and `release check` against throwaway repositories."""
+    """Runs every command against throwaway repositories, with stubs for gh and the slow tools."""
     reset_stop_signals()
-    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("GIT_") and "RUSTFLAGS" not in name}
     env.update({
+        # The real gh, should a case ever reach it, cannot sign in with this.
+        "GH_TOKEN": "self-test",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "self-test",
@@ -373,6 +639,15 @@ def self_test():
         def clone(name):
             git(tmp, "clone", "--quiet", origin, name)
             return Path(tmp, name)
+
+        def script(path, text):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+
+        script(Path(tmp, "fake-gh/gh"), FAKE_GH)
+        script(Path(tmp, "only-git/git"), f'#!/bin/sh\nexec "{shutil.which("git")}" "$@"\n')
+        os.environ["PATH"] = os.pathsep.join([str(Path(tmp, "fake-gh")), os.environ["PATH"]])
 
         git(tmp, "init", "--quiet", "--initial-branch=main", origin)
         (origin / "tracked").write_text("released\n")
@@ -490,25 +765,42 @@ def self_test():
 
         version = "v0.2026.12.25.17.04.sublight_00"
 
-        def built(failing=None, meanwhile="", notice_base=None, passed_before=False):
-            """A checkout with a built package. Its checks are stubs, and only `failing` fails.
-            check_release also runs the shell command `meanwhile`."""
+        # What the Git LFS file in the repositories below holds, and what git holds in its place.
+        model = b"the content of the model\n"
+        pointer = ("version https://git-lfs.github.com/spec/v1\n"
+                   f"oid sha256:{hashlib.sha256(model).hexdigest()}\nsize {len(model)}\n")
+
+        def built(failing=None, meanwhile="", notice_base=None, records=(), attributes="",
+                  identity="-"):
+            """A checkout with a built package that has these `records`. Its checks are stubs, and only
+            `failing` fails. check_release also runs the shell command `meanwhile`."""
             repo = Path(tempfile.mkdtemp(dir=tmp))
-            git(repo, "init", "--quiet")
+            git(repo, "init", "--quiet", "--initial-branch=main")
+            # The repository is its own origin, so HEAD is at origin/main.
+            git(repo, "remote", "add", "origin", ".")
             commit(repo)
             git(repo, "branch", "upstream-mirror")
             base = notice_base or git(repo, "rev-parse", "HEAD")
             for stub in ("script/sublight/check_release", "script/check_license_config_sync",
                          "bin/cargo"):
-                (repo / stub).parent.mkdir(parents=True, exist_ok=True)
                 extra = meanwhile if stub.endswith("check_release") else ""
-                (repo / stub).write_text(f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n{extra}\n"
-                                         f"exit {int(stub == failing)}\n")
-                (repo / stub).chmod(0o755)
+                script(repo / stub, f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n{extra}\n"
+                                    f"exit {int(stub == failing)}\n")
+            # `release build` gets as far as this script.
+            script(repo / "script/bundle",
+                   "#!/bin/sh\nls target/sublight-release >bundle.args\nexit 1\n")
+            for tool in TOOLS:
+                script(repo / "bin" / tool, "#!/bin/sh\n")
             (repo / "NOTICE").write_text(f"  Upstream base commit:  {base} (2026-12-01)\n")
             (repo / ".gitignore").write_text("/target/\n*.args\n")
+            (repo / "link").symlink_to("NOTICE")
+            (repo / "model.bin").write_text(pointer)
+            (repo / ".gitattributes").write_text(f"model.bin filter=lfs\n{attributes}\n")
             git(repo, "add", "--all")
             commit(repo)
+            (repo / "target").mkdir()
+            (repo / "target/model").write_bytes(model)
+            git(repo, "config", "filter.lfs.smudge", f"cat '{repo}/target/model'")
             package = repo / "target/sublight-release" / version
             package.mkdir(parents=True)
             (package / "Sublight.dmg").write_text("image")
@@ -518,15 +810,22 @@ def self_test():
                 "commit": git(repo, "rev-parse", "HEAD"),
                 "dmg": "Sublight.dmg",
                 "dmg_sha256": dmg_sha256,
-                **({"checks": {"dmg_sha256": dmg_sha256, "passed_at": "2026-12-25T18:00:00+00:00",
-                               "skipped": []}} if passed_before else {}),
+                "sign_identity": identity,
+                **{name: {"dmg_sha256": dmg_sha256} for name in records},
             })
+            on_github(repo)
             return repo, package
 
-        def with_stubs(repo):
-            path = os.pathsep.join([str(repo / "bin"), os.environ["PATH"]])
-            return {"cwd": repo, "env": {**os.environ, "PATH": path}, "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.PIPE, "text": True}
+        def on_github(repo, releases=(), **state):
+            (repo / "target/github").mkdir(exist_ok=True)
+            (repo / "target/github/state").write_text(json.dumps({
+                "permission": "ADMIN", "tags": [], "releases": releases, "upload_fails": False,
+                "during_upload": "", **state}))
+
+        def with_stubs(repo, path=None):
+            path = os.pathsep.join([str(repo / "bin"), path or os.environ["PATH"]])
+            return {"cwd": repo, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "text": True,
+                    "env": {**os.environ, "PATH": path, "FAKE_GITHUB": str(repo / "target/github")}}
 
         def check_outcome(repo, *flags):
             """"refused" is an error before the checks ran, "not recorded" an error after them."""
@@ -552,11 +851,11 @@ def self_test():
                       sorted(path.name for path in package.iterdir()),
                       ["Sublight.dmg", "manifest.json"]))
         cases.append(("release check of a package that has passed before",
-                      check_outcome(built(passed_before=True)[0]), "recorded"))
+                      check_outcome(built(records=("checks",))[0]), "recorded"))
         cases.append(("a failed check removes the record of an earlier pass", check_outcome(
-            built(failing="bin/cargo", passed_before=True)[0]), "not recorded"))
+            built(failing="bin/cargo", records=("checks",))[0]), "not recorded"))
         cases.append(("a skipped check removes the record of an earlier pass", check_outcome(
-            built(passed_before=True)[0], "--skip-egress"), "not recorded"))
+            built(records=("checks",))[0], "--skip-egress"), "not recorded"))
         folder = f"target/sublight-release/{version}"
         dmg = f"{folder}/Sublight.dmg"
         cases.append(("release check when the DMG is replaced during the checks",
@@ -568,14 +867,19 @@ def self_test():
                           mv {dmg} bad.args; echo good >{dmg}
                           grep good "$image" || failed=1
                           mv bad.args {dmg}; [ -z "$failed" ] || exit 1""")[0]), "not recorded"))
-        rebuilt, package = built(meanwhile=f"cp rebuilt.args/* {folder}/")
-        (rebuilt / "rebuilt.args").mkdir()
-        (rebuilt / "rebuilt.args/Sublight.dmg").write_text("other image")
-        write_manifest(rebuilt / "rebuilt.args/manifest.json", {
-            **json.loads((package / "manifest.json").read_text()),
-            "dmg_sha256": sha256(rebuilt / "rebuilt.args/Sublight.dmg")})
+        build_again = f"cp rebuilt.args/* {folder}/"
+
+        def prepare_rebuild(repo, package):
+            """After this, the shell command `build_again` puts another package in place."""
+            (repo / "rebuilt.args").mkdir()
+            (repo / "rebuilt.args/Sublight.dmg").write_text("other image")
+            write_manifest(repo / "rebuilt.args/manifest.json", {
+                **json.loads((package / "manifest.json").read_text()),
+                "dmg_sha256": sha256(repo / "rebuilt.args/Sublight.dmg")})
+            return repo
+
         cases.append(("release check when the package is built again during the checks",
-                      check_outcome(rebuilt), "not recorded"))
+                      check_outcome(prepare_rebuild(*built(meanwhile=build_again))), "not recorded"))
         skipping, _ = built()
         cases.append(("release check --skip-egress", check_outcome(skipping, "--skip-egress"),
                       "not recorded"))
@@ -631,6 +935,218 @@ def self_test():
                 cases.append((f"check_release cleans up when {receiver} gets {number.name}",
                               cleans_up(send, number), True))
 
+        def release(repo, *args, path=None):
+            result = subprocess.run([sys.executable, __file__, *args], **with_stubs(repo, path))
+            return "ok" if result.returncode == 0 else \
+                "refused" if re.search(r"(?m)^(\S+ accept: )?error: ", result.stderr) else result.stderr
+
+        def records(package):
+            manifest = json.loads((package / "manifest.json").read_text())
+            return {name: record for name, record in manifest.items() if isinstance(record, dict)}
+
+        def replace_dmg(package):
+            (package / "Sublight.dmg").write_text("other image")
+
+        def of_another_image(record):
+            def change(package):
+                manifest = json.loads((package / "manifest.json").read_text())
+                manifest[record]["dmg_sha256"] = "0" * 64
+                write_manifest(package / "manifest.json", manifest)
+            return change
+
+        accept_it = ("accept", "--notes", "Ran the scenarios.")
+        accepting, package = built(records=("checks",))
+        before = records(package)
+        cases.append(("release accept of a checked package", release(accepting, *accept_it), "ok"))
+        acceptance = records(package).get("acceptance", {})
+        cases.append(("an acceptance names the DMG, the time and what was run",
+                      (acceptance.get("dmg_sha256"), acceptance.get("notes"),
+                       "accepted_at" in acceptance),
+                      (sha256(package / "Sublight.dmg"), "Ran the scenarios.", True)))
+        cases.append(("release accept keeps the record of the check",
+                      records(package).get("checks"), before["checks"]))
+        cases.append(("release check of an accepted package",
+                      (release(accepting, "check"), sorted(records(package))), ("ok", ["checks"])))
+        failing, package = built(failing="bin/cargo", records=("checks", "acceptance"))
+        cases.append(("a failed check removes the acceptance too",
+                      (release(failing, "check"), records(package)), ("refused", {})))
+        for name, names, change in (
+                ("without a check", (), None),
+                ("when the DMG changed after the check", ("checks",), replace_dmg),
+                ("when the check was of another image", ("checks",), of_another_image("checks"))):
+            repo, package = built(records=names)
+            if change:
+                change(package)
+            cases.append((f"release accept {name}",
+                          (release(repo, *accept_it), "acceptance" in records(package)),
+                          ("refused", False)))
+        blank, package = built(records=("checks",))
+        cases.append(("release accept with blank notes",
+                      (release(blank, "accept", "--notes", " "), "acceptance" in records(package)),
+                      ("refused", False)))
+
+        both = ("checks", "acceptance")
+        no_gh = str(Path(tmp, "only-git"))
+        other_version = "v0.2026.12.24.00.00.sublight_00"
+        others = [{"id": 1, "tag_name": other_version, "draft": True,
+                   "body": draft_marker(other_version)},
+                  {"id": 2, "tag_name": "v0.2026.12.23.00.00.sublight_00", "draft": False,
+                   "body": None}]
+        own_draft = {"id": 3, "tag_name": version, "draft": True, "body": draft_marker(version)}
+        published = {**own_draft, "draft": False}
+        foreign_draft = {**own_draft, "body": "Written by hand"}
+        renamed_draft = {**own_draft, "body": draft_marker(other_version)}
+
+        def releases(repo):
+            return json.loads((repo / "target/github/state").read_text())["releases"]
+
+        def draft_outcome(repo, path=None):
+            """"withdrawn" is an error after a draft was made, and that draft is gone."""
+            before = releases(repo)
+            result = release(repo, "draft", path=path)
+            calls = repo / "target/github/calls"
+            created = calls.exists() and '["release", "create"' in calls.read_text()
+            if result == "refused" and releases(repo) == before:
+                return "withdrawn" if created else "refused"
+            if result == "ok" and created:
+                return "drafted"
+            return f"{result}, {releases(repo)}"
+
+        drafting, package = built(records=both)
+        on_github(drafting, others)
+        head = git(drafting, "rev-parse", "HEAD")
+        base = git(drafting, "rev-parse", "upstream-mirror")
+        notice = (drafting / "NOTICE").read_bytes()
+        (drafting / "NOTICE").write_text("edited\n")
+        cases.append(("release draft of a checked and accepted package", draft_outcome(drafting),
+                      "drafted"))
+        cases.append(("releases of other versions are left alone", releases(drafting)[:2], others))
+        [made] = releases(drafting)[2:]
+        cases.append(("what the draft would publish",
+                      {name: made[name] for name in ("tag_name", "draft", "target", "repo", "title")},
+                      {"tag_name": version, "draft": True, "target": head, "repo": GITHUB_REPOSITORY,
+                       "title": f"Sublight {version}"}))
+        files = {Path(file).name: Path(file).read_bytes() for file in made["files"]}
+        source_name = f"Sublight-{version}-source"
+        cases.append(("the files of the draft", sorted(files),
+                      ["SHA256SUMS", f"{source_name}.tar.gz", "Sublight.dmg"]))
+        cases.append(("the draft has the DMG that was accepted", files["Sublight.dmg"], b"image"))
+        cases.append(("SHA256SUMS covers the DMG and the source archive",
+                      files["SHA256SUMS"].decode().splitlines(),
+                      [f"{hashlib.sha256(files[name]).hexdigest()}  {name}"
+                       for name in ("Sublight.dmg", f"{source_name}.tar.gz")]))
+        with tarfile.open(drafting / "target/github" / f"{source_name}.tar.gz") as tar:
+            contents = {member.name.removeprefix(f"{source_name}/"):
+                        member.linkname if member.issym() else tar.extractfile(member).read()
+                        for member in tar if not member.isdir()}
+        cases.append(("the source archive has every file of the commit", sorted(contents),
+                      sorted(git(drafting, "ls-tree", "-r", "--name-only", head).splitlines())))
+        cases.append(("the source archive has committed contents, a link, and the Git LFS content",
+                      tuple(map(contents.get, ("NOTICE", "link", "model.bin"))),
+                      (notice, "NOTICE", model)))
+        for text in (version, head, base, "not notarized", "Open Anyway", f"{source_name}.tar.gz"):
+            cases.append((f"the release notes say {text!r}", text in made["body"], True))
+        cases.append(("release draft leaves only the package behind",
+                      sorted(path.name for path in package.iterdir()),
+                      ["Sublight.dmg", "manifest.json"]))
+        cases.append(("release draft again", draft_outcome(drafting), "drafted"))
+        again = releases(drafting)
+        cases.append(("release draft again replaces the first draft",
+                      (len(again), again[:2], again[-1]["id"] != made["id"]), (3, others, True)))
+
+        for name, options in (
+                ("without a check", {"records": ("acceptance",)}),
+                ("without an acceptance", {"records": ("checks",)}),
+                ("when git attributes leave a file out of the archive",
+                 {"records": both, "attributes": "NOTICE export-ignore"}),
+                ("when git attributes change a file in the archive",
+                 {"records": both, "attributes": "NOTICE text eol=crlf"}),
+                ("of an app that is not ad-hoc signed", {"records": both, "identity": "Developer ID"})):
+            cases.append((f"release draft {name}", draft_outcome(built(**options)[0]), "refused"))
+        for name, change in (
+                ("when the DMG changed after the acceptance", replace_dmg),
+                ("when the check was of another image", of_another_image("checks")),
+                ("when the acceptance was of another image", of_another_image("acceptance"))):
+            repo, package = built(records=both)
+            change(package)
+            cases.append((f"release draft {name}", draft_outcome(repo), "refused"))
+        moved, _ = built(records=both)
+        commit(moved)
+        cases.append(("release draft when HEAD is not the built commit", draft_outcome(moved),
+                      "refused"))
+        for name, smudge in (("the Git LFS filter is not set up", None),
+                             ("Git LFS writes other content", "echo other")):
+            repo, _ = built(records=both)
+            git(repo, "config", *(["filter.lfs.smudge", smudge] if smudge
+                                  else ["--unset", "filter.lfs.smudge"]))
+            cases.append((f"release draft when {name}", draft_outcome(repo), "refused"))
+
+        def build_outcome(repo, path=None):
+            """"refused" is an error that leaves GitHub and the old package as they were."""
+            before = releases(repo)
+            result = release(repo, "build", path=path)
+            if (repo / "bundle.args").exists():
+                return "started", (repo / "bundle.args").read_text().split(), releases(repo)
+            if (repo / folder / "manifest.json").exists() and releases(repo) == before:
+                return result
+            return f"{result}, {releases(repo)}"
+
+        def on_github_now(github):
+            repo, _ = built(records=both)
+            on_github(repo, **github)
+            return repo
+
+        cases.append(("release build deletes its own draft and the old package, and no other release",
+                      build_outcome(on_github_now({"releases": [*others, own_draft]})),
+                      ("started", [], others)))
+        for name, github in (
+                ("this version is published", {"releases": [published]}),
+                ("this version is published and has a draft", {"releases": [own_draft, published]}),
+                ("someone else made a draft of this version", {"releases": [foreign_draft]}),
+                ("a draft of another version was renamed to this one", {"releases": [renamed_draft]}),
+                ("the tag of this version exists", {"releases": [own_draft], "tags": [version]}),
+                ("gh is not signed in", {"releases": [own_draft], "permission": None}),
+                ("the gh account cannot push", {"releases": [own_draft], "permission": "READ"})):
+            for command, command_outcome in (("build", build_outcome), ("draft", draft_outcome)):
+                cases.append((f"release {command} when {name}",
+                              command_outcome(on_github_now(github)), "refused"))
+        for command, command_outcome in (("build", build_outcome), ("draft", draft_outcome)):
+            cases.append((f"release {command} without gh on PATH", command_outcome(
+                on_github_now({"releases": [own_draft]}), path=no_gh), "refused"))
+        dirty = on_github_now({"releases": [own_draft]})
+        (dirty / "new").touch()
+        cases.append(("release build with an untracked file keeps the draft", build_outcome(dirty),
+                      "refused"))
+
+        cases.append(("release draft when an upload fails",
+                      draft_outcome(on_github_now({"releases": others, "upload_fails": True})),
+                      "withdrawn"))
+        unreachable = on_github_now({"upload_fails": True, "during_upload": "rm target/github/state"})
+        result = subprocess.run([sys.executable, __file__, "draft"], **with_stubs(unreachable))
+        cases.append(("release draft when an upload fails and its draft cannot be deleted",
+                      (result.returncode, "an unusable draft" in result.stderr), (1, True)))
+        rebuilt, package = built(records=both)
+        on_github(rebuilt, during_upload=build_again)
+        cases.append(("release draft when the package is built again during the upload",
+                      draft_outcome(prepare_rebuild(rebuilt, package)), "withdrawn"))
+        stopped = on_github_now({"during_upload": "touch started.args; sleep 30"})
+        process = subprocess.Popen([sys.executable, __file__, "draft"], start_new_session=True,
+                                   **with_stubs(stopped))
+        while process.poll() is None and not (stopped / "started.args").exists():
+            time.sleep(0.05)
+        uploading = len(releases(stopped))
+        process.terminate()
+        process.wait()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        cases.append(("release draft that is stopped during the upload leaves no draft",
+                      (uploading, len(releases(stopped))), (1, 0)))
+
+        whole, _ = built()
+        cases.append(("check, accept and draft in a row",
+                      [release(whole, "check"), release(whole, *accept_it), draft_outcome(whole)],
+                      ["ok", "ok", "drafted"]))
+
     failures = 0
     for name, got, expected in cases:
         failures += got != expected
@@ -647,18 +1163,26 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build_parser = commands.add_parser("build", help="build, sign and package origin/main")
     check_parser = commands.add_parser("check", help="check the package built from HEAD")
-    for command in (build_parser, check_parser):
+    accept_parser = commands.add_parser("accept", help="record that the acceptance run passed")
+    draft_parser = commands.add_parser("draft", help="upload the accepted package as a draft release")
+    for command in (build_parser, check_parser, accept_parser, draft_parser):
         command.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
                              help="number of this package when the same commit is released again")
     check_parser.add_argument("--skip-egress", action="store_true",
                               help="do not launch the app; the run then records no pass")
+    accept_parser.add_argument("--notes", type=nonblank, required=True, metavar="<text>",
+                               help="what you ran on the DMG, and where; it stays in manifest.json")
     args = parser.parse_args()
     exit_on_stop_signals()
     try:
         if args.command == "build":
             build(args.respin)
-        else:
+        elif args.command == "check":
             check(args.respin, args.skip_egress)
+        elif args.command == "accept":
+            accept(args.respin, args.notes)
+        else:
+            draft(args.respin)
     except Refusal as refusal:
         print(f"error: {refusal}", file=sys.stderr)
         return 1
