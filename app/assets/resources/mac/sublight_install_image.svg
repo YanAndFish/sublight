@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="700" height="500" viewBox="0 0 700 500">
   <!-- Sublight DMG background. Original artwork, (C) 2026 Sublight contributors, AGPL-3.0.
        Rendered by script/sublight/generate_icons. The background is a mid tone on purpose: Finder
-       draws icon names in black in light mode and in white in dark mode, and both must be readable. -->
+       draws icon names in black in light mode and in white in dark mode, and both must be readable.
+       The window shows only the top 468 of the 500 points, less with a path bar, so keep text above y=440. -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#727a89"/>
@@ -24,8 +25,8 @@
         stroke-linecap="round" stroke-linejoin="round"/>
   <text x="350" y="96" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
         font-size="22" font-weight="500" fill="#fff6e8">Drag Sublight to Applications</text>
-  <text x="350" y="430" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+  <text x="350" y="406" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
         font-size="13" fill="#fff6e8" fill-opacity="0.92">The first time, macOS blocks Sublight. Open System Settings &gt; Privacy &amp; Security</text>
-  <text x="350" y="450" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+  <text x="350" y="426" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
         font-size="13" fill="#fff6e8" fill-opacity="0.92">and click Open Anyway.</text>
 </svg>
