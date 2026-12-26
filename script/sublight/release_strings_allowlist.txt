@@ -1,6 +1,32 @@
-# Hostnames and keys that script/sublight/check_release accepts in the binaries of a release.
+# Texts naming an upstream endpoint that script/sublight/check_release accepts in the binaries of a
+# release.
 #
 # Format, one entry per line:
-#   <hostname or key>  # reason
-# The entry must equal the hostname or key that check_release prints. It is not a pattern and does not
-# cover subdomains. Every entry needs a reason.
+#   <text>  # reason
+# The text is a whole address or a phrase around it, as it is in the binary, not a hostname pattern.
+# It accepts neither another path on the same host nor a longer address that starts with it. Every
+# entry needs a reason that holds for every place in the code that has the text.
+
+# Links that would open in the browser. Offline mode is warp_core::offline.
+https://www.warp.dev/terms-of-service  # Onboarding theme slide, login slide and sign-in view. AgentOnboarding and ForceLogin are forced off, and Workspace::open_require_login_modal returns offline.
+https://www.warp.dev/privacy  # PRIVACY_POLICY_URL in app/src/util/links.rs. The Privacy settings row and the app menu item are added only when not offline; the palette command is in HIDDEN_BINDINGS of offline_ui.rs.
+https://www.warp.dev/pricing  # build_plan_migration_modal.rs. The modal needs a signed-in user and a team with a plan date from the server; the other way to open it is compiled into debug builds only.
+https://warp.dev/privacy  # Sign-in views, unreachable like the terms of service above, and telemetry_banner.rs, shown only with GlobalAIAnalyticsBanner, whose cargo feature no release build turns on.
+https://oz.warp.dev/agents?new=true  # create_api_key_modal.rs, on the cloud agent API keys page, which is in HIDDEN_SETTINGS_SECTIONS of offline_ui.rs.
+mailto:support@warp.dev  # Link in prompt_alert.rs. PromptAlertView::determine_state returns NoAlert offline.
+
+# Addresses the app could send a request to.
+https://securetoken.googleapis.com/v1/token?key=  # FirebaseToken::access_token_url. Its only caller, fetch_auth_tokens in warp_server_client, returns an error first when offline. The Firebase key is empty.
+https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=  # The other arm of FirebaseToken::access_token_url, with the same single caller.
+
+# Text that nothing opens or requests.
+https://app.warp.dev/download/cli  # Comment in install_remote_server.sh. The script's real URL is built from the server root URL, and SshRemoteServer is forced off.
+https://docs.warp.dev/terminal/windows/tab-configs  # Comment in new_tab_config_template.toml. The user sees it in the file that "New tab config" writes; the app does not open it.
+https://docs.warp.dev/knowledge-and-collaboration/session-sharing  # Help text of `agent run --share`. crates/warp_cli/src/offline.rs removes the `agent` command.
+email:user@warp.dev  # Example in the help text of `federate`, which crates/warp_cli/src/offline.rs removes.
+referrals@warp.dev  # Sentence on the Referrals settings page, which is in HIDDEN_SETTINGS_SECTIONS.
+support@warp.dev  # Sentences in the Drive banner and the dialog about an unpaid team plan. There is no team offline.
+agent@warp.dev  # Default git author address in agent_sdk/driver/git_credentials.rs, for hosted agent runs, which agent_sdk::run refuses offline.
+test_user@warp.dev  # TEST_USER_EMAIL in warp_server_auth, the account of test builds.
+warp.dev  # WARP_DOMAIN in harness/acp/local_mcp.rs. MCP servers on this domain are withheld from the agent.
+<instance>.firebaseio.com  # Option descriptions of the `firebase` command in the bundled completions (crate warp-command-signatures).

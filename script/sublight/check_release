@@ -61,7 +61,11 @@ ENDPOINT = re.compile(
     rb"|rudder(?:stack|labs)\.com"
     rb"|sentry\.io"
 )
-SUBDOMAINS = re.compile(rb"(?:[a-z0-9-]+\.)*\Z")
+# The part of an address before a match: what makes it a URL, a mail link or a mail address, and then
+# its subdomains.
+ADDRESS_START = re.compile(rb"(?:mailto:[\w.+-]*@|@|//|\.)?(?P<subdomains>(?:[a-z0-9-]+\.)*)\Z")
+# What makes an address longer than an accepted text. A letter does not: it can start the next literal.
+ADDRESS_GOES_ON = re.compile(rb"[/?#]|:\d")
 MAX_HOSTNAME = 253
 
 
@@ -131,33 +135,46 @@ def check_version(package):
     return problems
 
 
-def allowed_strings():
-    allowed = set()
+def accepted_texts():
+    texts = []
     lines = STRINGS_ALLOWLIST.read_text(encoding="utf-8").splitlines()
     for number, line in enumerate(lines, start=1):
         if not line.strip() or line.startswith("#"):
             continue
         entry, _, reason = line.partition("  # ")
+        text = entry.strip().encode()
         if not reason.strip():
             raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} has no reason")
-        allowed.add(entry.strip())
-    return allowed
+        if not ENDPOINT.search(text):
+            raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} names no upstream endpoint")
+        texts.append(text)
+    return texts
+
+
+def covers(text, data, start, end):
+    """Whether `text` is in `data` around start:end and is not the start of a longer address."""
+    at = data.find(text, max(0, end - len(text)), start + len(text))
+    return at != -1 and not ADDRESS_GOES_ON.match(data, at + len(text))
 
 
 def check_network_strings(package):
-    allowed = allowed_strings()
+    accepted = accepted_texts()
     found = {}
     for path in package.mach_o_files():
         data = path.read_bytes()
         for match in ENDPOINT.finditer(data):
             start, end = match.span()
+            address = start
             if not match["key"]:
-                start = SUBDOMAINS.search(data, max(0, start - MAX_HOSTNAME), start).start()
+                before = ADDRESS_START.search(data, max(0, start - MAX_HOSTNAME), start)
+                address, start = before.start(), before.start("subdomains")
+            if any(covers(text, data, address, end) for text in accepted):
+                continue
             context = re.sub(rb"[^ -~]+", b" ", data[max(0, start - 40):end + 40]).decode()
             found.setdefault(data[start:end].decode(), []).append(
                 f"{path.relative_to(package.app)}: {context}")
-    return [f"{endpoint} ({len(places)}x), first in {places[0]}"
-            for endpoint, places in sorted(found.items()) if endpoint not in allowed]
+    return ["\n  ".join([f"{endpoint} ({len(places)}x)", *dict.fromkeys(places)])
+            for endpoint, places in sorted(found.items())]
 
 
 def load_check_branding():
@@ -356,24 +373,54 @@ def self_test():
                         Package(sample({}), "v0.2026.12.25.17.04.sublight_01"),
                         "WarpVersion", "the binary reports", "CFBundleShortVersionString")
 
-        upstream = {binary: mach_o + b"\0https://app.warp.dev/settingshttps://app.warp.devNext"}
+        def binary_with(text):
+            return {binary: mach_o + text}
+
+        page, host = "https://app.warp.dev/page  # a link\n", "https://app.warp.dev  # a link\n"
+        domain, mail = "warp.dev  # a name\n", "help@warp.dev  # an address\n"
         web_key = b"AIza" + b"k" * 35
         for name, entries, files, expected in (
-            ("a binary with no upstream endpoint", "",
-             {binary: mach_o + b"https://api.github.com"}, ()),
-            ("a binary with app.warp.dev twice", "", upstream, ("app.warp.dev (2x)",)),
-            ("an allowlisted hostname", "app.warp.dev  # only in a comment\n", upstream, ()),
-            ("an allowlisted parent domain", "warp.dev  # not this host\n", upstream,
-             ("app.warp.dev",)),
-            ("an allowlisted hostname right after another literal", "warp.dev  # an address\n",
-             {binary: mach_o + b"Searchedwarp.devNext"}, ()),
-            ("an allowlist entry without a reason", "app.warp.dev\n", upstream, ("no reason",)),
+            ("a binary with no upstream endpoint", "", binary_with(b"https://api.github.com"), ()),
+            ("a binary with app.warp.dev twice", "",
+             binary_with(b"https://app.warp.dev/pagehttps://app.warp.devNext"),
+             ("app.warp.dev (2x)",)),
+            ("accepted texts between other literals", page + host + domain + mail,
+             binary_with(b"Prevhttps://app.warp.dev/pageNexthttps://app.warp.dev8 bytes"
+                         b"Searchedwarp.devTuiThemeask help@warp.dev."), ()),
+            ("an accepted text inside a longer literal", "<name>.firebaseio.com  # a help text\n",
+             binary_with(b"Use the database <name>.firebaseio.com (optional)"), ()),
+            ("another page on the host of an accepted URL", page,
+             binary_with(b"https://app.warp.dev/page https://app.warp.dev/api"),
+             ("app.warp.dev (1x)",)),
+            ("a path below an accepted URL", page, binary_with(b"https://app.warp.dev/page/2"),
+             ("app.warp.dev/page/2",)),
+            ("a path on an accepted host", host, binary_with(b"https://app.warp.dev/graphql"),
+             ("app.warp.dev/graphql",)),
+            ("a query on an accepted URL", page, binary_with(b"https://app.warp.dev/page?id=1"),
+             ("app.warp.dev/page?id=1",)),
+            ("a port on an accepted host", host, binary_with(b"https://app.warp.dev:8443"),
+             ("app.warp.dev:8443",)),
+            ("a WebSocket URL on an accepted host", host, binary_with(b"wss://app.warp.dev"),
+             ("wss://app.warp.dev",)),
+            ("a URL on an accepted domain name", domain, binary_with(b"https://warp.dev"),
+             ("https://warp.dev",)),
+            ("a mail address on an accepted domain name", domain, binary_with(b"new@warp.dev"),
+             ("new@warp.dev",)),
+            ("a subdomain of an accepted domain name", domain, binary_with(b"app.warp.dev"),
+             ("app.warp.dev (1x)",)),
+            ("a filled-in subdomain of an accepted domain name", domain,
+             binary_with(b"{region}.warp.dev"), ("{region}.warp.dev",)),
+            ("a mail link to an accepted mail address", mail, binary_with(b"mailto:help@warp.dev"),
+             ("mailto:help@warp.dev",)),
+            ("an allowlist entry without a reason", "https://app.warp.dev\n", {}, ("no reason",)),
+            ("an allowlist entry that names no upstream endpoint", "https://app  # a link\n", {},
+             ("no upstream endpoint",)),
             ("a library with an upstream endpoint", "",
              {"Contents/Frameworks/lib.dylib": mach_o + b"https://o1.ingest.sentry.io/2"},
              ("o1.ingest.sentry.io",)),
             ("Firebase and RudderStack endpoints and a Firebase key", "",
-             {binary: mach_o + b"key=" + web_key + b" x.firebaseapp.com securetoken.googleapis.com "
-              b"https://y.dataplane.rudderstack.com"},
+             binary_with(b"key=" + web_key + b" x.firebaseapp.com securetoken.googleapis.com "
+                         b"https://y.dataplane.rudderstack.com"),
              (web_key.decode(), "securetoken.googleapis.com", "x.firebaseapp.com",
               "y.dataplane.rudderstack.com")),
         ):

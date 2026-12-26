@@ -68,7 +68,7 @@
 |---|---|
 | `signature` | 整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
 | `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
-| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key |
+| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同 |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
 | `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |
@@ -79,8 +79,22 @@
 
 全部通过后，脚本在清单里写入 `checks`，内容是 DMG 的 SHA-256 和通过的时间。有一项失败就不写，以状态码 1 退出。
 
-- **网络字符串有命中时**，先查清它在代码的什么地方、会不会真的发请求。确认无害的写进 `script/sublight/release_strings_allowlist.txt`，注明理由。改动合入 `main` 后 `HEAD` 变了，要重新构建再检查。所以先用 `check_release` 把一个包的命中全部处理完，再做最后一次构建。
+- **网络字符串有命中时**，先查清它在代码的什么地方，应用会不会向它发请求、会不会在浏览器里打开它。走得到的，在代码里关掉，不写进白名单。确认走不到，或者只是一段文字的，写进 `script/sublight/release_strings_allowlist.txt`，注明理由。改动合入 `main` 后 `HEAD` 变了，要重新构建再检查。所以先用 `check_release` 把一个包的命中全部处理完，再做最后一次构建。
 - **不想启动应用时**，加 `--skip-egress`。这一项会显示为 `SKIP`，其余检查照常运行，但清单里不会记下通过，状态码也是 1。
+
+### 网络字符串的白名单
+
+白名单按整段文字记，不按主机名记。一条是二进制里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。下面这些都不算已放行，所以上游同步带来的新地址会让检查失败：
+
+- 同一个主机上的另一个路径。
+- 在放行的地址后面又接了 `/`、`?`、`#` 或端口的更长的地址。
+- 只放行了域名或邮件地址时，含有它的 URL、子域名和 `mailto:` 链接。
+
+它不核对出现的次数。同一个常量在二进制里有几份由编译器决定：`PRIVACY_POLICY_URL` 在源码里只有一处定义，在 2026-12-25 的包里有 3 份。
+
+有两种新用法查不出来：代码里又多了一处使用已放行的文字；放行的地址后面直接接字母、`-` 之类的字符。rustc 把字面量首尾相接地存放，后一种分不清是更长的地址还是下一个字面量。源码里新写的 `warp.dev` 字面量另有 `check_branding` 按文件拦。
+
+反过来也会误报：下一个字面量正好以 `/` 开头时，看上去像更长的地址。命中里会列出前后的文字。核对源码确认是两个字面量之后，把连在一起的那段文字另记一条。
 
 修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口和挂载 DMG 的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。
 
