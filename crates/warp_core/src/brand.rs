@@ -85,6 +85,16 @@ pub const REPOSITORY_URL: &str = "https://github.com/YanAndFish/sublight";
 /// Where users report problems.
 pub const ISSUES_URL: &str = "https://github.com/YanAndFish/sublight/issues";
 
+/// Where users download releases.
+pub const RELEASES_URL: &str = "https://github.com/YanAndFish/sublight/releases";
+
+/// The license text, for builds that do not bundle it.
+pub const LICENSE_URL: &str = "https://github.com/YanAndFish/sublight/blob/main/LICENSE-AGPL";
+
+/// The notice that says how the third-party license list is generated, for builds that do not
+/// bundle that list.
+pub const NOTICE_URL: &str = "https://github.com/YanAndFish/sublight/blob/main/NOTICE";
+
 /// Fork documentation. Used in place of upstream's hosted documentation.
 pub const DOCS_URL: &str = "https://github.com/YanAndFish/sublight/tree/main/docs/fork";
 
