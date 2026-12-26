@@ -11,10 +11,15 @@
   6. write manifest.json
 
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
+
+`check` runs the release checks on the package built from the checked-out commit, and records in
+manifest.json that its DMG passed. It records nothing if a check fails or is skipped.
+
 docs/fork/release.md describes the whole release.
 
 Usage:
   ./script/sublight/release build [--respin <n>]
+  ./script/sublight/release check [--respin <n>] [--skip-egress]
   ./script/sublight/release --self-test
 
 Environment:
@@ -26,6 +31,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +60,11 @@ class Refusal(Exception):
 def run(*command):
     print("+", *command, flush=True)
     subprocess.run(command, cwd=REPO_ROOT, check=True)
+
+
+def succeeds(*command):
+    print("+", *command, flush=True)
+    return subprocess.run(command, cwd=REPO_ROOT).returncode == 0
 
 
 def git(repo, *args):
@@ -172,6 +183,10 @@ def create_dmg(dmg, contents):
         dmg, contents)
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def write_manifest(path, manifest):
     partial = path.with_suffix(".partial")
     partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -205,14 +220,64 @@ def build(respin):
         "version": version,
         "commit": commit,
         "dmg": dmg.name,
-        "dmg_sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
+        "dmg_sha256": sha256(dmg),
         "sign_identity": identity,
     })
     print(f"Built {dmg}")
 
 
+def built_package(respin):
+    """The path and content of the manifest of the package built from HEAD."""
+    commit = git(REPO_ROOT, "rev-parse", "HEAD")
+    version = release_version(REPO_ROOT, commit, respin)
+    path = RELEASES_DIR / version / "manifest.json"
+    if not path.is_file():
+        raise Refusal(f"{version} is not built: {path} does not exist")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    # Two commits made in the same minute have the same version.
+    if manifest["commit"] != commit:
+        raise Refusal(f"HEAD is {commit}, but {version} was built from {manifest['commit']}")
+    dmg = path.with_name(manifest["dmg"])
+    if not dmg.is_file() or sha256(dmg) != manifest["dmg_sha256"]:
+        raise Refusal(f"{dmg} is missing or has changed since it was built")
+    return path, manifest
+
+
+def notice_names_upstream_base():
+    base = git(REPO_ROOT, "merge-base", "HEAD", "upstream-mirror")
+    named = re.search(r"Upstream base commit:\s*(\w+)",
+                      (REPO_ROOT / "NOTICE").read_text(encoding="utf-8"))
+    print(f"NOTICE names {named and named[1]} as the upstream base commit, git finds {base}")
+    return named is not None and named[1] == base
+
+
+def check(respin, skip_egress):
+    path, manifest = built_package(respin)
+    results = {
+        "check_release": succeeds(
+            "./script/sublight/check_release", "--version", manifest["version"],
+            *(["--skip-egress"] if skip_egress else []), path.with_name(manifest["dmg"])),
+        "license lists in sync": succeeds("./script/check_license_config_sync"),
+        "cargo deny": succeeds("cargo", "deny", "--all-features", "-L", "error", "check",
+                               "licenses", "bans", "sources"),
+        "upstream base in NOTICE": notice_names_upstream_base(),
+    }
+    for name, passed in results.items():
+        print(f"{'ok  ' if passed else 'FAIL'} {name}")
+    if not all(results.values()):
+        raise Refusal("no pass recorded, because a check failed")
+    if skip_egress:
+        raise Refusal("no pass recorded, because the egress check was skipped")
+    write_manifest(path, {**manifest, "checks": {
+        "dmg_sha256": manifest["dmg_sha256"],
+        "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "skipped": [],
+    }})
+    print(f"Recorded the pass in {path}")
+
+
 def self_test():
-    """Checks the version derivation and the preflight refusals against throwaway repositories."""
+    """Checks versions, preflight refusals and `release check` against throwaway repositories."""
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     env.update({
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -304,6 +369,79 @@ def self_test():
         with mock.patch.dict(os.environ, {"PATH": tmp}):
             cases.append(("no release tools on PATH", outcome(require_tools), "refused"))
 
+        version = "v0.2026.12.25.17.04.sublight_00"
+
+        def built(failing=None):
+            """A checkout with a built package. Its checks are stubs, and only `failing` fails."""
+            repo = Path(tempfile.mkdtemp(dir=tmp))
+            git(repo, "init", "--quiet")
+            commit(repo)
+            git(repo, "branch", "upstream-mirror")
+            base = git(repo, "rev-parse", "HEAD")
+            commit(repo)
+            for stub in ("script/sublight/check_release", "script/check_license_config_sync",
+                         "bin/cargo"):
+                (repo / stub).parent.mkdir(parents=True, exist_ok=True)
+                (repo / stub).write_text(f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n"
+                                         f"exit {int(stub == failing)}\n")
+                (repo / stub).chmod(0o755)
+            (repo / "NOTICE").write_text(f"  Upstream base commit:  {base} (2026-12-01)\n")
+            package = repo / "target/sublight-release" / version
+            package.mkdir(parents=True)
+            (package / "Sublight.dmg").write_text("image")
+            write_manifest(package / "manifest.json", {
+                "version": version,
+                "commit": git(repo, "rev-parse", "HEAD"),
+                "dmg": "Sublight.dmg",
+                "dmg_sha256": sha256(package / "Sublight.dmg"),
+            })
+            return repo, package
+
+        def check_outcome(repo, *flags):
+            path = os.pathsep.join([str(repo / "bin"), os.environ["PATH"]])
+            result = subprocess.run([sys.executable, __file__, "check", *flags], cwd=repo,
+                                    env={**os.environ, "PATH": path}, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True)
+            manifest = json.loads((repo / "target/sublight-release" / version / "manifest.json")
+                                  .read_text())
+            if result.stderr.startswith("error: ") and result.returncode == 1 \
+                    and "checks" not in manifest:
+                return "refused"
+            checks = manifest.get("checks", {})
+            recorded = (checks.get("dmg_sha256"), checks.get("skipped"), "passed_at" in checks)
+            if result.returncode == 0 and recorded == (manifest["dmg_sha256"], [], True):
+                return "recorded"
+            return f"exit status {result.returncode}, {checks}, {result.stderr}"
+
+        passing, package = built()
+        cases.append(("release check when every check passes", check_outcome(passing), "recorded"))
+        cases.append(("what check_release is given",
+                      (passing / "script/sublight/check_release.args").read_text().split(),
+                      ["--version", version, str((package / "Sublight.dmg").resolve())]))
+        skipping, _ = built()
+        cases.append(("release check --skip-egress", check_outcome(skipping, "--skip-egress"),
+                      "refused"))
+        cases.append(("check_release is told to skip the egress check",
+                      "--skip-egress" in (skipping / "script/sublight/check_release.args")
+                      .read_text().split(), True))
+        cases.append(("release check of a respin that is not built",
+                      check_outcome(built()[0], "--respin", "1"), "refused"))
+        moved, _ = built()
+        commit(moved)
+        cases.append(("release check when HEAD is not the built commit", check_outcome(moved),
+                      "refused"))
+        changed, package = built()
+        (package / "Sublight.dmg").write_text("other image")
+        cases.append(("release check when the DMG changed", check_outcome(changed), "refused"))
+        stale, _ = built()
+        (stale / "NOTICE").write_text(f"  Upstream base commit:  {'0' * 40} (2026-12-01)\n")
+        cases.append(("release check when NOTICE names another upstream base", check_outcome(stale),
+                      "refused"))
+        for stub in ("script/sublight/check_release", "script/check_license_config_sync",
+                     "bin/cargo"):
+            cases.append((f"release check when {Path(stub).name} fails",
+                          check_outcome(built(failing=stub)[0]), "refused"))
+
     failures = 0
     for name, got, expected in cases:
         failures += got != expected
@@ -319,11 +457,18 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build_parser = commands.add_parser("build", help="build, sign and package origin/main")
-    build_parser.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
-                              help="number of this package when the same commit is released again")
+    check_parser = commands.add_parser("check", help="check the package built from HEAD")
+    for command in (build_parser, check_parser):
+        command.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
+                             help="number of this package when the same commit is released again")
+    check_parser.add_argument("--skip-egress", action="store_true",
+                              help="do not launch the app; the run then records no pass")
     args = parser.parse_args()
     try:
-        build(args.respin)
+        if args.command == "build":
+            build(args.respin)
+        else:
+            check(args.respin, args.skip_egress)
     except Refusal as refusal:
         print(f"error: {refusal}", file=sys.stderr)
         return 1
