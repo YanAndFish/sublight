@@ -65,17 +65,24 @@ FIREBASE_KEY = re.compile(rb"AIza[0-9A-Za-z_-]{35}")
 SUBDOMAINS = re.compile(rb"(?:[a-z0-9-]+\.)*\Z", re.IGNORECASE)
 MAX_HOSTNAME = 253
 
-# An accepted text is part of a longer address unless it stands between these: white space, control
-# characters, characters that are not ASCII, quotes, brackets, commas, and after it the punctuation
-# that ends a sentence. A letter or digit is taken for the end or the start of another literal.
-BREAK = rb"A-Za-z0-9\x00-\x20\x7f-\xff\"'`"
-ADDRESS_BEFORE = re.compile(
-    rb"[^(\[{<," + BREAK + rb"]\Z"
-    # The end of an encoded character, such as %2F or \u002f, and a header or field for a host.
-    rb"|(?:%|\\x|\\u00)[0-9a-f]{2}\Z"
-    rb"|host[\"']?\s*[:=]\s*[\"']?\Z", re.IGNORECASE)
-ADDRESS_AFTER = re.compile(
-    rb"[^)\]}>.,:;!" + BREAK + rb"]|[.,:;!][^)\]}>\x00-\x20\x7f-\xff\"'`]")
+
+def longer_address(also_a_break):
+    """Two patterns that show that an accepted text is part of a longer address: one for what is
+    right before the text, one for what is right after it. An address ends at white space, control
+    characters, characters that are not ASCII, quotes, brackets, commas, the punctuation at the end
+    of a sentence, and `also_a_break`."""
+    blank = rb"\x00-\x20\x7f-\xff\"'`"
+    before = re.compile(
+        rb"[^(\[{<," + blank + also_a_break + rb"]\Z"
+        # The end of an encoded character, such as %2F or \u002f, and a header or field for a host.
+        rb"|(?:%|\\x|\\u00)[0-9a-f]{2}\Z"
+        rb"|host[\"']?\s*[:=]\s*[\"']?\Z", re.IGNORECASE)
+    after = re.compile(rb"[^)\]}>.,:;!" + blank + also_a_break + rb"]|[.,:;!][^)\]}>" + blank + rb"]")
+    return before, after
+
+
+# In a Mach-O file, a letter or digit next to a text can belong to another string literal.
+LONGER_IN_MACH_O, LONGER_IN_TEXT = longer_address(rb"A-Za-z0-9"), longer_address(rb"")
 # With a scheme, a text is a whole address up to its end, whatever is before it.
 SCHEME = re.compile(rb"[a-z]+:")
 
@@ -207,22 +214,24 @@ def accepted_texts():
     return texts
 
 
-def covers(text, data, start, end):
+def covers(text, data, start, end, longer):
     """Whether `text` is in `data` around start:end and is not part of a longer address there."""
+    before, after = longer
     at = data.find(text, max(0, end - len(text)), start + len(text))
-    if at == -1 or ADDRESS_AFTER.match(data, at + len(text)):
+    if at == -1 or after.match(data, at + len(text)):
         return False
-    return bool(SCHEME.match(text)) or not ADDRESS_BEFORE.search(data, max(0, at - 16), at)
+    return bool(SCHEME.match(text)) or not before.search(data, max(0, at - 16), at)
 
 
 def check_network_strings(package):
     accepted = accepted_texts()
     found = {}
-    for path in package.mach_o_files():
+    for path in files_in(package.app):
         data = path.read_bytes()
+        longer = LONGER_IN_MACH_O if is_mach_o(path) else LONGER_IN_TEXT
         for match in upstream_endpoints(data):
             start, end = match.span()
-            if any(covers(text, data, start, end) for text in accepted):
+            if any(covers(text, data, start, end, longer) for text in accepted):
                 continue
             start = SUBDOMAINS.search(data, max(0, start - MAX_HOSTNAME), start).start()
             context = re.sub(rb"[^ -~]+", b" ", data[max(0, start - 40):end + 40]).decode()
@@ -597,6 +606,14 @@ def self_test():
             ("a library with an upstream endpoint", "",
              {"Contents/Frameworks/lib.dylib": mach_o + b"https://o1.ingest.sentry.io/2"},
              ("o1.ingest.sentry.io",)),
+            ("a script with an upstream endpoint", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev"'},
+             (f"{resources}/bundled/check.py: ",)),
+            ("a script with an accepted text", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev/page"'}, ()),
+            ("a script with a longer address than the accepted one", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev/pages"'},
+             ("https://app.warp.dev/pages",)),
             ("Firebase and RudderStack endpoints and a Firebase key", "",
              binary_with(b"key=" + web_key + b" x.firebaseapp.com securetoken.googleapis.com "
                          b"https://y.dataplane.rudderstack.com"),

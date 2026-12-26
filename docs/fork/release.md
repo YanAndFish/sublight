@@ -77,7 +77,7 @@
 |---|---|
 | `signature` | 主程序是 Mach-O 文件。整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
 | `version` | 清单和 Info.plist 的 `WarpVersion` 相同，二进制 `--version` 正好输出 `Sublight <版本号>`，退出状态是 0，`CFBundleShortVersionString` 是版本号的纯数字形式 |
-| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。主机名不分大小写。白名单里的文字除外 |
+| `network strings` | 应用的所有文件里都没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。主机名不分大小写。白名单里的文字除外 |
 | `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。Info.plist 没有例外。schema 由设置的定义生成，`check_branding` 在这些源文件里放行的同一段文字在 schema 里也放行，标了 `hidden` 的除外。源文件的清单是 `check_release` 里的 `GENERATED_FROM` |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
@@ -103,7 +103,7 @@
 
 ### 网络字符串的白名单
 
-白名单按整段文字记，不按主机名记。一条是二进制里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。大小写要一致。
+白名单按整段文字记，不按主机名记。一条是文件里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。大小写要一致。
 
 放行的文字还要单独成段。它的前后只能是空白、控制字符、非 ASCII 字符、引号、括号或逗号，后面还可以是句末的标点。在 Mach-O 文件里，字母和数字也可以，因为 rustc 把字面量首尾相接地存放，紧挨着的字母可能属于另一个字面量。接了别的字符，就当作更长的地址，让检查失败。例如：
 
@@ -121,6 +121,7 @@
 - 运行时才拼出来的地址，例如 `https://` 和域名分成两个字面量，或者由参数填进去的部分。
 - 编码过的文字：UTF-16、压缩、Base64，或者把主机名里的点写成 `%2E`。
 - `UPSTREAM_HOST` 没有列出的上游主机。
+- DMG 里 `Sublight.app` 以外的文件。
 
 源码里新写的 `warp.dev` 字面量另有 `check_branding` 按文件拦，运行时真正发出的连接由 `egress` 观察，但它只看启动后的 60 秒。
 

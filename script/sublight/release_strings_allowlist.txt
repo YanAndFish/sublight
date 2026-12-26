@@ -1,9 +1,9 @@
-# Texts naming an upstream endpoint that script/sublight/check_release accepts in the binaries of a
+# Texts naming an upstream endpoint that script/sublight/check_release accepts in the files of a
 # release.
 #
 # Format, one entry per line:
 #   <text>  # reason
-# The text is a whole address or a phrase around it, as it is in the binary, not a hostname pattern.
+# The text is a whole address or a phrase around it, as it is in the file, not a hostname pattern.
 # It accepts neither another path on the same host nor a longer address that contains it. What may
 # stand next to it is in docs/fork/release.md. Every entry needs a reason that holds for every place
 # in the code that has the text.
