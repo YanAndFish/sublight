@@ -4,63 +4,129 @@
 
 <h1 align="center">Sublight</h1>
 
-<p align="center">A macOS terminal with a native agent panel that needs no backend — the agent loop runs on your own machine, driven by the agent CLI you already have (OpenCode today). No account, no telemetry.</p>
+<p align="center">A macOS terminal with an agent panel that needs no vendor backend. The agent runs on your Mac and uses the model endpoint you choose. No account, no telemetry.</p>
 
 > [!IMPORTANT]
 > Sublight is an independent, modified version of the open-source [Warp](https://github.com/warpdotdev/warp) client. It is **not affiliated with, endorsed by, or sponsored by** Warp (Denver Technologies, Inc.) or OpenCode. See [NOTICE](NOTICE).
 
+## What works today
+
+Sublight opens directly into a local terminal, without a sign-in. The Agent panel has two engines. You choose one in **Settings > Agents > Models**.
+
+| Agent engine | What runs the agent | Where the models come from |
+|---|---|---|
+| **Model endpoint** (default) | Sublight | An endpoint that you add, hosted or local, that speaks the OpenAI Chat Completions API |
+| **External agent** | The [OpenCode](https://opencode.ai/docs/) that you installed, which Sublight starts as `opencode acp` | OpenCode's own provider configuration |
+
+With the **Model endpoint** engine, the agent can do the following:
+
+- It reads and searches files. Outside the current Git repository or working directory, it asks you first.
+- It edits and creates files. You review each change as a diff before it is applied.
+- It runs commands in your terminal session, where you see them as normal blocks. By default, each command waits for your approval.
+- It works with long-running and interactive commands. You can take over a running command and hand it back.
+- It accepts images and files that you attach to a prompt.
+- It summarizes a long conversation when the context window is nearly full.
+
+With the **External agent** engine, file reads, edits, and commands appear as native blocks, and you answer OpenCode's permission requests in the conversation. OpenCode runs the tools itself, in its own shell.
+
+With both engines you can stop a turn, send a follow-up, and continue a conversation after a restart.
+
+Current limits:
+
+- The **Model endpoint** engine supports only the Chat Completions protocol, and it does not use MCP servers yet.
+- Agent conversations in SSH sessions are not supported yet.
+- Sublight runs on macOS only.
+
 ## Status
 
-Early development. The roadmap lives in [docs/fork/landing-plan.md](docs/fork/landing-plan.md) and detailed progress, open items and known issues in [docs/fork/progress.md](docs/fork/progress.md) (both in Chinese):
+Sublight is in early development. The table is a summary. The [progress log](docs/fork/progress.md) has the details, the open items, and the known issues, in Chinese.
 
 | Milestone | Scope | State |
 |---|---|---|
-| M0 | Fork, build baseline, CI, license checks | done locally; macOS CI build and clippy verified, full unit-test pass with retries pending |
-| M1 | Rename and rebrand | merged; formal trademark search and manual visual sign-off pending, see [compliance](docs/fork/compliance.md) |
-| M2 | Disconnect the closed-source backend: no sign-in, no requests to Warp's servers | merged (partially verified); manual packet capture and offline walkthrough pending |
-| M3 | Drive the native agent panel with a locally installed OpenCode over ACP | implemented (partially verified): checked live on macOS against OpenCode 2.4.2; some paths are covered by unit tests only |
-| M4 | A harness of its own: Sublight runs the agent loop itself against a model endpoint you configure (your own API key or a local endpoint), with commands, file edits and approvals handled by the client's native tools — design in [native-harness.md](docs/fork/native-harness.md) | planned; design draft from reading the code, a few of its assumptions checked with unit tests, nothing built yet |
-| M5 | First release (macOS), with documentation for local models | planned |
+| M0 | Fork, build baseline, CI | Done locally, CI partially verified |
+| M1 | New name and artwork | Merged, partially verified. The formal trademark search is open. |
+| M2 | No sign-in and no requests to upstream's servers | Merged, partially verified. A system-level packet capture is open. |
+| M3 | **External agent** engine | Merged, partially verified with OpenCode 2.4.2 |
+| M4 | **Model endpoint** engine | Merged, partially verified with a mock endpoint and one hosted endpoint |
+| M5 | First macOS release | In preparation |
 
-The goal is an AI-native terminal that does not depend on a vendor backend to drive its agent, not a terminal cut off from the network. Upstream runs the agent loop on its servers; Sublight runs it locally, either by driving the agent CLI installed on your machine (available now) or with a harness of its own (planned, M4). Which model answers, local or hosted, is up to you: the endpoint you configure, or your agent's configuration.
+So far, all hands-on checks used debug builds.
 
-Sublight opens directly into a local terminal with offline mode enabled by default. "Offline" here means no connection to upstream's servers: sign-in, telemetry, cloud sync, cloud AI, and server-backed CLI subcommands and `sublight://` URI routes are disabled. Pre-release system-level packet capture and full manual offline checks are still pending — see [docs/fork/progress.md](docs/fork/progress.md).
+## Install
 
-The Agent panel works without an account: a prompt typed there is answered by the OpenCode you installed yourself, started as `opencode acp` on your machine. Sublight does not read, store or forward OpenCode or model-provider credentials; sign in by running `opencode auth login` in a terminal.
+The first release is in preparation. Until it is published, [build Sublight from source](#build-from-source).
 
-## Building from source (macOS)
+The release has these limits:
 
-Requirements: Xcode with the Metal Toolchain, Rust (pinned by `rust-toolchain.toml`), `git-lfs`, `protobuf`.
+- It runs on Apple Silicon Macs only.
+- It is ad-hoc signed and not notarized by Apple, so macOS does not open it like a notarized app.
+- It is published only on this repository's [GitHub releases page](https://github.com/YanAndFish/sublight/releases).
+
+To install Sublight:
+
+1. Download the disk image (`.dmg`) from the [releases page](https://github.com/YanAndFish/sublight/releases).
+2. Open the disk image and drag **Sublight** to **Applications**.
+3. **TODO(first-open):** what macOS shows on the first open, and where to click.
+
+Sublight does not download or install updates. To update, download the newer release and replace the app.
+
+## Set up a model
+
+1. Open **Settings** (`Cmd+,`) and go to **Agents > Models**.
+2. Click **Add endpoint**.
+3. Enter a name, the base URL, your API key, and at least one model name. A server on this computer or a private network may use `http` and no key.
+4. Click **Add endpoint** in the form.
+5. Click **File > New Agent Tab** and send a prompt.
+
+[Connect a model to the Agent panel](docs/fork/guide/models.md) explains every field and has examples for a hosted API, Ollama, and LM Studio.
+
+Sublight stores the API key in the macOS keychain and sends it only to the endpoint that you saved it for. Your prompts, the files the agent reads, and the output of commands in the conversation also go to that endpoint.
+
+Confirm with your provider that your plan allows its API key to be used in a third-party client. Sublight cannot check this for you.
+
+## Use OpenCode instead (optional)
+
+> [!WARNING]
+> With OpenCode 2.4.2, an action that you reject can still run later. OpenCode can leave the session open after a rejection. When its background service starts, for example with the OpenCode desktop app, the service can continue the session and run the action without asking. Sublight cannot prevent this. Issues [#16](https://github.com/YanAndFish/sublight/issues/16) and [#20](https://github.com/YanAndFish/sublight/issues/20) have the analysis, in Chinese.
+
+1. [Install OpenCode](https://opencode.ai/docs/).
+2. Sign in to a provider from a terminal:
+
+	```bash
+	opencode auth login
+	```
+
+3. In Sublight, open **Settings > Agents > Models** and set **Agent engine** to **External agent**.
+4. Click **File > New Agent Tab** and send a prompt.
+
+Sublight never reads, stores, or forwards OpenCode's credentials.
+
+## Build from source
+
+You need Xcode, [Rust through rustup](https://rustup.rs/), and [Homebrew](https://brew.sh/). `rust-toolchain.toml` sets the Rust version. A first debug build needs about 20 to 40 GB of disk space.
 
 ```bash
 brew install git-lfs protobuf
+git clone https://github.com/YanAndFish/sublight.git
+cd sublight
 git lfs install --local && git lfs pull
 xcodebuild -downloadComponent MetalToolchain
 cargo run --bin sublight
 ```
 
-A first debug build needs roughly 20–40 GB of disk space under `target/`.
+> [!WARNING]
+> `cargo run` makes a debug build, which writes each character that you type to `~/Library/Logs/sublight.log`. Paste API keys and passwords instead of typing them.
 
-More details, including how the fork tracks upstream, are in [docs/fork/README.md](docs/fork/README.md).
+The [maintenance guide](docs/fork/README.md), in Chinese, covers CI and how the fork follows upstream.
 
 ## How Sublight differs from upstream
 
-**Implemented (M1–M3):**
+- **The agent.** Upstream runs the agent loop on its servers. Sublight runs it on your Mac, or lets OpenCode run it there.
+- **No hosted services.** Sign-in, telemetry, crash reporting, cloud sync, Drive, teams, billing, and cloud agents are turned off, together with their settings pages, command-line subcommands, and links.
+- **Identity.** Sublight has its own name, icon, bundle ID (`io.github.yanandfish.Sublight`), URL scheme (`sublight://`), and configuration directory (`~/.sublight`). It sets `TERM_PROGRAM=Sublight`.
+- **Secret redaction is on by default**, because command output can go to your model endpoint.
 
-- New name, bundle ID (`io.github.yanandfish.Sublight`), URL scheme (`sublight://`), config directory (`~/.sublight`), log file (`sublight.log`), and `TERM_PROGRAM=Sublight`.
-- Original icon and logo artwork.
-- Offline-by-default runtime: opens directly into the terminal with no account, telemetry, cloud sync, or requests to upstream servers; server-backed UI entries, CLI subcommands, and `sublight://` URI routes are removed or gated; third-party MCP/LSP requests identify as Sublight without `X-Warp-*` headers.
-
-- Native agent panel driven by a locally installed OpenCode over ACP: file reads, edits and commands render as native blocks; turns can be stopped and followed up; permission requests are answered inline; a conversation continues its agent session after a restart; the model chip lists the models the agent offers; MCP servers from MCP config files are handed to the agent. Limits and unverified paths are listed in [docs/fork/progress.md](docs/fork/progress.md).
-
-**Planned (M4–M5):**
-
-- Host tools: today the agent runs commands in its own hidden shell. M4 hands it a tool that runs them in the terminal pane the conversation is attached to, where you see them, approve them and can take over, and which also works when the pane is connected over SSH.
-- Signed macOS releases, with documentation for using local models through the agent's provider configuration.
-
-**Later:** a harness of Sublight's own, using the same host tools without an external agent.
-
-Internal identifiers (crate names such as `warp_core`, `WARP_*` environment variables) keep their upstream names to make merging upstream changes cheap.
+Crate names such as `warp_core` and environment variables such as `WARP_*` keep their upstream names. This keeps merges from upstream small.
 
 ## License
 
@@ -69,4 +135,4 @@ Sublight is licensed under the [GNU AGPL v3](LICENSE-AGPL), like the upstream cl
 Copyright (C) 2020-2026 Denver Technologies, Inc.
 Copyright (C) 2026 Sublight contributors
 
-Source code: https://github.com/YanAndFish/sublight
+Source code: https://github.com/YanAndFish/sublight. Report problems in [GitHub issues](https://github.com/YanAndFish/sublight/issues).
