@@ -2,7 +2,7 @@
 
 `script/sublight/release` 把 `origin/main` 上的一个提交做成签好名的 DMG，附一份清单。只出 Apple Silicon（arm64）版，用 ad-hoc 签名，不公证。
 
-脚本现在只有 `build` 这一步。检查（`check`）、验收记录（`accept`）和上传草稿（`draft`）还没有实现，下文的状态图和规则表包含它们，表里标了哪些约束已经生效。
+脚本现在有 `build` 和 `check` 两步。验收记录（`accept`）和上传草稿（`draft`）还没有实现，下文的状态图和规则表包含它们，表里标了哪些约束已经生效。
 
 ## 准备
 
@@ -35,12 +35,17 @@
 
 脚本依次做六件事，任何一步失败就停下：
 
-1. 预检。下面五种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具。
+1. 预检。下面六种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具；设了 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，或者用户目录、检出的路径里有空格（下面改写路径的参数会失效）。
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
-3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
-4. 用 `script/sublight/Entitlements.plist` 签名，再校验签名。
+3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`，在应用里各加 `.txt` 后缀。没有后缀的文件，macOS 按权限位决定用什么打开；在不存权限位的宗卷上（例如 exFAT）每个文件都算可执行，点开会进终端被当成脚本执行。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。两个只对上游云端有用的随包技能（`factory-files`、`oz-platform`）不放进应用，它们的说明让代理去调用上游的主机；应用靠列目录找随包技能，不在目录里的就不会提供给任何代理。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
+4. 用 `strip -S` 去掉每个 Mach-O 文件里的调试符号，用 `script/sublight/Entitlements.plist` 签名，再校验签名。
 5. 打 DMG。背景的一倍图和二倍图先合成一个多分辨率 TIFF，Retina 屏上不发虚。宗卷图标用应用图标，压缩格式是 `ULMO`。
 6. 写清单。
+
+发布的二进制里不能有构建机的路径，因为用户目录的路径里有构建者的用户名。这些路径有两个来源，各用一种办法去掉：
+
+- 依赖库的 panic 信息带着源码路径。编译时用 `--remap-path-prefix` 把用户目录改写成 `/build/home`，把检出改写成 `/build/source`。
+- 链接器在调试符号里记下每个目标文件和源码目录的路径，包括 Objective-C 文件所在的检出目录。上面的参数改不到它们，所以第 4 步把调试符号整个去掉。
 
 产物在 `target/sublight-release/<版本号>/`：
 
@@ -52,11 +57,83 @@
 
 清单最后才写。目录里没有 `manifest.json`，就说明这次构建没有做完，里面的 DMG 不能用。预检通过后，脚本会先删掉同一版本号的旧目录，所以重新构建失败时旧包也不在了。
 
-修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导和预检的拒绝路径，不构建应用。
+修改脚本后运行 `./script/sublight/release --self-test`。它用临时仓库检查版本号的推导，`build` 和 `check` 的拒绝路径，以及中断后的清理，不构建应用。去调试符号和签名的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们。
+
+## 检查
+
+```bash
+./script/sublight/release check
+```
+
+在构建用的那个检出里运行，`HEAD` 要停在构建时的提交上。构建时加过 `--respin`，这里也加同样的参数。先装好 `cargo-deny`，并确认本地有 `upstream-mirror` 分支。
+
+脚本先核对检出和清单。下面三种情况都拒绝检查：工作区不干净，标准和 `build` 的预检相同；`HEAD` 不是清单里的提交；DMG 的 SHA-256 和清单对不上。检查用的白名单和 `NOTICE` 都读自工作区，所以没提交的改动不能换来一次通过。
+
+核对之后，脚本先删掉清单里上一次通过的记录，再把 DMG 复制一份，检查这份副本。副本的 SHA-256 要和清单一致。这样在检查途中换掉包里的 DMG，换上去的文件也不会被当成检查过的。副本放在包目录的 `checking-…` 里，检查结束后删除。
+
+然后它运行这些检查，一项失败不影响后面的项：
+
+| 检查 | 通过的条件 |
+|---|---|
+| `signature` | 主程序是 Mach-O 文件。整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
+| `version` | 清单和 Info.plist 的 `WarpVersion` 相同，二进制 `--version` 正好输出 `Sublight <版本号>`，退出状态是 0，`CFBundleShortVersionString` 是版本号的纯数字形式 |
+| `network strings` | 应用的所有文件里都没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。主机名不分大小写。白名单里的文字除外 |
+| `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
+| `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。Info.plist 没有例外。schema 由设置的定义生成，`check_branding` 在这些源文件里放行的同一段文字在 schema 里也放行，标了 `hidden` 的除外。源文件的清单是 `check_release` 里的 `GENERATED_FROM` |
+| `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
+| `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |
+| 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
+| `NOTICE` 的上游基线 | 等于 `git merge-base HEAD upstream-mirror` |
+
+前七项由 `./script/sublight/check_release <dmg>` 完成，后两项由 `release check` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。DMG 的根目录里只能有一个应用，就是 `Sublight.app`，而且不能是符号链接。
+
+被检查的必须是 macOS 实际采用的那一份，所以下面这些情况也算失败：
+
+- `CFBundleExecutable` 指到 `Contents/MacOS` 之外，或者那里的文件是符号链接。
+- Info.plist 里有带平台后缀的键，例如 `CFBundleExecutable-macos`。macOS 用它代替不带后缀的键。
+- 应用里有 `Info-macos.plist`、`InfoPlist.strings` 或 `InfoPlist.loctable`。macOS 用它们代替整个 Info.plist，或者代替里面的名称。
+- Info.plist 或 `settings_schema.json` 里有重复的键。解析器只留最后一个，前面的就没有检查到。
+
+`version` 和 `egress` 会运行包里的应用。每次都给它一个空的临时 `HOME`，运行完删除，所以它读不到你在 `HOME` 下的会话数据库（命令历史和对话）。有两处不靠 `HOME` 定位，是否也隔开了没有验证过：应用的偏好设置（`NSUserDefaults`）；上游的 App Group 目录，它可写时数据库会放在那里，条件见 `warp_core::paths::app_group_container_path`。`egress` 失败后想看应用的日志，就单独运行 `check_egress`，它失败时会保留日志。
+
+检查中途可以按 Ctrl-C、用 `kill` 结束脚本，或者关掉终端窗口。脚本会先停掉它启动的应用，再卸载 DMG，然后退出，最多需要几秒。`kill -9` 不留清理的机会，之后要手动推出映像。
+
+全部通过后，脚本再确认一次工作区干净，`HEAD`、清单和包里的 DMG 都没有变，然后在清单里写入 `checks`，内容是 DMG 的 SHA-256 和通过的时间。有一项失败就不写，以状态码 1 退出。上一次的记录已经在开始时删掉了，所以清单里有 `checks`，就说明对这个 DMG 的最近一次检查全部通过，没有跳过的项。
+
+- **网络字符串有命中时**，先查清它在代码的什么地方，应用会不会向它发请求、会不会在浏览器里打开它。走得到的，在代码里关掉，不写进白名单。确认走不到，或者只是一段文字的，写进 `script/sublight/release_strings_allowlist.txt`，注明理由。改动合入 `main` 后 `HEAD` 变了，要重新构建再检查。所以先用 `check_release` 把一个包的命中全部处理完，再做最后一次构建。
+- **不想启动应用时**，加 `--skip-egress`。这一项会显示为 `SKIP`，其余检查照常运行，但清单里不会记下通过，之前的通过记录也会删掉，状态码是 1。
+
+### 网络字符串的白名单
+
+白名单按整段文字记，不按主机名记。一条是文件里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。大小写要一致。
+
+放行的文字还要单独成段。它的前后只能是空白、控制字符、非 ASCII 字符、引号、括号或逗号，后面还可以是句末的标点。在 Mach-O 文件里，字母和数字也可以，因为 rustc 把字面量首尾相接地存放，紧挨着的字母可能属于另一个字面量。接了别的字符，就当作更长的地址，让检查失败。例如：
+
+- 同一个主机上的另一个路径，多出来的查询参数、端口、`%2F` 或 `.json`，以及 `warp.dev.example.com`。
+- 只放行了域名或邮件地址时，含有它的 URL、子域名、`mailto:` 链接和别的邮箱，例如 `https://support@warp.dev`、`billing-support@warp.dev`。
+- 转义过的 URL，例如 `https%3A%2F%2Fwarp.dev`、`https:\/\/warp.dev`。
+- 写在 `host` 后面的域名，例如 `Host: warp.dev`。
+
+以协议开头的文字（例如 `https://…`、`mailto:…`）本身就是完整的地址，前面是什么都可以。
+
+下面这些查不出来：
+
+- 在 Mach-O 文件里，放行的文字前后直接接了字母或数字。例如放行了 `support@warp.dev`，`salessupport@warp.dev` 就能通过；同样能通过的还有 `https://www.warp.dev/privacyv2`、`…/v1/token?key=abc` 和 `mywarp.dev`。
+- 放行的文字单独成段，但用在了别的地方。例如代码里又多了一处使用，或者 `server: warp.dev` 这样的配置。检查不核对次数，因为同一个常量在二进制里有几份由编译器决定：`PRIVACY_POLICY_URL` 在源码里只有一处定义，在 2026-12-25 的包里有 3 份。
+- 运行时才拼出来的地址，例如 `https://` 和域名分成两个字面量，或者由参数填进去的部分。
+- 编码过的文字：UTF-16、压缩、Base64，或者把主机名里的点写成 `%2E`。
+- `UPSTREAM_HOST` 没有列出的上游主机。
+- DMG 里 `Sublight.app` 以外的文件。
+
+源码里新写的 `warp.dev` 字面量另有 `check_branding` 按文件拦，运行时真正发出的连接由 `egress` 观察，但它只看启动后的 60 秒。
+
+反过来也会误报：相邻的字面量正好以 `/`、`-` 之类的字符开头或结尾时，看上去像更长的地址。命中里会列出前后的文字。核对源码确认是两个字面量之后，把连在一起的那段文字另记一条。
+
+修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口、挂载 DMG 和中断的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。两个脚本共用的部分在 `release_common.py`，改了它就两个都跑。
 
 ### 参考数字
 
-2026-12-26 在一台 8 核的 Apple Silicon Mac 上，对提交 `7adef87bc` 量到的：
+2026-12-26 在一台 8 核的 Apple Silicon Mac 上，对提交 `7adef87bc` 量到的。这个包没有去掉调试符号；在它的副本上运行 `strip -S` 并重新签名后，可执行文件是 400,113,920 字节：
 
 | 项目 | 数值 |
 |---|---|
@@ -87,7 +164,7 @@
 
 ## 状态图和规则
 
-一次发布有六个状态。现在的脚本只实现了通向 "Package built" 的 `release build`。
+一次发布有六个状态。现在的脚本实现了通向 "Package built" 的 `release build` 和通向 "Package checked" 的 `release check`。
 
 ```mermaid
 stateDiagram-v2
@@ -101,20 +178,20 @@ stateDiagram-v2
   s0 --> s1: release build
   s1 --> s2: release check passes
   s2 --> s3: acceptance run passes
-  s2 --> s1: release build
+  s2 --> s1: release build, or a later check fails
   s3 --> s1: release build
   s3 --> s4: release draft
   s4 --> s1: release build
   s4 --> s5: you publish the draft
 ```
 
-检查或验收失败时状态不变。把修复合入 `main`，再从 `release build` 开始。
+在 "Package built" 时检查失败，或者验收失败，状态不变。已经通过的包再检查一次却失败，或者跳过了某一项，就回到 "Package built"。把修复合入 `main`，再从 `release build` 开始。
 
 | 规则 | 保证它的约束 | 现状 |
 |---|---|---|
 | 源码包和应用出自同一个提交 | `release draft` 用清单里记的提交生成源码包，不用当时的 `main` | 清单已记提交，`draft` 未实现 |
 | 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签 | 未实现 |
-| 发布检查跑在发出去的那个包上 | 检查结果按 DMG 的 SHA-256 记进清单，重新构建后旧记录对不上 | 清单已记 SHA-256，`check` 未实现 |
+| 发布检查跑在发出去的那个包上 | 检查跑在 DMG 的副本上，结果按它的 SHA-256 记进清单。重新构建会换掉清单，重新检查会先删掉旧记录 | 已实现。`draft` 起草前还要核对这条记录和 DMG 的 SHA-256 |
 | 验收场景跑在发出去的那个包上 | 验收记录也按 DMG 的 SHA-256 记 | 清单已记 SHA-256，`accept` 未实现 |
 | 发出去的应用签名完整 | 构建、改 plist、放许可证文件、签名、打 DMG 在一次 `release build` 里完成，签名之后不再写入应用 | 已实现 |
 | 草稿里永远是当前的包 | `release build` 先删掉脚本留下的旧草稿 | 未实现，随 `draft` 一起加 |

@@ -1,0 +1,903 @@
+#!/usr/bin/env python3
+"""Check a Sublight disk image before it is released.
+
+Mounts the image read-only, runs every check in CHECKS on the app inside, and prints one result line
+for each:
+
+  ok    the check passed
+  FAIL  the check failed, for the reasons listed below the line
+  SKIP  the check did not run, so nothing is known
+
+The exit status is 1 if a check failed. A skipped check does not change it.
+
+The egress check launches the app, and the version check runs its binary with --version, which opens
+no window. Both give it an empty HOME, which is deleted afterwards.
+
+Usage:
+  ./script/sublight/check_release [--version <v>] [--skip-egress] <dmg>
+  ./script/sublight/check_release --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import functools
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from unittest import mock
+
+from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
+                            ignore_stop_signals, is_mach_o, name_in_app, reset_stop_signals,
+                            stop_signals_held)
+
+REPO_ROOT = Path(
+    subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+)
+STRINGS_ALLOWLIST = REPO_ROOT / "script/sublight/release_strings_allowlist.txt"
+COPIED_LICENSES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
+EGRESS_SECONDS = 60
+
+# The tags that script/update_plist converts to a digits-only version.
+RELEASE_TAG = re.compile(r"v(\d+)\.(\d{4})\.(\d{2})\.(\d{2})\.(\d{2})\.(\d{2})\.[a-z]+_(\d{2})")
+
+# Compliance rule C4. The pattern runs on text in lower case. rustc stores string literals back to
+# back in an order that changes with every build, so a match needs no boundary.
+UPSTREAM_HOST = re.compile(
+    rb"warp\.dev"
+    rb"|firebase[a-z0-9-]*\.(?:com|app|google\.com|googleapis\.com)"
+    rb"|(?:securetoken|identitytoolkit|firestore|fcm)\.googleapis\.com"
+    rb"|(?<=\.)web\.app"
+    rb"|rudder(?:stack|labs)\.com"
+    rb"|sentry\.io"
+)
+FIREBASE_KEY = re.compile(rb"AIza[0-9A-Za-z_-]{35}")
+SUBDOMAINS = re.compile(rb"(?:[a-z0-9-]+\.)*\Z", re.IGNORECASE)
+MAX_HOSTNAME = 253
+
+
+def longer_address(also_a_break):
+    """Two patterns that show that an accepted text is part of a longer address: one for what is
+    right before the text, one for what is right after it. An address ends at white space, control
+    characters, characters that are not ASCII, quotes, brackets, commas, the punctuation at the end
+    of a sentence, and `also_a_break`."""
+    blank = rb"\x00-\x20\x7f-\xff\"'`"
+    before = re.compile(
+        rb"[^(\[{<," + blank + also_a_break + rb"]\Z"
+        # The end of an encoded character, such as %2F or \u002f, and a header or field for a host.
+        rb"|(?:%|\\x|\\u00)[0-9a-f]{2}\Z"
+        rb"|host[\"']?\s*[:=]\s*[\"']?\Z", re.IGNORECASE)
+    after = re.compile(rb"[^)\]}>.,:;!" + blank + also_a_break + rb"]|[.,:;!][^)\]}>" + blank + rb"]")
+    return before, after
+
+
+# In a Mach-O file, a letter or digit next to a text can belong to another string literal.
+LONGER_IN_MACH_O, LONGER_IN_TEXT = longer_address(rb"A-Za-z0-9"), longer_address(rb"")
+# With a scheme, a text is a whole address up to its end, whatever is before it.
+SCHEME = re.compile(rb"[a-z]+:")
+
+INFO_PLIST = "Contents/Info.plist"
+SETTINGS_SCHEMA = "Contents/Resources/settings_schema.json"
+# The source files whose texts go into each generated file. A name that check_branding accepts in one
+# of them is accepted in that generated file and nowhere else.
+GENERATED_FROM = {
+    INFO_PLIST: (),
+    SETTINGS_SCHEMA: (
+        "app/src/settings/*",
+        "app/src/terminal/warpify/settings.rs",
+        "crates/secret_redaction/src/lib.rs",
+    ),
+}
+# macOS reads these files before Info.plist, for all of it or for the names that it shows.
+INFO_PLIST_RIVAL = re.compile(r"info[-~].*\.plist|infoplist\..*", re.IGNORECASE)
+SETTINGS_PATH = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
+
+
+class UniqueKeys(dict):
+    """Of two equal keys the parsers keep the last, which would hide the first from the checks."""
+
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError(f"the key {key!r} is there twice")
+        super().__setitem__(key, value)
+
+    @classmethod
+    def of(cls, pairs):
+        result = cls()
+        for key, value in pairs:
+            result[key] = value
+        return result
+
+
+@dataclass(frozen=True)
+class Package:
+    app: Path
+    version: str | None = None
+
+    def info(self):
+        """The content of Info.plist, if macOS has no other values for this app."""
+        info = plistlib.loads((self.app / INFO_PLIST).read_bytes(), dict_type=UniqueKeys)
+        # On a Mac, CFBundleExecutable-macos replaces CFBundleExecutable.
+        rivals = [key for key in info if re.search("[-~]", key)]
+        rivals += [path.name for path in self.app.rglob("*") if INFO_PLIST_RIVAL.fullmatch(path.name)]
+        if rivals:
+            raise ValueError(f"macOS would use {', '.join(rivals)} instead of values in Info.plist")
+        return info
+
+    def executable(self):
+        folder = self.app / "Contents/MacOS"
+        path = folder / self.info()["CFBundleExecutable"]
+        if path.resolve(strict=True) != self.app.resolve() / "Contents/MacOS" / path.name:
+            raise ValueError(f"CFBundleExecutable leads to {path.resolve()}, not to a file in {folder}")
+        return path
+
+    def mach_o_files(self):
+        return filter(is_mach_o, files_in(self.app))
+
+
+def codesign(*args):
+    return subprocess.run(["codesign", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True)
+
+
+def check_signature(package):
+    problems = []
+    if not is_mach_o(package.executable()):
+        problems.append("the main executable is not a Mach-O file")
+    whole = codesign("--verify", "--deep", "--strict", "--verbose", package.app)
+    if whole.returncode != 0:
+        problems.append(whole.stdout.strip())
+    for path in package.mach_o_files():
+        name = path.relative_to(package.app)
+        signature = codesign("--display", "--verbose", path)
+        # On arm64 the linker signs everything it writes, so a file that the release signing missed
+        # still has a valid signature.
+        if signature.returncode != 0 or "linker-signed" in signature.stdout:
+            problems.append(f"{name} was not signed for the release")
+        elif codesign("--verify", "--strict", "--ignore-resources", path).returncode != 0:
+            problems.append(f"{name} has an invalid signature")
+    return problems
+
+
+@contextlib.contextmanager
+def throwaway_home():
+    """An environment to run the packaged app in. Its database with the user's command history and
+    conversations is under HOME. macOS frameworks look at CFFIXED_USER_HOME instead."""
+    with tempfile.TemporaryDirectory(prefix="sublight-home-") as home:
+        yield {**os.environ, "HOME": home, "CFFIXED_USER_HOME": home}
+
+
+def check_version(package):
+    info = package.info()
+    stamped = info.get("WarpVersion")
+    expected = package.version or stamped
+    if not expected:
+        return ["Info.plist has no WarpVersion"]
+    problems = []
+    if stamped != expected:
+        problems.append(f"WarpVersion in Info.plist is {stamped}, expected {expected}")
+    with throwaway_home() as env:
+        reported = subprocess.run([package.executable(), "--version"], env=env, text=True, timeout=60,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if reported.returncode != 0 or reported.stdout != f"{PRODUCT_NAME} {expected}\n":
+        problems.append(f"the binary reports {reported.stdout!r} with exit status "
+                        f"{reported.returncode}, expected '{PRODUCT_NAME} {expected}'")
+    tag = RELEASE_TAG.fullmatch(expected)
+    short = info.get("CFBundleShortVersionString")
+    if tag is None:
+        problems.append(f"{expected} is not a tag that script/update_plist converts")
+    elif short != ".".join(tag.groups()):
+        problems.append(f"CFBundleShortVersionString is {short}, expected {'.'.join(tag.groups())}")
+    return problems
+
+
+def upstream_endpoints(data):
+    yield from FIREBASE_KEY.finditer(data)
+    # Ignoring case in the pattern instead takes three times as long.
+    yield from UPSTREAM_HOST.finditer(data.lower())
+
+
+def accepted_texts():
+    texts = []
+    lines = STRINGS_ALLOWLIST.read_text(encoding="utf-8").splitlines()
+    for number, line in enumerate(lines, start=1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        entry, _, reason = line.partition("  # ")
+        text = entry.strip().encode()
+        if not reason.strip():
+            raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} has no reason")
+        if not any(upstream_endpoints(text)):
+            raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} names no upstream endpoint")
+        texts.append(text)
+    return texts
+
+
+def covers(text, data, start, end, longer):
+    """Whether `text` is in `data` around start:end and is not part of a longer address there."""
+    before, after = longer
+    at = data.find(text, max(0, end - len(text)), start + len(text))
+    if at == -1 or after.match(data, at + len(text)):
+        return False
+    return bool(SCHEME.match(text)) or not before.search(data, max(0, at - 16), at)
+
+
+def check_network_strings(package):
+    accepted = accepted_texts()
+    found = {}
+    for path in files_in(package.app):
+        data = path.read_bytes()
+        longer = LONGER_IN_MACH_O if is_mach_o(path) else LONGER_IN_TEXT
+        for match in upstream_endpoints(data):
+            start, end = match.span()
+            if any(covers(text, data, start, end, longer) for text in accepted):
+                continue
+            start = SUBDOMAINS.search(data, max(0, start - MAX_HOSTNAME), start).start()
+            context = re.sub(rb"[^ -~]+", b" ", data[max(0, start - 40):end + 40]).decode()
+            found.setdefault(data[start:end].decode(), []).append(
+                f"{path.relative_to(package.app)}: {context}")
+    return ["\n  ".join([f"{endpoint} ({len(places)}x)", *dict.fromkeys(places)])
+            for endpoint, places in sorted(found.items())]
+
+
+@functools.cache
+def load_check_branding():
+    name = "check_branding"
+    loader = importlib.machinery.SourceFileLoader(name, str(REPO_ROOT / "script/sublight" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    # The dataclass decorator looks its module up here.
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def strings_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        yield from strings_in([*value.keys(), *value.values()])
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings_in(item)
+
+
+def accepted_in_source(branding):
+    """For each generated file, the upstream names that check_branding accepts in its sources."""
+    # Offline mode hides the code that has a "hidden" name. It does not hide a generated file.
+    allowlist = [entry for entry in branding.load_allowlist() if not entry[2].startswith("hidden")]
+    accepted = {generated: set() for generated in GENERATED_FROM}
+    for hit in branding.scan():
+        for generated, sources in GENERATED_FROM.items():
+            if branding.matches_any(hit.path, sources) and branding.is_allowed(hit, allowlist):
+                accepted[generated].add(hit.text)
+                # The schema has a settings path such as warpify.ssh.enabled as nested keys.
+                if SETTINGS_PATH.fullmatch(hit.text):
+                    accepted[generated].update(hit.text.split("."))
+    return accepted
+
+
+def check_generated_files(package):
+    branding = load_check_branding()
+    contents = {
+        INFO_PLIST: package.info(),
+        SETTINGS_SCHEMA: json.loads((package.app / SETTINGS_SCHEMA).read_text(encoding="utf-8"),
+                                    object_pairs_hook=UniqueKeys.of),
+    }
+    hits = [hit for generated, content in contents.items()
+            for hit in branding.scan_text(generated, "\n".join(strings_in(content)))]
+    # The scan of the source takes about 20 seconds.
+    accepted = accepted_in_source(branding) if hits else {}
+    return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits
+            if hit.text not in accepted[hit.path]]
+
+
+# A compiler or package manager directory under someone's home directory. It gives away a build on
+# another computer, whose directories are not known here. Completions and help texts name home
+# directories as examples, so other paths under one prove nothing.
+FOREIGN_BUILD_PATH = rb"/(?:Users|home)/[^/\x00-\x20]+/\.(?:cargo|rustup)/"
+
+
+def check_build_paths(package):
+    here = b"|".join(re.escape(os.fsencode(path)) for path in (Path.home(), REPO_ROOT))
+    build_path = re.compile(FOREIGN_BUILD_PATH + rb"|(?:" + here + rb")(?![\w.-])")
+    problems = []
+    for path in files_in(package.app):
+        places = build_path.findall(path.read_bytes())
+        if places:
+            problems.append(f"{path.relative_to(package.app)} names a directory of the build "
+                            f"machine {len(places)} times, first as {os.fsdecode(places[0])}")
+    return problems
+
+
+def check_licenses(package):
+    problems = []
+    resources = package.app / "Contents/Resources"
+    for name, source in (("THIRD_PARTY_LICENSES.txt", None),
+                         *((name_in_app(name), REPO_ROOT / name) for name in COPIED_LICENSES)):
+        path = resources / name
+        if not path.is_file() or path.stat().st_size == 0:
+            problems.append(f"{name} is missing or empty")
+        elif source and path.read_bytes() != source.read_bytes():
+            problems.append(f"{name} differs from {source.name} in the repository")
+    return problems
+
+
+def check_egress(package):
+    with throwaway_home() as env:
+        status = exit_status(["./script/sublight/check_egress", "--duration", str(EGRESS_SECONDS),
+                              "--home", env["HOME"], package.executable()], cwd=REPO_ROOT)
+    return [f"check_egress exited with status {status}, see its output above. The HOME that it names "
+            "is deleted. To keep the app's logs, run check_egress by itself"] if status else []
+
+
+# Each check takes a Package and returns its problems.
+CHECKS = (
+    ("signature", check_signature),
+    ("version", check_version),
+    ("network strings", check_network_strings),
+    ("build paths", check_build_paths),
+    ("generated files", check_generated_files),
+    ("licenses", check_licenses),
+    ("egress", check_egress),
+)
+
+
+def problems_from(check, package):
+    # A check that a malformed package breaks has failed, and the checks after it still run.
+    try:
+        return check(package)
+    except Exception as error:
+        return [f"{type(error).__name__}: {error}"]
+
+
+def run_checks(package, skipped):
+    passed = True
+    for name, check in CHECKS:
+        if name in skipped:
+            print(f"SKIP {name}", flush=True)
+            continue
+        problems = problems_from(check, package)
+        passed = passed and not problems
+        print(f"{'FAIL' if problems else 'ok  '} {name}", flush=True)
+        for problem in problems:
+            print("       " + problem.replace("\n", "\n       "), flush=True)
+    return passed
+
+
+@contextlib.contextmanager
+def mounted(dmg):
+    with tempfile.TemporaryDirectory() as tmp:
+        volume = Path(tmp, "volume")
+        volume.mkdir()
+        try:
+            # The image can still get mounted after `hdiutil attach` is killed.
+            with stop_signals_held():
+                subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+                                "-mountpoint", volume, dmg], check=True, stdout=subprocess.DEVNULL)
+            yield volume
+            # A signal must not stop the detach.
+            ignore_stop_signals()
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", volume])
+
+
+def self_test():
+    """Proves that each check passes on a good sample and fails on bad ones."""
+    reset_stop_signals()
+    version = "v0.2026.12.25.17.04.sublight_00"
+    mach_o = bytes.fromhex("cffaedfe")
+    plist, schema = INFO_PLIST, SETTINGS_SCHEMA
+    binary, resources = "Contents/MacOS/sublight", "Contents/Resources"
+    failures = 0
+
+    def info(**changes):
+        """The good Info.plist with `changes`. A key set to None is left out."""
+        values = {
+            "CFBundleExecutable": "sublight",
+            "CFBundleIdentifier": "io.github.yanandfish.SelfTest",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "0.2026.12.25.17.04.00",
+            "NSCameraUsageDescription": "A program in Sublight wants to use the camera.",
+            "WarpVersion": version,
+            **changes,
+        }
+        return plistlib.dumps({key: value for key, value in values.items() if value is not None})
+
+    def reports(text, status=0):
+        return f"#!/bin/sh\necho '{text}'\nexit {status}\n".encode()
+
+    def expect(name, got, expected):
+        nonlocal failures
+        failures += got != expected
+        print(f"{'ok  ' if got == expected else 'FAIL'} {name}"
+              + ("" if got == expected else f": got {got!r}, expected {expected!r}"), flush=True)
+
+    def expect_problems(name, check, package, *expected):
+        problems = problems_from(check, package)
+        matches = len(problems) == len(expected) and all(map(str.__contains__, problems, expected))
+        expect(name, expected if matches else problems, expected)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def sample(files):
+            """A good app with `files` changed. A file set to None is left out."""
+            app = Path(tempfile.mkdtemp(dir=tmp), "Sublight.app")
+            good = {
+                plist: info(),
+                binary: reports(f"Sublight {version}"),
+                schema: json.dumps({"description": "Settings of Sublight."}).encode(),
+                f"{resources}/THIRD_PARTY_LICENSES.txt": b"licenses\n",
+                **{f"{resources}/{name_in_app(name)}": (REPO_ROOT / name).read_bytes()
+                   for name in COPIED_LICENSES},
+            }
+            for name, content in {**good, **files}.items():
+                if content is not None:
+                    (app / name).parent.mkdir(parents=True, exist_ok=True)
+                    (app / name).write_bytes(content)
+            (app / binary).chmod(0o755)
+            return app
+
+        def allowlist(text):
+            path = Path(tempfile.mkdtemp(dir=tmp), STRINGS_ALLOWLIST.name)
+            path.write_text(text)
+            return mock.patch.dict(globals(), STRINGS_ALLOWLIST=path)
+
+        source = Path(tmp, "source")
+        (source / "app/src/settings").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", source], check=True)
+        (source / "app/src/settings/names.rs").write_text(
+            'const NAMES: [&str; 4] = ["warpify.ssh.enabled", "Warp API Key", "Warp Drive", '
+            '"Warp Pro"];')
+        (source / "app/src/window.rs").write_text('const TITLE: &str = "Warp Window";')
+        (source / "allowlist.txt").write_text(
+            "app/src/*\t^warpify\\.ssh\\.  # a persisted settings path\n"
+            "app/src/*\t^Warp (API Key|Window)$  # names a key format\n"
+            "app/src/*\t^Warp Drive$  # hidden: the panel is off\n")
+        small_source = mock.patch.multiple(load_check_branding(), REPO_ROOT=source,
+                                           ALLOWLIST_FILE=source / "allowlist.txt",
+                                           ALLOWLIST_DIR=source / "none")
+
+        def schema_with(value):
+            return {schema: json.dumps(value).encode()}
+
+        for name, files, expected in (
+            ("generated files that name only Sublight", {}, ()),
+            ("a plist value that names Warp",
+             {plist: info(NSCameraUsageDescription="A program in Warp wants to use the camera.")},
+             ("A program in Warp",)),
+            ("a settings schema that names Warp at the start of a line",
+             schema_with({"$defs": [{"description": "Theme.\nWarp only."}]}), ("Warp only.",)),
+            ("no settings schema", {schema: None}, ("settings_schema.json",)),
+            ("a settings schema that has a key twice",
+             {schema: b'{"description": "Warp Pro", "description": "Settings."}'},
+             ("'description' is there twice",)),
+            ("a name that check_branding accepts in the settings definitions",
+             schema_with({"default": "Warp API Key"}), ()),
+            ("the same name in Info.plist", {plist: info(CFBundleName="Warp API Key")},
+             ("Info.plist: [product name] Warp API Key",)),
+            ("a name that check_branding accepts in another source file",
+             schema_with({"default": "Warp Window"}), ("Warp Window",)),
+            ("a longer text with a name that check_branding accepts",
+             schema_with({"default": "Your Warp API Key"}), ("Your Warp API Key",)),
+            ("the keys of a settings path that check_branding accepts",
+             schema_with({"properties": {"warpify": {"properties": {"ssh": {}}}}}), ()),
+            ("a name that check_branding accepts because its code is hidden",
+             schema_with({"default": "Warp Drive"}), ("Warp Drive",)),
+            ("a name that check_branding rejects in the source",
+             schema_with({"default": "Warp Pro"}), ("Warp Pro",)),
+        ):
+            with small_source:
+                expect_problems(name, check_generated_files, Package(sample(files)), *expected)
+        # The small source cannot show what the real allowlists let through.
+        expect_problems(
+            "upstream's names checked against the real source and allowlists", check_generated_files,
+            Package(sample({
+                plist: info(CFBundleName="Warp", CFBundleDisplayName="WarpDev",
+                            CFBundleGetInfoString="Warp API Key"),
+                **schema_with({"title": "Oz", "description": "Warp Drive", "warpify": {},
+                               "default": "Warp API Key"}),
+            })),
+            "Info.plist: [app identity] WarpDev", "Info.plist: [product name] Warp API Key",
+            "Info.plist: [product name] Warp", "settings_schema.json: [feature name] Oz",
+            "settings_schema.json: [product name] Warp Drive")
+
+        for name, check, files, expected in (
+            ("one version everywhere", check_version, {}, ()),
+            ("a plist whose version disagrees", check_version,
+             {plist: info(CFBundleShortVersionString="0.2026.12.25.17.04.01")},
+             ("CFBundleShortVersionString",)),
+            ("a binary that reports another version", check_version,
+             {binary: reports("Sublight v0.2026.12.24.17.04.sublight_00")},
+             ("the binary reports",)),
+            ("a binary that names another product", check_version,
+             {binary: reports(f"Warp {version}")}, ("the binary reports",)),
+            ("a binary that prints its version and fails", check_version,
+             {binary: reports(f"Sublight {version}", status=101)}, ("with exit status 101",)),
+            ("another executable for macOS", check_version,
+             {plist: info(**{"CFBundleExecutable-macos": "other"}), "Contents/MacOS/other": b""},
+             ("CFBundleExecutable-macos",)),
+            ("another Info.plist for macOS", check_version, {"Contents/Info-macos.plist": info()},
+             ("Info-macos.plist",)),
+            ("a translation of the names in Info.plist", check_generated_files,
+             {f"{resources}/en.lproj/InfoPlist.strings": b'CFBundleName = "Warp";'},
+             ("InfoPlist.strings",)),
+            ("an executable outside Contents/MacOS", check_version,
+             {plist: info(CFBundleExecutable="../Resources/other"),
+              f"{resources}/other": reports(f"Sublight {version}")}, ("CFBundleExecutable leads",)),
+            ("an executable outside the app", check_version,
+             {plist: info(CFBundleExecutable="/bin/sh")}, ("CFBundleExecutable leads",)),
+            ("an Info.plist that has a key twice", check_version,
+             {plist: info().replace(b"<dict>", b"<dict><key>WarpVersion</key><string>x</string>")},
+             ("'WarpVersion' is there twice",)),
+            ("a tag that update_plist does not convert", check_version,
+             {plist: info(WarpVersion="v1.0.0"), binary: reports("Sublight v1.0.0")},
+             ("update_plist",)),
+            ("a build without a release tag", check_version, {plist: info(WarpVersion=None)},
+             ("no WarpVersion",)),
+            ("all license files", check_licenses, {}, ()),
+            ("a missing license file", check_licenses, {f"{resources}/NOTICE.txt": None},
+             ("NOTICE.txt is missing",)),
+            ("an empty license file", check_licenses,
+             {f"{resources}/THIRD_PARTY_LICENSES.txt": b""}, ("THIRD_PARTY_LICENSES.txt is",)),
+            ("a license file that differs from the repository's", check_licenses,
+             {f"{resources}/LICENSE-MIT.txt": b"other terms\n"}, ("LICENSE-MIT.txt differs",)),
+        ):
+            expect_problems(name, check, Package(sample(files)), *expected)
+        expect_problems("--version that is not the packaged version", check_version,
+                        Package(sample({}), "v0.2026.12.25.17.04.sublight_01"),
+                        "WarpVersion", "the binary reports", "CFBundleShortVersionString")
+
+        def binary_with(text):
+            return {binary: mach_o + text}
+
+        # A checkout under the home directory would not show which of the two a path was found by.
+        this_computer = mock.patch.dict(globals(), REPO_ROOT=Path("/Volumes/work/sublight"))
+        for name, files, expected in (
+            ("a binary with remapped source paths and an example path",
+             binary_with(b"/build/home/.cargo/registry/src/x/lib.rs /Users/me/project/src"), ()),
+            ("a binary with a cargo directory of another computer",
+             binary_with(b"at /Users/someone/.cargo/registry/src/x/lib.rs"),
+             ("/Users/someone/.cargo/",)),
+            ("a binary with a rustup directory of a Linux computer",
+             binary_with(b"at /home/someone/.rustup/toolchains/x/lib.rs"),
+             ("/home/someone/.rustup/",)),
+            ("a binary with another directory in the builder's home directory",
+             binary_with(b"/Users/builder/Library/Caches/x /Users/builder/src/app.m"),
+             ("2 times, first as /Users/builder",)),
+            ("a binary with the home directory of a user whose name starts with the builder's",
+             binary_with(b"/Users/builder2/project /Users/builder.old/x"), ()),
+            ("a binary with the checkout it was built in",
+             binary_with(b"/Volumes/work/sublight/crates/warpui/src/platform/mac/objc/"),
+             ("1 times, first as /Volumes/work/sublight",)),
+            ("a text file with the builder's home directory",
+             {f"{resources}/bundled/skill.md": b"cd /Users/builder/src"},
+             (f"{resources}/bundled/skill.md",)),
+        ):
+            package = Package(sample(files))
+            with this_computer, mock.patch.dict(os.environ, HOME="/Users/builder"):
+                expect_problems(name, check_build_paths, package, *expected)
+
+        page, host = "https://app.warp.dev/page  # a link\n", "https://app.warp.dev  # a link\n"
+        domain, mail = "warp.dev  # a name\n", "help@warp.dev  # an address\n"
+        web_key = b"AIza" + b"k" * 35
+        for name, entries, files, expected in (
+            ("a binary with no upstream endpoint", "", binary_with(b"https://api.github.com"), ()),
+            ("a binary with app.warp.dev twice", "",
+             binary_with(b"https://app.warp.dev/pagehttps://app.warp.devNext"),
+             ("app.warp.dev (2x)",)),
+            ("accepted texts between other literals", page + host + domain + mail,
+             binary_with(b"Prevhttps://app.warp.dev/pageNexthttps://app.warp.dev8 bytes"
+                         b"Searchedwarp.devTuiThemeask help@warp.dev."), ()),
+            ("an accepted text inside a longer literal", "<name>.firebaseio.com  # a help text\n",
+             binary_with(b"Use the database <name>.firebaseio.com (optional)"), ()),
+            ("another page on the host of an accepted URL", page,
+             binary_with(b"https://app.warp.dev/page https://app.warp.dev/api"),
+             ("app.warp.dev (1x)",)),
+            ("a path below an accepted URL", page, binary_with(b"https://app.warp.dev/page/2"),
+             ("app.warp.dev/page/2",)),
+            ("a path on an accepted host", host, binary_with(b"https://app.warp.dev/graphql"),
+             ("app.warp.dev/graphql",)),
+            ("a WebSocket URL on an accepted host", host, binary_with(b"wss://app.warp.dev"),
+             ("wss://app.warp.dev",)),
+            ("a subdomain of an accepted domain name", domain, binary_with(b"app.warp.dev"),
+             ("app.warp.dev (1x)",)),
+            ("accepted texts in prose, quotes and brackets", page + domain + mail,
+             binary_with(b"See https://app.warp.dev/page. \"warp.dev\", (help@warp.dev), "
+                         b"<help@warp.dev>: warp.dev;\n"), ()),
+            ("an allowlist entry without a reason", "https://app.warp.dev\n", {}, ("no reason",)),
+            ("an allowlist entry that names no upstream endpoint", "https://app  # a link\n", {},
+             ("no upstream endpoint",)),
+            ("a library with an upstream endpoint", "",
+             {"Contents/Frameworks/lib.dylib": mach_o + b"https://o1.ingest.sentry.io/2"},
+             ("o1.ingest.sentry.io",)),
+            ("a script with an upstream endpoint", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev"'},
+             (f"{resources}/bundled/check.py: ",)),
+            ("a script with an accepted text", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev/page"'}, ()),
+            ("a script with a longer address than the accepted one", page,
+             {f"{resources}/bundled/check.py": b'ROOT = "https://app.warp.dev/pages"'},
+             ("https://app.warp.dev/pages",)),
+            ("Firebase and RudderStack endpoints and a Firebase key", "",
+             binary_with(b"key=" + web_key + b" x.firebaseapp.com securetoken.googleapis.com "
+                         b"https://y.dataplane.rudderstack.com"),
+             (web_key.decode(), "securetoken.googleapis.com", "x.firebaseapp.com",
+              "y.dataplane.rudderstack.com")),
+        ):
+            with allowlist(entries):
+                expect_problems(name, check_network_strings, Package(sample(files)), *expected)
+        query, instance = "https://app.warp.dev/a?new=true  # a link\n", "<name>.web.app  # a name\n"
+        for entry, address in (
+            (page, "https://app.warp.dev/page?id=1"),
+            (page, "https://app.warp.dev/page#top"),
+            (page, "https://app.warp.dev/page%2F2"),
+            (page, "https://app.warp.dev/page.json"),
+            (page, "https://app.warp.dev/page-2"),
+            (query, "https://app.warp.dev/a?new=true&team=1"),
+            (host, "https://app.warp.dev:8443"),
+            (host, "https://app.warp.dev:{port}"),
+            (host, "https://app.warp.dev.example.com"),
+            (host, "https://APP.WARP.DEV"),
+            (domain, "warp.dev.example.com"),
+            (domain, "https://warp.dev"),
+            (domain, r"https:\/\/warp.dev"),
+            (domain, "https%3A%2F%2Fwarp.dev"),
+            (domain, r"https:\u002F\u002fwarp.dev"),
+            (domain, "Host: warp.dev"),
+            (domain, '"host":"warp.dev"'),
+            (domain, "new@warp.dev"),
+            (domain, "my-warp.dev"),
+            (domain, "{region}.warp.dev"),
+            (mail, "mailto:help@warp.dev"),
+            (mail, "ssh://help@warp.dev"),
+            (mail, "more-help@warp.dev"),
+            (mail, "more.help@warp.dev"),
+            (instance, "https://<name>.web.app"),
+            ("", "https://O1.Ingest.Sentry.io/2"),
+            ("", "firebaselogging-pa.googleapis.com"),
+            ("", "https://project.web.app"),
+        ):
+            with allowlist(entry):
+                expect_problems(f"{address} when {entry.partition('  #')[0] or 'nothing'} is accepted",
+                                check_network_strings, Package(sample(binary_with(address.encode()))),
+                                address)
+
+        def run_with_other_home(check):
+            """What is wrong with the HOME that the app gets from `check`."""
+            # The app exits once it has written what it saw, so the record is there whenever
+            # `check` returns, however slow the machine is.
+            app = sample({binary: b"""#!/bin/sh
+                printf '%s\\n' "$HOME" "$CFFIXED_USER_HOME" "$(ls -A "$HOME")" >"$0.home\""""})
+            with tempfile.TemporaryDirectory(dir=tmp) as callers:
+                Path(callers, "history").touch()
+                with mock.patch.dict(os.environ, HOME=callers, CFFIXED_USER_HOME=callers):
+                    problems_from(check, Package(app))
+            home, fixed, content, *_ = Path(f"{app / binary}.home").read_text().split("\n")
+            return [problem for problem, found in (
+                ("the caller's HOME", home == callers), ("not empty", content),
+                ("another CFFIXED_USER_HOME", fixed != home), ("not deleted", Path(home).exists()),
+            ) if found]
+
+        expect("the HOME of the app in the version check", run_with_other_home(check_version), [])
+
+        if sys.platform != "darwin":
+            print("skip signature, egress and disk image cases: they need codesign, hdiutil and "
+                  "scutil, which only macOS has")
+            return 1 if failures else 0
+
+        def compiled(status):
+            source = Path(tmp, "app.c")
+            source.write_text(f"""
+                #include <fcntl.h>
+                #include <signal.h>
+                #include <stdio.h>
+                #include <stdlib.h>
+                #include <unistd.h>
+                static void stop_slowly(int number) {{ sleep(1); _exit(0); }}
+                int main(int argc, char **argv) {{
+                    if (argc > 1) return puts("Sublight {version}") == EOF;
+                    if ({status}) return {status};
+                    signal(SIGTERM, stop_slowly);
+                    chdir(getenv("HOME"));
+                    creat("ready", 0600);
+                    return sleep(600);
+                }}""")
+            subprocess.run(["cc", source, "-o", Path(tmp, "app")], check=True)
+            return Path(tmp, "app").read_bytes()
+
+        def signed(files):
+            app = sample({binary: compiled(0), **files})
+            subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app], check=True,
+                           stderr=subprocess.DEVNULL)
+            return app
+
+        helper = f"{resources}/bin/helper"
+        linker_signed = compiled(0)
+        subprocess.run(["codesign", "--remove-signature", Path(tmp, "app")], check=True)
+        unsigned = Path(tmp, "app").read_bytes()
+        subprocess.run(["codesign", "--sign", "-", Path(tmp, "app")], check=True)
+        broken = Path(tmp, "app").read_bytes().replace(version.encode(), version.upper().encode())
+        changed = signed({})
+        (changed / resources / "NOTICE.txt").write_text("changed\n")
+        expect_problems("a signed app", check_signature, Package(signed({})))
+        expect_problems("a main executable that is a script", check_signature,
+                        Package(signed({binary: reports(f"Sublight {version}")})),
+                        "the main executable is not a Mach-O file")
+        linked = signed({})
+        (linked / binary).rename(linked / resources / "sublight")
+        (linked / binary).symlink_to(linked / resources / "sublight")
+        expect_problems("a main executable that is a link", check_version, Package(linked),
+                        "CFBundleExecutable leads")
+        expect_problems("an extra Mach-O file without a signature", check_signature,
+                        Package(signed({helper: unsigned})), helper)
+        expect_problems("an extra Mach-O file that only the linker signed", check_signature,
+                        Package(signed({helper: linker_signed})), helper)
+        expect_problems("an extra Mach-O file changed after it was signed", check_signature,
+                        Package(signed({helper: broken})), helper)
+        expect_problems("a file changed after signing", check_signature, Package(changed),
+                        f"{resources}/NOTICE.txt")
+
+        with mock.patch.dict(globals(), EGRESS_SECONDS=2):
+            expect_problems("an app that opens no connection", check_egress, Package(signed({})))
+        # These apps exit by themselves, which ends the check. The long watch only gives a busy
+        # machine time to start them.
+        with mock.patch.dict(globals(), EGRESS_SECONDS=30):
+            expect_problems("an app that exits during the egress check", check_egress,
+                            Package(signed({binary: compiled(3)})), "check_egress exited")
+            expect("the HOME of the app in the egress check", run_with_other_home(check_egress), [])
+
+        def disk_image(app):
+            dmg = app.parent.with_suffix(".dmg")
+            subprocess.run(["hdiutil", "create", "-quiet", "-fs", "APFS", "-volname", "Sublight",
+                            "-srcfolder", app.parent, dmg], check=True)
+            return dmg
+
+        def mount_points(dmg):
+            info = subprocess.run(["hdiutil", "info", "-plist"], check=True, stdout=subprocess.PIPE)
+            return [entity["mount-point"] for image in plistlib.loads(info.stdout)["images"]
+                    if image["image-path"].endswith(str(dmg))
+                    for entity in image["system-entities"] if "mount-point" in entity]
+
+        def check_dmg(app):
+            dmg = disk_image(app)
+            result = subprocess.run([sys.executable, __file__, "--skip-egress", dmg],
+                                    cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True)
+            results = [line for line in result.stdout.splitlines() if not line.startswith(" ")]
+            return result.returncode, results, bool(mount_points(dmg))
+
+        good = ["ok   signature", "ok   version", "ok   network strings", "ok   build paths",
+                "ok   generated files", "ok   licenses", "SKIP egress"]
+        expect("a good disk image with --skip-egress", check_dmg(signed({})), (0, good, False))
+        expect("a disk image without NOTICE", check_dmg(signed({f"{resources}/NOTICE.txt": None})),
+               (1, [*good[:5], "FAIL licenses", "SKIP egress"], False))
+
+        outside = Path(tempfile.mkdtemp(dir=tmp), APP_NAME)
+        outside.symlink_to(signed({}))
+        expect("a disk image with a link to an app outside it", check_dmg(outside), (1, [], False))
+        upstream = signed({})
+        expect("a disk image with an app of another name",
+               check_dmg(upstream.rename(upstream.with_name("Warp.app"))), (1, [], False))
+
+        dmg = disk_image(signed({}))
+        slow_hdiutil = Path(tmp, "bin/hdiutil")
+        slow_hdiutil.parent.mkdir()
+        # Like the real one, it goes on attaching after it is killed. The pauses make that end after
+        # the detach has failed.
+        slow_hdiutil.write_text("""#!/bin/sh
+            echo "$1 starts" >&2
+            if [ "$1" = attach ]; then (sleep 1.7; /usr/bin/hdiutil "$@") & wait $!; exit; fi
+            sleep 1; /usr/bin/hdiutil "$@"; sleep 1
+        """)
+        slow_hdiutil.chmod(0o755)
+        slow = {"PATH": os.pathsep.join([str(slow_hdiutil.parent), os.environ["PATH"]])}
+
+        def started_app(process):
+            """The pid and HOME of the app that check_egress starts, once it can stop slowly."""
+            line = next(line for line in process.stdout if "Watching" in line)
+            pid, home = re.search(r"\(pid (\d+)\) .* with HOME=(.+)", line).groups()
+            while process.poll() is None and not Path(home, "ready").exists():
+                time.sleep(0.05)
+            return pid, Path(home)
+
+        def stop_app(pid):
+            """Stops the app if it still runs, and returns whether it did."""
+            return subprocess.run(["kill", "-KILL", pid], stderr=subprocess.DEVNULL).returncode == 0
+
+        def app_outlives_check_egress():
+            """After Ctrl-C, check_release sends SIGTERM to a check_egress that is cleaning up."""
+            process = subprocess.Popen(
+                ["./script/sublight/check_egress", "--duration", "20", signed({}) / binary],
+                cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                start_new_session=True)
+            pid, _ = started_app(process)
+            os.killpg(process.pid, signal.SIGINT)
+            time.sleep(0.3)
+            process.terminate()
+            process.wait()
+            return stop_app(pid)
+
+        expect("check_egress stops the app after Ctrl-C and SIGTERM", app_outlives_check_egress(),
+               False)
+
+        def left_after(send, signals, options=(), until=None, env={}):
+            """What check_release leaves when it gets `signals` after it printed `until`, or else
+            after the app started."""
+            process = subprocess.Popen([sys.executable, __file__, *options, dmg], cwd=REPO_ROOT,
+                                       env={**os.environ, **env}, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            if until:
+                next(line for line in process.stdout if until in line)
+                pid, home = None, Path(tmp, "none")
+            else:
+                pid, home = started_app(process)
+            for number in signals:
+                time.sleep(0.5)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    send(process.pid, number)
+            process.wait()
+            left = []
+            if pid and stop_app(pid):
+                left.append("the app")
+            if home.exists():
+                left.append("the app's HOME")
+            # Until every command that it started has ended.
+            process.stdout.read()
+            for mount_point in mount_points(dmg):
+                left.append("the image")
+                subprocess.run(["hdiutil", "detach", "-quiet", "-force", mount_point])
+            return left
+
+        for name, *run in (
+            ("Ctrl-C while the app runs", os.killpg, [signal.SIGINT]),
+            # The app stops after a second, so the last ones arrive during the detach.
+            ("Ctrl-C again and again", os.killpg, [signal.SIGINT] * 5, [], None, slow),
+            ("the terminal is closed while the app runs", os.killpg, [signal.SIGHUP]),
+            ("only check_release gets SIGHUP while the app runs", os.kill, [signal.SIGHUP]),
+            ("only check_release gets SIGTERM while the app runs", os.kill, [signal.SIGTERM]),
+            ("SIGTERM while the image is mounted", os.kill, [signal.SIGTERM], ["--skip-egress"],
+             "attach starts", slow),
+            ("Ctrl-C while the image is unmounted", os.killpg, [signal.SIGINT], ["--skip-egress"],
+             "detach starts", slow),
+        ):
+            expect(name, left_after(*run), [])
+    return 1 if failures else 0
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dmg", type=Path)
+    parser.add_argument("--version", metavar="<v>",
+                        help="version the package must have; default: WarpVersion in Info.plist")
+    parser.add_argument("--skip-egress", action="store_true", help="do not launch the app")
+    args = parser.parse_args()
+    exit_on_stop_signals()
+    try:
+        with mounted(args.dmg) as volume:
+            app = volume / APP_NAME
+            if list(volume.glob("*.app")) != [app] or app.is_symlink():
+                print(f"error: {args.dmg} has to contain {APP_NAME}, not a link to it, and no other "
+                      "app", file=sys.stderr)
+                return 1
+            skipped = {"egress"} if args.skip_egress else set()
+            return 0 if run_checks(Package(app, args.version), skipped) else 1
+    except subprocess.CalledProcessError as error:
+        print(f"error: hdiutil could not mount {args.dmg} (exit status {error.returncode}). "
+              "If it is mounted already, eject it first.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

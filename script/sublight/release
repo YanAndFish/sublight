@@ -6,15 +6,21 @@
   1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present
   2. ./script/bundle, unsigned
   3. copy the app and add the license files
-  4. sign the app; nothing may write into it after this
+  4. strip debug symbols and sign the app; nothing may write into it after this
   5. create the DMG
   6. write manifest.json
 
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
+
+`check` runs the release checks on a copy of the DMG built from the checked-out commit, and records in
+manifest.json that it passed. The record of an earlier pass is removed first. Nothing is recorded if a
+check fails or is skipped, or if the package or the checkout changes meanwhile.
+
 docs/fork/release.md describes the whole release.
 
 Usage:
   ./script/sublight/release build [--respin <n>]
+  ./script/sublight/release check [--respin <n>] [--skip-egress]
   ./script/sublight/release --self-test
 
 Environment:
@@ -22,26 +28,34 @@ Environment:
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
+                            is_mach_o, name_in_app, reset_stop_signals)
+
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
 )
-PRODUCT_NAME = "Sublight"
-APP_NAME = f"{PRODUCT_NAME}.app"
 BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
+BUNDLED_SKILLS = "Contents/Resources/bundled/skills"
+# Skills for upstream's hosted agents. They tell an agent to call upstream's hosts.
+UPSTREAM_CLOUD_SKILLS = ("factory-files", "oz-platform")
 RELEASES_DIR = REPO_ROOT / "target/sublight-release"
-TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil", "tiffutil")
+TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "strip", "codesign", "hdiutil", "tiffutil")
 DMG_BACKGROUND = "app/assets/resources/mac/sublight_install_image"
 LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
@@ -52,9 +66,36 @@ class Refusal(Exception):
     """A release cannot be made from the current state."""
 
 
-def run(*command):
+def succeeds(*command, env=None):
     print("+", *command, flush=True)
-    subprocess.run(command, cwd=REPO_ROOT, check=True)
+    return exit_status(command, cwd=REPO_ROOT, env=env) == 0
+
+
+def run(*command, env=None):
+    print("+", *command, flush=True)
+    status = exit_status(command, cwd=REPO_ROOT, env=env)
+    if status != 0:
+        raise subprocess.CalledProcessError(status, command)
+
+
+# Cargo joins this variable with the rustflags in .cargo/config.toml.
+TARGET_RUSTFLAGS = "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"
+
+
+def without_build_paths(env, home, checkout):
+    """Panic messages carry the source paths of dependencies, under the home directory, and of
+    generated code, which may be under the checkout. The app is public, so the compiler is told to
+    write other prefixes. The debug symbols are not covered, see strip_and_sign."""
+    replacing = [name for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS") if name in env]
+    if replacing:
+        raise Refusal(f"{replacing[0]} is set, so cargo would ignore {TARGET_RUSTFLAGS}")
+    flags = [env[TARGET_RUSTFLAGS]] if env.get(TARGET_RUSTFLAGS) else []
+    # The compiler applies the last prefix that matches, and the checkout may be in the home directory.
+    for directory, prefix in ((home, "/build/home"), (checkout, "/build/source")):
+        if " " in str(directory):
+            raise Refusal(f"{directory} has a space, which a rustflags variable cannot carry")
+        flags.append(f"--remap-path-prefix={directory}={prefix}")
+    return {**env, TARGET_RUSTFLAGS: " ".join(flags)}
 
 
 def git(repo, *args):
@@ -89,11 +130,11 @@ def releasable_commit(repo):
 
 
 def require_still_at(repo, commit):
-    """The bundle step takes about half an hour; the checkout must not have moved under it."""
+    """For after a step that takes minutes and reads the checkout, which must not have changed."""
     require_clean_tree(repo)
     head = git(repo, "rev-parse", "HEAD")
     if head != commit:
-        raise Refusal(f"HEAD moved from {commit} to {head} during the build")
+        raise Refusal(f"HEAD moved from {commit} to {head} in the meantime")
 
 
 def require_tools():
@@ -140,6 +181,15 @@ def make_readable_by_all(app):
             path.chmod(path.stat().st_mode | (0o055 if path.is_dir() else 0o044))
 
 
+def without_upstream_cloud_skills(app):
+    """The app finds its bundled skills by listing this directory, so one that is not there is not
+    offered to any agent."""
+    for name in UPSTREAM_CLOUD_SKILLS:
+        skill = app / BUNDLED_SKILLS / name
+        if skill.is_dir():
+            shutil.rmtree(skill)
+
+
 def copy_app(app):
     third_party = BUNDLED_APP / "Contents/Resources/THIRD_PARTY_LICENSES.txt"
     if not third_party.is_file() or third_party.stat().st_size == 0:
@@ -147,12 +197,16 @@ def copy_app(app):
     # Unlike `cp -R`, copytree drops extended attributes. codesign rejects an app with Finder info.
     shutil.copytree(BUNDLED_APP, app, symlinks=True)
     for name in LICENSE_FILES:
-        shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name)
+        shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name_in_app(name))
     rewrite_info_plist(app)
+    without_upstream_cloud_skills(app)
     make_readable_by_all(app)
 
 
-def sign(app, identity):
+def strip_and_sign(app, identity):
+    # The linker lists every object file and source directory of the build in the debug symbols.
+    for path in filter(is_mach_o, files_in(app)):
+        run("strip", "-S", path)
     run("codesign", "--force", "--deep", "--options", "runtime",
         "--entitlements", "script/sublight/Entitlements.plist", "--sign", identity, app)
     run("codesign", "--verify", "--deep", "--strict", app)
@@ -181,6 +235,10 @@ def create_dmg(dmg, contents):
             dmg, contents)
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def write_manifest(path, manifest):
     partial = path.with_suffix(".partial")
     partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -190,6 +248,7 @@ def write_manifest(path, manifest):
 def build(respin):
     commit = releasable_commit(REPO_ROOT)
     require_tools()
+    bundle_env = without_build_paths(os.environ, Path.home(), REPO_ROOT)
     version = release_version(REPO_ROOT, commit, respin)
     identity = os.environ.get("SUBLIGHT_SIGN_IDENTITY") or "-"
     print(f"Building {version} from {commit}", flush=True)
@@ -199,13 +258,13 @@ def build(respin):
         shutil.rmtree(package)
 
     run("./script/bundle", "--channel", "oss", "--arch", "aarch64", "--nosign",
-        "--release-tag", version)
+        "--release-tag", version, env=bundle_env)
     require_still_at(REPO_ROOT, commit)
 
     # create-dmg packs everything in the folder it is given, so the app gets a folder of its own.
     contents = package / "dmg-contents"
     copy_app(contents / APP_NAME)
-    sign(contents / APP_NAME, identity)
+    strip_and_sign(contents / APP_NAME, identity)
 
     dmg = package / f"Sublight-{version}-arm64.dmg"
     create_dmg(dmg, contents)
@@ -214,14 +273,78 @@ def build(respin):
         "version": version,
         "commit": commit,
         "dmg": dmg.name,
-        "dmg_sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
+        "dmg_sha256": sha256(dmg),
         "sign_identity": identity,
     })
     print(f"Built {dmg}")
 
 
+def built_package(respin):
+    """The path and content of the manifest of the package built from HEAD."""
+    commit = git(REPO_ROOT, "rev-parse", "HEAD")
+    version = release_version(REPO_ROOT, commit, respin)
+    path = RELEASES_DIR / version / "manifest.json"
+    if not path.is_file():
+        raise Refusal(f"{version} is not built: {path} does not exist")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    # Two commits made in the same minute have the same version.
+    if manifest["commit"] != commit:
+        raise Refusal(f"HEAD is {commit}, but {version} was built from {manifest['commit']}")
+    dmg = path.with_name(manifest["dmg"])
+    if not dmg.is_file() or sha256(dmg) != manifest["dmg_sha256"]:
+        raise Refusal(f"{dmg} is missing or has changed since it was built")
+    return path, manifest
+
+
+def notice_names_upstream_base():
+    base = git(REPO_ROOT, "merge-base", "HEAD", "upstream-mirror")
+    named = re.search(r"Upstream base commit:\s*(\w+)",
+                      (REPO_ROOT / "NOTICE").read_text(encoding="utf-8"))
+    print(f"NOTICE names {named and named[1]} as the upstream base commit, git finds {base}")
+    return named is not None and named[1] == base
+
+
+def check(respin, skip_egress):
+    # The checks read their allowlists from the working tree.
+    require_clean_tree(REPO_ROOT)
+    path, manifest = built_package(respin)
+    # Only the latest check of an image counts.
+    manifest.pop("checks", None)
+    write_manifest(path, manifest)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix="checking-") as private:
+        # The package can be replaced while it is checked, and even be put back.
+        dmg = Path(shutil.copy(path.with_name(manifest["dmg"]), private))
+        if sha256(dmg) != manifest["dmg_sha256"]:
+            raise Refusal(f"{manifest['dmg']} changed while it was copied")
+        results = {
+            "check_release": succeeds(
+                "./script/sublight/check_release", "--version", manifest["version"],
+                *(["--skip-egress"] if skip_egress else []), dmg),
+            "license lists in sync": succeeds("./script/check_license_config_sync"),
+            "cargo deny": succeeds("cargo", "deny", "--all-features", "-L", "error", "check",
+                                   "licenses", "bans", "sources"),
+            "upstream base in NOTICE": notice_names_upstream_base(),
+        }
+    for name, passed in results.items():
+        print(f"{'ok  ' if passed else 'FAIL'} {name}")
+    if not all(results.values()):
+        raise Refusal("no pass recorded, because a check failed")
+    if skip_egress:
+        raise Refusal("no pass recorded, because the egress check was skipped")
+    require_still_at(REPO_ROOT, manifest["commit"])
+    if built_package(respin) != (path, manifest):
+        raise Refusal(f"{path} was written by another run in the meantime")
+    write_manifest(path, {**manifest, "checks": {
+        "dmg_sha256": manifest["dmg_sha256"],
+        "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "skipped": [],
+    }})
+    print(f"Recorded the pass in {path}")
+
+
 def self_test():
-    """Checks the version derivation and the preflight refusals against throwaway repositories."""
+    """Checks versions, preflight refusals and `release check` against throwaway repositories."""
+    reset_stop_signals()
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     env.update({
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -292,6 +415,23 @@ def self_test():
             ("an ignored file elsewhere", outcome(releasable_commit, elsewhere), "accepted"),
             ("an edit hidden with skip-worktree", outcome(releasable_commit, hidden), "refused"),
         ]
+        home, checkout = Path("/Users/someone"), Path("/Volumes/work/sublight")
+        remap = ("--remap-path-prefix=/Users/someone=/build/home "
+                 "--remap-path-prefix=/Volumes/work/sublight=/build/source")
+        cases.append(("the build writes other prefixes for the home directory and the checkout",
+                      without_build_paths({"PATH": "/bin"}, home, checkout),
+                      {"PATH": "/bin", TARGET_RUSTFLAGS: remap}))
+        cases.append(("rustflags that are already set for the target are kept",
+                      without_build_paths({TARGET_RUSTFLAGS: "-C opt-level=3"}, home, checkout),
+                      {TARGET_RUSTFLAGS: f"-C opt-level=3 {remap}"}))
+        cases.append(("rustflags that would replace those of the target",
+                      outcome(without_build_paths, {"RUSTFLAGS": ""}, home, checkout), "refused"))
+        cases.append(("a home directory with a space",
+                      outcome(without_build_paths, {}, Path("/Users/some one"), checkout),
+                      "refused"))
+        cases.append(("a checkout with a space",
+                      outcome(without_build_paths, {}, home, Path("/Volumes/my work/sublight")),
+                      "refused"))
         cases.append(("permission prompts name this product, other keys are untouched",
                       with_product_name({"NSCameraUsageDescription": "A program in Warp wants it.",
                                          "CFBundleGetInfoString": "Warp", "LSMinimumSystemVersion": 11}),
@@ -313,6 +453,184 @@ def self_test():
         with mock.patch.dict(os.environ, {"PATH": tmp}):
             cases.append(("no release tools on PATH", outcome(require_tools), "refused"))
 
+        with_skills = Path(tmp, "with-skills", APP_NAME)
+        for name in (*UPSTREAM_CLOUD_SKILLS, "tab-configs"):
+            (with_skills / BUNDLED_SKILLS / name).mkdir(parents=True)
+            (with_skills / BUNDLED_SKILLS / name / "SKILL.md").touch()
+        without_upstream_cloud_skills(with_skills)
+        cases.append(("skills for upstream's hosted agents are left out of the app",
+                      sorted(path.name for path in (with_skills / BUNDLED_SKILLS).iterdir()),
+                      ["tab-configs"]))
+
+        if sys.platform == "darwin":
+            source = Path(tmp, "objects/main.c")
+            source.parent.mkdir()
+            source.write_text("int main(void) { return 0; }")
+            subprocess.run(["cc", "-g", "-c", source, "-o", source.with_suffix(".o")], check=True)
+            app = Path(tmp, APP_NAME)
+            for binary in (app / "Contents/MacOS/sublight", app / "Contents/Resources/bin/helper"):
+                binary.parent.mkdir(parents=True)
+                subprocess.run(["cc", source.with_suffix(".o"), "-o", binary], check=True)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(
+                {"CFBundleExecutable": "sublight", "CFBundleIdentifier": "io.github.yanandfish.Test"}))
+            (app / "Contents/Resources/run.sh").write_text("#!/bin/sh\n")
+
+            def naming_objects():
+                return sorted(path.name for path in files_in(app)
+                              if os.fsencode(source.parent) in path.read_bytes())
+
+            cases.append(("linked binaries name the directory of their object files",
+                          naming_objects(), ["helper", "sublight"]))
+            strip_and_sign(app, "-")
+            cases.append(("binaries that are stripped and signed do not", naming_objects(), []))
+            cases.append(("the signature is valid after stripping", subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", app]).returncode, 0))
+        else:
+            print("skip stripping cases: they need strip and codesign, which only macOS has")
+
+        version = "v0.2026.12.25.17.04.sublight_00"
+
+        def built(failing=None, meanwhile="", notice_base=None, passed_before=False):
+            """A checkout with a built package. Its checks are stubs, and only `failing` fails.
+            check_release also runs the shell command `meanwhile`."""
+            repo = Path(tempfile.mkdtemp(dir=tmp))
+            git(repo, "init", "--quiet")
+            commit(repo)
+            git(repo, "branch", "upstream-mirror")
+            base = notice_base or git(repo, "rev-parse", "HEAD")
+            for stub in ("script/sublight/check_release", "script/check_license_config_sync",
+                         "bin/cargo"):
+                (repo / stub).parent.mkdir(parents=True, exist_ok=True)
+                extra = meanwhile if stub.endswith("check_release") else ""
+                (repo / stub).write_text(f"#!/bin/sh\necho \"$@\" >'{repo / stub}.args'\n{extra}\n"
+                                         f"exit {int(stub == failing)}\n")
+                (repo / stub).chmod(0o755)
+            (repo / "NOTICE").write_text(f"  Upstream base commit:  {base} (2026-12-01)\n")
+            (repo / ".gitignore").write_text("/target/\n*.args\n")
+            git(repo, "add", "--all")
+            commit(repo)
+            package = repo / "target/sublight-release" / version
+            package.mkdir(parents=True)
+            (package / "Sublight.dmg").write_text("image")
+            dmg_sha256 = sha256(package / "Sublight.dmg")
+            write_manifest(package / "manifest.json", {
+                "version": version,
+                "commit": git(repo, "rev-parse", "HEAD"),
+                "dmg": "Sublight.dmg",
+                "dmg_sha256": dmg_sha256,
+                **({"checks": {"dmg_sha256": dmg_sha256, "passed_at": "2026-12-25T18:00:00+00:00",
+                               "skipped": []}} if passed_before else {}),
+            })
+            return repo, package
+
+        def with_stubs(repo):
+            path = os.pathsep.join([str(repo / "bin"), os.environ["PATH"]])
+            return {"cwd": repo, "env": {**os.environ, "PATH": path}, "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.PIPE, "text": True}
+
+        def check_outcome(repo, *flags):
+            """"refused" is an error before the checks ran, "not recorded" an error after them."""
+            result = subprocess.run([sys.executable, __file__, "check", *flags], **with_stubs(repo))
+            manifest = json.loads((repo / "target/sublight-release" / version / "manifest.json")
+                                  .read_text())
+            if result.stderr.startswith("error: ") and result.returncode == 1 \
+                    and "checks" not in manifest:
+                ran = (repo / "script/sublight/check_release.args").exists()
+                return "not recorded" if ran else "refused"
+            checks = manifest.get("checks", {})
+            recorded = (checks.get("dmg_sha256"), checks.get("skipped"), "passed_at" in checks)
+            if result.returncode == 0 and recorded == (manifest["dmg_sha256"], [], True):
+                return "recorded"
+            return f"exit status {result.returncode}, {checks}, {result.stderr}"
+
+        passing, package = built()
+        cases.append(("release check when every check passes", check_outcome(passing), "recorded"))
+        *options, image = (passing / "script/sublight/check_release.args").read_text().split()
+        cases.append(("what check_release is given", (options, Path(image).name),
+                      (["--version", version], "Sublight.dmg")))
+        cases.append(("release check removes its copy of the DMG",
+                      sorted(path.name for path in package.iterdir()),
+                      ["Sublight.dmg", "manifest.json"]))
+        cases.append(("release check of a package that has passed before",
+                      check_outcome(built(passed_before=True)[0]), "recorded"))
+        cases.append(("a failed check removes the record of an earlier pass", check_outcome(
+            built(failing="bin/cargo", passed_before=True)[0]), "not recorded"))
+        cases.append(("a skipped check removes the record of an earlier pass", check_outcome(
+            built(passed_before=True)[0], "--skip-egress"), "not recorded"))
+        folder = f"target/sublight-release/{version}"
+        dmg = f"{folder}/Sublight.dmg"
+        cases.append(("release check when the DMG is replaced during the checks",
+                      check_outcome(built(meanwhile=f"echo other >{dmg}")[0]), "not recorded"))
+        # This check_release passes only if the image that it gets as its last argument is good.
+        cases.append(("release check when a good DMG takes the place of a bad one for a while",
+                      check_outcome(built(meanwhile=f"""
+                          for image; do :; done
+                          mv {dmg} bad.args; echo good >{dmg}
+                          grep good "$image" || failed=1
+                          mv bad.args {dmg}; [ -z "$failed" ] || exit 1""")[0]), "not recorded"))
+        rebuilt, package = built(meanwhile=f"cp rebuilt.args/* {folder}/")
+        (rebuilt / "rebuilt.args").mkdir()
+        (rebuilt / "rebuilt.args/Sublight.dmg").write_text("other image")
+        write_manifest(rebuilt / "rebuilt.args/manifest.json", {
+            **json.loads((package / "manifest.json").read_text()),
+            "dmg_sha256": sha256(rebuilt / "rebuilt.args/Sublight.dmg")})
+        cases.append(("release check when the package is built again during the checks",
+                      check_outcome(rebuilt), "not recorded"))
+        skipping, _ = built()
+        cases.append(("release check --skip-egress", check_outcome(skipping, "--skip-egress"),
+                      "not recorded"))
+        cases.append(("check_release is told to skip the egress check",
+                      "--skip-egress" in (skipping / "script/sublight/check_release.args")
+                      .read_text().split(), True))
+        cases.append(("release check of a respin that is not built",
+                      check_outcome(built()[0], "--respin", "1"), "refused"))
+        moved, _ = built()
+        commit(moved)
+        cases.append(("release check when HEAD is not the built commit", check_outcome(moved),
+                      "refused"))
+        changed, package = built()
+        (package / "Sublight.dmg").write_text("other image")
+        cases.append(("release check when the DMG changed", check_outcome(changed), "refused"))
+        cases.append(("release check when NOTICE names another upstream base",
+                      check_outcome(built(notice_base="0" * 40)[0]), "not recorded"))
+        edited, _ = built()
+        with (edited / "NOTICE").open("a") as notice:
+            notice.write("edited\n")
+        cases.append(("release check with an edited file", check_outcome(edited), "refused"))
+        untracked, _ = built()
+        (untracked / "new").touch()
+        cases.append(("release check with an untracked file", check_outcome(untracked), "refused"))
+        cases.append(("release check when a file is edited during the checks",
+                      check_outcome(built(meanwhile="echo edited >>NOTICE")[0]), "not recorded"))
+        cases.append(("release check when HEAD moves during the checks",
+                      check_outcome(built(meanwhile="git commit -q --allow-empty -m change")[0]),
+                      "not recorded"))
+        for stub in ("script/sublight/check_release", "script/check_license_config_sync",
+                     "bin/cargo"):
+            cases.append((f"release check when {Path(stub).name} fails",
+                          check_outcome(built(failing=stub)[0]), "not recorded"))
+
+        def cleans_up(send, number):
+            """Whether check_release, which needs a second to clean up, gets it when `release check`
+            is sent a signal."""
+            repo, _ = built(meanwhile="trap 'sleep 1; touch cleaned.args; exit 1' INT TERM HUP\n"
+                                      "touch started.args; while :; do sleep 0.1; done")
+            process = subprocess.Popen([sys.executable, __file__, "check"], start_new_session=True,
+                                       **with_stubs(repo))
+            while process.poll() is None and not (repo / "started.args").exists():
+                time.sleep(0.05)
+            send(process.pid, number)
+            process.wait()
+            cleaned = (repo / "cleaned.args").exists()
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            return cleaned
+
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for send, receiver in ((os.kill, "release"), (os.killpg, "every process")):
+                cases.append((f"check_release cleans up when {receiver} gets {number.name}",
+                              cleans_up(send, number), True))
+
     failures = 0
     for name, got, expected in cases:
         failures += got != expected
@@ -328,11 +646,19 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build_parser = commands.add_parser("build", help="build, sign and package origin/main")
-    build_parser.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
-                              help="number of this package when the same commit is released again")
+    check_parser = commands.add_parser("check", help="check the package built from HEAD")
+    for command in (build_parser, check_parser):
+        command.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
+                             help="number of this package when the same commit is released again")
+    check_parser.add_argument("--skip-egress", action="store_true",
+                              help="do not launch the app; the run then records no pass")
     args = parser.parse_args()
+    exit_on_stop_signals()
     try:
-        build(args.respin)
+        if args.command == "build":
+            build(args.respin)
+        else:
+            check(args.respin, args.skip_egress)
     except Refusal as refusal:
         print(f"error: {refusal}", file=sys.stderr)
         return 1
