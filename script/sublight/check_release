@@ -671,9 +671,10 @@ def self_test():
 
         def run_with_other_home(check):
             """What is wrong with the HOME that the app gets from `check`."""
+            # The app exits once it has written what it saw, so the record is there whenever
+            # `check` returns, however slow the machine is.
             app = sample({binary: b"""#!/bin/sh
-                printf '%s\\n' "$HOME" "$CFFIXED_USER_HOME" "$(ls -A "$HOME")" >"$0.home"
-                [ "$1" = --version ] || exec sleep 600"""})
+                printf '%s\\n' "$HOME" "$CFFIXED_USER_HOME" "$(ls -A "$HOME")" >"$0.home\""""})
             with tempfile.TemporaryDirectory(dir=tmp) as callers:
                 Path(callers, "history").touch()
                 with mock.patch.dict(os.environ, HOME=callers, CFFIXED_USER_HOME=callers):
@@ -747,6 +748,7 @@ def self_test():
             expect_problems("an app that opens no connection", check_egress, Package(signed({})))
             expect_problems("an app that exits during the egress check", check_egress,
                             Package(signed({binary: compiled(3)})), "check_egress exited")
+        with mock.patch.dict(globals(), EGRESS_SECONDS=30):
             expect("the HOME of the app in the egress check", run_with_other_home(check_egress), [])
 
         def disk_image(app):
