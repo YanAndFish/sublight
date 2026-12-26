@@ -168,14 +168,15 @@ fn update_status(update_check: &UpdateCheck) -> Option<String> {
 #[derive(Default)]
 struct AboutPageWidget {
     copy_version_button_mouse_state: MouseStateHandle,
-    update_button_mouse_state: MouseStateHandle,
+    check_button_mouse_state: MouseStateHandle,
+    release_button_mouse_state: MouseStateHandle,
     automatic_update_checks_switch_state: SwitchStateHandle,
     link_mouse_states: [MouseStateHandle; LINKS.len()],
 }
 
 impl AboutPageWidget {
-    /// The outcome of the last update check, the button that checks or opens the newer release, and
-    /// the switch of the daily check.
+    /// The outcome of the last update check, the button that opens the newer release if there is
+    /// one, the button that checks, and the switch of the daily check.
     fn render_updates(
         &self,
         update_check: &UpdateCheck,
@@ -184,31 +185,36 @@ impl AboutPageWidget {
     ) -> Box<dyn Element> {
         let ui_builder = appearance.ui_builder();
 
-        let button = ui_builder.button(
-            ButtonVariant::Secondary,
-            self.update_button_mouse_state.clone(),
-        );
-        let button = if update_check.is_answering_user() {
-            button
-                .with_text_label(CHECK_FOR_UPDATES_LABEL.to_owned())
-                .disabled()
-                .build()
-        } else if let Shown::Newer { version } = update_check.shown() {
-            let page_url = version.page_url();
-            button
-                .with_text_label(OPEN_RELEASE_PAGE_LABEL.to_owned())
-                .build()
-                .on_click(move |ctx, _, _| {
-                    ctx.dispatch_typed_action(WorkspaceAction::OpenLink(page_url.clone()));
-                })
-        } else {
-            button
-                .with_text_label(CHECK_FOR_UPDATES_LABEL.to_owned())
-                .build()
-                .on_click(|ctx, _, _| {
-                    ctx.dispatch_typed_action(AboutPageAction::CheckForUpdates);
-                })
+        let button = |label: &str, mouse_state: &MouseStateHandle| {
+            ui_builder
+                .button(ButtonVariant::Secondary, mouse_state.clone())
+                .with_text_label(label.to_owned())
         };
+        let check_button = button(CHECK_FOR_UPDATES_LABEL, &self.check_button_mouse_state);
+        let mut buttons = Flex::row().with_spacing(8.);
+        if update_check.is_answering_user() {
+            buttons.add_child(check_button.disabled().build().finish());
+        } else {
+            if let Shown::Newer { version } = update_check.shown() {
+                let page_url = version.page_url();
+                buttons.add_child(
+                    button(OPEN_RELEASE_PAGE_LABEL, &self.release_button_mouse_state)
+                        .build()
+                        .on_click(move |ctx, _, _| {
+                            ctx.dispatch_typed_action(WorkspaceAction::OpenLink(page_url.clone()));
+                        })
+                        .finish(),
+                );
+            }
+            buttons.add_child(
+                check_button
+                    .build()
+                    .on_click(|ctx, _, _| {
+                        ctx.dispatch_typed_action(AboutPageAction::CheckForUpdates);
+                    })
+                    .finish(),
+            );
+        }
 
         let automatic_checks = render_body_item::<AboutPageAction>(
             "Check for updates automatically".to_owned(),
@@ -241,7 +247,7 @@ impl AboutPageWidget {
                     .with_margin_bottom(8.)
                     .finish()
             }))
-            .with_child(button.finish())
+            .with_child(buttons.finish())
             .with_child(
                 ConstrainedBox::new(
                     Container::new(automatic_checks)

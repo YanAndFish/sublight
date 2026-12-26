@@ -158,6 +158,13 @@ fn assert_shows(text: &str, shown: &[&str], hidden: &[&str]) {
     }
 }
 
+/// The labels of the buttons about updates, which are one line of `text`.
+fn update_buttons(text: &str) -> &str {
+    text.lines()
+        .find(|line| line.starts_with(OPEN_RELEASE_PAGE_LABEL) || *line == CHECK_FOR_UPDATES_LABEL)
+        .unwrap_or_default()
+}
+
 #[test]
 fn the_page_shows_each_outcome_of_a_check() {
     const INSTALLED: &str = "v0.2026.12.20.10.00.sublight_00";
@@ -165,33 +172,43 @@ fn the_page_shows_each_outcome_of_a_check() {
     App::test((), |mut app| async move {
         let github = FakeGitHub::start();
         let page = show_page(&mut app, Some(INSTALLED), &github);
+        let text = page_text(&app, &page);
         assert_shows(
-            &page_text(&app, &page),
-            &["Check for updates", "Check for updates automatically"],
+            &text,
+            &["Check for updates automatically"],
             &["Up to date", "is available", "Could not check"],
         );
+        assert_eq!(update_buttons(&text), "Check for updates");
 
-        for (status, body, shown, hidden) in [
+        for (status, body, shown, hidden, buttons) in [
             (
                 500,
                 String::new(),
-                &["Could not check for updates", "Check for updates"][..],
-                &["Open release page"][..],
+                "Could not check for updates",
+                "is available",
+                "Check for updates",
             ),
             (
                 200,
                 release_json(INSTALLED),
-                &["Up to date"][..],
-                &["Open release page", "Could not check"][..],
+                "Up to date",
+                "Could not check",
+                "Check for updates",
             ),
             (
                 200,
                 release_json(NEWER),
-                &[
-                    "Version v0.2026.12.25.17.04.sublight_00 is available",
-                    "Open release page",
-                ][..],
-                &["Up to date"][..],
+                "Version v0.2026.12.25.17.04.sublight_00 is available",
+                "Up to date",
+                "Open release page Check for updates",
+            ),
+            // A check that starts while a newer release is shown.
+            (
+                200,
+                release_json(INSTALLED),
+                "Up to date",
+                "is available",
+                "Check for updates",
             ),
         ] {
             page.update(&mut app, |view, ctx| {
@@ -207,7 +224,9 @@ fn the_page_shows_each_outcome_of_a_check() {
                 !page_text(app, &page).contains("Checking for updates...")
             })
             .await;
-            assert_shows(&page_text(&app, &page), shown, hidden);
+            let text = page_text(&app, &page);
+            assert_shows(&text, &[shown], &[hidden]);
+            assert_eq!(update_buttons(&text), buttons);
         }
     })
 }
@@ -246,11 +265,9 @@ fn a_build_without_a_version_claims_nothing_about_being_newer() {
             page_text(app, &page).contains("The latest release is v0.2026.12.25.17.04.sublight_00")
         })
         .await;
-        assert_shows(
-            &page_text(&app, &page),
-            &["Check for updates"],
-            &["is available", "Open release page"],
-        );
+        let text = page_text(&app, &page);
+        assert_shows(&text, &[], &["is available"]);
+        assert_eq!(update_buttons(&text), "Check for updates");
     })
 }
 
