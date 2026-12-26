@@ -66,9 +66,13 @@ To install Sublight:
 
 1. Download the disk image (`.dmg`) from the [releases page](https://github.com/YanAndFish/sublight/releases).
 2. Open the disk image and drag **Sublight** to **Applications**.
-3. **TODO(first-open):** what macOS shows on the first open, and where to click.
+3. Open **Sublight** from **Applications**. macOS blocks it and shows a warning, because the app is not notarized. Close the warning. Do not move the app to the Trash.
+4. Open **System Settings > Privacy & Security** and scroll to **Security**. Next to the message about Sublight, click **Open Anyway**, then confirm. macOS offers this button for about an hour after the blocked attempt.
+5. Open **Sublight** again if it did not start.
 
-Sublight does not download or install updates. To update, download the newer release and replace the app.
+You do this once for each release that you download. [Apple describes these steps](https://support.apple.com/en-us/102445) in more detail.
+
+Sublight does not download or install updates. To update, download the newer release and replace the app. After an update, macOS may ask again whether Sublight may read your saved API keys from the keychain, because each ad-hoc signed release is a different app to macOS.
 
 ## Set up a model
 
@@ -87,7 +91,7 @@ Confirm with your provider that your plan allows its API key to be used in a thi
 ## Use OpenCode instead (optional)
 
 > [!WARNING]
-> With OpenCode 2.4.2, an action that you reject can still run later. OpenCode can leave the session open after a rejection. When its background service starts, for example with the OpenCode desktop app, the service can continue the session and run the action without asking. Sublight cannot prevent this. Issues [#16](https://github.com/YanAndFish/sublight/issues/16) and [#20](https://github.com/YanAndFish/sublight/issues/20) have the analysis, in Chinese.
+> In our tests with OpenCode 2.4.2, an action that you reject can still run later. OpenCode can leave the session open after a rejection. When its background service starts, for example with the OpenCode desktop app, the service can continue the session and run the action without asking. Sublight cannot prevent this. Issues [#16](https://github.com/YanAndFish/sublight/issues/16) and [#20](https://github.com/YanAndFish/sublight/issues/20) have the analysis, in Chinese.
 
 1. [Install OpenCode](https://opencode.ai/docs/).
 2. Sign in to a provider from a terminal:

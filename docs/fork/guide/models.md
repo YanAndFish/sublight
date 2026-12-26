@@ -152,7 +152,7 @@ This example follows LM Studio's documentation, read on 2026-12-26. It was not t
 With the **External agent** engine, the models come from OpenCode's own provider configuration. Sublight does not use the endpoints on the **Models** page for these conversations, and it does not read OpenCode's credentials.
 
 > [!WARNING]
-> With OpenCode 2.4.2, an action that you reject can still run later. OpenCode can leave the session open after a rejection. When its background service starts, for example with the OpenCode desktop app, the service can continue the session and run the action without asking. Sublight cannot prevent this. Issues [#16](https://github.com/YanAndFish/sublight/issues/16) and [#20](https://github.com/YanAndFish/sublight/issues/20) have the analysis, in Chinese.
+> In our tests with OpenCode 2.4.2, an action that you reject can still run later. OpenCode can leave the session open after a rejection. When its background service starts, for example with the OpenCode desktop app, the service can continue the session and run the action without asking. Sublight cannot prevent this. Issues [#16](https://github.com/YanAndFish/sublight/issues/16) and [#20](https://github.com/YanAndFish/sublight/issues/20) have the analysis, in Chinese.
 
 1. Install OpenCode. See [OpenCode's introduction](https://opencode.ai/docs/).
 2. Sign in to a provider from a terminal:
