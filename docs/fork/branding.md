@@ -73,7 +73,7 @@ Bundle ID 前缀 `io.github.yanandfish` 是正式选择（项目不注册域名�
 |---|---|
 | 应用图标（源文件） | `app/channels/oss/icon/sublight.svg` |
 | 应用图标（各尺寸 PNG 与 `icon.ico`；`.icns` 由 cargo-bundle 打包时生成） | `app/channels/oss/icon/no-padding/`，由 `script/sublight/generate_icons` 生成 |
-| DMG 背景 | `app/assets/resources/mac/sublight_install_image.{svg,png}`，同上 |
+| DMG 背景 | `app/assets/resources/mac/sublight_install_image.svg`，由它生成一倍图 `.png` 和二倍图 `@2x.png`，同上。背景用中间调：Finder 在浅色模式下把图标名画成黑字，深色模式下画成白字，两种都要看得清（按图标名所在高度的底色算，对比度分别约 4.3 和 4.9；原来的深色背景上黑字只有 1.1） |
 | Linux `.desktop`（不做 Linux 目标，仅保留不维护） | `app/channels/oss/io.github.yanandfish.Sublight.desktop` |
 | 界面内 logo | `app/assets/bundled/svg/warp*.svg`、`ambient-agent-mode.svg`：保留上游文件名以减少冲突，内容换成 Sublight 图形，由 `script/sublight/generate_logo_svgs` 生成。`warp-drive.svg` 是 `Icon::Agent`/`Icon::Warp` 的图形（标签页、Agent 视图标题、状态徽标），`warp-loading-*.svg` 是加载动画 |
 | 字体里的 logo 字形 | 打包的 6 个 Roboto 字体中 U+E500（Agent 运行时状态文字前的图形）：同一脚本原地替换字形轮廓，字宽与外框不变 |

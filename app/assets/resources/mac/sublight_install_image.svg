@@ -1,25 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="700" height="500" viewBox="0 0 700 500">
   <!-- Sublight DMG background. Original artwork, (C) 2026 Sublight contributors, AGPL-3.0.
-       Rendered to sublight_install_image.png by script/sublight/generate_icons. -->
+       Rendered by script/sublight/generate_icons. The background is a mid tone on purpose: Finder
+       draws icon names in black in light mode and in white in dark mode, and both must be readable. -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#151b26"/>
-      <stop offset="1" stop-color="#07090d"/>
+      <stop offset="0" stop-color="#727a89"/>
+      <stop offset="1" stop-color="#5f6674"/>
     </linearGradient>
     <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#ffcf8a" stop-opacity="0"/>
-      <stop offset="0.7" stop-color="#ffcf8a" stop-opacity="0.7"/>
+      <stop offset="0" stop-color="#ffd9a3" stop-opacity="0"/>
+      <stop offset="0.7" stop-color="#ffd9a3" stop-opacity="0.8"/>
       <stop offset="1" stop-color="#fff6e8"/>
     </linearGradient>
     <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#ffb35c" stop-opacity="0.22"/>
-      <stop offset="1" stop-color="#ffb35c" stop-opacity="0"/>
+      <stop offset="0" stop-color="#ffc98a" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#ffc98a" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <rect width="700" height="500" fill="url(#bg)"/>
   <ellipse cx="350" cy="250" rx="300" ry="160" fill="url(#glow)"/>
-  <!-- Beam from the app icon (left) to the Applications link (right). -->
   <rect x="230" y="247" width="230" height="6" rx="3" fill="url(#beam)"/>
   <path d="M452 232 L472 250 L452 268" fill="none" stroke="#fff6e8" stroke-width="6"
         stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="350" y="96" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+        font-size="22" font-weight="500" fill="#fff6e8">Drag Sublight to Applications</text>
+  <text x="350" y="430" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+        font-size="13" fill="#fff6e8" fill-opacity="0.92">The first time, macOS blocks Sublight. Open System Settings &gt; Privacy &amp; Security</text>
+  <text x="350" y="450" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+        font-size="13" fill="#fff6e8" fill-opacity="0.92">and click Open Anyway.</text>
 </svg>
