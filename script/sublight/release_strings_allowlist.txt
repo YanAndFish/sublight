@@ -1,0 +1,6 @@
+# Hostnames and keys that script/sublight/check_release accepts in the binaries of a release.
+#
+# Format, one entry per line:
+#   <hostname or key>  # reason
+# The entry must equal the hostname or key that check_release prints. It is not a pattern and does not
+# cover subdomains. Every entry needs a reason.
