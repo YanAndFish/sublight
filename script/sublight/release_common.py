@@ -18,6 +18,13 @@ MACH_O_MAGICS = {
 }
 
 
+def name_in_app(license_file):
+    """The name that a license file of the repository has in the app. macOS opens a file with no
+    extension by its mode: on a volume that stores no modes, such as exFAT, every file is
+    executable, and the file opens in Terminal, which runs it."""
+    return f"{license_file}.txt"
+
+
 def files_in(app):
     for folder, _, names in os.walk(app):
         for path in (Path(folder, name) for name in sorted(names)):

@@ -54,7 +54,7 @@
 
 1. 预检。下面这些情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具；设了 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，或者用户目录、检出的路径里有空格（下面改写路径的参数会失效）；GitHub 上已经有这个版本，见[旧草稿](#旧草稿)。
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
-3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。两个只对上游云端有用的随包技能（`factory-files`、`oz-platform`）不放进应用，它们的说明让代理去调用上游的主机；应用靠列目录找随包技能，不在目录里的就不会提供给任何代理。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
+3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`，在应用里各加 `.txt` 后缀。没有后缀的文件，macOS 按权限位决定用什么打开；在不存权限位的宗卷上（例如 exFAT）每个文件都算可执行，点开会进终端被当成脚本执行。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。两个只对上游云端有用的随包技能（`factory-files`、`oz-platform`）不放进应用，它们的说明让代理去调用上游的主机；应用靠列目录找随包技能，不在目录里的就不会提供给任何代理。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
 4. 用 `strip -S` 去掉每个 Mach-O 文件里的调试符号，用 `script/sublight/Entitlements.plist` 签名，再校验签名。
 5. 打 DMG。背景的一倍图和二倍图先合成一个多分辨率 TIFF，Retina 屏上不发虚。宗卷图标用应用图标，压缩格式是 `ULMO`。
 6. 写清单。

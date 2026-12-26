@@ -55,7 +55,7 @@ from pathlib import Path
 from unittest import mock
 
 from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
-                            is_mach_o, reset_stop_signals)
+                            is_mach_o, name_in_app, reset_stop_signals)
 
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
@@ -217,7 +217,7 @@ def copy_app(app):
     # Unlike `cp -R`, copytree drops extended attributes. codesign rejects an app with Finder info.
     shutil.copytree(BUNDLED_APP, app, symlinks=True)
     for name in LICENSE_FILES:
-        shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name)
+        shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name_in_app(name))
     rewrite_info_plist(app)
     without_upstream_cloud_skills(app)
     make_readable_by_all(app)
