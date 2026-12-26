@@ -35,7 +35,7 @@
 
 脚本依次做六件事，任何一步失败就停下：
 
-1. 预检。下面四种情况都拒绝构建：工作区有未提交或未跟踪的文件；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具。
+1. 预检。下面五种情况都拒绝构建：工作区有未提交或未跟踪的文件；有文件被标了 `skip-worktree` 或 `assume-unchanged`（git 不再报告它们的改动）；`resources/bundled` 里有被 git 忽略的文件（例如 `__pycache__`、`.DS_Store`），上游脚本会把这个目录整个拷进应用；`HEAD` 不等于刚取回的 `origin/main`；缺少工具。
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
 3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
 4. 用 `script/sublight/Entitlements.plist` 签名，再校验签名。

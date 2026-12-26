@@ -66,6 +66,10 @@ def require_clean_tree(repo):
     changes = git(repo, "status", "--porcelain", "--untracked-files=normal")
     if changes:
         raise Refusal(f"the working tree is not clean:\n{changes}")
+    # `git status` does not report edits to files flagged skip-worktree or assume-unchanged.
+    hidden = [line for line in git(repo, "ls-files", "-v").splitlines() if not line.startswith("H ")]
+    if hidden:
+        raise Refusal("git is told not to look at these files:\n" + "\n".join(hidden[:20]))
     ignored = git(repo, "status", "--porcelain", "--ignored", "--", COPIED_WHOLE)
     if ignored:
         raise Refusal(f"{COPIED_WHOLE} holds files that are not in the commit:\n{ignored}")
@@ -258,6 +262,9 @@ def self_test():
         (elsewhere / "tools/__pycache__").mkdir(parents=True)
         (elsewhere / "tools/__pycache__/run.pyc").touch()
         tagged = clone("tagged")
+        hidden = clone("hidden")
+        git(hidden, "update-index", "--skip-worktree", "tracked")
+        (hidden / "tracked").write_text("edited\n")
 
         cases = [
             ("version of a commit made at 01:04 on the 26th in UTC+8",
@@ -274,6 +281,7 @@ def self_test():
             ("an ignored file in the directory that is copied whole",
              outcome(releasable_commit, ignoring), "refused"),
             ("an ignored file elsewhere", outcome(releasable_commit, elsewhere), "accepted"),
+            ("an edit hidden with skip-worktree", outcome(releasable_commit, hidden), "refused"),
         ]
         cases.append(("permission prompts name this product, other keys are untouched",
                       with_product_name({"NSCameraUsageDescription": "A program in Warp wants it.",
