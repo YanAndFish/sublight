@@ -39,7 +39,7 @@
 2. 运行上游的 `./script/bundle`，得到未签名的 `Sublight.app`。这一步最慢，结束后脚本再确认一次工作区干净、`HEAD` 没有变，否则拒绝继续。它只看结束时的状态，构建中途改了又改回去的文件查不出来。
 3. 复制应用，放入 `LICENSE-AGPL`、`LICENSE-MIT` 和 `NOTICE`。`THIRD_PARTY_LICENSES.txt` 由上一步生成，缺失或为空就失败。上游的 `script/update_plist` 在系统权限提示的文字里写的是上游的产品名，这一步把它们换成 Sublight。上游留下的一个只有属主可读的文件（`settings_schema.json`）也在这一步改成所有人可读，否则这台 Mac 上的其他账户校验不了签名。
 4. 用 `script/sublight/Entitlements.plist` 签名，再校验签名。
-5. 打 DMG。
+5. 打 DMG。背景的一倍图和二倍图先合成一个多分辨率 TIFF，Retina 屏上不发虚。宗卷图标用应用图标，压缩格式是 `ULMO`。
 6. 写清单。
 
 产物在 `target/sublight-release/<版本号>/`：
@@ -62,7 +62,7 @@
 |---|---|
 | `./script/bundle` 的编译时间（依赖已下载，从零编译） | 27 分 05 秒 |
 | 签名后的 `Sublight.app` | 404 MB，其中可执行文件 400 MB（419,882,000 字节） |
-| DMG（`UDZO`） | 157,565,766 字节 |
+| DMG（`ULMO`） | 130,852,355 字节。同一个应用用 `UDZO` 是 157,565,766 字节，大 20%。代价是解压慢：从挂载的映像里读出整个应用，`ULMO` 用了 8.4 秒，`UDZO` 用了 0.9 秒（各 1 次） |
 | 冷启动到第一个窗口，发布版 | 中位数 540 毫秒，5 次，457 到 634 |
 | 同一项，debug 包（2026-12-07 构建的旧包） | 中位数 845 毫秒，5 次，835 到 866 |
 
@@ -135,7 +135,7 @@ SUBLIGHT_SIGN_IDENTITY="Developer ID Application: <名字> (<Team ID>)" \
   ./script/sublight/release build
 ```
 
-只换身份还不能公证。先给脚本补上这些步骤：
+只换身份还不能公证。先在 `main` 上做两件事。一是从 `app/assets/resources/mac/sublight_install_image.svg` 里删掉首次打开的那两行提示，重跑 `./script/sublight/generate_icons`：公证后的应用不会被拦，提示就不对了。这是一个新提交，所以对已发布的提交用 `--respin` 补发的公证版仍然带着这两行提示。二是给脚本补上这些步骤：
 
 1. 签应用时加 `--timestamp`。公证要求安全时间戳。
 2. DMG 打好后也签名。

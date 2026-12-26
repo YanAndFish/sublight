@@ -41,7 +41,8 @@ PRODUCT_NAME = "Sublight"
 APP_NAME = f"{PRODUCT_NAME}.app"
 BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
 RELEASES_DIR = REPO_ROOT / "target/sublight-release"
-TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil")
+TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil", "tiffutil")
+DMG_BACKGROUND = "app/assets/resources/mac/sublight_install_image"
 LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
 COPIED_WHOLE = "resources/bundled"
@@ -158,18 +159,26 @@ def sign(app, identity):
 
 
 def create_dmg(dmg, contents):
-    # Same layout as create_warp_dmg in script/macos/bundle for the oss channel.
-    run("create-dmg",
-        "--volname", "Sublight",
-        "--no-internet-enable",
-        "--background", "app/assets/resources/mac/sublight_install_image.png",
-        "--icon-size", "128",
-        "--window-size", "700", "500",
-        "--format", "UDZO",
-        "--app-drop-link", "550", "250",
-        "--icon", APP_NAME, "150", "250",
-        "--filesystem", "APFS",
-        dmg, contents)
+    with tempfile.TemporaryDirectory() as tmp:
+        # Finder picks the 1x or the 2x image from a multi-resolution TIFF.
+        background = Path(tmp, "background.tiff")
+        run("tiffutil", "-cathidpicheck", f"{DMG_BACKGROUND}.png", f"{DMG_BACKGROUND}@2x.png",
+            "-out", background)
+        # The icon positions match the artwork in sublight_install_image.svg.
+        run("create-dmg",
+            "--volname", PRODUCT_NAME,
+            "--no-internet-enable",
+            "--background", background,
+            "--volicon", contents / APP_NAME / "Contents/Resources" / f"{PRODUCT_NAME}.icns",
+            "--icon-size", "128",
+            "--text-size", "13",
+            "--window-size", "700", "500",
+            # ULMO needs macOS 10.15, which every Apple Silicon Mac has.
+            "--format", "ULMO",
+            "--app-drop-link", "550", "250",
+            "--icon", APP_NAME, "150", "250",
+            "--filesystem", "APFS",
+            dmg, contents)
 
 
 def write_manifest(path, manifest):
