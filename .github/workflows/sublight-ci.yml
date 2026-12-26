@@ -67,6 +67,8 @@ jobs:
         run: |
           ./script/sublight/check_egress --self-test
           ./script/sublight/chat_probe --self-test
+          ./script/sublight/check_release --self-test
+          ./script/sublight/release --self-test
 
   licenses:
     name: Dependency licenses

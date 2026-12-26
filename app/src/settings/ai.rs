@@ -803,7 +803,7 @@ impl TuiStatuslineItem {
     }
 }
 
-/// Ordered and enabled items in the Warp Agent CLI statusline.
+/// Ordered and enabled items in the Agent CLI statusline.
 #[derive(
     Debug,
     serde::Serialize,

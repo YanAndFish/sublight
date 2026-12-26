@@ -6,7 +6,7 @@ crates/app-installation-detection/src/lib.rs	^(https://warp\.dev|\.warp\.dev)$  
 crates/onboarding/src/slides/theme_picker_slide.rs	^https://www\.warp\.dev/terms-of-service$  # hidden: upstream Warp's ToS governs use of Warp-hosted services
 crates/onboarding/src/slides/theme_picker_slide.rs	^By continuing, you agree to Warp's\s*$  # hidden: refers to upstream Warp's ToS for Warp-hosted services
 crates/repo_metadata/src/standing_queries.rs	^WARP\.md$  # Upstream project-rule file name read from user repositories (compatibility), not product branding
-crates/secret_redaction/src/lib.rs	^Warp API Key$  # hidden: names the redaction pattern for API keys issued by the upstream Warp server (wk-...)
+crates/secret_redaction/src/lib.rs	^Warp API Key$  # Names whose keys a secret redaction pattern matches (wk-...). Settings > Privacy lists it beside the patterns for other vendors' keys
 crates/warp_errors/src/reqwest.rs	^staging\.warp\.dev$  # hidden: upstream staging server domain
 crates/warp_server_auth/src/user_uid.rs	^test_user@warp\.dev$  # Test fixture email, not user-visible
 crates/warp_server_client/src/public_api.rs	^https://docs\.warp\.dev/errors/$  # hidden: error type URI prefix returned by the Warp public API (wire format)
