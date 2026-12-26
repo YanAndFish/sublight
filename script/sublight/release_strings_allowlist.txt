@@ -14,6 +14,7 @@ https://www.warp.dev/privacy  # PRIVACY_POLICY_URL in app/src/util/links.rs. The
 https://www.warp.dev/pricing  # build_plan_migration_modal.rs. The modal needs a signed-in user and a team with a plan date from the server; the other way to open it is compiled into debug builds only.
 https://warp.dev/privacy  # Sign-in views, unreachable like the terms of service above, and telemetry_banner.rs, shown only with GlobalAIAnalyticsBanner, whose cargo feature no release build turns on.
 https://oz.warp.dev/agents?new=true  # create_api_key_modal.rs, on the cloud agent API keys page, which is in HIDDEN_SETTINGS_SECTIONS of offline_ui.rs.
+https://oz.warp.dev  # Three views. The tips of a cloud agent pane (ambient_agent/tips.rs): no such pane opens while CloudMode is forced off, and pane_group/cloud_mode_off.rs opens a terminal for a tab config or a saved session that asks for one. The launch modal (openwarp_launch_modal): OpenWarpLaunchModal is forced off and its commands are in HIDDEN_BINDINGS. The cloud setup guide (cloud_setup_guide_view.rs): part of the agent management view, and AgentManagementView is forced off.
 mailto:support@warp.dev  # Link in prompt_alert.rs. determine_state returns NoAlert offline.
 
 # Addresses the app could send a request to.
