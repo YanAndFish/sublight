@@ -75,8 +75,8 @@
 
 | 检查 | 通过的条件 |
 |---|---|
-| `signature` | 整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
-| `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
+| `signature` | 主程序是 Mach-O 文件。整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
+| `version` | 清单和 Info.plist 的 `WarpVersion` 相同，二进制 `--version` 正好输出 `Sublight <版本号>`，退出状态是 0，`CFBundleShortVersionString` 是版本号的纯数字形式 |
 | `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
 | `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。Info.plist 没有例外。schema 由设置的定义生成，`check_branding` 在这些源文件里放行的同一段文字在 schema 里也放行，标了 `hidden` 的除外。源文件的清单是 `check_release` 里的 `GENERATED_FROM` |
@@ -85,7 +85,14 @@
 | 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
 | `NOTICE` 的上游基线 | 等于 `git merge-base HEAD upstream-mirror` |
 
-前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。
+前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。DMG 的根目录里只能有一个应用，就是 `Sublight.app`，而且不能是符号链接。
+
+被检查的必须是 macOS 实际采用的那一份，所以下面这些情况也算失败：
+
+- `CFBundleExecutable` 指到 `Contents/MacOS` 之外，或者那里的文件是符号链接。
+- Info.plist 里有带平台后缀的键，例如 `CFBundleExecutable-macos`。macOS 用它代替不带后缀的键。
+- 应用里有 `Info-macos.plist`、`InfoPlist.strings` 或 `InfoPlist.loctable`。macOS 用它们代替整个 Info.plist，或者代替里面的名称。
+- Info.plist 或 `settings_schema.json` 里有重复的键。解析器只留最后一个，前面的就没有检查到。
 
 检查中途可以按 Ctrl-C、用 `kill` 结束脚本，或者关掉终端窗口。脚本会先停掉它启动的应用，再卸载 DMG，然后退出，最多需要几秒。`kill -9` 不留清理的机会，之后要手动推出映像。
 

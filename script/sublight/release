@@ -44,14 +44,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from release_common import (exit_on_stop_signals, exit_status, files_in, is_mach_o,
-                            reset_stop_signals)
+from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
+                            is_mach_o, reset_stop_signals)
 
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
 )
-PRODUCT_NAME = "Sublight"
-APP_NAME = f"{PRODUCT_NAME}.app"
 BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
 RELEASES_DIR = REPO_ROOT / "target/sublight-release"
 TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "strip", "codesign", "hdiutil")

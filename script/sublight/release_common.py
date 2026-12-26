@@ -9,6 +9,9 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+PRODUCT_NAME = "Sublight"
+APP_NAME = f"{PRODUCT_NAME}.app"
+
 MACH_O_MAGICS = {
     bytes.fromhex(magic)
     for magic in ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "cafebabf")

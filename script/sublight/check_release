@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from release_common import (exit_on_stop_signals, exit_status, files_in, ignore_stop_signals,
-                            is_mach_o, reset_stop_signals, stop_signals_held)
+from release_common import (APP_NAME, PRODUCT_NAME, exit_on_stop_signals, exit_status, files_in,
+                            ignore_stop_signals, is_mach_o, reset_stop_signals, stop_signals_held)
 
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
@@ -79,7 +79,25 @@ GENERATED_FROM = {
         "crates/secret_redaction/src/lib.rs",
     ),
 }
+# macOS reads these files before Info.plist, for all of it or for the names that it shows.
+INFO_PLIST_RIVAL = re.compile(r"info[-~].*\.plist|infoplist\..*", re.IGNORECASE)
 SETTINGS_PATH = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
+
+
+class UniqueKeys(dict):
+    """Of two equal keys the parsers keep the last, which would hide the first from the checks."""
+
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError(f"the key {key!r} is there twice")
+        super().__setitem__(key, value)
+
+    @classmethod
+    def of(cls, pairs):
+        result = cls()
+        for key, value in pairs:
+            result[key] = value
+        return result
 
 
 @dataclass(frozen=True)
@@ -88,10 +106,21 @@ class Package:
     version: str | None = None
 
     def info(self):
-        return plistlib.loads((self.app / INFO_PLIST).read_bytes())
+        """The content of Info.plist, if macOS has no other values for this app."""
+        info = plistlib.loads((self.app / INFO_PLIST).read_bytes(), dict_type=UniqueKeys)
+        # On a Mac, CFBundleExecutable-macos replaces CFBundleExecutable.
+        rivals = [key for key in info if re.search("[-~]", key)]
+        rivals += [path.name for path in self.app.rglob("*") if INFO_PLIST_RIVAL.fullmatch(path.name)]
+        if rivals:
+            raise ValueError(f"macOS would use {', '.join(rivals)} instead of values in Info.plist")
+        return info
 
     def executable(self):
-        return self.app / "Contents/MacOS" / self.info()["CFBundleExecutable"]
+        folder = self.app / "Contents/MacOS"
+        path = folder / self.info()["CFBundleExecutable"]
+        if path.resolve(strict=True) != self.app.resolve() / "Contents/MacOS" / path.name:
+            raise ValueError(f"CFBundleExecutable leads to {path.resolve()}, not to a file in {folder}")
+        return path
 
     def mach_o_files(self):
         return filter(is_mach_o, files_in(self.app))
@@ -104,6 +133,8 @@ def codesign(*args):
 
 def check_signature(package):
     problems = []
+    if not is_mach_o(package.executable()):
+        problems.append("the main executable is not a Mach-O file")
     whole = codesign("--verify", "--deep", "--strict", "--verbose", package.app)
     if whole.returncode != 0:
         problems.append(whole.stdout.strip())
@@ -130,9 +161,9 @@ def check_version(package):
         problems.append(f"WarpVersion in Info.plist is {stamped}, expected {expected}")
     reported = subprocess.run([package.executable(), "--version"], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, timeout=60)
-    if reported.stdout.split()[-1:] != [expected]:
-        problems.append(f"the binary reports {reported.stdout.strip()!r} with exit status "
-                        f"{reported.returncode}, expected {expected}")
+    if reported.returncode != 0 or reported.stdout != f"{PRODUCT_NAME} {expected}\n":
+        problems.append(f"the binary reports {reported.stdout!r} with exit status "
+                        f"{reported.returncode}, expected '{PRODUCT_NAME} {expected}'")
     tag = RELEASE_TAG.fullmatch(expected)
     short = info.get("CFBundleShortVersionString")
     if tag is None:
@@ -224,7 +255,8 @@ def check_generated_files(package):
     branding = load_check_branding()
     contents = {
         INFO_PLIST: package.info(),
-        SETTINGS_SCHEMA: json.loads((package.app / SETTINGS_SCHEMA).read_text(encoding="utf-8")),
+        SETTINGS_SCHEMA: json.loads((package.app / SETTINGS_SCHEMA).read_text(encoding="utf-8"),
+                                    object_pairs_hook=UniqueKeys.of),
     }
     hits = [hit for generated, content in contents.items()
             for hit in branding.scan_text(generated, "\n".join(strings_in(content)))]
@@ -342,8 +374,8 @@ def self_test():
         }
         return plistlib.dumps({key: value for key, value in values.items() if value is not None})
 
-    def reports(text):
-        return f"#!/bin/sh\necho 'Sublight {text}'\n".encode()
+    def reports(text, status=0):
+        return f"#!/bin/sh\necho '{text}'\nexit {status}\n".encode()
 
     def expect(name, got, expected):
         nonlocal failures
@@ -362,7 +394,7 @@ def self_test():
             app = Path(tempfile.mkdtemp(dir=tmp), "Sublight.app")
             good = {
                 plist: info(),
-                binary: reports(version),
+                binary: reports(f"Sublight {version}"),
                 schema: json.dumps({"description": "Settings of Sublight."}).encode(),
                 f"{resources}/THIRD_PARTY_LICENSES.txt": b"licenses\n",
                 **{f"{resources}/{name}": (REPO_ROOT / name).read_bytes()
@@ -406,6 +438,9 @@ def self_test():
             ("a settings schema that names Warp at the start of a line",
              schema_with({"$defs": [{"description": "Theme.\nWarp only."}]}), ("Warp only.",)),
             ("no settings schema", {schema: None}, ("settings_schema.json",)),
+            ("a settings schema that has a key twice",
+             {schema: b'{"description": "Warp Pro", "description": "Settings."}'},
+             ("'description' is there twice",)),
             ("a name that check_branding accepts in the settings definitions",
              schema_with({"default": "Warp API Key"}), ()),
             ("the same name in Info.plist", {plist: info(CFBundleName="Warp API Key")},
@@ -442,9 +477,31 @@ def self_test():
              {plist: info(CFBundleShortVersionString="0.2026.12.25.17.04.01")},
              ("CFBundleShortVersionString",)),
             ("a binary that reports another version", check_version,
-             {binary: reports("v0.2026.12.24.17.04.sublight_00")}, ("the binary reports",)),
+             {binary: reports("Sublight v0.2026.12.24.17.04.sublight_00")},
+             ("the binary reports",)),
+            ("a binary that names another product", check_version,
+             {binary: reports(f"Warp {version}")}, ("the binary reports",)),
+            ("a binary that prints its version and fails", check_version,
+             {binary: reports(f"Sublight {version}", status=101)}, ("with exit status 101",)),
+            ("another executable for macOS", check_version,
+             {plist: info(**{"CFBundleExecutable-macos": "other"}), "Contents/MacOS/other": b""},
+             ("CFBundleExecutable-macos",)),
+            ("another Info.plist for macOS", check_version, {"Contents/Info-macos.plist": info()},
+             ("Info-macos.plist",)),
+            ("a translation of the names in Info.plist", check_generated_files,
+             {f"{resources}/en.lproj/InfoPlist.strings": b'CFBundleName = "Warp";'},
+             ("InfoPlist.strings",)),
+            ("an executable outside Contents/MacOS", check_version,
+             {plist: info(CFBundleExecutable="../Resources/other"),
+              f"{resources}/other": reports(f"Sublight {version}")}, ("CFBundleExecutable leads",)),
+            ("an executable outside the app", check_version,
+             {plist: info(CFBundleExecutable="/bin/sh")}, ("CFBundleExecutable leads",)),
+            ("an Info.plist that has a key twice", check_version,
+             {plist: info().replace(b"<dict>", b"<dict><key>WarpVersion</key><string>x</string>")},
+             ("'WarpVersion' is there twice",)),
             ("a tag that update_plist does not convert", check_version,
-             {plist: info(WarpVersion="v1.0.0"), binary: reports("v1.0.0")}, ("update_plist",)),
+             {plist: info(WarpVersion="v1.0.0"), binary: reports("Sublight v1.0.0")},
+             ("update_plist",)),
             ("a build without a release tag", check_version, {plist: info(WarpVersion=None)},
              ("no WarpVersion",)),
             ("all license files", check_licenses, {}, ()),
@@ -577,6 +634,14 @@ def self_test():
         changed = signed({})
         (changed / resources / "NOTICE").write_text("changed\n")
         expect_problems("a signed app", check_signature, Package(signed({})))
+        expect_problems("a main executable that is a script", check_signature,
+                        Package(signed({binary: reports(f"Sublight {version}")})),
+                        "the main executable is not a Mach-O file")
+        linked = signed({})
+        (linked / binary).rename(linked / resources / "sublight")
+        (linked / binary).symlink_to(linked / resources / "sublight")
+        expect_problems("a main executable that is a link", check_version, Package(linked),
+                        "CFBundleExecutable leads")
         expect_problems("an extra Mach-O file without a signature", check_signature,
                         Package(signed({helper: unsigned})), helper)
         expect_problems("an extra Mach-O file that only the linker signed", check_signature,
@@ -616,14 +681,22 @@ def self_test():
         expect("a disk image without NOTICE", check_dmg(signed({f"{resources}/NOTICE": None})),
                (1, [*good[:5], "FAIL licenses", "SKIP egress"], False))
 
+        outside = Path(tempfile.mkdtemp(dir=tmp), APP_NAME)
+        outside.symlink_to(signed({}))
+        expect("a disk image with a link to an app outside it", check_dmg(outside), (1, [], False))
+        upstream = signed({})
+        expect("a disk image with an app of another name",
+               check_dmg(upstream.rename(upstream.with_name("Warp.app"))), (1, [], False))
+
         dmg = disk_image(signed({}))
         slow_hdiutil = Path(tmp, "bin/hdiutil")
         slow_hdiutil.parent.mkdir()
-        # Like the real one, it goes on attaching after it is killed.
+        # Like the real one, it goes on attaching after it is killed. The pauses make that end after
+        # the detach has failed.
         slow_hdiutil.write_text("""#!/bin/sh
             echo "$1 starts" >&2
-            if [ "$1" = attach ]; then (sleep 2; /usr/bin/hdiutil "$@") & wait $!; exit; fi
-            sleep 1; exec /usr/bin/hdiutil "$@"
+            if [ "$1" = attach ]; then (sleep 1.7; /usr/bin/hdiutil "$@") & wait $!; exit; fi
+            sleep 1; /usr/bin/hdiutil "$@"; sleep 1
         """)
         slow_hdiutil.chmod(0o755)
         slow = {"PATH": os.pathsep.join([str(slow_hdiutil.parent), os.environ["PATH"]])}
@@ -681,12 +754,13 @@ def main():
     exit_on_stop_signals()
     try:
         with mounted(args.dmg) as volume:
-            apps = list(volume.glob("*.app"))
-            if len(apps) != 1:
-                print(f"error: expected one app in {args.dmg}, found {len(apps)}", file=sys.stderr)
+            app = volume / APP_NAME
+            if list(volume.glob("*.app")) != [app] or app.is_symlink():
+                print(f"error: {args.dmg} has to contain {APP_NAME}, not a link to it, and no other "
+                      "app", file=sys.stderr)
                 return 1
             skipped = {"egress"} if args.skip_egress else set()
-            return 0 if run_checks(Package(apps[0], args.version), skipped) else 1
+            return 0 if run_checks(Package(app, args.version), skipped) else 1
     except subprocess.CalledProcessError as error:
         print(f"error: hdiutil could not mount {args.dmg} (exit status {error.returncode}). "
               "If it is mounted already, eject it first.", file=sys.stderr)
