@@ -8,12 +8,12 @@
 # entry needs a reason that holds for every place in the code that has the text.
 
 # Links that would open in the browser. Offline mode is warp_core::offline.
-https://www.warp.dev/terms-of-service  # Onboarding theme slide, login slide and sign-in view. AgentOnboarding and ForceLogin are forced off, and Workspace::open_require_login_modal returns offline.
+https://www.warp.dev/terms-of-service  # Onboarding slide, login slide and sign-in view. AgentOnboarding and ForceLogin are forced off, the default feature skip_firebase_anonymous_user skips the sign-in screen, Workspace::open_require_login_modal returns early offline, and offline_ui.rs hides signing out.
 https://www.warp.dev/privacy  # PRIVACY_POLICY_URL in app/src/util/links.rs. The Privacy settings row and the app menu item are added only when not offline; the palette command is in HIDDEN_BINDINGS of offline_ui.rs.
 https://www.warp.dev/pricing  # build_plan_migration_modal.rs. The modal needs a signed-in user and a team with a plan date from the server; the other way to open it is compiled into debug builds only.
 https://warp.dev/privacy  # Sign-in views, unreachable like the terms of service above, and telemetry_banner.rs, shown only with GlobalAIAnalyticsBanner, whose cargo feature no release build turns on.
 https://oz.warp.dev/agents?new=true  # create_api_key_modal.rs, on the cloud agent API keys page, which is in HIDDEN_SETTINGS_SECTIONS of offline_ui.rs.
-mailto:support@warp.dev  # Link in prompt_alert.rs. PromptAlertView::determine_state returns NoAlert offline.
+mailto:support@warp.dev  # Link in prompt_alert.rs. determine_state returns NoAlert offline.
 
 # Addresses the app could send a request to.
 https://securetoken.googleapis.com/v1/token?key=  # FirebaseToken::access_token_url. Its only caller, fetch_auth_tokens in warp_server_client, returns an error first when offline. The Firebase key is empty.

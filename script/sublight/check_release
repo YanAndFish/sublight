@@ -62,10 +62,9 @@ ENDPOINT = re.compile(
     rb"|rudder(?:stack|labs)\.com"
     rb"|sentry\.io"
 )
-# The part of an address before a match: what makes it a URL, a mail link or a mail address, and then
-# its subdomains.
+# An address up to a match: the mark of a URL, mail link or mail address, then subdomains.
 ADDRESS_START = re.compile(rb"(?:mailto:[\w.+-]*@|@|//|\.)?(?P<subdomains>(?:[a-z0-9-]+\.)*)\Z")
-# What makes an address longer than an accepted text. A letter does not: it can start the next literal.
+# What continues an address after an accepted text. A letter can start the next literal instead.
 ADDRESS_GOES_ON = re.compile(rb"[/?#]|:\d")
 MAX_HOSTNAME = 253
 
