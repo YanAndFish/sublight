@@ -58,9 +58,22 @@ class Refusal(Exception):
     """A release cannot be made from the current state."""
 
 
-def run(*command):
+def run(*command, env=None):
     print("+", *command, flush=True)
-    subprocess.run(command, cwd=REPO_ROOT, check=True)
+    subprocess.run(command, cwd=REPO_ROOT, check=True, env=env)
+
+
+# Cargo joins this variable with the rustflags in .cargo/config.toml. RUSTFLAGS would replace them.
+TARGET_RUSTFLAGS = "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"
+
+
+def without_home_paths(env, home):
+    """Panic messages carry the source paths of dependencies, which sit under the builder's home
+    directory. The app is public, so the compiler is told to write another prefix."""
+    if " " in str(home):
+        raise Refusal(f"the home directory {home} has a space, which a rustflags variable cannot carry")
+    flags = f"{env.get(TARGET_RUSTFLAGS, '')} --remap-path-prefix={home}=/build/home".strip()
+    return {**env, TARGET_RUSTFLAGS: flags}
 
 
 def succeeds(*command):
@@ -206,7 +219,7 @@ def build(respin):
         shutil.rmtree(package)
 
     run("./script/bundle", "--channel", "oss", "--arch", "aarch64", "--nosign",
-        "--release-tag", version)
+        "--release-tag", version, env=without_home_paths(os.environ, Path.home()))
     require_still_at(REPO_ROOT, commit)
 
     # create-dmg packs everything in the folder it is given, so the app gets a folder of its own.
@@ -352,6 +365,16 @@ def self_test():
             ("an ignored file elsewhere", outcome(releasable_commit, elsewhere), "accepted"),
             ("an edit hidden with skip-worktree", outcome(releasable_commit, hidden), "refused"),
         ]
+        cases.append(("the build writes another prefix for the home directory",
+                      without_home_paths({"PATH": "/bin"}, Path("/Users/someone")),
+                      {"PATH": "/bin",
+                       TARGET_RUSTFLAGS: "--remap-path-prefix=/Users/someone=/build/home"}))
+        cases.append(("rustflags that are already set for the target are kept",
+                      without_home_paths({TARGET_RUSTFLAGS: "-C opt-level=3"},
+                                         Path("/Users/someone"))[TARGET_RUSTFLAGS],
+                      "-C opt-level=3 --remap-path-prefix=/Users/someone=/build/home"))
+        cases.append(("a home directory with a space",
+                      outcome(without_home_paths, {}, Path("/Users/some one")), "refused"))
         cases.append(("permission prompts name this product, other keys are untouched",
                       with_product_name({"NSCameraUsageDescription": "A program in Warp wants it.",
                                          "CFBundleGetInfoString": "Warp", "LSMinimumSystemVersion": 11}),

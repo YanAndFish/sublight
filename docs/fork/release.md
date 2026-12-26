@@ -69,6 +69,7 @@
 | `signature` | 整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
 | `version` | 清单、Info.plist 的 `WarpVersion`、二进制 `--version` 的输出三者相同，`CFBundleShortVersionString` 是它的纯数字形式 |
 | `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
+| `build paths` | Mach-O 文件里没有构建机的用户目录（形如 `/Users/<名字>/.cargo/`）。依赖库的 panic 信息带着源码路径，不改写的话发布出去的二进制里就有构建者的用户名。`release build` 构建时把用户目录改写成 `/build/home` |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。`check_branding` 在源码里放行的同一段文字也放行，标了 `hidden` 的除外 |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
 | `egress` | `check_egress` 启动应用观察 60 秒，没有回环之外的连接 |

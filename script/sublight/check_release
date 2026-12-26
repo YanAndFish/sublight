@@ -228,6 +228,21 @@ def check_generated_files(package):
     return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits if hit.text not in accepted]
 
 
+# A compiler or package manager directory under someone's home directory. Panic messages carry the
+# source paths of dependencies, so a build without path remapping names its builder.
+BUILD_PATH = re.compile(rb"/(?:Users|home)/[^/\x00-\x20]+/\.(?:cargo|rustup)/")
+
+
+def check_build_paths(package):
+    problems = []
+    for path in package.mach_o_files():
+        places = BUILD_PATH.findall(path.read_bytes())
+        if places:
+            problems.append(f"{path.relative_to(package.app)} names a home directory of the build "
+                            f"machine {len(places)} times, first as {places[0].decode()}")
+    return problems
+
+
 def check_licenses(package):
     problems = []
     for name in ("THIRD_PARTY_LICENSES.txt", *COPIED_LICENSES):
@@ -257,6 +272,7 @@ CHECKS = (
     ("signature", check_signature),
     ("version", check_version),
     ("network strings", check_network_strings),
+    ("build paths", check_build_paths),
     ("generated files", check_generated_files),
     ("licenses", check_licenses),
     ("egress", check_egress),
@@ -407,6 +423,15 @@ def self_test():
              {plist: info(WarpVersion="v1.0.0"), binary: reports("v1.0.0")}, ("update_plist",)),
             ("a build without a release tag", check_version, {plist: info(WarpVersion=None)},
              ("no WarpVersion",)),
+            ("a binary with remapped source paths", check_build_paths,
+             {binary: mach_o + b"/build/home/.cargo/registry/src/x/lib.rs /Users/me/project/src"},
+             ()),
+            ("a binary that names its builder's home directory", check_build_paths,
+             {binary: mach_o + b"at /Users/someone/.cargo/registry/src/x/lib.rs"},
+             ("/Users/someone/.cargo/",)),
+            ("a Linux build that names its builder's home directory", check_build_paths,
+             {binary: mach_o + b"at /home/someone/.rustup/toolchains/x/lib.rs"},
+             ("/home/someone/.rustup/",)),
             ("all license files", check_licenses, {}, ()),
             ("a missing license file", check_licenses, {f"{resources}/NOTICE": None},
              ("NOTICE is missing",)),
@@ -532,11 +557,11 @@ def self_test():
             results = [line for line in result.stdout.splitlines() if not line.startswith(" ")]
             return result.returncode, results, str(dmg) in images
 
-        good = ["ok   signature", "ok   version", "ok   network strings", "ok   generated files",
-                "ok   licenses", "SKIP egress"]
+        good = ["ok   signature", "ok   version", "ok   network strings", "ok   build paths",
+                "ok   generated files", "ok   licenses", "SKIP egress"]
         expect("a good disk image with --skip-egress", check_dmg(signed({})), (0, good, False))
         expect("a disk image without NOTICE", check_dmg(signed({f"{resources}/NOTICE": None})),
-               (1, [*good[:4], "FAIL licenses", "SKIP egress"], False))
+               (1, [*good[:5], "FAIL licenses", "SKIP egress"], False))
     return 1 if failures else 0
 
 
