@@ -12,9 +12,9 @@
 
 The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
 
-`check` runs the release checks on the package built from the checked-out commit, and records in
-manifest.json that its DMG passed. It records nothing if a check fails or is skipped, or if the
-working tree is not clean.
+`check` runs the release checks on a copy of the DMG built from the checked-out commit, and records in
+manifest.json that it passed. The record of an earlier pass is removed first. Nothing is recorded if a
+check fails or is skipped, or if the package or the checkout changes meanwhile.
 
 docs/fork/release.md describes the whole release.
 
@@ -288,15 +288,23 @@ def check(respin, skip_egress):
     # The checks read their allowlists from the working tree.
     require_clean_tree(REPO_ROOT)
     path, manifest = built_package(respin)
-    results = {
-        "check_release": succeeds(
-            "./script/sublight/check_release", "--version", manifest["version"],
-            *(["--skip-egress"] if skip_egress else []), path.with_name(manifest["dmg"])),
-        "license lists in sync": succeeds("./script/check_license_config_sync"),
-        "cargo deny": succeeds("cargo", "deny", "--all-features", "-L", "error", "check",
-                               "licenses", "bans", "sources"),
-        "upstream base in NOTICE": notice_names_upstream_base(),
-    }
+    # Only the latest check of an image counts.
+    manifest.pop("checks", None)
+    write_manifest(path, manifest)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix="checking-") as private:
+        # The package can be replaced while it is checked, and even be put back.
+        dmg = Path(shutil.copy(path.with_name(manifest["dmg"]), private))
+        if sha256(dmg) != manifest["dmg_sha256"]:
+            raise Refusal(f"{manifest['dmg']} changed while it was copied")
+        results = {
+            "check_release": succeeds(
+                "./script/sublight/check_release", "--version", manifest["version"],
+                *(["--skip-egress"] if skip_egress else []), dmg),
+            "license lists in sync": succeeds("./script/check_license_config_sync"),
+            "cargo deny": succeeds("cargo", "deny", "--all-features", "-L", "error", "check",
+                                   "licenses", "bans", "sources"),
+            "upstream base in NOTICE": notice_names_upstream_base(),
+        }
     for name, passed in results.items():
         print(f"{'ok  ' if passed else 'FAIL'} {name}")
     if not all(results.values()):
@@ -304,6 +312,8 @@ def check(respin, skip_egress):
     if skip_egress:
         raise Refusal("no pass recorded, because the egress check was skipped")
     require_still_at(REPO_ROOT, manifest["commit"])
+    if built_package(respin) != (path, manifest):
+        raise Refusal(f"{path} was written by another run in the meantime")
     write_manifest(path, {**manifest, "checks": {
         "dmg_sha256": manifest["dmg_sha256"],
         "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -451,7 +461,7 @@ def self_test():
 
         version = "v0.2026.12.25.17.04.sublight_00"
 
-        def built(failing=None, meanwhile="", notice_base=None):
+        def built(failing=None, meanwhile="", notice_base=None, passed_before=False):
             """A checkout with a built package. Its checks are stubs, and only `failing` fails.
             check_release also runs the shell command `meanwhile`."""
             repo = Path(tempfile.mkdtemp(dir=tmp))
@@ -473,11 +483,14 @@ def self_test():
             package = repo / "target/sublight-release" / version
             package.mkdir(parents=True)
             (package / "Sublight.dmg").write_text("image")
+            dmg_sha256 = sha256(package / "Sublight.dmg")
             write_manifest(package / "manifest.json", {
                 "version": version,
                 "commit": git(repo, "rev-parse", "HEAD"),
                 "dmg": "Sublight.dmg",
-                "dmg_sha256": sha256(package / "Sublight.dmg"),
+                "dmg_sha256": dmg_sha256,
+                **({"checks": {"dmg_sha256": dmg_sha256, "passed_at": "2026-12-25T18:00:00+00:00",
+                               "skipped": []}} if passed_before else {}),
             })
             return repo, package
 
@@ -503,9 +516,37 @@ def self_test():
 
         passing, package = built()
         cases.append(("release check when every check passes", check_outcome(passing), "recorded"))
-        cases.append(("what check_release is given",
-                      (passing / "script/sublight/check_release.args").read_text().split(),
-                      ["--version", version, str((package / "Sublight.dmg").resolve())]))
+        *options, image = (passing / "script/sublight/check_release.args").read_text().split()
+        cases.append(("what check_release is given", (options, Path(image).name),
+                      (["--version", version], "Sublight.dmg")))
+        cases.append(("release check removes its copy of the DMG",
+                      sorted(path.name for path in package.iterdir()),
+                      ["Sublight.dmg", "manifest.json"]))
+        cases.append(("release check of a package that has passed before",
+                      check_outcome(built(passed_before=True)[0]), "recorded"))
+        cases.append(("a failed check removes the record of an earlier pass", check_outcome(
+            built(failing="bin/cargo", passed_before=True)[0]), "not recorded"))
+        cases.append(("a skipped check removes the record of an earlier pass", check_outcome(
+            built(passed_before=True)[0], "--skip-egress"), "not recorded"))
+        folder = f"target/sublight-release/{version}"
+        dmg = f"{folder}/Sublight.dmg"
+        cases.append(("release check when the DMG is replaced during the checks",
+                      check_outcome(built(meanwhile=f"echo other >{dmg}")[0]), "not recorded"))
+        # This check_release passes only if the image that it gets as its last argument is good.
+        cases.append(("release check when a good DMG takes the place of a bad one for a while",
+                      check_outcome(built(meanwhile=f"""
+                          for image; do :; done
+                          mv {dmg} bad.args; echo good >{dmg}
+                          grep good "$image" || failed=1
+                          mv bad.args {dmg}; [ -z "$failed" ] || exit 1""")[0]), "not recorded"))
+        rebuilt, package = built(meanwhile=f"cp rebuilt.args/* {folder}/")
+        (rebuilt / "rebuilt.args").mkdir()
+        (rebuilt / "rebuilt.args/Sublight.dmg").write_text("other image")
+        write_manifest(rebuilt / "rebuilt.args/manifest.json", {
+            **json.loads((package / "manifest.json").read_text()),
+            "dmg_sha256": sha256(rebuilt / "rebuilt.args/Sublight.dmg")})
+        cases.append(("release check when the package is built again during the checks",
+                      check_outcome(rebuilt), "not recorded"))
         skipping, _ = built()
         cases.append(("release check --skip-egress", check_outcome(skipping, "--skip-egress"),
                       "not recorded"))
