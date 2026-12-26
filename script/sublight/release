@@ -71,6 +71,11 @@ LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
 COPIED_WHOLE = "resources/bundled"
 GITHUB_REPOSITORY = "YanAndFish/sublight"
+# Replaces what the environment says for this script and every command that it starts.
+PINNED_ENVIRONMENT = {
+    # Without it, gh may talk to another server: the one in GH_HOST, or the only one it is signed in to.
+    "GH_HOST": "github.com",
+}
 # https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
 LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n(?:.+\n)*?"
                          rb"oid sha256:([0-9a-f]{64})\n")
@@ -563,7 +568,7 @@ github, args = Path(os.environ["FAKE_GITHUB"]), sys.argv[1:]
 state = json.loads((github / "state").read_text())
 repository = "repos/{GITHUB_REPOSITORY}"
 with (github / "calls").open("a") as calls:
-    print(json.dumps(args), file=calls)
+    print(json.dumps([os.environ.get("GH_HOST"), *args]), file=calls)
 if state["permission"] is None:
     sys.exit("To get started with GitHub CLI, please run:  gh auth login")
 if args[:3] == ["repo", "view", "{GITHUB_REPOSITORY}"]:
@@ -822,10 +827,11 @@ def self_test():
                 "permission": "ADMIN", "tags": [], "releases": releases, "upload_fails": False,
                 "during_upload": "", **state}))
 
-        def with_stubs(repo, path=None):
+        def with_stubs(repo, path=None, **env):
             path = os.pathsep.join([str(repo / "bin"), path or os.environ["PATH"]])
             return {"cwd": repo, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "text": True,
-                    "env": {**os.environ, "PATH": path, "FAKE_GITHUB": str(repo / "target/github")}}
+                    "env": {**os.environ, "PATH": path, "FAKE_GITHUB": str(repo / "target/github"),
+                            **env}}
 
         def check_outcome(repo, *flags):
             """"refused" is an error before the checks ran, "not recorded" an error after them."""
@@ -935,8 +941,8 @@ def self_test():
                 cases.append((f"check_release cleans up when {receiver} gets {number.name}",
                               cleans_up(send, number), True))
 
-        def release(repo, *args, path=None):
-            result = subprocess.run([sys.executable, __file__, *args], **with_stubs(repo, path))
+        def release(repo, *args, **env):
+            result = subprocess.run([sys.executable, __file__, *args], **with_stubs(repo, **env))
             return "ok" if result.returncode == 0 else \
                 "refused" if re.search(r"(?m)^(\S+ accept: )?error: ", result.stderr) else result.stderr
 
@@ -1000,12 +1006,16 @@ def self_test():
         def releases(repo):
             return json.loads((repo / "target/github/state").read_text())["releases"]
 
-        def draft_outcome(repo, path=None):
+        def gh_calls(repo):
+            """The server and the arguments of each call."""
+            calls = repo / "target/github/calls"
+            return list(map(json.loads, calls.read_text().splitlines())) if calls.exists() else []
+
+        def draft_outcome(repo, **env):
             """"withdrawn" is an error after a draft was made, and that draft is gone."""
             before = releases(repo)
-            result = release(repo, "draft", path=path)
-            calls = repo / "target/github/calls"
-            created = calls.exists() and '["release", "create"' in calls.read_text()
+            result = release(repo, "draft", **env)
+            created = any(args[:2] == ["release", "create"] for _, *args in gh_calls(repo))
             if result == "refused" and releases(repo) == before:
                 return "withdrawn" if created else "refused"
             if result == "ok" and created:
@@ -1081,10 +1091,10 @@ def self_test():
                                   else ["--unset", "filter.lfs.smudge"]))
             cases.append((f"release draft when {name}", draft_outcome(repo), "refused"))
 
-        def build_outcome(repo, path=None):
+        def build_outcome(repo, **env):
             """"refused" is an error that leaves GitHub and the old package as they were."""
             before = releases(repo)
-            result = release(repo, "build", path=path)
+            result = release(repo, "build", **env)
             if (repo / "bundle.args").exists():
                 return "started", (repo / "bundle.args").read_text().split(), releases(repo)
             if (repo / folder / "manifest.json").exists() and releases(repo) == before:
@@ -1113,6 +1123,12 @@ def self_test():
         for command, command_outcome in (("build", build_outcome), ("draft", draft_outcome)):
             cases.append((f"release {command} without gh on PATH", command_outcome(
                 on_github_now({"releases": [own_draft]}), path=no_gh), "refused"))
+        for command, command_outcome, expected in (("build", build_outcome, ("started", [], [])),
+                                                   ("draft", draft_outcome, "drafted")):
+            elsewhere = on_github_now({"releases": [own_draft]})
+            cases.append((f"release {command} with GH_HOST set to another server",
+                          (command_outcome(elsewhere, GH_HOST="github.example.com"),
+                           {server for server, *_ in gh_calls(elsewhere)}), (expected, {"github.com"})))
         dirty = on_github_now({"releases": [own_draft]})
         (dirty / "new").touch()
         cases.append(("release build with an untracked file keeps the draft", build_outcome(dirty),
@@ -1173,6 +1189,7 @@ def main():
     accept_parser.add_argument("--notes", type=nonblank, required=True, metavar="<text>",
                                help="what you ran on the DMG, and where; it stays in manifest.json")
     args = parser.parse_args()
+    os.environ.update(PINNED_ENVIRONMENT)
     exit_on_stop_signals()
     try:
         if args.command == "build":
