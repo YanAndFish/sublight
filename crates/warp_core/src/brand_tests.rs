@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 
 #[test]
@@ -35,6 +37,22 @@ fn product_name_does_not_contain_upstream_brand() {
         assert!(
             !value.to_lowercase().contains("warp"),
             "{value} must not contain the upstream brand"
+        );
+    }
+}
+
+#[test]
+fn links_point_into_the_repository() {
+    assert_eq!(RELEASES_URL, format!("{REPOSITORY_URL}/releases"));
+
+    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for url in [LICENSE_URL, NOTICE_URL] {
+        let file = url
+            .strip_prefix(&format!("{REPOSITORY_URL}/blob/main/"))
+            .unwrap_or_else(|| panic!("{url} should be a page of the repository"));
+        assert!(
+            repository_root.join(file).is_file(),
+            "{url} should name a file in the repository"
         );
     }
 }
