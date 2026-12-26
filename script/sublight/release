@@ -71,6 +71,7 @@ LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
 # script/prepare_bundled_resources copies this directory into the app whole, ignored files included.
 COPIED_WHOLE = "resources/bundled"
 GITHUB_REPOSITORY = "YanAndFish/sublight"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPOSITORY}/releases"
 # Replaces what the environment says for this script and every command that it starts.
 PINNED_ENVIRONMENT = {
     # Without it, gh may talk to another server: the one in GH_HOST, or the only one it is signed in to.
@@ -295,29 +296,37 @@ def require_push_access():
                       "see `gh auth status`")
 
 
-def draft_marker(version):
-    """An HTML comment in the notes of every draft that this script makes. It is on GitHub and not in
-    the package, because the package may be gone when the draft has to be deleted."""
-    return f"<!-- Made by script/sublight/release for {version} -->"
-
-
-def delete_own_draft(version):
-    """Make sure that GitHub has no release of this version. The only one that may be deleted is a
-    draft that this script made."""
+def delete_own_draft(version, own_id):
+    """Make sure that GitHub has no release and no tag of this version. The only release that may be
+    deleted is a draft with the id `own_id`, which GitHub gave this script when it made the draft.
+    Everything else about a draft can be copied into one that somebody made by hand."""
     found = gh("api", "--paginate", f"repos/{GITHUB_REPOSITORY}/releases?per_page=100",
-               "--jq", ".[] | {id, tag_name, draft, body}")
-    releases = [release for release in map(json.loads, found.splitlines())
-                if release["tag_name"] == version]
-    if not all(release["draft"] for release in releases):
+               "--jq", ".[] | {id, tag_name, draft}")
+    releases = list(map(json.loads, found.splitlines()))
+    of_this_version = [release for release in releases if release["tag_name"] == version]
+    if not all(release["draft"] for release in of_this_version):
         raise Refusal(f"{version} is already published")
-    if not all(draft_marker(version) in (release["body"] or "") for release in releases):
-        raise Refusal(f"GitHub has a draft of {version} that this script did not make")
+    unknown = [str(release["id"]) for release in of_this_version if release["id"] != own_id]
+    if unknown:
+        raise Refusal(f"GitHub has a draft of {version} that is not on record in the package, with the "
+                      f"release id {', '.join(unknown)}. Look at it on {RELEASES_PAGE}, and delete it "
+                      "there if you do not need it")
+    own = [release for release in releases if release["id"] == own_id]
+    for release in own:
+        if release["tag_name"] != version:
+            raise Refusal(f"the draft of {version} that this script made, release id {own_id}, now has "
+                          f"the tag {release['tag_name']!r}. Look at it on {RELEASES_PAGE}, and delete "
+                          "it there if you do not need it")
     if gh("api", f"repos/{GITHUB_REPOSITORY}/git/matching-refs/tags/{version}", "--jq", ".[].ref"):
         raise Refusal(f"the tag {version} already exists, and GitHub would not move it to this commit")
-    for release in releases:
-        print(f"Deleting the draft of {version} that this script made", flush=True)
-        # Not `gh release delete`, which looks the tag up again and may find a published release.
-        gh("api", "--method", "DELETE", f"repos/{GITHUB_REPOSITORY}/releases/{release['id']}")
+    if own:
+        print(f"Deleting the draft of {version} that this script made, release id {own_id}", flush=True)
+        delete_release(own_id)
+
+
+def delete_release(release_id):
+    # Not `gh release delete`, which looks the tag up again and may find a published release.
+    gh("api", "--method", "DELETE", f"repos/{GITHUB_REPOSITORY}/releases/{release_id}")
 
 
 def build(respin):
@@ -329,8 +338,14 @@ def build(respin):
     identity = os.environ.get("SUBLIGHT_SIGN_IDENTITY") or "-"
     print(f"Building {version} from {commit}", flush=True)
 
-    delete_own_draft(version)
     package = RELEASES_DIR / version
+    try:
+        own_draft = recorded_draft(read_manifest(package / "manifest.json", version))
+    except Refusal:
+        # There is no old package, or nothing in it can be trusted. No draft counts as this script's.
+        own_draft = None
+    # Before the package, which has the only record of the draft.
+    delete_own_draft(version, own_draft)
     if package.exists():
         shutil.rmtree(package)
 
@@ -368,10 +383,16 @@ def read_manifest(path, version):
     for name, expected in (("version", version), ("dmg", dmg_name(version))):
         if manifest.get(name) != expected:
             raise Refusal(f"{path} has {manifest.get(name)!r} as its {name!r}, not {expected!r}")
-    for name in ("checks", "acceptance"):
+    for name in ("checks", "acceptance", "draft"):
         if not isinstance(manifest.get(name, {}), dict):
             raise Refusal(f"{path} has {manifest[name]!r} as its {name!r} record")
     return manifest
+
+
+def recorded_draft(manifest):
+    """The release id of the last draft made from the package. None if there was no draft, or if
+    GitHub did not confirm it."""
+    return manifest.get("draft", {}).get("release_id")
 
 
 def built_package(respin):
@@ -400,6 +421,11 @@ def copy_dmg(path, manifest, folder):
     return dmg
 
 
+def require_unchanged(respin, path, manifest):
+    if built_package(respin) != (path, manifest):
+        raise Refusal(f"{path} was written by another run in the meantime")
+
+
 def require_record(manifest, name, command):
     if manifest.get(name, {}).get("dmg_sha256") != manifest["dmg_sha256"]:
         raise Refusal(f"{manifest['dmg']} has no {name!r} record for its SHA-256, run "
@@ -426,9 +452,13 @@ def check(respin, skip_egress):
     # The checks read their allowlists from the working tree.
     require_clean_tree(REPO_ROOT)
     path, manifest = built_package(respin)
+    if "draft" in manifest:
+        # You can publish a draft at any time, so it must not outlast the records that it needed.
+        require_push_access()
+        delete_own_draft(manifest["version"], recorded_draft(manifest))
     # Only the latest check of an image counts, and an acceptance follows a check.
-    manifest.pop("checks", None)
-    manifest.pop("acceptance", None)
+    for name in ("checks", "acceptance", "draft"):
+        manifest.pop(name, None)
     write_manifest(path, manifest)
     with tempfile.TemporaryDirectory(dir=path.parent, prefix="checking-") as private:
         dmg = copy_dmg(path, manifest, private)
@@ -448,8 +478,7 @@ def check(respin, skip_egress):
     if skip_egress:
         raise Refusal("no pass recorded, because the egress check was skipped")
     require_still_at(REPO_ROOT, manifest["commit"])
-    if built_package(respin) != (path, manifest):
-        raise Refusal(f"{path} was written by another run in the meantime")
+    require_unchanged(respin, path, manifest)
     write_manifest(path, {**manifest, "checks": {
         "dmg_sha256": manifest["dmg_sha256"],
         "passed_at": now(),
@@ -543,9 +572,30 @@ keeps in Git LFS with pointers. Cargo downloads the dependencies that `Cargo.loc
 - Upstream base: [{base}](https://github.com/warpdotdev/warp/commit/{base})
 - License: [GNU AGPL v3]({repository}/blob/{commit}/LICENSE-AGPL), with the copyright in \
 [NOTICE]({repository}/blob/{commit}/NOTICE)
-
-{draft_marker(version)}
 """
+
+
+def upload_draft(respin, path, manifest, request, files):
+    """Make the draft that `request` describes, put its release id on record in the manifest at
+    `path`, and upload `files` to it. A draft that does not get all of them is deleted."""
+    version = manifest["version"]
+    # On record before GitHub is asked, for a run that ends before it has the answer.
+    write_manifest(path, {**manifest, "draft": {"release_id": None}})
+    # `gh release create` does not print the release id.
+    release_id = int(gh("api", "--method", "POST", f"repos/{GITHUB_REPOSITORY}/releases",
+                        "--input", request, "--jq", ".id"))
+    try:
+        drafted = {**manifest, "draft": {"release_id": release_id}}
+        write_manifest(path, drafted)
+        run("gh", "release", "upload", version, "--repo", GITHUB_REPOSITORY, *files)
+        require_unchanged(respin, path, drafted)
+    except BaseException:
+        try:
+            delete_release(release_id)
+        except subprocess.CalledProcessError as error:
+            print(f"error: an unusable draft of {version} may be left on GitHub, do not publish it: "
+                  f"{error}", file=sys.stderr)
+        raise
 
 
 def draft(respin):
@@ -563,79 +613,83 @@ def draft(respin):
         create_source_archive(commit, source)
         sums = Path(private, "SHA256SUMS")
         sums.write_text("".join(f"{sha256(file)}  {file.name}\n" for file in (dmg, source)))
-        notes = Path(private, "notes.md")
-        notes.write_text(release_notes(version, commit,
-                                       upstream_base(git(REPO_ROOT, "show", f"{commit}:NOTICE")),
-                                       dmg.name, source.name), encoding="utf-8")
-        delete_own_draft(version)
-        try:
-            run("gh", "release", "create", version, "--draft", "--target", commit,
-                "--repo", GITHUB_REPOSITORY, "--title", f"{PRODUCT_NAME} {version}",
-                "--notes-file", notes, dmg, source, sums)
-            if built_package(respin) != (path, manifest):
-                raise Refusal(f"{path} was written by another run in the meantime")
-        except BaseException:
-            # gh leaves a draft without all its files when an upload fails.
-            try:
-                delete_own_draft(version)
-            except (Refusal, subprocess.CalledProcessError) as error:
-                print(f"error: an unusable draft of {version} may be left on GitHub, do not publish it: "
-                      f"{error}", file=sys.stderr)
-            raise
-    print(f"Uploaded the draft of {version}. To release it, publish it on "
-          f"https://github.com/{GITHUB_REPOSITORY}/releases")
+        request = Path(private, "draft.json")
+        request.write_text(json.dumps({
+            "tag_name": version,
+            "target_commitish": commit,
+            "name": f"{PRODUCT_NAME} {version}",
+            "body": release_notes(version, commit,
+                                  upstream_base(git(REPO_ROOT, "show", f"{commit}:NOTICE")),
+                                  dmg.name, source.name),
+            "draft": True,
+        }))
+        delete_own_draft(version, recorded_draft(manifest))
+        require_unchanged(respin, path, manifest)
+        upload_draft(respin, path, manifest, request, (dmg, source, sums))
+    print(f"Uploaded the draft of {version}. To release it, publish it on {RELEASES_PAGE}")
 
 
 # Stands in for gh in self_test. GitHub is the folder $FAKE_GITHUB, and its file `state` has the keys
-# permission, tags, releases, upload_fails and during_upload.
-FAKE_GH = f"""#!{sys.executable}
-import argparse, json, os, shutil, subprocess, sys
+# permission, tags, releases, hooks and fails. `hooks` has a shell command for some of the steps view,
+# create, upload, uploaded and delete, which runs when gh gets there. A step in `fails` fails after it.
+FAKE_GH = "#!" + sys.executable + """
+import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 github, args = Path(os.environ["FAKE_GITHUB"]), sys.argv[1:]
-state = json.loads((github / "state").read_text())
-repository = "repos/{GITHUB_REPOSITORY}"
+releases = "repos/REPOSITORY/releases"
+tags = "repos/REPOSITORY/git/matching-refs/tags/"
+
+def state():
+    return json.loads((github / "state").read_text())
+
+def save(releases):
+    (github / "new").write_text(json.dumps({**state(), "releases": releases}))
+    (github / "new").replace(github / "state")
+
+def reach(step):
+    subprocess.run(state()["hooks"].get(step, ""), shell=True)
+    if step in state()["fails"]:
+        sys.exit("HTTP 502")
+
 with (github / "calls").open("a") as calls:
     print(json.dumps([os.environ.get("GH_HOST"), *args]), file=calls)
-if state["permission"] is None:
+if state()["permission"] is None:
     sys.exit("To get started with GitHub CLI, please run:  gh auth login")
-if args[:3] == ["repo", "view", "{GITHUB_REPOSITORY}"]:
-    print(state["permission"])
-elif args[:3] == ["api", "--paginate", repository + "/releases?per_page=100"]:
-    for release in state["releases"]:
-        if release["draft"] is False or state["permission"] != "READ":
-            print(json.dumps(release))
-elif args[:2] == ["api", repository + "/git/matching-refs/tags/" + args[1].split("/")[-1]]:
-    for tag in state["tags"]:
-        if tag.startswith(args[1].split("/")[-1]):
+if args[:3] == ["repo", "view", "REPOSITORY"]:
+    reach("view")
+    print(state()["permission"])
+elif args[:4] == ["api", "--paginate", releases + "?per_page=100", "--jq"]:
+    fields = args[4].removeprefix(".[] | {").removesuffix("}").split(", ")
+    for release in state()["releases"]:
+        if release["draft"] is False or state()["permission"] != "READ":
+            print(json.dumps({field: release[field] for field in fields}))
+elif args[0] == "api" and args[1].startswith(tags):
+    for tag in state()["tags"]:
+        if tag.startswith(args[1].removeprefix(tags)):
             print("refs/tags/" + tag)
+elif args[:5] == ["api", "--method", "POST", releases, "--input"] and args[6:] == ["--jq", ".id"]:
+    # GitHub makes the release also when gh does not live to see the answer.
+    release = {"id": 1000 + len((github / "calls").read_text().splitlines()), "files": [],
+               **json.loads(Path(args[5]).read_text())}
+    save([*state()["releases"], release])
+    reach("create")
+    print(release["id"])
+elif args[:2] == ["release", "upload"] and args[3:5] == ["--repo", "REPOSITORY"]:
+    reach("upload")
+    files = [shutil.copy(file, github) for file in args[5:]]
+    save([{**release, "files": files} if release["tag_name"] == args[2] else release
+          for release in state()["releases"]])
+    reach("uploaded")
 elif args[:3] == ["api", "--method", "DELETE"]:
-    kept = [r for r in state["releases"] if args[3:] != [repository + "/releases/" + str(r["id"])]]
-    if kept == state["releases"]:
+    reach("delete")
+    kept = [release for release in state()["releases"] if args[3] != f"{releases}/{release['id']}"]
+    if kept == state()["releases"]:
         sys.exit("gh: Not Found (HTTP 404)")
-    (github / "state").write_text(json.dumps(dict(state, releases=kept)))
-elif args[:2] == ["release", "create"]:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("tag_name")
-    parser.add_argument("files", nargs="*")
-    parser.add_argument("--draft", action="store_true")
-    for flag in ("--target", "--repo", "--title", "--notes-file"):
-        parser.add_argument(flag, required=True)
-    release = vars(parser.parse_args(args[2:]))
-    release["id"] = 1000 + len((github / "calls").read_text().splitlines())
-    release["body"] = Path(release.pop("notes_file")).read_text()
-    files, release["files"] = release["files"], []
-    state["releases"].append(release)
-    (github / "state").write_text(json.dumps(state))
-    subprocess.run(state["during_upload"], shell=True)
-    if state["upload_fails"]:
-        sys.exit("HTTP 502")
-    for file in files:
-        release["files"].append(shutil.copy(file, github))
-    (github / "state").write_text(json.dumps(state))
+    save(kept)
 else:
     sys.exit("self_test has no answer for gh " + " ".join(args))
-"""
+""".replace("REPOSITORY", GITHUB_REPOSITORY)
 
 
 def self_test():
@@ -805,9 +859,10 @@ def self_test():
                    f"oid sha256:{hashlib.sha256(model).hexdigest()}\nsize {len(model)}\n")
 
         def built(failing=None, meanwhile="", notice_base=None, records=(), attributes="",
-                  identity="-"):
-            """A checkout with a built package that has these `records`. Its checks are stubs, and only
-            `failing` fails. check_release also runs the shell command `meanwhile`."""
+                  identity="-", draft=None):
+            """A checkout with a built package that has these `records`, and the release id `draft` on
+            record. Its checks are stubs, and only `failing` fails. check_release also runs the shell
+            command `meanwhile`."""
             repo = Path(tempfile.mkdtemp(dir=tmp))
             git(repo, "init", "--quiet", "--initial-branch=main")
             # The repository is its own origin, so HEAD is at origin/main.
@@ -846,6 +901,7 @@ def self_test():
                 "dmg_sha256": dmg_sha256,
                 "sign_identity": identity,
                 **{name: {"dmg_sha256": dmg_sha256} for name in records},
+                **({"draft": {"release_id": draft}} if draft else {}),
             })
             on_github(repo)
             return repo, package
@@ -853,8 +909,8 @@ def self_test():
         def on_github(repo, releases=(), **state):
             (repo / "target/github").mkdir(exist_ok=True)
             (repo / "target/github/state").write_text(json.dumps({
-                "permission": "ADMIN", "tags": [], "releases": releases, "upload_fails": False,
-                "during_upload": "", **state}))
+                "permission": "ADMIN", "tags": [], "releases": releases, "hooks": {}, "fails": [],
+                **state}))
 
         def with_stubs(repo, path=None, **env):
             path = os.pathsep.join([str(repo / "bin"), path or os.environ["PATH"]])
@@ -985,7 +1041,8 @@ def self_test():
                 "refused" if re.search(r"(?m)^(\S+ accept: )?error: ", result.stderr) else result.stderr
 
         def records(package):
-            manifest = json.loads((package / "manifest.json").read_text())
+            path = package / "manifest.json"
+            manifest = json.loads(path.read_text()) if path.exists() else {}
             return {name: record for name, record in manifest.items() if isinstance(record, dict)}
 
         def replace_dmg(package):
@@ -1034,14 +1091,10 @@ def self_test():
         both = ("checks", "acceptance")
         no_gh = str(Path(tmp, "only-git"))
         other_version = "v0.2026.12.24.00.00.sublight_00"
-        others = [{"id": 1, "tag_name": other_version, "draft": True,
-                   "body": draft_marker(other_version)},
-                  {"id": 2, "tag_name": "v0.2026.12.23.00.00.sublight_00", "draft": False,
-                   "body": None}]
-        own_draft = {"id": 3, "tag_name": version, "draft": True, "body": draft_marker(version)}
+        others = [{"id": 1, "tag_name": other_version, "draft": True},
+                  {"id": 2, "tag_name": "v0.2026.12.23.00.00.sublight_00", "draft": False}]
+        own_draft = {"id": 3, "tag_name": version, "draft": True}
         published = {**own_draft, "draft": False}
-        foreign_draft = {**own_draft, "body": "Written by hand"}
-        renamed_draft = {**own_draft, "body": draft_marker(other_version)}
 
         def releases(repo):
             return json.loads((repo / "target/github/state").read_text())["releases"]
@@ -1055,7 +1108,7 @@ def self_test():
             """"withdrawn" is an error after a draft was made, and that draft is gone."""
             before = releases(repo)
             result = release(repo, "draft", *flags, **env)
-            created = any(args[:2] == ["release", "create"] for _, *args in gh_calls(repo))
+            created = any("POST" in args for _, *args in gh_calls(repo))
             if result == "refused" and releases(repo) == before:
                 return "withdrawn" if created else "refused"
             if result == "ok" and created:
@@ -1073,9 +1126,12 @@ def self_test():
         cases.append(("releases of other versions are left alone", releases(drafting)[:2], others))
         [made] = releases(drafting)[2:]
         cases.append(("what the draft would publish",
-                      {name: made[name] for name in ("tag_name", "draft", "target", "repo", "title")},
-                      {"tag_name": version, "draft": True, "target": head, "repo": GITHUB_REPOSITORY,
-                       "title": f"Sublight {version}"}))
+                      {key: made[key] for key in ("tag_name", "draft", "target_commitish", "name")},
+                      {"tag_name": version, "draft": True, "target_commitish": head,
+                       "name": f"Sublight {version}"}))
+        cases.append(("release draft records the release id and keeps the other records",
+                      (records(package).get("draft"), sorted(records(package))),
+                      ({"release_id": made["id"]}, ["acceptance", "checks", "draft"])))
         files = {Path(file).name: Path(file).read_bytes() for file in made["files"]}
         source_name = f"Sublight-{version}-source"
         cases.append(("the files of the draft", sorted(files),
@@ -1179,25 +1235,46 @@ def self_test():
                 return result
             return f"{result}, {releases(repo)}"
 
-        def on_github_now(github):
-            repo, _ = built(records=both)
+        def on_github_now(github, draft=own_draft["id"]):
+            repo, _ = built(records=both, draft=draft)
             on_github(repo, **github)
             return repo
 
         cases.append(("release build deletes its own draft and the old package, and no other release",
                       build_outcome(on_github_now({"releases": [*others, own_draft]})),
                       ("started", [], others)))
-        for name, github in (
+        second_draft = {**own_draft, "id": 4}
+        for name, github, *on_record in (
                 ("this version is published", {"releases": [published]}),
-                ("this version is published and has a draft", {"releases": [own_draft, published]}),
-                ("someone else made a draft of this version", {"releases": [foreign_draft]}),
-                ("a draft of another version was renamed to this one", {"releases": [renamed_draft]}),
+                ("this version is published and has a draft",
+                 {"releases": [own_draft, {**published, "id": 4}]}),
+                ("a draft of this version is not on record", {"releases": [own_draft]}, None),
+                ("another draft of this version is on record", {"releases": [own_draft]}, 4),
+                ("this version has a second draft", {"releases": [own_draft, second_draft]}),
+                ("the draft on record was given another tag",
+                 {"releases": [{**own_draft, "tag_name": other_version}]}),
                 ("the tag of this version exists", {"releases": [own_draft], "tags": [version]}),
+                ("GitHub does not delete the old draft", {"releases": [own_draft], "fails": ["delete"]}),
                 ("gh is not signed in", {"releases": [own_draft], "permission": None}),
                 ("the gh account cannot push", {"releases": [own_draft], "permission": "READ"})):
             for command, command_outcome in (("build", build_outcome), ("draft", draft_outcome)):
+                repo = on_github_now(github, *on_record)
+                before = records(repo / folder)
                 cases.append((f"release {command} when {name}",
-                              command_outcome(on_github_now(github)), "refused"))
+                              (command_outcome(repo), records(repo / folder) == before),
+                              ("refused", True)))
+        for name, github, expected in (
+                ("a draft of this version", [own_draft], ("refused", False, [own_draft])),
+                ("no draft of this version", others, ("started", True, others))):
+            for what, change in (("without an old package", shutil.rmtree),
+                                 ("when the old manifest names another version",
+                                  with_manifest(version=other_version))):
+                repo = on_github_now({"releases": github})
+                change(repo / folder)
+                result = release(repo, "build")
+                started = (repo / "bundle.args").exists()
+                cases.append((f"release build {what} and with {name}",
+                              ("started" if started else result, started, releases(repo)), expected))
         for command, command_outcome in (("build", build_outcome), ("draft", draft_outcome)):
             cases.append((f"release {command} without gh on PATH", command_outcome(
                 on_github_now({"releases": [own_draft]}), path=no_gh), "refused"))
@@ -1212,18 +1289,39 @@ def self_test():
         cases.append(("release build with an untracked file keeps the draft", build_outcome(dirty),
                       "refused"))
 
+        def check_drafted(failing=None, **github):
+            """What `release check` of a package with a draft did, the records it left, whether it ran
+            the checks, and what is on GitHub."""
+            repo, package = built(failing=failing, records=both, draft=own_draft["id"])
+            on_github(repo, **{"releases": [*others, own_draft], **github})
+            return (release(repo, "check"), sorted(records(package)),
+                    (repo / "script/sublight/check_release.args").exists(), releases(repo))
+
+        cases.append(("release check deletes the draft that was made from the old records",
+                      check_drafted(), ("ok", ["checks"], True, others)))
+        cases.append(("a failed check deletes the draft too",
+                      check_drafted(failing="bin/cargo"), ("refused", [], True, others)))
+        untouched = ("refused", ["acceptance", "checks", "draft"], False)
+        cases.append(("release check when GitHub does not delete the draft",
+                      check_drafted(fails=["delete"]), (*untouched, [*others, own_draft])))
+        cases.append(("release check of a published package",
+                      check_drafted(releases=[published]), (*untouched, [published])))
+        no_draft, _ = built(records=both)
+        cases.append(("release check of a package without a draft does not need gh",
+                      (release(no_draft, "check", path=no_gh), gh_calls(no_draft)), ("ok", [])))
+
         cases.append(("release draft when an upload fails",
-                      draft_outcome(on_github_now({"releases": others, "upload_fails": True})),
+                      draft_outcome(on_github_now({"releases": others, "fails": ["upload"]})),
                       "withdrawn"))
-        unreachable = on_github_now({"upload_fails": True, "during_upload": "rm target/github/state"})
+        unreachable = on_github_now({"fails": ["upload", "delete"]})
         result = subprocess.run([sys.executable, __file__, "draft"], **with_stubs(unreachable))
         cases.append(("release draft when an upload fails and its draft cannot be deleted",
                       (result.returncode, "an unusable draft" in result.stderr), (1, True)))
         rebuilt, package = built(records=both)
-        on_github(rebuilt, during_upload=build_again)
+        on_github(rebuilt, hooks={"upload": build_again})
         cases.append(("release draft when the package is built again during the upload",
                       draft_outcome(prepare_rebuild(rebuilt, package)), "withdrawn"))
-        stopped = on_github_now({"during_upload": "touch started.args; sleep 30"})
+        stopped = on_github_now({"hooks": {"upload": "touch started.args; sleep 30"}})
         process = subprocess.Popen([sys.executable, __file__, "draft"], start_new_session=True,
                                    **with_stubs(stopped))
         while process.poll() is None and not (stopped / "started.args").exists():
