@@ -666,14 +666,18 @@ def self_test():
         def compiled(status):
             source = Path(tmp, "app.c")
             source.write_text(f"""
+                #include <fcntl.h>
                 #include <signal.h>
                 #include <stdio.h>
+                #include <stdlib.h>
                 #include <unistd.h>
                 static void stop_slowly(int number) {{ sleep(1); _exit(0); }}
                 int main(int argc, char **argv) {{
                     if (argc > 1) return puts("Sublight {version}") == EOF;
                     if ({status}) return {status};
                     signal(SIGTERM, stop_slowly);
+                    chdir(getenv("HOME"));
+                    creat("ready", 0600);
                     return sleep(600);
                 }}""")
             subprocess.run(["cc", source, "-o", Path(tmp, "app")], check=True)
@@ -761,22 +765,52 @@ def self_test():
         slow_hdiutil.chmod(0o755)
         slow = {"PATH": os.pathsep.join([str(slow_hdiutil.parent), os.environ["PATH"]])}
 
-        def left_after(send, signals, options=(), until="Watching", env={}):
-            """What check_release leaves when it gets `signals` after it printed `until`."""
+        def started_app(process):
+            """The pid of the app that check_egress starts, once it can stop slowly."""
+            line = next(line for line in process.stdout if "Watching" in line)
+            pid, home = re.search(r"\(pid (\d+)\) .* with HOME=(.+)", line).groups()
+            while process.poll() is None and not Path(home, "ready").exists():
+                time.sleep(0.05)
+            return pid
+
+        def stop_app(pid):
+            """Stops the app if it still runs, and returns whether it did."""
+            return subprocess.run(["kill", "-KILL", pid], stderr=subprocess.DEVNULL).returncode == 0
+
+        def app_outlives_check_egress():
+            """After Ctrl-C, check_release sends SIGTERM to a check_egress that is cleaning up."""
+            process = subprocess.Popen(
+                ["./script/sublight/check_egress", "--duration", "20", signed({}) / binary],
+                cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                start_new_session=True)
+            pid = started_app(process)
+            os.killpg(process.pid, signal.SIGINT)
+            time.sleep(0.3)
+            process.terminate()
+            process.wait()
+            return stop_app(pid)
+
+        expect("check_egress stops the app after Ctrl-C and SIGTERM", app_outlives_check_egress(),
+               False)
+
+        def left_after(send, signals, options=(), until=None, env={}):
+            """What check_release leaves when it gets `signals` after it printed `until`, or else
+            after the app started."""
             process = subprocess.Popen([sys.executable, __file__, *options, dmg], cwd=REPO_ROOT,
                                        env={**os.environ, **env}, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, start_new_session=True)
-            line = next(line for line in process.stdout if until in line)
+            if until:
+                next(line for line in process.stdout if until in line)
+                pid = None
+            else:
+                pid = started_app(process)
             for number in signals:
-                # The app needs a moment before it can stop slowly.
                 time.sleep(0.5)
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     send(process.pid, number)
             process.wait()
             left = []
-            app = re.search(r"\(pid (\d+)\)", line)
-            if app and subprocess.run(["kill", "-KILL", app[1]], stderr=subprocess.DEVNULL
-                                      ).returncode == 0:
+            if pid and stop_app(pid):
                 left.append("the app")
             # Until every command that it started has ended.
             process.stdout.read()
@@ -788,7 +822,7 @@ def self_test():
         for name, *run in (
             ("Ctrl-C while the app runs", os.killpg, [signal.SIGINT]),
             # The app stops after a second, so the last ones arrive during the detach.
-            ("Ctrl-C again and again", os.killpg, [signal.SIGINT] * 5, [], "Watching", slow),
+            ("Ctrl-C again and again", os.killpg, [signal.SIGINT] * 5, [], None, slow),
             ("the terminal is closed while the app runs", os.killpg, [signal.SIGHUP]),
             ("only check_release gets SIGHUP while the app runs", os.kill, [signal.SIGHUP]),
             ("only check_release gets SIGTERM while the app runs", os.kill, [signal.SIGTERM]),
