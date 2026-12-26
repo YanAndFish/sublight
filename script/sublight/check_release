@@ -672,8 +672,8 @@ def self_test():
                                 check_network_strings, Package(sample(binary_with(address.encode()))),
                                 address)
 
-        def run_with_other_home(check):
-            """What is wrong with the HOME that the app gets from `check`."""
+        def run_with_other_home(check, holds=""):
+            """What is wrong with the HOME that the app gets from `check`, which puts `holds` there."""
             # The app exits once it has written what it saw, so the record is there whenever
             # `check` returns, however slow the machine is.
             app = sample({binary: b"""#!/bin/sh
@@ -684,7 +684,7 @@ def self_test():
                     problems_from(check, Package(app))
             home, fixed, content, *_ = Path(f"{app / binary}.home").read_text().split("\n")
             return [problem for problem, found in (
-                ("the caller's HOME", home == callers), ("not empty", content),
+                ("the caller's HOME", home == callers), ("other content", content != holds),
                 ("another CFFIXED_USER_HOME", fixed != home), ("not deleted", Path(home).exists()),
             ) if found]
 
@@ -754,7 +754,9 @@ def self_test():
         with mock.patch.dict(globals(), EGRESS_SECONDS=30):
             expect_problems("an app that exits during the egress check", check_egress,
                             Package(signed({binary: compiled(3)})), "check_egress exited")
-            expect("the HOME of the app in the egress check", run_with_other_home(check_egress), [])
+            # check_egress turns the daily update check off in the settings that it writes there.
+            expect("the HOME of the app in the egress check",
+                   run_with_other_home(check_egress, holds=".sublight"), [])
 
         def disk_image(app):
             dmg = app.parent.with_suffix(".dmg")
