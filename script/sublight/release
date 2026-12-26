@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Turn the checked-out commit of origin/main into a signed macOS release package.
+
+`build` runs these stages in order and stops at the first one that fails:
+
+  1. preflight: clean working tree, HEAD at origin/main after a fetch, tools present
+  2. ./script/bundle, unsigned
+  3. copy the app and add the license files
+  4. sign the app; nothing may write into it after this
+  5. create the DMG
+  6. write manifest.json
+
+The package is in target/sublight-release/<version>/. It is complete only if manifest.json is there.
+docs/fork/release.md describes the whole release.
+
+Usage:
+  ./script/sublight/release build [--respin <n>]
+  ./script/sublight/release --self-test
+
+Environment:
+  SUBLIGHT_SIGN_IDENTITY  codesign identity; the default "-" makes an ad-hoc signature
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(
+    subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+)
+APP_NAME = "Sublight.app"
+BUNDLED_APP = REPO_ROOT / "target/aarch64-apple-darwin/release-lto/bundle/osx" / APP_NAME
+RELEASES_DIR = REPO_ROOT / "target/sublight-release"
+TOOLS = ("cargo-bundle", "cargo-about", "create-dmg", "codesign", "hdiutil")
+LICENSE_FILES = ("LICENSE-AGPL", "LICENSE-MIT", "NOTICE")
+
+
+class Refusal(Exception):
+    """A release cannot be made from the current state."""
+
+
+def run(*command):
+    print("+", *command, flush=True)
+    subprocess.run(command, cwd=REPO_ROOT, check=True)
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, stdout=subprocess.PIPE, text=True
+    ).stdout.rstrip()
+
+
+def releasable_commit(repo):
+    # Untracked files count: script/prepare_bundled_resources copies whole directories.
+    changes = git(repo, "status", "--porcelain", "--untracked-files=normal")
+    if changes:
+        raise Refusal(f"the working tree is not clean:\n{changes}")
+    git(repo, "fetch", "--quiet", "origin", "main")
+    head = git(repo, "rev-parse", "HEAD")
+    main = git(repo, "rev-parse", "refs/remotes/origin/main")
+    if head != main:
+        raise Refusal(f"HEAD is {head}, but origin/main is {main}")
+    return head
+
+
+def require_tools():
+    missing = [tool for tool in TOOLS if shutil.which(tool) is None]
+    if missing:
+        raise Refusal(f"not found on PATH: {', '.join(missing)}")
+
+
+def release_version(repo, commit, respin):
+    committed = int(git(repo, "show", "--no-patch", "--format=%ct", commit))
+    stamp = datetime.fromtimestamp(committed, timezone.utc).strftime("%Y.%m.%d.%H.%M")
+    return f"v0.{stamp}.sublight_{respin:02}"
+
+
+def respin_number(text):
+    # script/update_plist reads exactly two digits.
+    if not (text.isascii() and text.isdigit() and int(text) <= 99):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number from 0 to 99")
+    return int(text)
+
+
+def copy_app(app):
+    third_party = BUNDLED_APP / "Contents/Resources/THIRD_PARTY_LICENSES.txt"
+    if not third_party.is_file() or third_party.stat().st_size == 0:
+        raise Refusal(f"{third_party} is missing or empty")
+    # Unlike `cp -R`, copytree drops extended attributes. codesign rejects an app with Finder info.
+    shutil.copytree(BUNDLED_APP, app, symlinks=True)
+    for name in LICENSE_FILES:
+        shutil.copyfile(REPO_ROOT / name, app / "Contents/Resources" / name)
+
+
+def sign(app, identity):
+    run("codesign", "--force", "--deep", "--options", "runtime",
+        "--entitlements", "script/sublight/Entitlements.plist", "--sign", identity, app)
+    run("codesign", "--verify", "--deep", "--strict", app)
+
+
+def create_dmg(dmg, contents):
+    # Same layout as create_warp_dmg in script/macos/bundle for the oss channel.
+    run("create-dmg",
+        "--volname", "Sublight",
+        "--no-internet-enable",
+        "--background", "app/assets/resources/mac/sublight_install_image.png",
+        "--icon-size", "128",
+        "--window-size", "700", "500",
+        "--format", "UDZO",
+        "--app-drop-link", "550", "250",
+        "--icon", APP_NAME, "150", "250",
+        "--filesystem", "APFS",
+        dmg, contents)
+
+
+def write_manifest(path, manifest):
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    partial.replace(path)
+
+
+def build(respin):
+    commit = releasable_commit(REPO_ROOT)
+    require_tools()
+    version = release_version(REPO_ROOT, commit, respin)
+    identity = os.environ.get("SUBLIGHT_SIGN_IDENTITY") or "-"
+    print(f"Building {version} from {commit}", flush=True)
+
+    package = RELEASES_DIR / version
+    if package.exists():
+        shutil.rmtree(package)
+
+    run("./script/bundle", "--channel", "oss", "--arch", "aarch64", "--nosign",
+        "--release-tag", version)
+
+    # create-dmg packs everything in the folder it is given, so the app gets a folder of its own.
+    contents = package / "dmg-contents"
+    copy_app(contents / APP_NAME)
+    sign(contents / APP_NAME, identity)
+
+    dmg = package / f"Sublight-{version}-arm64.dmg"
+    create_dmg(dmg, contents)
+
+    write_manifest(package / "manifest.json", {
+        "version": version,
+        "commit": commit,
+        "dmg": dmg.name,
+        "dmg_sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
+        "sign_identity": identity,
+    })
+    print(f"Built {dmg}")
+
+
+def self_test():
+    """Checks the version derivation and the preflight refusals against throwaway repositories."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update({
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "self-test",
+        "GIT_AUTHOR_EMAIL": "self-test@example.com",
+        "GIT_AUTHOR_DATE": "2026-12-20T09:30:00+00:00",
+        "GIT_COMMITTER_NAME": "self-test",
+        "GIT_COMMITTER_EMAIL": "self-test@example.com",
+        "GIT_COMMITTER_DATE": "2026-12-26T01:04:31+08:00",
+    })
+
+    def outcome(check, *args):
+        try:
+            check(*args)
+        except (Refusal, argparse.ArgumentTypeError):
+            return "refused"
+        return "accepted"
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True):
+        origin = Path(tmp, "origin")
+
+        def commit(repo):
+            git(repo, "commit", "--quiet", "--allow-empty", "--message", "change")
+
+        def clone(name):
+            git(tmp, "clone", "--quiet", origin, name)
+            return Path(tmp, name)
+
+        git(tmp, "init", "--quiet", "--initial-branch=main", origin)
+        (origin / "tracked").write_text("released\n")
+        git(origin, "add", "tracked")
+        commit(origin)
+
+        clean = clone("clean")
+        edited = clone("edited")
+        (edited / "tracked").write_text("edited\n")
+        untracked = clone("untracked")
+        (untracked / "new").touch()
+        ahead = clone("ahead")
+        commit(ahead)
+
+        cases = [
+            ("version of a commit made at 01:04 on the 26th in UTC+8",
+             release_version(clean, "HEAD", 0), "v0.2026.12.25.17.04.sublight_00"),
+            ("version with --respin 1",
+             release_version(clean, "HEAD", respin_number("1")), "v0.2026.12.25.17.04.sublight_01"),
+            ("--respin 99", outcome(respin_number, "99"), "accepted"),
+            ("--respin 100", outcome(respin_number, "100"), "refused"),
+            ("--respin -1", outcome(respin_number, "-1"), "refused"),
+            ("a clean tree at origin/main", outcome(releasable_commit, clean), "accepted"),
+            ("an edited file", outcome(releasable_commit, edited), "refused"),
+            ("an untracked file", outcome(releasable_commit, untracked), "refused"),
+            ("a commit that is not on origin/main", outcome(releasable_commit, ahead), "refused"),
+        ]
+        commit(origin)
+        cases.append(("origin/main moved since the last fetch", outcome(releasable_commit, clean),
+                      "refused"))
+        with mock.patch.dict(os.environ, {"PATH": tmp}):
+            cases.append(("no release tools on PATH", outcome(require_tools), "refused"))
+
+    failures = 0
+    for name, got, expected in cases:
+        failures += got != expected
+        print(f"{'ok  ' if got == expected else 'FAIL'} {name}"
+              + ("" if got == expected else f": got {got!r}, expected {expected!r}"))
+    return 1 if failures else 0
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    build_parser = commands.add_parser("build", help="build, sign and package origin/main")
+    build_parser.add_argument("--respin", type=respin_number, default=0, metavar="<n>",
+                              help="number of this package when the same commit is released again")
+    args = parser.parse_args()
+    try:
+        build(args.respin)
+    except Refusal as refusal:
+        print(f"error: {refusal}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as error:
+        command = " ".join(map(str, error.cmd))
+        print(f"error: exit status {error.returncode} from: {command}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
