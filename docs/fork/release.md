@@ -81,7 +81,9 @@
 | 许可证配置 | `check_license_config_sync` 和 `cargo deny` 通过 |
 | `NOTICE` 的上游基线 | 等于 `git merge-base HEAD upstream-mirror` |
 
-前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束或中断时都会卸载。
+前六项由 `./script/sublight/check_release <dmg>` 完成。它不需要清单，可以单独对任何一个 Sublight 的 DMG 运行。它只读挂载 DMG，结束时卸载。
+
+检查中途可以按 Ctrl-C、用 `kill` 结束脚本，或者关掉终端窗口。脚本会先停掉它启动的应用，再卸载 DMG，然后退出，最多需要几秒。`kill -9` 不留清理的机会，之后要手动推出映像。
 
 全部通过后，脚本再确认一次工作区干净、`HEAD` 没有变，然后在清单里写入 `checks`，内容是 DMG 的 SHA-256 和通过的时间。有一项失败就不写，以状态码 1 退出。
 

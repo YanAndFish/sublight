@@ -384,11 +384,6 @@ done >"${LOGS_BEFORE}"
 
 LOCAL_PROXY_PORTS="$(scutil --proxy 2>/dev/null | local_proxy_ports | paste -sd' ' - || true)"
 
-env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" \
-  "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
-APP_PID=$!
-
 # Prints the pid of each agent the app started: a direct child of the app that runs an agent
 # program with the agent subcommand.
 agent_roots() {
@@ -478,6 +473,9 @@ signal_and_wait() {
 
 cleanup() {
   local pid
+  # Without this a second signal ends the script before the app has stopped.
+  trap '' HUP INT TERM
+  [[ -n "${APP_PID}" ]] || return 0
   CLEANUP_PIDS=()
   while IFS= read -r pid; do
     [[ -n "${pid}" ]] && CLEANUP_PIDS+=("${pid}")
@@ -490,7 +488,14 @@ cleanup() {
   # Reaping the job here keeps bash from printing a "Terminated" notice for it.
   wait "${APP_PID}" 2>/dev/null || true
 }
+APP_PID=""
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" \
+  "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+APP_PID=$!
 
 is_loopback_peer() {
   case "$1" in

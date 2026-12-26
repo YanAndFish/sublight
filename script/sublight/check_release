@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import importlib.machinery
 import importlib.util
@@ -32,12 +33,13 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from release_common import files_in, is_mach_o
+from release_common import (exit_on_stop_signals, exit_status, files_in, ignore_stop_signals,
+                            is_mach_o, reset_stop_signals, stop_signals_held)
 
 REPO_ROOT = Path(
     subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
@@ -262,15 +264,8 @@ def check_licenses(package):
 
 
 def check_egress(package):
-    with subprocess.Popen(["./script/sublight/check_egress", "--duration", str(EGRESS_SECONDS),
-                           package.executable()], cwd=REPO_ROOT) as process:
-        try:
-            status = process.wait()
-        except BaseException:
-            # subprocess.run would kill check_egress here, before it can stop the app it launched.
-            process.terminate()
-            process.wait()
-            raise
+    status = exit_status(["./script/sublight/check_egress", "--duration", str(EGRESS_SECONDS),
+                          package.executable()], cwd=REPO_ROOT)
     return [f"check_egress exited with status {status}, see its output above"] if status else []
 
 
@@ -308,21 +303,26 @@ def run_checks(package, skipped):
     return passed
 
 
-@contextmanager
+@contextlib.contextmanager
 def mounted(dmg):
     with tempfile.TemporaryDirectory() as tmp:
         volume = Path(tmp, "volume")
         volume.mkdir()
         try:
-            subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
-                            "-mountpoint", volume, dmg], check=True, stdout=subprocess.DEVNULL)
+            # The image can still get mounted after `hdiutil attach` is killed.
+            with stop_signals_held():
+                subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+                                "-mountpoint", volume, dmg], check=True, stdout=subprocess.DEVNULL)
             yield volume
+            # A signal must not stop the detach.
+            ignore_stop_signals()
         finally:
             subprocess.run(["hdiutil", "detach", "-quiet", "-force", volume])
 
 
 def self_test():
     """Proves that each check passes on a good sample and fails on bad ones."""
+    reset_stop_signals()
     version = "v0.2026.12.25.17.04.sublight_00"
     mach_o = bytes.fromhex("cffaedfe")
     plist, schema = INFO_PLIST, SETTINGS_SCHEMA
@@ -549,11 +549,14 @@ def self_test():
         def compiled(status):
             source = Path(tmp, "app.c")
             source.write_text(f"""
+                #include <signal.h>
                 #include <stdio.h>
                 #include <unistd.h>
+                static void stop_slowly(int number) {{ sleep(1); _exit(0); }}
                 int main(int argc, char **argv) {{
                     if (argc > 1) return puts("Sublight {version}") == EOF;
                     if ({status}) return {status};
+                    signal(SIGTERM, stop_slowly);
                     return sleep(600);
                 }}""")
             subprocess.run(["cc", source, "-o", Path(tmp, "app")], check=True)
@@ -588,22 +591,80 @@ def self_test():
             expect_problems("an app that exits during the egress check", check_egress,
                             Package(signed({binary: compiled(3)})), "check_egress exited")
 
-        def check_dmg(app):
+        def disk_image(app):
             dmg = app.parent.with_suffix(".dmg")
             subprocess.run(["hdiutil", "create", "-quiet", "-fs", "APFS", "-volname", "Sublight",
                             "-srcfolder", app.parent, dmg], check=True)
+            return dmg
+
+        def mount_points(dmg):
+            info = subprocess.run(["hdiutil", "info", "-plist"], check=True, stdout=subprocess.PIPE)
+            return [entity["mount-point"] for image in plistlib.loads(info.stdout)["images"]
+                    if image["image-path"].endswith(str(dmg))
+                    for entity in image["system-entities"] if "mount-point" in entity]
+
+        def check_dmg(app):
+            dmg = disk_image(app)
             result = subprocess.run([sys.executable, __file__, "--skip-egress", dmg],
                                     cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True)
-            images = subprocess.run(["hdiutil", "info"], check=True, stdout=subprocess.PIPE,
-                                    text=True).stdout
             results = [line for line in result.stdout.splitlines() if not line.startswith(" ")]
-            return result.returncode, results, str(dmg) in images
+            return result.returncode, results, bool(mount_points(dmg))
 
         good = ["ok   signature", "ok   version", "ok   network strings", "ok   build paths",
                 "ok   generated files", "ok   licenses", "SKIP egress"]
         expect("a good disk image with --skip-egress", check_dmg(signed({})), (0, good, False))
         expect("a disk image without NOTICE", check_dmg(signed({f"{resources}/NOTICE": None})),
                (1, [*good[:5], "FAIL licenses", "SKIP egress"], False))
+
+        dmg = disk_image(signed({}))
+        slow_hdiutil = Path(tmp, "bin/hdiutil")
+        slow_hdiutil.parent.mkdir()
+        # Like the real one, it goes on attaching after it is killed.
+        slow_hdiutil.write_text("""#!/bin/sh
+            echo "$1 starts" >&2
+            if [ "$1" = attach ]; then (sleep 2; /usr/bin/hdiutil "$@") & wait $!; exit; fi
+            sleep 1; exec /usr/bin/hdiutil "$@"
+        """)
+        slow_hdiutil.chmod(0o755)
+        slow = {"PATH": os.pathsep.join([str(slow_hdiutil.parent), os.environ["PATH"]])}
+
+        def left_after(send, signals, options=(), until="Watching", env={}):
+            """What check_release leaves when it gets `signals` after it printed `until`."""
+            process = subprocess.Popen([sys.executable, __file__, *options, dmg], cwd=REPO_ROOT,
+                                       env={**os.environ, **env}, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            line = next(line for line in process.stdout if until in line)
+            for number in signals:
+                # The app needs a moment before it can stop slowly.
+                time.sleep(0.5)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    send(process.pid, number)
+            process.wait()
+            left = []
+            app = re.search(r"\(pid (\d+)\)", line)
+            if app and subprocess.run(["kill", "-KILL", app[1]], stderr=subprocess.DEVNULL
+                                      ).returncode == 0:
+                left.append("the app")
+            # Until every command that it started has ended.
+            process.stdout.read()
+            for mount_point in mount_points(dmg):
+                left.append("the image")
+                subprocess.run(["hdiutil", "detach", "-quiet", "-force", mount_point])
+            return left
+
+        for name, *run in (
+            ("Ctrl-C while the app runs", os.killpg, [signal.SIGINT]),
+            # The app stops after a second, so the last ones arrive during the detach.
+            ("Ctrl-C again and again", os.killpg, [signal.SIGINT] * 5, [], "Watching", slow),
+            ("the terminal is closed while the app runs", os.killpg, [signal.SIGHUP]),
+            ("only check_release gets SIGHUP while the app runs", os.kill, [signal.SIGHUP]),
+            ("only check_release gets SIGTERM while the app runs", os.kill, [signal.SIGTERM]),
+            ("SIGTERM while the image is mounted", os.kill, [signal.SIGTERM], ["--skip-egress"],
+             "attach starts", slow),
+            ("Ctrl-C while the image is unmounted", os.killpg, [signal.SIGINT], ["--skip-egress"],
+             "detach starts", slow),
+        ):
+            expect(name, left_after(*run), [])
     return 1 if failures else 0
 
 
@@ -617,8 +678,7 @@ def main():
                         help="version the package must have; default: WarpVersion in Info.plist")
     parser.add_argument("--skip-egress", action="store_true", help="do not launch the app")
     args = parser.parse_args()
-    # Python skips `finally` blocks on an unhandled SIGTERM, which would leave the image mounted.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    exit_on_stop_signals()
     try:
         with mounted(args.dmg) as volume:
             apps = list(volume.glob("*.app"))
