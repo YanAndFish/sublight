@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -67,6 +68,8 @@ ADDRESS_START = re.compile(rb"(?:mailto:[\w.+-]*@|@|//|\.)?(?P<subdomains>(?:[a-
 # What makes an address longer than an accepted text. A letter does not: it can start the next literal.
 ADDRESS_GOES_ON = re.compile(rb"[/?#]|:\d")
 MAX_HOSTNAME = 253
+
+SETTINGS_PATH = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,7 @@ def check_network_strings(package):
             for endpoint, places in sorted(found.items())]
 
 
+@functools.cache
 def load_check_branding():
     name = "check_branding"
     loader = importlib.machinery.SourceFileLoader(name, str(REPO_ROOT / "script/sublight" / name))
@@ -197,9 +201,22 @@ def strings_in(value):
             yield from strings_in(item)
 
 
+def accepted_in_source(branding):
+    """The upstream names that check_branding accepts in the source and that users may see."""
+    # Offline mode hides the code that has a "hidden" name. It does not hide a generated file.
+    allowlist = [entry for entry in branding.load_allowlist() if not entry[2].startswith("hidden")]
+    accepted = set()
+    for hit in branding.scan():
+        if branding.is_allowed(hit, allowlist):
+            accepted.add(hit.text)
+            # The schema has a settings path such as warpify.ssh.enabled as nested keys.
+            if SETTINGS_PATH.fullmatch(hit.text):
+                accepted.update(hit.text.split("."))
+    return accepted
+
+
 def check_generated_files(package):
     branding = load_check_branding()
-    allowlist = branding.load_allowlist()
     schema = "Contents/Resources/settings_schema.json"
     generated = {
         "Contents/Info.plist": package.info(),
@@ -207,8 +224,9 @@ def check_generated_files(package):
     }
     hits = [hit for name, content in generated.items() for hit in branding.scan_text(
         f"{package.app.name}/{name}", "\n".join(strings_in(content)))]
-    return [f"{hit.path}: [{hit.kind}] {hit.text}"
-            for hit in hits if not branding.is_allowed(hit, allowlist)]
+    # The scan of the source takes about 20 seconds.
+    accepted = accepted_in_source(branding) if hits else set()
+    return [f"{hit.path}: [{hit.kind}] {hit.text}" for hit in hits if hit.text not in accepted]
 
 
 def check_licenses(package):
@@ -340,6 +358,45 @@ def self_test():
             path.write_text(text)
             return mock.patch.dict(globals(), STRINGS_ALLOWLIST=path)
 
+        source = Path(tmp, "source")
+        (source / "app/src").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", source], check=True)
+        (source / "app/src/settings.rs").write_text(
+            'const NAMES: [&str; 4] = ["warpify.ssh.enabled", "Warp API Key", "Warp Drive", '
+            '"Warp Pro"];')
+        (source / "allowlist.txt").write_text(
+            "app/src/*\t^warpify\\.ssh\\.  # a persisted settings path\n"
+            "app/src/*\t^Warp API Key$  # names a key format\n"
+            "app/src/*\t^Warp Drive$  # hidden: the panel is off\n")
+        small_source = mock.patch.multiple(load_check_branding(), REPO_ROOT=source,
+                                           ALLOWLIST_FILE=source / "allowlist.txt",
+                                           ALLOWLIST_DIR=source / "none")
+
+        def schema_with(value):
+            return {schema: json.dumps(value).encode()}
+
+        for name, files, expected in (
+            ("generated files that name only Sublight", {}, ()),
+            ("a plist value that names Warp",
+             {plist: info(NSCameraUsageDescription="A program in Warp wants to use the camera.")},
+             ("A program in Warp",)),
+            ("a settings schema that names Warp at the start of a line",
+             schema_with({"$defs": [{"description": "Theme.\nWarp only."}]}), ("Warp only.",)),
+            ("no settings schema", {schema: None}, ("settings_schema.json",)),
+            ("a name that check_branding accepts in the source",
+             schema_with({"default": "Warp API Key"}), ()),
+            ("a longer text with a name that check_branding accepts",
+             schema_with({"default": "Your Warp API Key"}), ("Your Warp API Key",)),
+            ("the keys of a settings path that check_branding accepts",
+             schema_with({"properties": {"warpify": {"properties": {"ssh": {}}}}}), ()),
+            ("a name that check_branding accepts because its code is hidden",
+             schema_with({"default": "Warp Drive"}), ("Warp Drive",)),
+            ("a name that check_branding rejects in the source",
+             schema_with({"default": "Warp Pro"}), ("Warp Pro",)),
+        ):
+            with small_source:
+                expect_problems(name, check_generated_files, Package(sample(files)), *expected)
+
         for name, check, files, expected in (
             ("one version everywhere", check_version, {}, ()),
             ("a plist whose version disagrees", check_version,
@@ -351,15 +408,6 @@ def self_test():
              {plist: info(WarpVersion="v1.0.0"), binary: reports("v1.0.0")}, ("update_plist",)),
             ("a build without a release tag", check_version, {plist: info(WarpVersion=None)},
              ("no WarpVersion",)),
-            ("generated files that name only Sublight", check_generated_files, {}, ()),
-            ("a plist value that names Warp", check_generated_files,
-             {plist: info(NSCameraUsageDescription="A program in Warp wants to use the camera.")},
-             ("A program in Warp",)),
-            ("a settings schema that names Warp at the start of a line", check_generated_files,
-             {schema: json.dumps({"$defs": [{"description": "Theme.\nWarp only."}]}).encode()},
-             ("Warp only.",)),
-            ("no settings schema", check_generated_files, {schema: None},
-             ("settings_schema.json",)),
             ("all license files", check_licenses, {}, ()),
             ("a missing license file", check_licenses, {f"{resources}/NOTICE": None},
              ("NOTICE is missing",)),
