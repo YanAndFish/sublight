@@ -287,7 +287,7 @@ pub fn secure_state_dir() -> Option<PathBuf> {
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(app_group_root) = app_group_container_path() {
+    if let Some(app_group_root) = crate::offline::app_group_container(app_group_container_path) {
         // The macOS project_path is the bundle ID (i.e. `dev.warp.Warp-Stable`).
         let project_dirs = project_dirs()?;
         return Some(
@@ -403,6 +403,10 @@ fn project_dirs_for_app_id(
 /// * [`containerURLForSecurityApplicationGroupIdentifier`](https://developer.apple.com/documentation/foundation/filemanager/containerurl(forsecurityapplicationgroupidentifier:)?language=objc)
 #[cfg(target_os = "macos")]
 pub fn app_group_container_path() -> Option<PathBuf> {
+    if crate::offline::is_offline() {
+        return None;
+    }
+
     use std::sync::LazyLock;
     static CONTAINER_PATH: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         use objc2_foundation::{NSFileManager, NSString};
