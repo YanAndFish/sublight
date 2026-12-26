@@ -221,3 +221,14 @@ fn test_project_path_for_oss_app_id() {
         }
     }
 }
+
+// On a Mac that denies this process the upstream app group, both are `None` online too, so only a
+// Mac that grants it can see this fail. `offline_the_app_group_container_is_not_looked_up` covers
+// the rule on every machine.
+#[cfg(target_os = "macos")]
+#[test]
+fn offline_state_is_not_kept_in_the_app_group_container() {
+    let _offline = crate::offline::override_offline(true);
+    assert_eq!(app_group_container_path(), None);
+    assert_eq!(secure_state_dir(), None);
+}

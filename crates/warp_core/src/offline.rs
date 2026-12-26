@@ -3,6 +3,7 @@
 //! Server URLs point at the loopback discard port so that any request that slips past the
 //! runtime gates fails immediately without leaving the machine.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use warp_features::FeatureFlag;
@@ -153,6 +154,14 @@ pub fn is_offline() -> bool {
 /// Overrides [`is_offline`] and the forced-off state of [`DISABLED_FEATURES`] on the current thread
 /// until the returned guard is dropped. Like [`FeatureFlag::override_enabled`], it does not reach
 /// other threads.
+/// The macOS app group container to keep state in: what `lookup` finds, or `None` offline.
+///
+/// The app group is the upstream vendor's, and this build holds no entitlement for it. Offline,
+/// `lookup` does not run, because finding out whether the container is usable creates a file in it.
+pub fn app_group_container(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if is_offline() { None } else { lookup() }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 pub fn override_offline(offline: bool) -> test_override::OfflineOverrideGuard {
     test_override::set(offline)

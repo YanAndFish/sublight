@@ -224,6 +224,27 @@ fn offline_ai_analytics_banner_is_off() {
     assert!(!FeatureFlag::GlobalAIAnalyticsBanner.is_enabled());
 }
 
+/// The app group belongs to the upstream vendor. Offline, the lookup must not even run: its probe
+/// creates a file in their container.
+#[test]
+fn offline_the_app_group_container_is_not_looked_up() {
+    let _offline = override_offline(true);
+    let mut looked_up = false;
+    let container = app_group_container(|| {
+        looked_up = true;
+        Some(PathBuf::from("/upstream/group/container"))
+    });
+    assert_eq!(container, None);
+    assert!(!looked_up);
+}
+
+#[test]
+fn online_the_app_group_container_is_what_the_lookup_finds() {
+    let _online = override_offline(false);
+    let found = Some(PathBuf::from("/upstream/group/container"));
+    assert_eq!(app_group_container(|| found.clone()), found);
+}
+
 #[test]
 fn offline_ai_content_collection_is_off() {
     let _collection = enable_globally(FeatureFlag::GlobalAIAnalyticsCollection);
