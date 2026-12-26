@@ -1,30 +1,76 @@
 use std::path::Path;
 
+use settings::{Setting as _, ToggleableSetting as _};
 use warp_core::channel::ChannelState;
+use warp_core::offline::update_check_url;
 use warp_core::paths::bundled_resources_dir;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::ColorScheme;
+use warp_errors::report_if_error;
 use warpui::assets::asset_cache::AssetSource;
 use warpui::elements::{
     Align, CacheOption, ConstrainedBox, Container, CrossAxisAlignment, Element, Flex, Image,
     MainAxisAlignment, MouseStateHandle, ParentElement, Wrap,
 };
+use warpui::keymap::ContextPredicate;
+use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::components::UiComponent;
-use warpui::{AppContext, Entity, TypedActionView, View, ViewContext, ViewHandle};
+use warpui::ui_components::switch::SwitchStateHandle;
+use warpui::{
+    Action, AppContext, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
+};
 
-use super::SettingsSection;
 use super::settings_page::{
-    MatchData, PageType, SettingsPageEvent, SettingsPageMeta, SettingsPageViewHandle,
-    SettingsWidget,
+    LocalOnlyIconState, MatchData, PageType, SettingsPageEvent, SettingsPageMeta,
+    SettingsPageViewHandle, SettingsWidget, render_body_item,
+};
+use super::{SettingsAction, SettingsSection, ToggleSettingActionPair, ToggleState, flags};
+use crate::sublight_update::{
+    CHECK_FOR_UPDATES_LABEL, OPEN_RELEASE_PAGE_LABEL, Shown, UpdateCheck, UpdateSettings,
+    newer_version_text,
 };
 use crate::workspace::WorkspaceAction;
+
+const TEXT_MAX_WIDTH: f32 = 480.;
+
+/// Registers the command palette entries that turn the daily update check on and off.
+pub fn init_actions_from_parent_view<T: Action + Clone>(
+    app: &mut AppContext,
+    context: &ContextPredicate,
+    builder: fn(SettingsAction) -> T,
+) {
+    if update_check_url().is_none() {
+        return;
+    }
+    ToggleSettingActionPair::add_toggle_setting_action_pairs_as_bindings(
+        vec![ToggleSettingActionPair::new(
+            "automatic update checks",
+            builder(SettingsAction::About(
+                AboutPageAction::ToggleAutomaticUpdateChecks,
+            )),
+            context,
+            flags::AUTOMATIC_UPDATE_CHECKS_FLAG,
+        )],
+        app,
+    );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AboutPageAction {
+    CheckForUpdates,
+    ToggleAutomaticUpdateChecks,
+}
 
 pub struct AboutPageView {
     page: PageType<Self>,
 }
 
 impl AboutPageView {
-    pub fn new(_ctx: &mut ViewContext<AboutPageView>) -> Self {
+    pub fn new(ctx: &mut ViewContext<AboutPageView>) -> Self {
+        if let Some(update_check) = UpdateCheck::find(ctx) {
+            ctx.observe(&update_check, |_, _, ctx| ctx.notify());
+            ctx.observe(&UpdateSettings::handle(ctx), |_, _, ctx| ctx.notify());
+        }
         AboutPageView {
             page: PageType::new_monolith(AboutPageWidget::default(), None, false),
         }
@@ -35,7 +81,22 @@ impl Entity for AboutPageView {
     type Event = SettingsPageEvent;
 }
 impl TypedActionView for AboutPageView {
-    type Action = ();
+    type Action = AboutPageAction;
+
+    fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
+        match action {
+            AboutPageAction::CheckForUpdates => {
+                if let Some(update_check) = UpdateCheck::find(ctx) {
+                    update_check.update(ctx, |update_check, ctx| update_check.check_now(ctx));
+                }
+            }
+            AboutPageAction::ToggleAutomaticUpdateChecks => {
+                UpdateSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.check_automatically.toggle_and_save_value(ctx));
+                });
+            }
+        }
+    }
 }
 
 impl View for AboutPageView {
@@ -90,10 +151,108 @@ impl AboutLink {
     }
 }
 
+/// What the page says about `update_check`, if anything.
+fn update_status(update_check: &UpdateCheck) -> Option<String> {
+    if update_check.is_answering_user() {
+        return Some("Checking for updates...".to_owned());
+    }
+    match update_check.shown() {
+        Shown::Nothing => None,
+        Shown::UpToDate => Some("Up to date".to_owned()),
+        Shown::Newer { version } => Some(newer_version_text(version)),
+        Shown::Latest { version } => Some(format!("The latest release is {}", version.as_str())),
+        Shown::Failed => Some("Could not check for updates".to_owned()),
+    }
+}
+
 #[derive(Default)]
 struct AboutPageWidget {
     copy_version_button_mouse_state: MouseStateHandle,
+    update_button_mouse_state: MouseStateHandle,
+    automatic_update_checks_switch_state: SwitchStateHandle,
     link_mouse_states: [MouseStateHandle; LINKS.len()],
+}
+
+impl AboutPageWidget {
+    /// The outcome of the last update check, the button that checks or opens the newer release, and
+    /// the switch of the daily check.
+    fn render_updates(
+        &self,
+        update_check: &UpdateCheck,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ui_builder = appearance.ui_builder();
+
+        let button = ui_builder.button(
+            ButtonVariant::Secondary,
+            self.update_button_mouse_state.clone(),
+        );
+        let button = if update_check.is_answering_user() {
+            button
+                .with_text_label(CHECK_FOR_UPDATES_LABEL.to_owned())
+                .disabled()
+                .build()
+        } else if let Shown::Newer { version } = update_check.shown() {
+            let page_url = version.page_url();
+            button
+                .with_text_label(OPEN_RELEASE_PAGE_LABEL.to_owned())
+                .build()
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::OpenLink(page_url.clone()));
+                })
+        } else {
+            button
+                .with_text_label(CHECK_FOR_UPDATES_LABEL.to_owned())
+                .build()
+                .on_click(|ctx, _, _| {
+                    ctx.dispatch_typed_action(AboutPageAction::CheckForUpdates);
+                })
+        };
+
+        let automatic_checks = render_body_item::<AboutPageAction>(
+            "Check for updates automatically".to_owned(),
+            None,
+            LocalOnlyIconState::Hidden,
+            ToggleState::Enabled,
+            appearance,
+            ui_builder
+                .switch(self.automatic_update_checks_switch_state.clone())
+                .check(*UpdateSettings::as_ref(app).check_automatically.value())
+                .build()
+                .on_click(|ctx, _, _| {
+                    ctx.dispatch_typed_action(AboutPageAction::ToggleAutomaticUpdateChecks);
+                })
+                .finish(),
+            Some(format!(
+                "Once a day, {} asks GitHub whether a newer version exists. The request carries \
+                 only the version you have. Nothing is downloaded or installed.",
+                warp_core::brand::PRODUCT_NAME
+            )),
+        );
+
+        Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_children(update_status(update_check).map(|status| {
+                ui_builder
+                    .span(status)
+                    .with_soft_wrap()
+                    .build()
+                    .with_margin_bottom(8.)
+                    .finish()
+            }))
+            .with_child(button.finish())
+            .with_child(
+                ConstrainedBox::new(
+                    Container::new(automatic_checks)
+                        .with_margin_top(16.)
+                        .finish(),
+                )
+                .with_max_width(TEXT_MAX_WIDTH)
+                .finish(),
+            )
+            .finish()
+    }
 }
 
 impl SettingsWidget for AboutPageWidget {
@@ -103,7 +262,7 @@ impl SettingsWidget for AboutPageWidget {
         concat!(
             "about ",
             warp_core::product_id!(),
-            " version licenses third-party source releases"
+            " version licenses third-party source releases check for updates automatically"
         )
     }
 
@@ -111,7 +270,7 @@ impl SettingsWidget for AboutPageWidget {
         &self,
         _view: &AboutPageView,
         appearance: &Appearance,
-        _app: &AppContext,
+        app: &AppContext,
     ) -> Box<dyn Element> {
         let theme = appearance.theme();
         let ui_builder = appearance.ui_builder();
@@ -189,6 +348,11 @@ impl SettingsWidget for AboutPageWidget {
                     .finish(),
                 )
                 .with_child(version_row.finish())
+                .with_children(UpdateCheck::find(app).map(|update_check| {
+                    Container::new(self.render_updates(update_check.as_ref(app), appearance, app))
+                        .with_margin_top(16.)
+                        .finish()
+                }))
                 // Spans don't break on newlines, so each copyright holder gets its own line.
                 .with_children(warp_core::brand::COPYRIGHT_NOTICE.lines().enumerate().map(
                     |(index, line)| {
@@ -219,7 +383,7 @@ impl SettingsWidget for AboutPageWidget {
                             .with_margin_top(16.)
                             .finish(),
                     )
-                    .with_max_width(480.)
+                    .with_max_width(TEXT_MAX_WIDTH)
                     .finish(),
                 )
                 .with_child(

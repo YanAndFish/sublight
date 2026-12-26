@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use instant::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -129,6 +129,7 @@ impl_default_file_format!(
     String,
     PathBuf,
     DateTime<Utc>,
+    NaiveDate,
 );
 
 // ---------------------------------------------------------------------------

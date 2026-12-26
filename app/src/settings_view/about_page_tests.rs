@@ -1,7 +1,19 @@
 use std::fs;
 
+use itertools::Itertools as _;
+use warp_core::offline::override_offline;
+use warpui::App;
+use warpui::keymap::DescriptionContext;
+use warpui::platform::WindowStyle;
+
 use super::*;
+use crate::ai::blocklist::hooks::test_utils::settle;
+use crate::offline_ui::test_util::move_to_an_undrawn_window;
 use crate::settings_view::settings_page::search_terms_match;
+use crate::sublight_update::test_util::{FakeGitHub, release_json};
+use crate::test_util::settings::initialize_settings_for_tests;
+use crate::workspace::Workspace;
+use crate::workspace::view::tests::{initialize_app, mock_workspace};
 
 fn open_action(label: &str, resources_dir: Option<&Path>) -> WorkspaceAction {
     LINKS
@@ -95,10 +107,236 @@ fn releases_link_opens_the_releases_page() {
 #[test]
 fn settings_search_finds_the_links() {
     let widget = AboutPageWidget::default();
-    for query in ["license", "third-party licenses", "releases"] {
+    for query in [
+        "license",
+        "third-party licenses",
+        "releases",
+        "check for updates",
+        "updates",
+    ] {
         assert!(
             search_terms_match(widget.search_terms(), query),
             "searching settings for {query:?} should find the About page"
         );
     }
+}
+
+/// Shows the About page of an app with version `installed` that asks `github`.
+fn show_page(
+    app: &mut App,
+    installed: Option<&'static str>,
+    github: &FakeGitHub,
+) -> ViewHandle<AboutPageView> {
+    initialize_settings_for_tests(app);
+    ChannelState::set_app_version(installed);
+    app.add_singleton_model(|_| Appearance::mock());
+    app.add_singleton_model(|_| UpdateCheck::asking(github));
+    app.add_window(WindowStyle::NotStealFocus, AboutPageView::new)
+        .1
+}
+
+fn page_text(app: &App, page: &ViewHandle<AboutPageView>) -> String {
+    page.read(app, |view, ctx| {
+        AboutPageWidget::default()
+            .render(view, Appearance::as_ref(ctx), ctx)
+            .debug_text_content()
+            .unwrap_or_default()
+    })
+}
+
+fn assert_shows(text: &str, shown: &[&str], hidden: &[&str]) {
+    for shown in shown {
+        assert!(text.contains(shown), "{shown:?} should be in {text:?}");
+    }
+    for hidden in hidden {
+        assert!(
+            !text.contains(hidden),
+            "{hidden:?} should not be in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_page_shows_each_outcome_of_a_check() {
+    const INSTALLED: &str = "v0.2026.12.20.10.00.sublight_00";
+    const NEWER: &str = "v0.2026.12.25.17.04.sublight_00";
+    App::test((), |mut app| async move {
+        let github = FakeGitHub::start();
+        let page = show_page(&mut app, Some(INSTALLED), &github);
+        assert_shows(
+            &page_text(&app, &page),
+            &["Check for updates", "Check for updates automatically"],
+            &["Up to date", "is available", "Could not check"],
+        );
+
+        for (status, body, shown, hidden) in [
+            (
+                500,
+                String::new(),
+                &["Could not check for updates", "Check for updates"][..],
+                &["Open release page"][..],
+            ),
+            (
+                200,
+                release_json(INSTALLED),
+                &["Up to date"][..],
+                &["Open release page", "Could not check"][..],
+            ),
+            (
+                200,
+                release_json(NEWER),
+                &[
+                    "Version v0.2026.12.25.17.04.sublight_00 is available",
+                    "Open release page",
+                ][..],
+                &["Up to date"][..],
+            ),
+        ] {
+            page.update(&mut app, |view, ctx| {
+                view.handle_action(&AboutPageAction::CheckForUpdates, ctx);
+            });
+            assert_shows(
+                &page_text(&app, &page),
+                &["Checking for updates..."],
+                &["Open release page"],
+            );
+            github.answer(status, body);
+            settle(&mut app, |app| {
+                !page_text(app, &page).contains("Checking for updates...")
+            })
+            .await;
+            assert_shows(&page_text(&app, &page), shown, hidden);
+        }
+    })
+}
+
+#[test]
+fn the_page_is_redrawn_when_an_outcome_arrives() {
+    App::test((), |mut app| async move {
+        let github = FakeGitHub::start();
+        let page = show_page(&mut app, None, &github);
+        page.update(&mut app, |view, ctx| {
+            view.handle_action(&AboutPageAction::CheckForUpdates, ctx);
+        });
+        let window = app.read(|ctx| page.window_id(ctx));
+        let window = move_to_an_undrawn_window(&mut app, page.id(), window);
+        assert!(!app.has_window_invalidations(window));
+
+        github.answer(500, "");
+        settle(&mut app, |app| {
+            page_text(app, &page).contains("Could not check for updates")
+        })
+        .await;
+        assert!(app.has_window_invalidations(window));
+    })
+}
+
+#[test]
+fn a_build_without_a_version_claims_nothing_about_being_newer() {
+    App::test((), |mut app| async move {
+        let github = FakeGitHub::start();
+        let page = show_page(&mut app, None, &github);
+        page.update(&mut app, |view, ctx| {
+            view.handle_action(&AboutPageAction::CheckForUpdates, ctx);
+        });
+        github.answer_with_release("v0.2026.12.25.17.04.sublight_00");
+        settle(&mut app, |app| {
+            page_text(app, &page).contains("The latest release is v0.2026.12.25.17.04.sublight_00")
+        })
+        .await;
+        assert_shows(
+            &page_text(&app, &page),
+            &["Check for updates"],
+            &["is available", "Open release page"],
+        );
+    })
+}
+
+#[test]
+fn the_switch_turns_the_daily_check_off_and_on() {
+    App::test((), |mut app| async move {
+        let github = FakeGitHub::start();
+        let page = show_page(&mut app, None, &github);
+        let is_on =
+            |app: &App| app.read(|ctx| *UpdateSettings::as_ref(ctx).check_automatically.value());
+        assert!(is_on(&app), "the daily check is on by default");
+        for expected in [false, true] {
+            page.update(&mut app, |view, ctx| {
+                view.handle_action(&AboutPageAction::ToggleAutomaticUpdateChecks, ctx);
+            });
+            assert_eq!(is_on(&app), expected);
+        }
+    })
+}
+
+/// Where upstream's updater does the job, the page says nothing about updates.
+#[test]
+fn the_page_has_no_update_check_where_it_is_not_allowed() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| Appearance::mock());
+        app.update(crate::sublight_update::register);
+        let (_, page) = app.add_window(WindowStyle::NotStealFocus, AboutPageView::new);
+        assert_shows(&page_text(&app, &page), &["Source code"], &["updates"]);
+    })
+}
+
+/// The command palette entries about updates that `view` offers, in alphabetical order.
+fn update_entries(app: &App, view: &ViewHandle<Workspace>) -> Vec<String> {
+    app.read(|ctx| {
+        ctx.key_bindings_for_view(view.window_id(ctx), view.id())
+            .into_iter()
+            .filter_map(|binding| binding.description)
+            .map(|description| {
+                description
+                    .in_context(DescriptionContext::Default)
+                    .to_owned()
+            })
+            .filter(|description| description.contains("Update"))
+            .sorted()
+            .collect()
+    })
+}
+
+#[test]
+fn the_palette_checks_and_turns_the_daily_check_the_other_way() {
+    App::test((), |mut app| async move {
+        let _offline = override_offline(true);
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        for (automatic, toggle) in [
+            (true, "Disable Automatic Update Checks"),
+            (false, "Enable Automatic Update Checks"),
+        ] {
+            UpdateSettings::handle(&app).update(&mut app, |settings, ctx| {
+                settings
+                    .check_automatically
+                    .set_value(automatic, ctx)
+                    .expect("the setting is written");
+            });
+            assert_eq!(
+                update_entries(&app, &workspace),
+                ["Check for Updates", toggle]
+            );
+        }
+
+        // What the last entry does.
+        workspace.update(&mut app, |workspace, ctx| {
+            let toggle = SettingsAction::About(AboutPageAction::ToggleAutomaticUpdateChecks);
+            workspace.handle_action(&WorkspaceAction::DispatchToSettingsTab(toggle), ctx);
+        });
+        assert!(app.read(|ctx| *UpdateSettings::as_ref(ctx).check_automatically.value()));
+    })
+}
+
+#[test]
+fn the_palette_says_nothing_about_updates_where_the_check_is_not_allowed() {
+    App::test((), |mut app| async move {
+        let _online = override_offline(false);
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+        assert!(update_entries(&app, &workspace).is_empty());
+    })
 }
