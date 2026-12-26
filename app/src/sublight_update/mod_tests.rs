@@ -136,6 +136,15 @@ impl Updates {
         self.finish(app).await;
     }
 
+    /// Sends the check of `origin` and answers it with a release tagged `tag`.
+    async fn find_release(&self, app: &mut App, origin: CheckOrigin, today: NaiveDate, tag: &str) {
+        match origin {
+            CheckOrigin::Daily => self.check_daily(app, today),
+            CheckOrigin::Manual => self.check_now(app),
+        }
+        self.finish_with_release(app, tag).await;
+    }
+
     async fn finish_with_failure(&self, app: &mut App) {
         self.github.answer(500, "");
         self.finish(app).await;
@@ -194,6 +203,18 @@ fn toasts_on_screen(app: &App, window: WindowId) -> String {
             .filter_map(|stack| stack.as_ref(ctx).render(ctx).debug_text_content())
             .collect()
     })
+}
+
+/// Closes the toasts on screen in `window`, as the user does.
+fn close_toasts(app: &mut App, window: WindowId) {
+    app.update(|ctx| {
+        for stack in ctx
+            .views_of_type::<DismissibleToastStack<WorkspaceAction>>(window)
+            .unwrap_or_default()
+        {
+            stack.update(ctx, |stack, ctx| stack.clear_toasts(ctx));
+        }
+    });
 }
 
 fn set_automatic(app: &mut App, automatic: bool) {
@@ -593,7 +614,7 @@ fn asking_during_the_daily_check_makes_its_answer_the_users() {
 }
 
 #[test]
-fn a_launch_shows_one_notice() {
+fn a_launch_shows_one_notice_of_a_release() {
     App::test((), |mut app| async move {
         let mut updates = Updates::launch(&mut app, Some(INSTALLED));
         for today in [day(24), day(25)] {
@@ -638,7 +659,7 @@ fn a_notice_that_waits_is_dropped_when_nothing_is_newer_any_more() {
         let window = open_workspace(&mut app);
         assert_eq!(toasts_on_screen(&app, window), "");
 
-        // It was never shown, so this launch still has its one notice.
+        // It was never shown, so this launch can still show it.
         updates.check_daily(&mut app, day(27));
         updates.finish_with_release(&mut app, NEWER).await;
         assert!(toasts_on_screen(&app, window).contains("is available"));
@@ -647,16 +668,16 @@ fn a_notice_that_waits_is_dropped_when_nothing_is_newer_any_more() {
 
 #[test]
 fn the_notice_stays_only_while_the_page_shows_its_version() {
-    for (origin, release, stays) in [
-        (CheckOrigin::Manual, Some(NEWER), true),
-        (CheckOrigin::Manual, Some(INSTALLED), false),
-        (CheckOrigin::Manual, Some(EVEN_NEWER), false),
-        (CheckOrigin::Manual, None, false),
-        (CheckOrigin::Daily, Some(NEWER), true),
-        (CheckOrigin::Daily, Some(INSTALLED), false),
-        (CheckOrigin::Daily, Some(EVEN_NEWER), false),
+    for (origin, release, notice) in [
+        (CheckOrigin::Manual, Some(NEWER), Some(NEWER)),
+        (CheckOrigin::Manual, Some(INSTALLED), None),
+        (CheckOrigin::Manual, Some(EVEN_NEWER), None),
+        (CheckOrigin::Manual, None, None),
+        (CheckOrigin::Daily, Some(NEWER), Some(NEWER)),
+        (CheckOrigin::Daily, Some(INSTALLED), None),
+        (CheckOrigin::Daily, Some(EVEN_NEWER), Some(EVEN_NEWER)),
         // A daily check that fails keeps what the page shows.
-        (CheckOrigin::Daily, None, true),
+        (CheckOrigin::Daily, None, Some(NEWER)),
     ] {
         App::test((), move |mut app| async move {
             let updates = Updates::launch_without_window(&mut app, INSTALLED);
@@ -675,12 +696,129 @@ fn the_notice_stays_only_while_the_page_shows_its_version() {
             }
             windows_changed(&mut app);
             let on_screen = toasts_on_screen(&app, window);
-            assert_eq!(
-                on_screen.contains(NEWER),
-                stays,
-                "{origin:?} {release:?}: {on_screen:?}"
-            );
-            assert!(!on_screen.contains(EVEN_NEWER), "a launch shows one notice");
+            for tag in [NEWER, EVEN_NEWER] {
+                assert_eq!(
+                    on_screen.contains(tag),
+                    notice == Some(tag),
+                    "{origin:?} {release:?}: {on_screen:?}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_still_newer_release_gets_its_notice_after_the_window_with_the_last_one_closed() {
+    App::test((), |mut app| async move {
+        let updates = Updates::launch_without_window(&mut app, INSTALLED);
+        let window = open_workspace(&mut app);
+        updates
+            .find_release(&mut app, CheckOrigin::Daily, day(25), NEWER)
+            .await;
+        assert!(toasts_on_screen(&app, window).contains(NEWER));
+
+        app.update(|ctx| ctx.simulate_window_closed(window));
+        updates
+            .find_release(&mut app, CheckOrigin::Daily, day(26), EVEN_NEWER)
+            .await;
+        let window = open_workspace(&mut app);
+        let on_screen = toasts_on_screen(&app, window);
+        assert!(on_screen.contains(EVEN_NEWER), "{on_screen:?}");
+        assert!(!on_screen.contains(NEWER), "{on_screen:?}");
+    })
+}
+
+#[test]
+fn a_notice_the_user_closed_does_not_come_back() {
+    App::test((), |mut app| async move {
+        let updates = Updates::launch_without_window(&mut app, INSTALLED);
+        let window = open_workspace(&mut app);
+        updates
+            .find_release(&mut app, CheckOrigin::Daily, day(25), NEWER)
+            .await;
+        assert!(toasts_on_screen(&app, window).contains(NEWER));
+
+        close_toasts(&mut app, window);
+        updates
+            .find_release(&mut app, CheckOrigin::Daily, day(26), NEWER)
+            .await;
+        windows_changed(&mut app);
+        assert_eq!(toasts_on_screen(&app, window), "");
+    })
+}
+
+#[test]
+fn a_launch_tells_of_every_newer_release_once() {
+    use CheckOrigin::{Daily, Manual};
+
+    for (checks, notices) in [
+        (
+            vec![(Daily, NEWER), (Daily, EVEN_NEWER), (Daily, EVEN_NEWER)],
+            vec![NEWER, EVEN_NEWER],
+        ),
+        // The user saw the release on the page, but it had no notice yet.
+        (
+            vec![(Daily, NEWER), (Manual, EVEN_NEWER), (Daily, EVEN_NEWER)],
+            vec![NEWER, EVEN_NEWER],
+        ),
+        // A release that was withdrawn on GitHub.
+        (
+            vec![(Daily, NEWER), (Daily, INSTALLED), (Daily, NEWER)],
+            vec![NEWER],
+        ),
+        (
+            vec![(Daily, NEWER), (Daily, INSTALLED), (Daily, EVEN_NEWER)],
+            vec![NEWER, EVEN_NEWER],
+        ),
+        (
+            vec![(Daily, NEWER), (Daily, EVEN_NEWER), (Daily, NEWER)],
+            vec![NEWER, EVEN_NEWER],
+        ),
+        (
+            vec![(Daily, EVEN_NEWER), (Daily, NEWER)],
+            vec![EVEN_NEWER, NEWER],
+        ),
+    ] {
+        App::test((), move |mut app| async move {
+            let updates = Updates::launch(&mut app, Some(INSTALLED));
+            let mut today = day(1);
+            for (origin, tag) in &checks {
+                updates.find_release(&mut app, *origin, today, tag).await;
+                today = today.succ_opt().unwrap();
+            }
+            let expected: Vec<_> = notices
+                .into_iter()
+                .map(|tag| format!("Version {tag} is available"))
+                .collect();
+            assert_eq!(*updates.toasts.borrow(), expected, "{checks:?}");
+        });
+    }
+}
+
+#[test]
+fn a_notice_that_waits_gives_way_to_a_still_newer_release() {
+    for (origin, notice) in [
+        (CheckOrigin::Daily, Some(EVEN_NEWER)),
+        (CheckOrigin::Manual, None),
+    ] {
+        App::test((), move |mut app| async move {
+            let updates = Updates::launch_without_window(&mut app, INSTALLED);
+            updates
+                .find_release(&mut app, CheckOrigin::Daily, day(25), NEWER)
+                .await;
+            updates
+                .find_release(&mut app, origin, day(26), EVEN_NEWER)
+                .await;
+
+            let window = open_workspace(&mut app);
+            let on_screen = toasts_on_screen(&app, window);
+            for tag in [NEWER, EVEN_NEWER] {
+                assert_eq!(
+                    on_screen.contains(tag),
+                    notice == Some(tag),
+                    "{origin:?}: {on_screen:?}"
+                );
+            }
         });
     }
 }
