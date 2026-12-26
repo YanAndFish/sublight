@@ -559,6 +559,19 @@ pub fn hides_toggle_setting(enable_description: &str) -> bool {
                 .is_some_and(|suffix| HIDDEN_TOGGLE_SUFFIXES.contains(&suffix)))
 }
 
+/// Bundled skills that are of no use without Warp's cloud, by directory name.
+const HIDDEN_BUNDLED_SKILLS: &[&str] = &[
+    // Writes the files that define a hosted agent factory.
+    "factory-files",
+    // Starts and manages hosted agents.
+    "oz-platform",
+];
+
+/// Whether the bundled skill in the directory named `id` is left out of the skill catalog.
+pub fn hides_bundled_skill(id: &str) -> bool {
+    is_offline() && HIDDEN_BUNDLED_SKILLS.contains(&id)
+}
+
 /// Whether the slash command named `name` is neither listed nor run in any pane.
 pub fn hides_slash_command(name: &str) -> bool {
     is_offline() && hidden_slash_commands().contains(&name)
