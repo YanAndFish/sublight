@@ -302,7 +302,8 @@ def delete_own_draft(version, own_id):
     Everything else about a draft can be copied into one that somebody made by hand."""
     found = gh("api", "--paginate", f"repos/{GITHUB_REPOSITORY}/releases?per_page=100",
                "--jq", ".[] | {id, tag_name, draft}")
-    releases = list(map(json.loads, found.splitlines()))
+    # Not splitlines, which also splits at characters that JSON leaves as they are, such as U+0085.
+    releases = [json.loads(line) for line in found.split("\n") if line]
     of_this_version = [release for release in releases if release["tag_name"] == version]
     if not all(release["draft"] for release in of_this_version):
         raise Refusal(f"{version} is already published")
@@ -663,7 +664,7 @@ elif args[:4] == ["api", "--paginate", releases + "?per_page=100", "--jq"]:
     fields = args[4].removeprefix(".[] | {").removesuffix("}").split(", ")
     for release in state()["releases"]:
         if release["draft"] is False or state()["permission"] != "READ":
-            print(json.dumps({field: release[field] for field in fields}))
+            print(json.dumps({field: release[field] for field in fields}, ensure_ascii=False))
 elif args[0] == "api" and args[1].startswith(tags):
     for tag in state()["tags"]:
         if tag.startswith(args[1].removeprefix(tags)):
@@ -1123,8 +1124,8 @@ def self_test():
         (drafting / "NOTICE").write_text("edited\n")
         cases.append(("release draft of a checked and accepted package", draft_outcome(drafting),
                       "drafted"))
-        cases.append(("releases of other versions are left alone", releases(drafting)[:2], others))
-        [made] = releases(drafting)[2:]
+        cases.append(("releases of other versions are left alone", releases(drafting)[:-1], others))
+        made = releases(drafting)[-1]
         cases.append(("what the draft would publish",
                       {key: made[key] for key in ("tag_name", "draft", "target_commitish", "name")},
                       {"tag_name": version, "draft": True, "target_commitish": head,
@@ -1155,10 +1156,15 @@ def self_test():
         cases.append(("release draft leaves only the package behind",
                       sorted(path.name for path in package.iterdir()),
                       [image, "manifest.json"]))
+        separators, _ = built(records=both)
+        # str.splitlines splits at each of these.
+        on_github(separators, [{"id": 5, "tag_name": "by hand\u0085\u2028\u2029", "draft": True}])
+        cases.append(("release draft when the tag of another draft has Unicode line separators",
+                      draft_outcome(separators), "drafted"))
         cases.append(("release draft again", draft_outcome(drafting), "drafted"))
         again = releases(drafting)
         cases.append(("release draft again replaces the first draft",
-                      (len(again), again[:2], again[-1]["id"] != made["id"]), (3, others, True)))
+                      (again[:-1], again[-1]["id"] != made["id"]), (others, True)))
 
         def drafted_notice(repo):
             """What `release draft` did, and the NOTICE in the source archive that it uploaded."""
