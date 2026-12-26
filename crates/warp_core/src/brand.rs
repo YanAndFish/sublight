@@ -88,6 +88,10 @@ pub const ISSUES_URL: &str = "https://github.com/YanAndFish/sublight/issues";
 /// Where users download releases.
 pub const RELEASES_URL: &str = "https://github.com/YanAndFish/sublight/releases";
 
+/// GitHub's record of the latest release, without drafts and prereleases.
+pub const LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/YanAndFish/sublight/releases/latest";
+
 /// The license text, for builds that do not bundle it.
 pub const LICENSE_URL: &str = "https://github.com/YanAndFish/sublight/blob/main/LICENSE-AGPL";
 

@@ -2,12 +2,16 @@
 //!
 //! Server URLs point at the loopback discard port so that any request that slips past the
 //! runtime gates fails immediately without leaving the machine.
+//!
+//! The build still sends one request on its own initiative, the update check, which goes to GitHub.
+//! [`update_check_url`] is its allowance.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use warp_features::FeatureFlag;
 
+use crate::brand;
 use crate::channel::{OzConfig, WarpServerConfig};
 
 const OFFLINE_HTTP_URL: &str = "http://127.0.0.1:9";
@@ -160,6 +164,15 @@ pub fn is_offline() -> bool {
 /// `lookup` does not run, because finding out whether the container is usable creates a file in it.
 pub fn app_group_container(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     if is_offline() { None } else { lookup() }
+}
+
+/// The one address the build contacts on its own initiative: GitHub's record of the latest release.
+/// No Warp-operated service is involved, and the check only reads.
+///
+/// `None` online, where upstream's updater does this job. Code that checks for updates takes the
+/// address from here and nowhere else, so returning `None` takes the whole feature away.
+pub fn update_check_url() -> Option<&'static str> {
+    is_offline().then_some(brand::LATEST_RELEASE_API_URL)
 }
 
 #[cfg(any(test, feature = "test-util"))]

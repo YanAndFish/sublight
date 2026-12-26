@@ -245,6 +245,23 @@ fn online_the_app_group_container_is_what_the_lookup_finds() {
     assert_eq!(app_group_container(|| found.clone()), found);
 }
 
+/// The update check is the only request the build sends on its own, so its address is spelled out
+/// here: changing where it goes has to be a decision.
+#[test]
+fn offline_the_update_check_asks_github() {
+    let _offline = override_offline(true);
+    assert_eq!(
+        update_check_url(),
+        Some("https://api.github.com/repos/YanAndFish/sublight/releases/latest")
+    );
+}
+
+#[test]
+fn online_there_is_no_update_check_address() {
+    let _online = override_offline(false);
+    assert_eq!(update_check_url(), None);
+}
+
 #[test]
 fn offline_the_agent_analytics_experiment_is_off() {
     let _agent_mode = enable_globally(FeatureFlag::AgentModeAnalytics);
