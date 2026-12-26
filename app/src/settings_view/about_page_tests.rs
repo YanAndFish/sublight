@@ -11,7 +11,9 @@ use crate::ai::blocklist::hooks::test_utils::settle;
 use crate::offline_ui::test_util::move_to_an_undrawn_window;
 use crate::settings_view::settings_page::search_terms_match;
 use crate::sublight_update::test_util::{FakeGitHub, release_json};
-use crate::test_util::settings::initialize_settings_for_tests;
+use crate::test_util::settings::{
+    initialize_history_persistence_for_tests, initialize_settings_for_tests,
+};
 use crate::workspace::Workspace;
 use crate::workspace::view::tests::{initialize_app, mock_workspace};
 
@@ -127,10 +129,10 @@ fn show_page(
     installed: Option<&'static str>,
     github: &FakeGitHub,
 ) -> ViewHandle<AboutPageView> {
-    initialize_settings_for_tests(app);
+    initialize_history_persistence_for_tests(app);
     ChannelState::set_app_version(installed);
     app.add_singleton_model(|_| Appearance::mock());
-    app.add_singleton_model(|_| UpdateCheck::asking(github));
+    app.add_singleton_model(|ctx| UpdateCheck::asking(github, ctx));
     app.add_window(WindowStyle::NotStealFocus, AboutPageView::new)
         .1
 }

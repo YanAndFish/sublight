@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use warpui::ModelContext;
+
 use super::UpdateCheck;
 use super::release::Endpoint;
 
@@ -101,8 +103,8 @@ impl FakeGitHub {
 }
 
 impl UpdateCheck {
-    pub(crate) fn asking(github: &FakeGitHub) -> Self {
-        Self::new(github.endpoint())
+    pub(crate) fn asking(github: &FakeGitHub, ctx: &mut ModelContext<Self>) -> Self {
+        Self::new(github.endpoint(), ctx)
     }
 }
 

@@ -1,7 +1,17 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use ::settings::{PrivatePreferences, PublicPreferences, SettingsManager};
+use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
 use warp_core::offline::override_offline;
+use warp_features::FeatureFlag;
 use warpui::elements::Empty;
 use warpui::platform::WindowStyle;
 use warpui::{App, Element, TypedActionView, View};
+use warpui_extras::secure_storage;
+use warpui_extras::user_preferences::in_memory::InMemoryPreferences;
+use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
 
 use super::settings::{CheckForUpdatesAutomatically, LastAutomaticUpdateCheck};
 use super::test_util::FakeGitHub;
@@ -10,8 +20,10 @@ use crate::ai::blocklist::hooks::test_utils::{let_background_work_settle, settle
 use crate::offline_ui::test_util::record_toasts;
 use crate::settings_view::pane_manager::SettingsPaneManager;
 use crate::settings_view::{SettingsSection, SettingsView};
-use crate::test_util::settings::initialize_settings_for_tests;
+use crate::test_util::settings::initialize_history_persistence_for_tests;
+use crate::user_config::{WarpConfig, WarpConfigUpdateEvent};
 use crate::workspace::view::tests::{initialize_app, mock_workspace};
+use crate::{GlobalResourceHandles, GlobalResourceHandlesProvider};
 
 const INSTALLED: &str = "v0.2026.12.20.10.00.sublight_00";
 const NEWER: &str = "v0.2026.12.25.17.04.sublight_00";
@@ -30,18 +42,47 @@ fn newer(tag: &str) -> Shown {
 struct Updates {
     github: FakeGitHub,
     check: ModelHandle<UpdateCheck>,
-    toasts: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    toasts: Rc<RefCell<Vec<String>>>,
 }
 
 impl Updates {
     /// An app that has just started with version `installed` and one window.
     fn launch(app: &mut App, installed: Option<&'static str>) -> Self {
-        initialize_settings_for_tests(app);
-        ChannelState::set_app_version(installed);
+        initialize_history_persistence_for_tests(app);
         let toasts = record_toasts(app);
         app.add_window(WindowStyle::NotStealFocus, |_| WorkspaceContext);
+        Self::start(app, installed, toasts)
+    }
+
+    /// An app that has just started with the settings file at `path`, the way `initialize_app`
+    /// starts it.
+    fn launch_with_settings_file(app: &mut App, path: &Path) -> Self {
+        app.add_singleton_model(|ctx| AppExecutionMode::new(ExecutionMode::App, false, ctx));
+        let (preferences, parse_error) = TomlBackedUserPreferences::new(path.to_owned());
+        app.add_singleton_model(|_| PublicPreferences::new(Box::new(preferences)));
+        app.add_singleton_model(|_| PrivatePreferences::new(Box::<InMemoryPreferences>::default()));
+        app.add_singleton_model(|_| SettingsManager::default());
+        app.add_singleton_model(WarpConfig::mock);
+        app.update(|ctx| secure_storage::register_noop("test", ctx));
+        let settings_file_error =
+            app.update(|ctx| crate::settings::init(parse_error, ctx).settings_file_error);
+        let handles = GlobalResourceHandles {
+            settings_file_error,
+            ..GlobalResourceHandles::mock(app)
+        };
+        app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(handles));
+        let toasts = record_toasts(app);
+        Self::start(app, Some(INSTALLED), toasts)
+    }
+
+    fn start(
+        app: &mut App,
+        installed: Option<&'static str>,
+        toasts: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
+        ChannelState::set_app_version(installed);
         let github = FakeGitHub::start();
-        let check = app.add_model(|_| UpdateCheck::asking(&github));
+        let check = app.add_model(|ctx| UpdateCheck::asking(&github, ctx));
         Self {
             github,
             check,
@@ -55,7 +96,7 @@ impl Updates {
             settings.check_automatically = CheckForUpdatesAutomatically::new_from_storage(ctx);
             settings.last_automatic_check = LastAutomaticUpdateCheck::new_from_storage(ctx);
         });
-        self.check = app.add_model(|_| UpdateCheck::asking(&self.github));
+        self.check = app.add_model(|ctx| UpdateCheck::asking(&self.github, ctx));
         self.toasts.borrow_mut().clear();
     }
 
@@ -317,6 +358,128 @@ fn no_daily_check_is_sent_while_the_switch_is_off() {
     })
 }
 
+/// What `settings.toml` holds, and whether the daily check is sent then.
+const SETTINGS_FILES: [(Option<&str>, bool); 20] = [
+    // Nothing about the switch.
+    (None, true),
+    (Some(""), true),
+    (Some("[updates]\n"), true),
+    (Some("[elsewhere]\ncheck_automatically = false\n"), true),
+    // On.
+    (Some("[updates]\ncheck_automatically = true\n"), true),
+    (Some("updates.check_automatically = true\n"), true),
+    (Some("updates = { check_automatically = true }\n"), true),
+    // On, and another setting has a value of the wrong type.
+    (
+        Some("[updates]\ncheck_automatically = true\n[appearance.text]\nfont_size = \"big\"\n"),
+        true,
+    ),
+    // Off.
+    (Some("[updates]\ncheck_automatically = false\n"), false),
+    (Some("updates.check_automatically = false\n"), false),
+    (Some("updates = { check_automatically = false }\n"), false),
+    // Not a boolean.
+    (Some("[updates]\ncheck_automatically = \"false\"\n"), false),
+    (Some("[updates]\ncheck_automatically = \"true\"\n"), false),
+    (Some("[updates]\ncheck_automatically = 0\n"), false),
+    (Some("[updates]\ncheck_automatically = 2026-12-26\n"), false),
+    (Some("[updates.check_automatically]\n"), false),
+    (Some("updates = { check_automatically = \"no\" }\n"), false),
+    // Not TOML.
+    (Some("[updates]\ncheck_automatically = no\n"), false),
+    (
+        Some("[updates]\ncheck_automatically = false\n\n[appearance\n"),
+        false,
+    ),
+    (
+        Some("[updates]\ncheck_automatically = true\n\n[appearance\n"),
+        false,
+    ),
+];
+
+fn write_settings_file(path: &Path, contents: Option<&str>) {
+    match contents {
+        Some(contents) => std::fs::write(path, contents).expect("the settings file is written"),
+        None => {
+            // It may not exist yet.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Changes the settings file of a running app, and tells the app so as its file watcher does.
+fn edit_settings_file(app: &mut App, path: &Path, contents: Option<&str>) {
+    write_settings_file(path, contents);
+    WarpConfig::handle(&*app).update(app, |_, ctx| ctx.emit(WarpConfigUpdateEvent::Settings));
+}
+
+/// Asserts that today's check is sent exactly if `sent`, and otherwise once the file at `path`,
+/// which holds `contents`, is repaired.
+fn assert_daily_check(
+    updates: &Updates,
+    app: &mut App,
+    path: &Path,
+    contents: Option<&str>,
+    sent: bool,
+) {
+    updates.check_daily(app, day(26));
+    let expected = sent.then_some(CheckOrigin::Daily);
+    assert_eq!(updates.in_flight(app), expected, "{contents:?}");
+    if !sent {
+        edit_settings_file(app, path, Some("[updates]\ncheck_automatically = true\n"));
+        updates.check_daily(app, day(26));
+        assert_eq!(
+            updates.in_flight(app),
+            Some(CheckOrigin::Daily),
+            "repaired {contents:?}"
+        );
+    }
+}
+
+#[test]
+fn the_settings_file_decides_whether_the_daily_check_is_sent() {
+    for (contents, sent) in SETTINGS_FILES {
+        App::test((), move |mut app| async move {
+            let _settings_file = FeatureFlag::SettingsFile.override_enabled(true);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            write_settings_file(&path, contents);
+
+            let updates = Updates::launch_with_settings_file(&mut app, &path);
+            assert_daily_check(&updates, &mut app, &path, contents, sent);
+        });
+    }
+}
+
+#[test]
+fn an_edit_of_the_settings_file_decides_about_the_next_daily_check() {
+    for (contents, sent) in SETTINGS_FILES {
+        App::test((), move |mut app| async move {
+            let _settings_file = FeatureFlag::SettingsFile.override_enabled(true);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            write_settings_file(&path, Some("[updates]\ncheck_automatically = true\n"));
+            let updates = Updates::launch_with_settings_file(&mut app, &path);
+
+            edit_settings_file(&mut app, &path, contents);
+            assert_daily_check(&updates, &mut app, &path, contents, sent);
+        });
+    }
+}
+
+#[test]
+fn an_unreadable_settings_file_does_not_stop_a_check_the_user_asked_for() {
+    App::test((), |mut app| async move {
+        let _settings_file = FeatureFlag::SettingsFile.override_enabled(true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        write_settings_file(&path, Some("[updates"));
+        let updates = Updates::launch_with_settings_file(&mut app, &path);
+        updates.check_now(&mut app);
+        updates.requests_arrive(&mut app, 1).await;
+    })
+}
+
 #[test]
 fn an_app_left_open_keeps_looking_whether_a_check_is_due() {
     App::test((), |mut app| async move {
@@ -418,7 +581,7 @@ fn the_check_exists_only_where_it_is_allowed() {
     for offline in [true, false] {
         App::test((), move |mut app| async move {
             let _mode = override_offline(offline);
-            initialize_settings_for_tests(&mut app);
+            initialize_history_persistence_for_tests(&mut app);
             app.update(|ctx| {
                 register(ctx);
                 assert_eq!(UpdateCheck::find(ctx).is_some(), offline);
@@ -433,7 +596,7 @@ fn the_palette_command_checks_and_opens_the_page_with_the_answer() {
         let _offline = override_offline(true);
         initialize_app(&mut app);
         let github = FakeGitHub::start();
-        app.add_singleton_model(|_| UpdateCheck::asking(&github));
+        app.add_singleton_model(|ctx| UpdateCheck::asking(&github, ctx));
         let workspace = mock_workspace(&mut app);
 
         workspace.update(&mut app, |workspace, ctx| {

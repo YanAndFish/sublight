@@ -20,7 +20,11 @@ use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity, id}
 
 pub(crate) use self::release::ReleaseVersion;
 use self::release::{Endpoint, latest};
+use self::settings::CheckForUpdatesAutomatically;
 pub(crate) use self::settings::UpdateSettings;
+use crate::GlobalResourceHandlesProvider;
+use crate::settings::SettingsFileError;
+use crate::user_config::{WarpConfig, WarpConfigUpdateEvent};
 use crate::util::bindings::BindingGroup;
 use crate::view_components::{DismissibleToast, ToastLink};
 use crate::workspace::{ToastStack, WorkspaceAction};
@@ -61,6 +65,11 @@ pub(crate) struct UpdateCheck {
     endpoint: Endpoint,
     in_flight: Option<CheckOrigin>,
     shown: Shown,
+    /// Why the settings file does not tell whether the user turned the daily check off. The value of
+    /// the setting is then a fallback, which may be "on".
+    switch_unreadable: Option<SettingsFileError>,
+    /// The day of the last warning about [`Self::switch_unreadable`].
+    held_back_on: Option<NaiveDate>,
     /// Whether this launch has had its one notice of a newer version.
     notice_shown: bool,
 }
@@ -74,7 +83,7 @@ impl SingletonEntity for UpdateCheck {}
 /// Registers [`UpdateCheck`] if this build may ask about releases.
 pub(crate) fn register(ctx: &mut AppContext) {
     if let Some(endpoint) = Endpoint::allowed() {
-        ctx.add_singleton_model(|_| UpdateCheck::new(endpoint));
+        ctx.add_singleton_model(|ctx| UpdateCheck::new(endpoint, ctx));
     }
 }
 
@@ -102,11 +111,37 @@ pub(crate) fn start_daily_checks(ctx: &mut AppContext) {
 }
 
 impl UpdateCheck {
-    fn new(endpoint: Endpoint) -> Self {
+    fn new(endpoint: Endpoint, ctx: &mut ModelContext<Self>) -> Self {
+        let switch_unreadable = GlobalResourceHandlesProvider::as_ref(ctx)
+            .get()
+            .settings_file_error
+            .clone()
+            .filter(hides_switch);
+        ctx.subscribe_to_model(
+            &WarpConfig::handle(ctx),
+            |update_check, _, event, _| match event {
+                WarpConfigUpdateEvent::SettingsErrors(error) => {
+                    update_check.switch_unreadable = Some(error.clone()).filter(hides_switch);
+                }
+                WarpConfigUpdateEvent::SettingsErrorsCleared => {
+                    update_check.switch_unreadable = None;
+                }
+                WarpConfigUpdateEvent::Themes
+                | WarpConfigUpdateEvent::LocalUserWorkflows
+                | WarpConfigUpdateEvent::LaunchConfigs
+                | WarpConfigUpdateEvent::TabConfigs
+                | WarpConfigUpdateEvent::TabConfigErrors(_)
+                | WarpConfigUpdateEvent::ModelConfigs
+                | WarpConfigUpdateEvent::ModelConfigErrors(_)
+                | WarpConfigUpdateEvent::Settings => {}
+            },
+        );
         Self {
             endpoint,
             in_flight: None,
             shown: Shown::Nothing,
+            switch_unreadable,
+            held_back_on: None,
             notice_shown: false,
         }
     }
@@ -147,6 +182,14 @@ impl UpdateCheck {
             || !*settings.check_automatically.value()
             || *settings.last_automatic_check.value() == Some(today)
         {
+            return;
+        }
+        if let Some(error) = &self.switch_unreadable {
+            if self.held_back_on.replace(today) != Some(today) {
+                log::warn!(
+                    "Holding back the daily update check, the user may have turned it off: {error}"
+                );
+            }
             return;
         }
         // Recorded before the request, so that a check that fails is not repeated all day. A date
@@ -233,6 +276,16 @@ impl Shown {
             }
             (Some(_), Some(_)) => Self::UpToDate,
         }
+    }
+}
+
+/// Whether `error` keeps the app from knowing what the settings file says about the daily check.
+fn hides_switch(error: &SettingsFileError) -> bool {
+    match error {
+        SettingsFileError::FileParseFailed(_) => true,
+        SettingsFileError::InvalidSettings(keys) => keys
+            .iter()
+            .any(|key| key == CheckForUpdatesAutomatically::toml_key()),
     }
 }
 
