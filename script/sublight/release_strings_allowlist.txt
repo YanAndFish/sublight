@@ -4,8 +4,9 @@
 # Format, one entry per line:
 #   <text>  # reason
 # The text is a whole address or a phrase around it, as it is in the binary, not a hostname pattern.
-# It accepts neither another path on the same host nor a longer address that starts with it. Every
-# entry needs a reason that holds for every place in the code that has the text.
+# It accepts neither another path on the same host nor a longer address that contains it. What may
+# stand next to it is in docs/fork/release.md. Every entry needs a reason that holds for every place
+# in the code that has the text.
 
 # Links that would open in the browser. Offline mode is warp_core::offline.
 https://www.warp.dev/terms-of-service  # Onboarding slide, login slide and sign-in view. AgentOnboarding and ForceLogin are forced off, the default feature skip_firebase_anonymous_user skips the sign-in screen, Workspace::open_require_login_modal returns early offline, and offline_ui.rs hides signing out.
@@ -24,7 +25,7 @@ https://app.warp.dev/download/cli  # Comment in install_remote_server.sh. The sc
 https://docs.warp.dev/terminal/windows/tab-configs  # Comment in new_tab_config_template.toml. The user sees it in the file that "New tab config" writes; the app does not open it.
 https://docs.warp.dev/knowledge-and-collaboration/session-sharing  # Help text of `agent run --share`. crates/warp_cli/src/offline.rs removes the `agent` command.
 email:user@warp.dev  # Example in the help text of `federate`, which crates/warp_cli/src/offline.rs removes.
-referrals@warp.dev  # Sentence on the Referrals settings page, which is in HIDDEN_SETTINGS_SECTIONS.
+please contact referrals@warp.dev.  # Sentence on the Referrals settings page, which is in HIDDEN_SETTINGS_SECTIONS.
 support@warp.dev  # Sentences in the Drive banner and the dialog about an unpaid team plan. There is no team offline.
 agent@warp.dev  # Default git author address in agent_sdk/driver/git_credentials.rs, for hosted agent runs, which agent_sdk::run refuses offline.
 test_user@warp.dev  # TEST_USER_EMAIL in warp_server_auth, the account of test builds.

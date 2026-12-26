@@ -77,7 +77,7 @@
 |---|---|
 | `signature` | 主程序是 Mach-O 文件。整个应用的签名有效，里面每个 Mach-O 文件都单独签过名。只有链接器自动加的签名不算 |
 | `version` | 清单和 Info.plist 的 `WarpVersion` 相同，二进制 `--version` 正好输出 `Sublight <版本号>`，退出状态是 0，`CFBundleShortVersionString` 是版本号的纯数字形式 |
-| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。白名单里的文字除外 |
+| `network strings` | Mach-O 文件里没有 `warp.dev`、Firebase、RudderStack、Sentry 的主机名，也没有 Firebase 的 web key。主机名不分大小写。白名单里的文字除外 |
 | `build paths` | 应用的所有文件里都没有构建机的路径：运行检查的人的用户目录、检查所在的检出，以及任何人的 `.cargo` 和 `.rustup` 目录（形如 `/Users/<名字>/.cargo/`）。`/Users/me/project` 这类示例路径不算 |
 | `generated files` | Info.plist 和 `settings_schema.json` 里没有上游的产品名，判断标准和 `check_branding` 相同。Info.plist 没有例外。schema 由设置的定义生成，`check_branding` 在这些源文件里放行的同一段文字在 schema 里也放行，标了 `hidden` 的除外。源文件的清单是 `check_release` 里的 `GENERATED_FROM` |
 | `licenses` | 四份许可证文件都在，其中从仓库复制的三份和仓库里的一致 |
@@ -103,17 +103,28 @@
 
 ### 网络字符串的白名单
 
-白名单按整段文字记，不按主机名记。一条是二进制里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。下面这些都不算已放行，所以上游同步带来的新地址会让检查失败：
+白名单按整段文字记，不按主机名记。一条是二进制里的完整地址，例如 `https://www.warp.dev/privacy`，或者带主机名的一段文字，例如 `<instance>.firebaseio.com`。大小写要一致。
 
-- 同一个主机上的另一个路径。
-- 在放行的地址后面又接了 `/`、`?`、`#` 或端口的更长的地址。
-- 只放行了域名或邮件地址时，含有它的 URL、子域名和 `mailto:` 链接。
+放行的文字还要单独成段。它的前后只能是空白、控制字符、非 ASCII 字符、引号、括号或逗号，后面还可以是句末的标点。在 Mach-O 文件里，字母和数字也可以，因为 rustc 把字面量首尾相接地存放，紧挨着的字母可能属于另一个字面量。接了别的字符，就当作更长的地址，让检查失败。例如：
 
-它不核对出现的次数。同一个常量在二进制里有几份由编译器决定：`PRIVACY_POLICY_URL` 在源码里只有一处定义，在 2026-12-25 的包里有 3 份。
+- 同一个主机上的另一个路径，多出来的查询参数、端口、`%2F` 或 `.json`，以及 `warp.dev.example.com`。
+- 只放行了域名或邮件地址时，含有它的 URL、子域名、`mailto:` 链接和别的邮箱，例如 `https://support@warp.dev`、`billing-support@warp.dev`。
+- 转义过的 URL，例如 `https%3A%2F%2Fwarp.dev`、`https:\/\/warp.dev`。
+- 写在 `host` 后面的域名，例如 `Host: warp.dev`。
 
-有两种新用法查不出来：代码里又多了一处使用已放行的文字；放行的地址后面直接接字母、`-` 之类的字符。rustc 把字面量首尾相接地存放，后一种分不清是更长的地址还是下一个字面量。源码里新写的 `warp.dev` 字面量另有 `check_branding` 按文件拦。
+以协议开头的文字（例如 `https://…`、`mailto:…`）本身就是完整的地址，前面是什么都可以。
 
-反过来也会误报：下一个字面量正好以 `/` 开头时，看上去像更长的地址。命中里会列出前后的文字。核对源码确认是两个字面量之后，把连在一起的那段文字另记一条。
+下面这些查不出来：
+
+- 在 Mach-O 文件里，放行的文字前后直接接了字母或数字。例如放行了 `support@warp.dev`，`salessupport@warp.dev` 就能通过；同样能通过的还有 `https://www.warp.dev/privacyv2`、`…/v1/token?key=abc` 和 `mywarp.dev`。
+- 放行的文字单独成段，但用在了别的地方。例如代码里又多了一处使用，或者 `server: warp.dev` 这样的配置。检查不核对次数，因为同一个常量在二进制里有几份由编译器决定：`PRIVACY_POLICY_URL` 在源码里只有一处定义，在 2026-12-25 的包里有 3 份。
+- 运行时才拼出来的地址，例如 `https://` 和域名分成两个字面量，或者由参数填进去的部分。
+- 编码过的文字：UTF-16、压缩、Base64，或者把主机名里的点写成 `%2E`。
+- `UPSTREAM_HOST` 没有列出的上游主机。
+
+源码里新写的 `warp.dev` 字面量另有 `check_branding` 按文件拦，运行时真正发出的连接由 `egress` 观察，但它只看启动后的 60 秒。
+
+反过来也会误报：相邻的字面量正好以 `/`、`-` 之类的字符开头或结尾时，看上去像更长的地址。命中里会列出前后的文字。核对源码确认是两个字面量之后，把连在一起的那段文字另记一条。
 
 修改 `check_release` 后运行 `./script/sublight/check_release --self-test`。签名、出口和挂载 DMG 的用例只能在 macOS 上跑，CI 在 Linux 上会跳过它们，所以改动要在本机跑一遍。
 

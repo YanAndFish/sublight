@@ -51,21 +51,33 @@ EGRESS_SECONDS = 60
 # The tags that script/update_plist converts to a digits-only version.
 RELEASE_TAG = re.compile(r"v(\d+)\.(\d{4})\.(\d{2})\.(\d{2})\.(\d{2})\.(\d{2})\.[a-z]+_(\d{2})")
 
-# Compliance rule C4. rustc stores string literals back to back in an order that changes with every
-# build. So a match needs no boundary, and only whole labels before it count as its subdomains.
-ENDPOINT = re.compile(
-    rb"(?P<key>AIza[0-9A-Za-z_-]{35})"
-    rb"|warp\.dev"
-    rb"|firebase[a-z]*\.(?:com|app|google\.com|googleapis\.com)"
+# Compliance rule C4. The pattern runs on text in lower case. rustc stores string literals back to
+# back in an order that changes with every build, so a match needs no boundary.
+UPSTREAM_HOST = re.compile(
+    rb"warp\.dev"
+    rb"|firebase[a-z0-9-]*\.(?:com|app|google\.com|googleapis\.com)"
     rb"|(?:securetoken|identitytoolkit|firestore|fcm)\.googleapis\.com"
+    rb"|(?<=\.)web\.app"
     rb"|rudder(?:stack|labs)\.com"
     rb"|sentry\.io"
 )
-# An address up to a match: the mark of a URL, mail link or mail address, then subdomains.
-ADDRESS_START = re.compile(rb"(?:mailto:[\w.+-]*@|@|//|\.)?(?P<subdomains>(?:[a-z0-9-]+\.)*)\Z")
-# What continues an address after an accepted text. A letter can start the next literal instead.
-ADDRESS_GOES_ON = re.compile(rb"[/?#]|:\d")
+FIREBASE_KEY = re.compile(rb"AIza[0-9A-Za-z_-]{35}")
+SUBDOMAINS = re.compile(rb"(?:[a-z0-9-]+\.)*\Z", re.IGNORECASE)
 MAX_HOSTNAME = 253
+
+# An accepted text is part of a longer address unless it stands between these: white space, control
+# characters, characters that are not ASCII, quotes, brackets, commas, and after it the punctuation
+# that ends a sentence. A letter or digit is taken for the end or the start of another literal.
+BREAK = rb"A-Za-z0-9\x00-\x20\x7f-\xff\"'`"
+ADDRESS_BEFORE = re.compile(
+    rb"[^(\[{<," + BREAK + rb"]\Z"
+    # The end of an encoded character, such as %2F or \u002f, and a header or field for a host.
+    rb"|(?:%|\\x|\\u00)[0-9a-f]{2}\Z"
+    rb"|host[\"']?\s*[:=]\s*[\"']?\Z", re.IGNORECASE)
+ADDRESS_AFTER = re.compile(
+    rb"[^)\]}>.,:;!" + BREAK + rb"]|[.,:;!][^)\]}>\x00-\x20\x7f-\xff\"'`]")
+# With a scheme, a text is a whole address up to its end, whatever is before it.
+SCHEME = re.compile(rb"[a-z]+:")
 
 INFO_PLIST = "Contents/Info.plist"
 SETTINGS_SCHEMA = "Contents/Resources/settings_schema.json"
@@ -173,6 +185,12 @@ def check_version(package):
     return problems
 
 
+def upstream_endpoints(data):
+    yield from FIREBASE_KEY.finditer(data)
+    # Ignoring case in the pattern instead takes three times as long.
+    yield from UPSTREAM_HOST.finditer(data.lower())
+
+
 def accepted_texts():
     texts = []
     lines = STRINGS_ALLOWLIST.read_text(encoding="utf-8").splitlines()
@@ -183,16 +201,18 @@ def accepted_texts():
         text = entry.strip().encode()
         if not reason.strip():
             raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} has no reason")
-        if not ENDPOINT.search(text):
+        if not any(upstream_endpoints(text)):
             raise ValueError(f"{STRINGS_ALLOWLIST.name}:{number} names no upstream endpoint")
         texts.append(text)
     return texts
 
 
 def covers(text, data, start, end):
-    """Whether `text` is in `data` around start:end and is not the start of a longer address."""
+    """Whether `text` is in `data` around start:end and is not part of a longer address there."""
     at = data.find(text, max(0, end - len(text)), start + len(text))
-    return at != -1 and not ADDRESS_GOES_ON.match(data, at + len(text))
+    if at == -1 or ADDRESS_AFTER.match(data, at + len(text)):
+        return False
+    return bool(SCHEME.match(text)) or not ADDRESS_BEFORE.search(data, max(0, at - 16), at)
 
 
 def check_network_strings(package):
@@ -200,14 +220,11 @@ def check_network_strings(package):
     found = {}
     for path in package.mach_o_files():
         data = path.read_bytes()
-        for match in ENDPOINT.finditer(data):
+        for match in upstream_endpoints(data):
             start, end = match.span()
-            address = start
-            if not match["key"]:
-                before = ADDRESS_START.search(data, max(0, start - MAX_HOSTNAME), start)
-                address, start = before.start(), before.start("subdomains")
-            if any(covers(text, data, address, end) for text in accepted):
+            if any(covers(text, data, start, end) for text in accepted):
                 continue
+            start = SUBDOMAINS.search(data, max(0, start - MAX_HOSTNAME), start).start()
             context = re.sub(rb"[^ -~]+", b" ", data[max(0, start - 40):end + 40]).decode()
             found.setdefault(data[start:end].decode(), []).append(
                 f"{path.relative_to(package.app)}: {context}")
@@ -567,22 +584,13 @@ def self_test():
              ("app.warp.dev/page/2",)),
             ("a path on an accepted host", host, binary_with(b"https://app.warp.dev/graphql"),
              ("app.warp.dev/graphql",)),
-            ("a query on an accepted URL", page, binary_with(b"https://app.warp.dev/page?id=1"),
-             ("app.warp.dev/page?id=1",)),
-            ("a port on an accepted host", host, binary_with(b"https://app.warp.dev:8443"),
-             ("app.warp.dev:8443",)),
             ("a WebSocket URL on an accepted host", host, binary_with(b"wss://app.warp.dev"),
              ("wss://app.warp.dev",)),
-            ("a URL on an accepted domain name", domain, binary_with(b"https://warp.dev"),
-             ("https://warp.dev",)),
-            ("a mail address on an accepted domain name", domain, binary_with(b"new@warp.dev"),
-             ("new@warp.dev",)),
             ("a subdomain of an accepted domain name", domain, binary_with(b"app.warp.dev"),
              ("app.warp.dev (1x)",)),
-            ("a filled-in subdomain of an accepted domain name", domain,
-             binary_with(b"{region}.warp.dev"), ("{region}.warp.dev",)),
-            ("a mail link to an accepted mail address", mail, binary_with(b"mailto:help@warp.dev"),
-             ("mailto:help@warp.dev",)),
+            ("accepted texts in prose, quotes and brackets", page + domain + mail,
+             binary_with(b"See https://app.warp.dev/page. \"warp.dev\", (help@warp.dev), "
+                         b"<help@warp.dev>: warp.dev;\n"), ()),
             ("an allowlist entry without a reason", "https://app.warp.dev\n", {}, ("no reason",)),
             ("an allowlist entry that names no upstream endpoint", "https://app  # a link\n", {},
              ("no upstream endpoint",)),
@@ -597,6 +605,41 @@ def self_test():
         ):
             with allowlist(entries):
                 expect_problems(name, check_network_strings, Package(sample(files)), *expected)
+        query, instance = "https://app.warp.dev/a?new=true  # a link\n", "<name>.web.app  # a name\n"
+        for entry, address in (
+            (page, "https://app.warp.dev/page?id=1"),
+            (page, "https://app.warp.dev/page#top"),
+            (page, "https://app.warp.dev/page%2F2"),
+            (page, "https://app.warp.dev/page.json"),
+            (page, "https://app.warp.dev/page-2"),
+            (query, "https://app.warp.dev/a?new=true&team=1"),
+            (host, "https://app.warp.dev:8443"),
+            (host, "https://app.warp.dev:{port}"),
+            (host, "https://app.warp.dev.example.com"),
+            (host, "https://APP.WARP.DEV"),
+            (domain, "warp.dev.example.com"),
+            (domain, "https://warp.dev"),
+            (domain, r"https:\/\/warp.dev"),
+            (domain, "https%3A%2F%2Fwarp.dev"),
+            (domain, r"https:\u002F\u002fwarp.dev"),
+            (domain, "Host: warp.dev"),
+            (domain, '"host":"warp.dev"'),
+            (domain, "new@warp.dev"),
+            (domain, "my-warp.dev"),
+            (domain, "{region}.warp.dev"),
+            (mail, "mailto:help@warp.dev"),
+            (mail, "ssh://help@warp.dev"),
+            (mail, "more-help@warp.dev"),
+            (mail, "more.help@warp.dev"),
+            (instance, "https://<name>.web.app"),
+            ("", "https://O1.Ingest.Sentry.io/2"),
+            ("", "firebaselogging-pa.googleapis.com"),
+            ("", "https://project.web.app"),
+        ):
+            with allowlist(entry):
+                expect_problems(f"{address} when {entry.partition('  #')[0] or 'nothing'} is accepted",
+                                check_network_strings, Package(sample(binary_with(address.encode()))),
+                                address)
 
         if sys.platform != "darwin":
             print("skip signature, egress and disk image cases: they need codesign, hdiutil and "
