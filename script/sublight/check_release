@@ -29,11 +29,13 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
@@ -881,6 +883,7 @@ def self_test():
                 #include <Security/Security.h>
                 #include <fcntl.h>
                 #include <limits.h>
+                #include <signal.h>
                 #include <unistd.h>
                 static SecKeychainRef keychain;
                 static int reads_key(void) {{
@@ -921,33 +924,94 @@ def self_test():
 
         def run_key_keeper(app, *options, stop=None, env={}):
             """What check_egress printed, the HOME and the keychain that `app` got, and what it did
-            there."""
+            there. `stop` gets the process of check_egress once the app is ready."""
             process = subprocess.Popen(["./script/sublight/check_egress", *options, app / binary],
                                        cwd=REPO_ROOT, env={**os.environ, **env},
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        start_new_session=True)
             if stop:
-                started_app(process)
-                stop(process.pid)
-            output = process.stdout.read()
+                pid, _ = started_app(process)
+                stop(process)
+            output = "" if process.stdout.closed else process.stdout.read()
             process.wait()
             home, keychain, did = Path(f"{app / binary}.saw").read_text().split("\n")
+            if stop and stop_app(pid):
+                did += ", and outlives the check"
             return output, Path(home), keychain, did
+
+        def stand_in(name, script):
+            """A program that is found instead of the one called `name`, and the PATH for that."""
+            program = Path(tempfile.mkdtemp(dir=tmp), name)
+            program.write_text(f"#!/bin/sh\n{script}\n")
+            program.chmod(0o755)
+            path = os.pathsep.join([str(program.parent), os.environ["PATH"]])
+            assert shutil.which(name, path=path) == str(program)
+            return program, {"PATH": path}
+
+        # The signals that end a program and that it can catch.
+        fatal_signals = [signal.Signals[f"SIG{name}"] for name in (
+            "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "BUS", "SEGV", "SYS", "PIPE",
+            "ALRM", "TERM", "XCPU", "XFSZ", "VTALRM", "PROF", "USR1", "USR2")]
+
+        def every_signal(process):
+            for number in [signal.SIGTERM, *fatal_signals]:
+                process.send_signal(number)
+                time.sleep(0.1)
 
         exits = "return 3;"
         waits = 'creat("ready", 0600); return sleep(600);'
+        ignores_sigterm = f"signal(SIGTERM, SIG_IGN); {waits}"
+        date, with_date = stand_in(
+            "date", '[ -e "$0.broken" ] && echo observed || exec /bin/date "$@"')
         for name, ending, seconds, stop, keeps_logs in (
             ("passes", waits, 5, None, False),
             ("fails", 'puts("127.0.0.1:9"); fflush(stdout); return sleep(600);', 5, None, True),
             ("ends because the app exits", exits, 30, None, True),
-            ("gets Ctrl-C", waits, 30, lambda pid: os.killpg(pid, signal.SIGINT), True),
-            ("gets SIGTERM", waits, 30, lambda pid: os.kill(pid, signal.SIGTERM), True),
+            ("gets Ctrl-C", waits, 30, lambda process: os.killpg(process.pid, signal.SIGINT), True),
+            ("gets SIGTERM", waits, 30, lambda process: process.terminate(), True),
+            ("gets every signal during its cleanup", ignores_sigterm, 30, every_signal, True),
+            ("loses the reader of its output", ignores_sigterm, 5,
+             lambda process: process.stdout.close(), True),
+            ("cannot tell the time any more", ignores_sigterm, 30,
+             lambda process: Path(f"{date}.broken").touch(), True),
         ):
             _, home, keychain, did = run_key_keeper(key_keeper(ending), "--duration", str(seconds),
-                                                    stop=stop)
+                                                    stop=stop, env=with_date)
             expect(f"an API key in a fresh HOME, when the egress check {name}",
                    (did, bool(keychain) and Path(keychain).exists(), home.exists()),
                    ("stores and reads a key", False, keeps_logs))
+
+        waiting_app = signed({})
+
+        def left_after_signal(number, app_runs):
+            """What check_egress leaves when it gets the signal while the app runs, or else while
+            the keychain is made."""
+            security, with_security = stand_in("security", """
+                [ "$1" = create-keychain ] && echo "$4" >"$0.path" && sleep 0.5
+                exec /usr/bin/security "$@"
+            """)
+            path = Path(f"{security}.path")
+            process = subprocess.Popen(["./script/sublight/check_egress", waiting_app / binary],
+                                       cwd=REPO_ROOT, env={**os.environ, **with_security},
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                       start_new_session=True)
+            if app_runs:
+                pid, _ = started_app(process)
+            while process.poll() is None and not path.exists():
+                time.sleep(0.05)
+            process.send_signal(number)
+            # Until every command that it started has ended.
+            process.stdout.read()
+            process.wait()
+            left = ["the app"] if app_runs and stop_app(pid) else []
+            return left + (["the keychain"] if Path(path.read_text().strip()).exists() else [])
+
+        for when, app_runs in (("the app runs", True), ("the keychain is made", False)):
+            with ThreadPoolExecutor(5) as pool:
+                left = pool.map(functools.partial(left_after_signal, app_runs=app_runs),
+                                fatal_signals)
+                expect(f"what check_egress leaves after a signal while {when}",
+                       {number.name: what for number, what in zip(fatal_signals, left) if what}, {})
 
         with tempfile.TemporaryDirectory(dir=os.path.realpath(tmp)) as home:
             app = key_keeper(exits)
@@ -971,20 +1035,42 @@ def self_test():
             expect("a HOME that has a keychain of its own",
                    Path(run_key_keeper(app, "--home", home)[2]).name, "own.keychain-db")
 
-        no_security = Path(tempfile.mkdtemp(dir=tmp), "security")
-        no_security.write_text('#!/bin/sh\necho "$1" >>"$0.calls"\nexit 1\n')
-        no_security.chmod(0o755)
+        no_security, without_security = stand_in("security", 'echo "$1" >>"$0.calls"\nexit 1')
         calls = Path(f"{no_security}.calls")
-        without_security = {"PATH": os.pathsep.join([str(no_security.parent), os.environ["PATH"]])}
         output, _, keychain, _ = run_key_keeper(key_keeper(exits), env=without_security)
         expect("an app whose keychain cannot be made starts without one",
                (keychain, "warning: no keychain" in output, "create-keychain" in calls.read_text()),
                ("", True, True))
-        calls.unlink()
+        exiting_app = sample({binary: b"#!/bin/sh\nexit 3\n"})
+
+        def security_calls(home, **env):
+            """What check_egress asks `security` to do for an app with that HOME."""
+            calls.unlink(missing_ok=True)
+            subprocess.run(["./script/sublight/check_egress", "--home", home, exiting_app / binary],
+                           cwd=REPO_ROOT, env={**os.environ, **without_security, **env},
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return calls.read_text().split() if calls.exists() else []
+
+        named_like_login = "no keychain is made where macOS would take it for a login keychain"
         with tempfile.TemporaryDirectory(prefix="Login.Keychain", dir=tmp) as home:
-            run_key_keeper(key_keeper(exits), "--home", home, env=without_security)
-        expect("no keychain is made where macOS would take it for a login keychain",
-               "create-keychain" in calls.read_text(), False)
+            expect(named_like_login, security_calls(home), ["default-keychain"])
+            link = Path(tmp, "link")
+            link.symlink_to(home)
+            expect(f"{named_like_login}, behind a link", security_calls(link), ["default-keychain"])
+        with tempfile.TemporaryDirectory(dir=tmp) as home:
+            link = Path(tmp, "Login.Keychain")
+            link.symlink_to(home)
+            expect(f"{named_like_login}, by the name of a link", security_calls(link),
+                   ["default-keychain"])
+        # In GBK, the last byte of this character and the "l" are one character.
+        with tempfile.TemporaryDirectory(prefix="\u543clogin.keychain", dir=tmp) as home:
+            if "zh_CN.GBK" in subprocess.check_output(["locale", "-a"], text=True).split():
+                expect(f"{named_like_login}, in a GBK locale",
+                       security_calls(home, LC_ALL="zh_CN.GBK"), ["default-keychain"])
+            else:
+                print("skip the login keychain in a GBK locale: this computer has no zh_CN.GBK")
+        with tempfile.TemporaryDirectory(suffix="\n", dir=tmp) as home:
+            expect("a HOME with a line break in its path is refused", security_calls(home), [])
 
         def left_after(send, signals, options=(), until=None, env={}):
             """What check_release leaves when it gets `signals` after it printed `until`, or else
