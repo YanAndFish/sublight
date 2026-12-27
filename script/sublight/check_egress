@@ -18,6 +18,15 @@
 # your own ~/Library. If the sandbox cannot be set up, the app is not started. The preferences that
 # the app sets are lost when it quits.
 #
+# The app keeps API keys in the default keychain of its HOME. If there is none, the script makes
+# one, so that a model turn that needs a key can run during the check. In a fresh HOME that keychain
+# is deleted when the script ends, also after a failure or a signal, but not after `kill -9`. macOS
+# shows no dialog for it, unless another build of the app uses a key that is already there. The
+# dialog then asks for the password of the keychain, which is "check-egress". So the password
+# protects nothing: a key is as safe as the file that it is in. If the keychain cannot be made, the
+# script warns and goes on. The app cannot store a key then, but what it does at startup and idle is
+# still checked.
+#
 # A proxy on this computer would make every proxied connection look like loopback. So the app is
 # started without proxy variables and with NO_PROXY=*, which makes clients that honour them connect
 # directly and show their real peer, and a connection to a loopback port that the system proxy
@@ -50,11 +59,11 @@
 #        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
-#   instead of a fresh one; that directory is never deleted. If it has a settings file already, the
-#   file is left as it is, and turning the daily update check off in it is up to you. Your own home
-#   directory and directories in your own ~/Library are refused, because the app cannot reach its
-#   files there. The app keeps API keys in the login keychain of its HOME. A fresh HOME has none, so
-#   there the app cannot store a key.
+#   instead of a fresh one; that directory is never deleted, and neither is the keychain that the
+#   script makes there: it prints which file to delete. If the directory has a settings file already,
+#   the file is left as it is, and turning the daily update check off in it is up to you. Your own
+#   home directory and directories in your own ~/Library are refused, because the app cannot reach
+#   its files there.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
 #   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
@@ -327,6 +336,39 @@ home_is_out_of_reach() {
   return 1
 }
 
+# Runs `security` as the app would, so that it uses the keychains of the app's HOME and cannot change
+# your own.
+app_security() {
+  "${IN_APP_HOME[@]}" security "$@"
+}
+
+# Prints the default keychain of the app's HOME, if there is one that the app can reach.
+app_keychain() {
+  local path
+  path="$(app_security default-keychain 2>/dev/null | sed -n 's/^ *"\(.*\)"$/\1/p')"
+  "${IN_APP_HOME[@]}" /bin/test -f "${path}" && echo "${path}"
+}
+
+# Makes the keychain $1 the default one of the app's HOME, and creates it if it is missing. A
+# restart locks a keychain, and a new one also locks itself after five minutes and when the computer
+# sleeps. The app would then wait for a dialog.
+#
+# Its path must not contain "login.keychain". Wherever such a file is, macOS ties it to the key bag
+# of your account, and tries to give the key bag the password of the new keychain.
+set_up_keychain() (
+  umask 077
+  "${IN_APP_HOME[@]}" mkdir -p "${1%/*}" "${APP_HOME}/Library/Preferences" || exit 1
+  if (cd "${1%/*}" && pwd -P) | grep -qi 'login\.keychain'; then
+    echo "error: macOS would take a keychain in ${1%/*} for your login keychain" >&2
+    exit 1
+  fi
+  { "${IN_APP_HOME[@]}" /bin/test -e "$1" || app_security create-keychain -p check-egress "$1"; } \
+    && app_security unlock-keychain -p check-egress "$1" \
+    && app_security set-keychain-settings "$1" \
+    && app_security default-keychain -s "$1" \
+    && [[ "$(app_keychain)" -ef "$1" ]]
+)
+
 containment_self_test() {
   if [[ "$(uname)" != Darwin ]]; then
     echo "skip containment: it needs sandbox-exec, which only macOS has"
@@ -545,6 +587,7 @@ if [[ -z "${APP_HOME}" ]]; then
   APP_HOME="${WORK_DIR}/home"
   mkdir -p "${APP_HOME}"
 fi
+IN_APP_HOME=("${APP_ENV[@]}" HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" "${CONTAINED[@]}")
 
 # warp_core::brand::CONFIG_DIR_NAME, and the switch in app/src/sublight_update/settings.rs.
 SETTINGS_FILE="${APP_HOME}/.sublight/settings.toml"
@@ -673,10 +716,8 @@ signal_and_wait() {
   done
 }
 
-cleanup() {
+stop_app() {
   local pid
-  # Without this a second signal ends the script before the app has stopped.
-  trap '' HUP INT TERM
   [[ -n "${APP_PID}" ]] || return 0
   CLEANUP_PIDS=()
   while IFS= read -r pid; do
@@ -690,12 +731,29 @@ cleanup() {
   # Reaping the job here keeps bash from printing a "Terminated" notice for it.
   wait "${APP_PID}" 2>/dev/null || true
 }
+
+cleanup() {
+  # Without this a second signal ends the script before the app has stopped.
+  trap '' HUP INT TERM
+  stop_app || true
+  # Only a fresh HOME is here. The app's logs in it can be kept, but not an API key.
+  rm -rf "${WORK_DIR}/home/Library/Keychains"
+}
 APP_PID=""
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-"${APP_ENV[@]}" HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" \
-  "${CONTAINED[@]}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+KEYCHAIN="${APP_HOME}/Library/Keychains/check-egress.keychain-db"
+FOUND_KEYCHAIN="$(app_keychain || true)"
+if [[ -n "${FOUND_KEYCHAIN}" && ! "${FOUND_KEYCHAIN}" -ef "${KEYCHAIN}" ]]; then
+  echo "The app uses the keychain that its HOME has already: ${FOUND_KEYCHAIN}"
+elif ! set_up_keychain "${KEYCHAIN}"; then
+  echo "warning: no keychain could be set up in ${APP_HOME}, so the app cannot store an API key" >&2
+elif [[ "${APP_HOME}" != "${WORK_DIR}/home" ]]; then
+  echo "An API key typed into the app is stored in ${KEYCHAIN}; delete this file to remove it"
+fi
+
+"${IN_APP_HOME[@]}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
 is_loopback_peer() {
@@ -818,7 +876,7 @@ if [[ -n "${SINK_HITS}" ]]; then
 fi
 if (( FAILED )); then
   if [[ "${APP_HOME}" == "${WORK_DIR}/home" ]]; then
-    echo "Logs and the temporary HOME are kept in ${WORK_DIR}"
+    echo "Logs and the temporary HOME, without its keychain, are kept in ${WORK_DIR}"
   else
     echo "Logs are kept in ${WORK_DIR} and ${APP_HOME}/Library/Logs"
   fi
