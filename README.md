@@ -48,15 +48,15 @@ Sublight is in early development. The table is a summary. The [progress log](doc
 | M2 | No sign-in and no requests to upstream's servers | Merged, partially verified. A system-level packet capture is open. |
 | M3 | **External agent** engine | Merged, partially verified with OpenCode 2.4.2 |
 | M4 | **Model endpoint** engine | Merged, partially verified with a mock endpoint and one hosted endpoint |
-| M5 | First macOS release | In preparation |
+| M5 | First macOS release | Merged, partially verified with a release candidate on one Mac. Published releases appear on the [releases page](https://github.com/YanAndFish/sublight/releases). |
 
-So far, hands-on checks used debug builds. The exception is the first-open steps under [Install](#install), which were run once on a release build.
+Most hands-on checks used debug builds. The release candidate of 2026-12-27 was used with a mock endpoint and with OpenCode, not with a hosted endpoint. The first-open steps under [Install](#install) were run once, on an earlier release build.
 
 ## Install
 
-The first release is in preparation. Until it is published, [build Sublight from source](#build-from-source).
+If the [releases page](https://github.com/YanAndFish/sublight/releases) has no release yet, [build Sublight from source](#build-from-source).
 
-The release has these limits:
+A release has these limits:
 
 - It runs on Apple Silicon Macs only.
 - It is ad-hoc signed and not notarized by Apple, so macOS does not open it like a notarized app.
@@ -109,15 +109,24 @@ Sublight never reads, stores, or forwards OpenCode's credentials.
 
 ## Build from source
 
-You need Xcode, [Rust through rustup](https://rustup.rs/), and [Homebrew](https://brew.sh/). `rust-toolchain.toml` sets the Rust version. A first debug build needs about 20 to 40 GB of disk space.
+You need Xcode, [Rust through rustup](https://rustup.rs/), and [Homebrew](https://brew.sh/). The Command Line Tools alone are not enough. `rust-toolchain.toml` sets the Rust version. A first debug build needs about 20 to 40 GB of disk space. The build was tested on macOS 27.2 with Xcode 27.3.
 
 ```bash
 brew install git-lfs protobuf
 git clone https://github.com/YanAndFish/sublight.git
 cd sublight
 git lfs install --local && git lfs pull
+sudo xcode-select --switch /Applications/Xcode.app
 xcodebuild -downloadComponent MetalToolchain
 cargo run --bin sublight
+```
+
+The `xcode-select` command makes Xcode the active developer directory. If your Xcode is in another place, change the path.
+
+These commands build the `main` branch. To build a release instead, check out its tag after `cd sublight` and before `git lfs pull`. The tag is the version number on the [releases page](https://github.com/YanAndFish/sublight/releases):
+
+```bash
+git checkout <version>
 ```
 
 > [!WARNING]

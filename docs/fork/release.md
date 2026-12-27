@@ -174,7 +174,20 @@
 
 ## 验收
 
-从 `release check` 通过的那个 DMG 安装应用，跑验收场景。全部通过后记下来：
+从 `release check` 通过的那个 DMG 安装应用，跑验收场景。
+
+这样打开的应用用的是你自己的用户目录，会写你的会话数据库和偏好设置。不想让验收碰到它们，就用 `check_egress` 启动应用。它把应用放进沙箱，给一个空的临时 `HOME`，窗口照常能操作：
+
+```bash
+./script/sublight/check_egress --duration 1800 \
+  target/sublight-release/<版本号>/dmg-contents/Sublight.app/Contents/MacOS/sublight
+```
+
+- 要测重启后的续接，先建一个空目录，两次都用 `--home <目录>` 指向它。
+- 用真实的模型端点时，用 `--allow-peer` 放行它的地址，否则这次检查判失败。
+- 首次打开的拦截，和更新后钥匙串的询问，这样验不到。这两项要从 DMG 安装了验。
+
+全部通过后记下来：
 
 ```bash
 ./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS 27.2，记录在 progress.md 的 M5 一节"
