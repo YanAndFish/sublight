@@ -31,4 +31,5 @@ support@warp.dev  # Sentences in the Drive banner and the dialog about an unpaid
 agent@warp.dev  # Default git author address in agent_sdk/driver/git_credentials.rs, for hosted agent runs, which agent_sdk::run refuses offline.
 test_user@warp.dev  # TEST_USER_EMAIL in warp_server_auth, the account of test builds.
 warp.dev  # WARP_DOMAIN in harness/acp/local_mcp.rs. MCP servers on this domain are withheld from the agent.
+.marker-warp.dev  # Two literals that the linker put side by side: the prefix ".marker-" of a temporary file in agent_sdk/driver/environment_preparation.rs, and WARP_DOMAIN above. The source has no such host.
 <instance>.firebaseio.com  # Option descriptions of the `firebase` command in the bundled completions (crate warp-command-signatures).

@@ -174,10 +174,23 @@
 
 ## 验收
 
-从 `release check` 通过的那个 DMG 安装应用，跑验收场景。全部通过后记下来：
+从 `release check` 通过的那个 DMG 安装应用，跑验收场景。
+
+这样打开的应用用的是你自己的用户目录，会写你的会话数据库和偏好设置。不想让验收碰到它们，就用 `check_egress` 启动应用。它把应用放进沙箱，给一个空的临时 `HOME`，窗口照常能操作：
 
 ```bash
-./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS 27.2，记录在 progress.md 的 M5 一节"
+./script/sublight/check_egress --duration 1800 \
+  target/sublight-release/<版本号>/dmg-contents/Sublight.app/Contents/MacOS/sublight
+```
+
+- 要测重启后的续接，先建一个空目录，两次都用 `--home <目录>` 指向它。
+- 用真实的模型端点时，用 `--allow-peer` 放行它的地址，否则这次检查判失败。
+- 首次打开的拦截，和更新后钥匙串的询问，这样验不到。这两项要从 DMG 安装了验。
+
+全部通过后记下来：
+
+```bash
+./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS $(sw_vers -productVersion)，记录在 progress.md 的 M5 一节"
 ```
 
 `--notes` 必填，写清楚跑了什么、在哪里跑的。内容长的话写进文件，用 `--notes "$(cat <文件>)"`。
@@ -252,8 +265,9 @@
 发布只能由你在网页上点，脚本没有这个命令。
 
 1. 打开[发布页](https://github.com/YanAndFish/sublight/releases)，进入草稿。核对版本号、目标提交和三个文件。
-2. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
-3. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
+2. 发布首个版本之前，先看 [progress.md](progress.md) 的 M5 一节"到发布还差这几步"。出口的人工复核和全新机器安装还没有做，先做还是不等它们就发布，由你在这时决定。
+3. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
+4. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
 
 起草之后又运行了 `release check`，草稿就已经删掉了，不论检查的结果如何。要再验收、再起草一次。
 
