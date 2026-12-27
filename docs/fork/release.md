@@ -88,7 +88,7 @@
 
 | 提示 | 意思和做法 |
 |---|---|
-| `is already published` | 这个版本已经公开。要再发一次同一个提交，加 `--respin` |
+| `is already published` | 这个版本已经公开。这个提交还是 `main` 的最新提交时，加 `--respin` 可以再发一次，否则不行，见[版本号](#版本号) |
 | `a draft … that is not on record in the package` | 同一版本号的草稿，编号不是清单里记的那个。可能是别人手工写的，可能包目录删过，也可能上次创建草稿时没有等到 GitHub 的答复。到发布页上看清楚，不要的就手动删掉 |
 | `the draft … now has the tag …` | 脚本传的草稿被人在网页上改了标签。到发布页上看清楚，不要的就手动删掉 |
 | `the tag … already exists` | 有人手工推了这个标签。发布时 GitHub 会沿用它，不管草稿里写的提交，标签可能指向别的代码。删掉标签再来 |
@@ -262,10 +262,14 @@
 
 ## 发布
 
-发布只能由你在网页上点，脚本没有这个命令。
+发布由你在网页上点，脚本没有这个命令。首个发布版是 2026-12-27 用一次 GitHub API 请求公开的，经过见 [progress.md](progress.md) 的"公开发布"。
 
 1. 打开[发布页](https://github.com/YanAndFish/sublight/releases)，进入草稿。核对版本号、目标提交和三个文件。
-2. 发布首个版本之前，先看 [progress.md](progress.md) 的 M5 一节"到发布还差这几步"。出口的人工复核和全新机器安装还没有做，先做还是不等它们就发布，由你在这时决定。
+2. 处理两项脚本不做的检查。每次发布前都要做，或者决定这一次不等它们：
+   - 出口的人工复核：系统级抓包，或者在没有 TUN 代理的环境里跑一次 `check_egress`。要求在 [compliance.md](compliance.md) 的 C4。
+   - 全新机器安装：在另一台 Mac 上从这个 DMG 安装，走一遍首次打开。
+
+   把结果或决定记进 [progress.md](progress.md)。首个发布版没有等这两项，是用户在 2026-12-27 决定的。
 3. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
 4. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
 
@@ -295,10 +299,12 @@
 |---|---|
 | 同一个上游版本上发两次 | 照常构建。两次发布是 `main` 上两个不同的提交，后一个的时间更晚，版本号更大 |
 | 上游出了几个版本，分叉没有发布 | 什么都不用做。版本号只跟分叉自己的提交走 |
-| 同一个提交再发一次，例如补发公证版 | `./script/sublight/release build --respin 1`，得到 `sublight_01` |
+| 同一个提交再发一次 | `./script/sublight/release build --respin 1`，得到 `sublight_01`。只在它还是 `main` 的最新提交时能做，见表下的说明 |
 | 两个要发布的提交落在同一分钟 | 两者的版本号会相同，给后一个加 `--respin 1` |
 | 已发布的版本有问题 | 在 `main` 上修好，发新版。不维护旧版本的补丁分支 |
 | 草稿放弃不发 | 不留标签。标签在草稿发布时才由 GitHub 创建 |
+
+`--respin` 不放宽预检：`HEAD` 不等于 `origin/main` 时，`release build` 照样拒绝。所以 `main` 有了新提交之后，之前的提交就不能再发一次，只能从 `main` 的最新提交发新版。首个发布版的提交 `9b858e7bb` 已经是这样。依据是读脚本的代码，没有跑过。
 
 上游基线不写进版本号，写在 `NOTICE` 和发布说明里。
 
@@ -332,7 +338,7 @@ stateDiagram-v2
 | 规则 | 保证它的约束 | 现状 |
 |---|---|---|
 | 源码包和应用出自同一个提交 | `release draft` 用清单里记的提交生成源码包，不用当时的 `main`，上传前和提交逐个文件比对 | 已实现 |
-| 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签。标签已经存在就拒绝起草 | 已实现。2026-12-27 传到 GitHub 的草稿带着目标提交。标签在发布时才创建，这一步还没有验证 |
+| 标签指向应用的提交 | 不手工打标签。草稿带目标提交，发布时由 GitHub 创建标签。标签已经存在就拒绝起草 | 已实现。2026-12-27 首个发布版公开时，GitHub 创建的标签指向 `9b858e7bb`，和清单里的提交相同 |
 | 发布检查跑在发出去的那个包上 | 检查跑在 DMG 的副本上，结果按它的 SHA-256 记进清单。重新构建会换掉清单，重新检查会先删掉旧记录。`draft` 起草前核对记录和 DMG 的 SHA-256，上传的是核对过的副本 | 已实现 |
 | 验收场景跑在发出去的那个包上 | 验收记录也按 DMG 的 SHA-256 记，要先有检查记录。重新构建和重新检查都会删掉它 | 已实现 |
 | 发出去的应用签名完整 | 构建、改 plist、放许可证文件、签名、打 DMG 在一次 `release build` 里完成，签名之后不再写入应用 | 已实现 |
@@ -354,7 +360,7 @@ SUBLIGHT_SIGN_IDENTITY="Developer ID Application: <名字> (<Team ID>)" \
   ./script/sublight/release build
 ```
 
-只换身份还不能公证。先在 `main` 上做两件事。一是从 `app/assets/resources/mac/sublight_install_image.svg` 里删掉首次打开的那两行提示，重跑 `./script/sublight/generate_icons`：公证后的应用不会被拦，提示就不对了。这是一个新提交，所以对已发布的提交用 `--respin` 补发的公证版仍然带着这两行提示。二是给脚本补上这些步骤：
+只换身份还不能公证。先在 `main` 上做两件事。一是从 `app/assets/resources/mac/sublight_install_image.svg` 里删掉首次打开的那两行提示，重跑 `./script/sublight/generate_icons`：公证后的应用不会被拦，提示就不对了。二是给脚本补上这些步骤：
 
 1. 签应用时加 `--timestamp`。公证要求安全时间戳。
 2. DMG 打好后也签名。
@@ -363,4 +369,4 @@ SUBLIGHT_SIGN_IDENTITY="Developer ID Application: <名字> (<Team ID>)" \
 5. 用 `spctl --assess --type execute` 确认 Gatekeeper 接受应用。
 6. `release draft` 现在拒绝不是 ad-hoc 签名的包。改掉这条拒绝，并从发布说明（`release_notes`）里删掉首次打开的步骤。
 
-给已发布的提交补发公证版时加 `--respin 1`。补发后，更新安装说明里首次打开的步骤。
+在这之前发布的提交补不了公证版。上面两件事都要往 `main` 加提交，加了之后，那些旧提交就不再是 `main` 的最新提交，`release build` 会拒绝，加 `--respin` 也一样，见[版本号](#版本号)。公证版要作为新版本，从 `main` 的最新提交发。发布后，更新安装说明里首次打开的步骤。
