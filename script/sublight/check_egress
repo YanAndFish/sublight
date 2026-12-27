@@ -202,7 +202,9 @@ PY
 
 # Tells what the daily update check does with the settings file named by the argument: prints "sent",
 # "held" or "unknown". The app holds the check back when the file turns it off, and when the file or
-# the value cannot be read (app/src/sublight_update/mod.rs). With --self-test, checks its own table.
+# the value cannot be read (app/src/sublight_update/mod.rs). A file that Python cannot parse is
+# "unknown", because the app may read it all the same: a date in the year 0000, or TOML 1.1 before
+# Python 3.15. With --self-test, checks its own table.
 read -r -d '' UPDATE_SWITCH_READER <<'PY' || true
 import sys
 try:
@@ -210,24 +212,22 @@ try:
 except ImportError:  # Python before 3.11
     tomllib = None
 
-# The app reads TOML 1.1, and writes it: a model endpoint becomes an inline table of several lines.
-READS_TOML_1_1 = sys.version_info >= (3, 15)
-
 def daily_check(contents, tomllib=tomllib):
+    try:
+        text = contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "held"
     if tomllib is None:
         return "unknown"
     try:
-        settings = tomllib.loads(contents.decode("utf-8-sig"))
-    except UnicodeDecodeError:
-        return "held"
+        settings = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
-        return "held" if READS_TOML_1_1 else "unknown"
+        return "unknown"
     updates = settings.get("updates")
     switch = updates.get("check_automatically", True) if isinstance(updates, dict) else True
     return "sent" if switch is True else "held"
 
 def self_test():
-    unparsed = "held" if READS_TOML_1_1 else "unknown"
     cases = [
         (b"", "sent"),
         (b"[updates]\n", "sent"),
@@ -245,15 +245,19 @@ def self_test():
         (b"[updates]\ncheck_automatically = \"false\"\n", "held"),
         (b"[updates]\ncheck_automatically = 1\n", "held"),
         (b"[updates]\ncheck_automatically = 2026-12-26\n", "held"),
-        (b"[updates]\ncheck_automatically = true\nname = \"\xff\"\n", "held"),
-        (b"[updates]\ncheck_automatically = true\n[appearance\n", unparsed),
-        (b"[updates]\ncheck_automatically = false\n[appearance\n", unparsed),
-        (b"endpoints = [\n  {\n    name = \"a\",\n  },\n]\n[updates]\ncheck_automatically = true\n",
-         "sent" if READS_TOML_1_1 else "unknown"),
+        (b"[updates]\ncheck_automatically = true\n[appearance\n", "unknown"),
+        (b"[updates]\ncheck_automatically = false\n[appearance\n", "unknown"),
+        (b"since = 0000-01-01\n", "unknown"),
+        (b"at = 23:59:60\n", "unknown"),
+        (b"\f", "unknown"),
     ]
     results = [(contents, expected if tomllib else "unknown", daily_check(contents))
                for contents, expected in cases]
-    results.append((b"(no tomllib)", "unknown", daily_check(b"", tomllib=None)))
+    not_utf8 = b"[updates]\ncheck_automatically = true\nname = \"\xff\"\n"
+    results += [
+        (not_utf8, "held", daily_check(not_utf8, tomllib=None)),
+        (b"(no tomllib)", "unknown", daily_check(b"", tomllib=None)),
+    ]
     for contents, expected, result in results:
         print(f"{'ok  ' if result == expected else 'FAIL'} daily check {result:7} {contents!r}")
     sys.exit(any(result != expected for _, expected, result in results))
@@ -466,9 +470,8 @@ else
         "for the latest release, the check fails" >&2
       ;;
     *)
-      echo "warning: this python3 cannot read ${SETTINGS_FILE} (that takes Python 3.15), so whether it" \
-        "turns the daily update check off is unknown; if the app asks GitHub for the latest release," \
-        "the check fails" >&2
+      echo "warning: python3 could not parse ${SETTINGS_FILE}, so whether it turns the daily update" \
+        "check off is not known; if the app asks GitHub for the latest release, the check fails" >&2
       ;;
   esac
 fi
