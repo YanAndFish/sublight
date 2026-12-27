@@ -48,13 +48,13 @@ Sublight is in early development. The table is a summary. The [progress log](doc
 | M2 | No sign-in and no requests to upstream's servers | Merged, partially verified. A system-level packet capture is open. |
 | M3 | **External agent** engine | Merged, partially verified with OpenCode 2.4.2 |
 | M4 | **Model endpoint** engine | Merged, partially verified with a mock endpoint and one hosted endpoint |
-| M5 | First macOS release | Merged, partially verified with a release candidate on one Mac. Published releases appear on the [releases page](https://github.com/YanAndFish/sublight/releases). |
+| M5 | First macOS release | [Published on 2026-12-27](https://github.com/YanAndFish/sublight/releases), partially verified on one Mac. A system-level packet capture and an installation on a second Mac are open. |
 
-Most hands-on checks used debug builds. The release candidate of 2026-12-27 was used with a mock endpoint and with OpenCode, not with a hosted endpoint. The first-open steps under [Install](#install) were run once, on an earlier release build.
+Most hands-on checks used debug builds. The app in the first release was used with a mock endpoint and with OpenCode, not with a hosted endpoint. The first-open steps under [Install](#install) were run once, on an earlier release build.
 
 ## Install
 
-If the [releases page](https://github.com/YanAndFish/sublight/releases) has no release yet, [build Sublight from source](#build-from-source).
+Install a release as described here, or [build Sublight from source](#build-from-source).
 
 A release has these limits:
 
