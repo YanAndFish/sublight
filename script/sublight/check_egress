@@ -12,6 +12,22 @@
 # hit other than the startup configuration line means some code path still tried to reach the
 # closed backend, and fails the check.
 #
+# HOME alone does not separate the app from the Sublight that you use. macOS keeps preferences, such
+# as the date of the last daily update check, in the ~/Library/Preferences of your account, whatever
+# HOME says. So the app runs in a sandbox that keeps it away from the preferences daemon and from
+# your own ~/Library. If the sandbox cannot be set up, the app is not started. The preferences that
+# the app sets are lost when it quits.
+#
+# The app keeps API keys in the default keychain of its HOME. If there is none, the script makes
+# one, so that a model turn that needs a key can run during the check. In a fresh HOME that keychain
+# is deleted when the script ends, also after a failure or a signal. It stays after `kill -9`, or if
+# macOS cannot start another process at that time, because the deletion needs one. macOS shows no
+# dialog for the keychain, unless another build of the app uses a key that is already there. The
+# dialog then asks for the password of the keychain, which is "check-egress". So the password
+# protects nothing: a key is as safe as the file that it is in. If the keychain cannot be made, the
+# script warns and goes on. The app cannot store a key then, but what it does at startup and idle is
+# still checked.
+#
 # A proxy on this computer would make every proxied connection look like loopback. So the app is
 # started without proxy variables and with NO_PROXY=*, which makes clients that honour them connect
 # directly and show their real peer, and a connection to a loopback port that the system proxy
@@ -27,6 +43,11 @@
 #   - DNS lookups go through mDNSResponder on macOS and are not attributed to the app.
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
 #   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
+#   - macOS does not run set-uid programs (ps, top, sudo, login) in a sandbox, so they fail in the
+#     app's terminal and in everything else that it starts. So does a program that sandboxes itself
+#     ("sandbox_apply: Operation not permitted").
+#   - The app and what it starts do not find programs in your own ~/Library, such as those that pnpm
+#     keeps in ~/Library/pnpm, even if PATH names the directory.
 #   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
 #   - With NO_PROXY=* an agent or endpoint that is only reachable through the proxy is not reached
 #     during the check.
@@ -42,8 +63,11 @@
 #        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
-#   instead of a fresh one; that directory is never deleted. If it has a settings file already, the
-#   file is left as it is, and turning the daily update check off in it is up to you.
+#   instead of a fresh one; that directory is never deleted, and neither is the keychain that the
+#   script makes there: it prints which file to delete. If the directory has a settings file already,
+#   the file is left as it is, and turning the daily update check off in it is up to you. Your own
+#   home directory and directories in your own ~/Library are refused, because the app cannot reach
+#   its files there. So is a path with a line break.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
 #   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
@@ -288,6 +312,104 @@ app_env_self_test() {
   echo "ok   app environment"
 }
 
+# The sandbox profile that the app runs in. An app that cannot reach the preferences daemon reads
+# the files in ~/Library/Preferences itself, so the profile needs both rules.
+read -r -d '' SANDBOX_PROFILE <<'SB' || true
+(version 1)
+(allow default)
+(deny mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon"))
+(deny file-read* file-write* (subpath (param "USER_LIBRARY")))
+SB
+
+# Sets CONTAINED, the start of every command that is kept away from the preferences daemon and from
+# the directory $1. Fails if that directory can still be seen.
+contain() {
+  CONTAINED=(sandbox-exec -D "USER_LIBRARY=$1" -p "${SANDBOX_PROFILE}")
+  "${CONTAINED[@]}" /bin/test ! -e "$1"
+}
+
+# Whether an app with the HOME $1 is kept away from its own files. Asking the sandbox covers links
+# and other spellings of a path.
+home_is_out_of_reach() {
+  local dir
+  for dir in "$1" "$1/Library"; do
+    if [[ -d "${dir}" ]] && ! "${CONTAINED[@]}" /bin/test -d "${dir}"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Runs `security` as the app would, so that it uses the keychains of the app's HOME and cannot change
+# your own.
+app_security() {
+  "${IN_APP_HOME[@]}" security "$@"
+}
+
+# Prints the default keychain of the app's HOME, if there is one that the app can reach.
+app_keychain() {
+  local path
+  path="$(app_security default-keychain 2>/dev/null | sed -n 's/^ *"\(.*\)"$/\1/p')"
+  "${IN_APP_HOME[@]}" /bin/test -f "${path}" && echo "${path}"
+}
+
+# Makes the keychain $1 the default one of the app's HOME, and creates it if it is missing. A
+# restart locks a keychain, and a new one also locks itself after five minutes and when the computer
+# sleeps. The app would then wait for a dialog.
+#
+# Its path must not contain "login.keychain", as given or with its links resolved. Wherever such a
+# file is, macOS ties it to the key bag of your account, and tries to give the key bag the password of
+# the new keychain. The search is for bytes, because in a locale such as GBK the "l" can be read as a
+# part of the character before it.
+set_up_keychain() (
+  umask 077
+  "${IN_APP_HOME[@]}" mkdir -p "${1%/*}" "${APP_HOME}/Library/Preferences" || exit 1
+  if printf '%s %s\n' "$1" "$(cd "${1%/*}" && pwd -P)" | LC_ALL=C grep -qi 'login\.keychain'; then
+    echo "error: macOS would take a keychain in ${1%/*} for your login keychain" >&2
+    exit 1
+  fi
+  { "${IN_APP_HOME[@]}" /bin/test -e "$1" || app_security create-keychain -p check-egress "$1"; } \
+    && app_security unlock-keychain -p check-egress "$1" \
+    && app_security set-keychain-settings "$1" \
+    && app_security default-keychain -s "$1" \
+    && [[ "$(app_keychain)" -ef "$1" ]]
+)
+
+containment_self_test() {
+  if [[ "$(uname)" != Darwin ]]; then
+    echo "skip containment: it needs sandbox-exec, which only macOS has"
+    return 0
+  fi
+  local dir name expected got failed=0
+  dir="$(cd "$(mktemp -d -t sublight-egress)" && pwd -P)"
+  mkdir -p "${dir}/user/Library/app" "${dir}/other/Library"
+  ln -s user/Library/app "${dir}/link"
+  if ! contain "${dir}/user/Library"; then
+    echo "FAIL sandbox-exec does not keep a program away from a directory"
+    failed=1
+  fi
+  while read -r expected name; do
+    got=accepted
+    if home_is_out_of_reach "${dir}/${name}"; then
+      got=refused
+    fi
+    if [[ "${got}" == "${expected}" ]]; then
+      echo "ok   HOME ${name} ${got}"
+    else
+      echo "FAIL HOME ${name} ${got}"
+      failed=1
+    fi
+  done <<'CASES'
+refused user
+refused user/Library
+refused user/Library/app
+refused link
+accepted other
+CASES
+  rm -rf "${dir}"
+  return "${failed}"
+}
+
 # Reads `scutil --proxy` output and prints the port of each enabled HTTP, HTTPS or SOCKS proxy that
 # listens on this computer. A proxy on another host needs no entry: its address is not loopback.
 local_proxy_ports() {
@@ -386,7 +508,10 @@ while (( "$#" )); do
         echo "error: --home needs an existing directory" >&2
         exit 2
       fi
-      APP_HOME="$(cd "$2" && pwd)"
+      if ! APP_HOME="$(cd "$2" && [[ "${PWD}" != *$'\n'* ]] && pwd)"; then
+        echo "error: --home needs a directory without a line break in its path" >&2
+        exit 2
+      fi
       shift 2
       ;;
     --agent-program)
@@ -418,6 +543,7 @@ while (( "$#" )); do
     --self-test)
       app_env_self_test || exit 1
       proxy_parser_self_test || exit 1
+      containment_self_test || exit 1
       python3 -c "${UPDATE_SWITCH_READER}" --self-test || exit 1
       exec python3 -c "${PEER_MATCHER}" --self-test
       ;;
@@ -446,6 +572,20 @@ BINARY="$(cd "$(dirname "${BINARY}")" && pwd)/$(basename "${BINARY}")"
 
 cd "${REPO_ROOT}"
 
+# From the account and not from HOME, which the caller may have changed: the preferences daemon and
+# an app opened in the Finder use the home directory of the account.
+USER_LIBRARY="$(python3 -c \
+  'import os, pwd; print(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir + "/Library"))')"
+if ! contain "${USER_LIBRARY}"; then
+  echo "error: sandbox-exec cannot keep the app away from ${USER_LIBRARY}; not starting the app" >&2
+  exit 2
+fi
+if [[ -n "${APP_HOME}" ]] && home_is_out_of_reach "${APP_HOME}"; then
+  echo "error: the app cannot use ${APP_HOME} as its HOME, because the check keeps it away from" \
+    "your own ${USER_LIBRARY}; give --home a directory outside it that has a Library of its own" >&2
+  exit 2
+fi
+
 WORK_DIR="$(mktemp -d -t sublight-egress)"
 HITS_FILE="${WORK_DIR}/hits"
 AGENT_HITS_FILE="${WORK_DIR}/agent-hits"
@@ -456,6 +596,7 @@ if [[ -z "${APP_HOME}" ]]; then
   APP_HOME="${WORK_DIR}/home"
   mkdir -p "${APP_HOME}"
 fi
+IN_APP_HOME=("${APP_ENV[@]}" HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" "${CONTAINED[@]}")
 
 # warp_core::brand::CONFIG_DIR_NAME, and the switch in app/src/sublight_update/settings.rs.
 SETTINGS_FILE="${APP_HOME}/.sublight/settings.toml"
@@ -552,7 +693,7 @@ signal_and_wait() {
   (( ${#CLEANUP_PIDS[@]} > 0 )) || return 0
   kill "-${sig}" "${CLEANUP_PIDS[@]}" 2>/dev/null || true
 
-  deadline=$(( $(date +%s) + timeout ))
+  deadline=$(( SECONDS + timeout ))
   while (( ${#CLEANUP_PIDS[@]} > 0 )); do
     next=()
     while IFS= read -r pid; do
@@ -577,17 +718,15 @@ signal_and_wait() {
     if (( ${#alive[@]} > 0 )); then
       CLEANUP_PIDS=("${alive[@]}")
     fi
-    if (( ${#CLEANUP_PIDS[@]} == 0 )) || (( $(date +%s) >= deadline )); then
+    if (( ${#CLEANUP_PIDS[@]} == 0 )) || (( SECONDS >= deadline )); then
       break
     fi
     sleep "${CLEANUP_POLL_INTERVAL}"
   done
 }
 
-cleanup() {
+stop_app() {
   local pid
-  # Without this a second signal ends the script before the app has stopped.
-  trap '' HUP INT TERM
   [[ -n "${APP_PID}" ]] || return 0
   CLEANUP_PIDS=()
   while IFS= read -r pid; do
@@ -598,15 +737,49 @@ cleanup() {
   if (( ${#CLEANUP_PIDS[@]} > 0 )); then
     signal_and_wait KILL "${CLEANUP_KILL_TIMEOUT_SECS}"
   fi
-  # Reaping the job here keeps bash from printing a "Terminated" notice for it.
-  wait "${APP_PID}" 2>/dev/null || true
+}
+
+# The signals that end a program and that it can catch. All of them have a trap, also those after
+# which bash runs the EXIT trap by itself: it does not wait for the command that is running then,
+# and that command could make the keychain after the cleanup.
+FATAL_SIGNALS=(HUP INT QUIT ILL TRAP ABRT EMT FPE BUS SEGV SYS PIPE ALRM TERM XCPU XFSZ VTALRM PROF
+  USR1 USR2)
+
+# Stops the app and deletes the key. An error in one step must not keep the next from running.
+cleanup() {
+  # Without this a second signal ends the script before the app has stopped.
+  trap '' "${FATAL_SIGNALS[@]}"
+  set +eu
+  # After an `echo` that could not write, bash 3.2 still has the text, and would put it into the
+  # output of each $(...) below.
+  echo >/dev/null
+  # A signal can come between the start of the app and the line that sets APP_PID.
+  APP_PID="${APP_PID:-$!}"
+  # Some errors end the shell that they happen in, so this is a subshell.
+  (stop_app)
+  kill -KILL "${APP_PID}" 2>/dev/null
+  # Only a fresh HOME is here. The app's logs in it can be kept, but not an API key.
+  rm -rf "${WORK_DIR}/home/Library/Keychains"
+  # The script must not end before the app has.
+  wait "${APP_PID}" 2>/dev/null
+  trap - EXIT
 }
 APP_PID=""
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+# Not only `exit`: during the EXIT trap, that would end the script without the cleanup.
+trap 'cleanup; exit 1' "${FATAL_SIGNALS[@]}"
 
-"${APP_ENV[@]}" HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" \
-  "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
+KEYCHAIN="${APP_HOME}/Library/Keychains/check-egress.keychain-db"
+FOUND_KEYCHAIN="$(app_keychain || true)"
+if [[ -n "${FOUND_KEYCHAIN}" && ! "${FOUND_KEYCHAIN}" -ef "${KEYCHAIN}" ]]; then
+  echo "The app uses the keychain that its HOME has already: ${FOUND_KEYCHAIN}"
+elif ! set_up_keychain "${KEYCHAIN}"; then
+  echo "warning: no keychain could be set up in ${APP_HOME}, so the app cannot store an API key" >&2
+elif [[ "${APP_HOME}" != "${WORK_DIR}/home" ]]; then
+  echo "An API key typed into the app is stored in ${KEYCHAIN}; delete this file to remove it"
+fi
+
+"${IN_APP_HOME[@]}" "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 
 is_loopback_peer() {
@@ -729,7 +902,7 @@ if [[ -n "${SINK_HITS}" ]]; then
 fi
 if (( FAILED )); then
   if [[ "${APP_HOME}" == "${WORK_DIR}/home" ]]; then
-    echo "Logs and the temporary HOME are kept in ${WORK_DIR}"
+    echo "Logs and the temporary HOME, without its keychain, are kept in ${WORK_DIR}"
   else
     echo "Logs are kept in ${WORK_DIR} and ${APP_HOME}/Library/Logs"
   fi
@@ -738,5 +911,4 @@ fi
 echo "No offline-sink lines in the app's logs"
 echo "PASS: no connections beyond loopback observed in ${DURATION}s"
 cleanup
-trap - EXIT
 rm -rf "${WORK_DIR}"
