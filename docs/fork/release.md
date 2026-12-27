@@ -135,7 +135,7 @@
 - 应用里有 `Info-macos.plist`、`InfoPlist.strings` 或 `InfoPlist.loctable`。macOS 用它们代替整个 Info.plist，或者代替里面的名称。
 - Info.plist 或 `settings_schema.json` 里有重复的键。解析器只留最后一个，前面的就没有检查到。
 
-`version` 和 `egress` 会运行包里的应用。每次都给它一个空的临时 `HOME`，运行完删除，所以它读不到你在 `HOME` 下的会话数据库（命令历史和对话）。有两处不靠 `HOME` 定位，是否也隔开了没有验证过：应用的偏好设置（`NSUserDefaults`）；上游的 App Group 目录，它可写时数据库会放在那里，条件见 `warp_core::paths::app_group_container_path`。`egress` 失败后想看应用的日志，就单独运行 `check_egress`，它失败时会保留日志。
+`version` 和 `egress` 会运行包里的应用。每次都给它一个空的临时 `HOME`，运行完删除，所以它读不到你在 `HOME` 下的会话数据库（命令历史和对话）。有两处不靠 `HOME` 定位。一处是应用的偏好设置（`NSUserDefaults`）：`egress` 里的应用由 `check_egress` 放进沙箱，碰不到你的偏好设置，也读写不了你自己的 `~/Library`；`version` 没有沙箱，但从代码看，`--version` 在读偏好设置之前就退出了。另一处是上游的 App Group 目录，离线构建不用它（`warp_core::paths::app_group_container_path`）。`egress` 失败后想看应用的日志，就单独运行 `check_egress`，它失败时会保留日志。
 
 检查中途可以按 Ctrl-C、用 `kill` 结束脚本，或者关掉终端窗口。脚本会先停掉它启动的应用，再卸载 DMG，然后退出，最多需要几秒。`kill -9` 不留清理的机会，之后要手动推出映像。
 
