@@ -36,7 +36,8 @@
 | 品牌常量集中 | 完成 | `crates/warp_core/src/brand.rs` |
 | 应用名、Bundle ID、URL scheme、配置目录、日志、命令行名、`TERM_PROGRAM` | 完成（本机） | `Sublight.app` 的 Info.plist、`lsappinfo`、`~/.sublight`、`~/Library/Logs/sublight.log` 均已核对 |
 | 新图标与 logo（不沿用上游图形） | 完成 | `app/channels/oss/icon/sublight.svg`、`script/sublight/generate_icons`、`script/sublight/generate_logo_svgs` |
-| Dock 图标、菜单、关于页的视觉确认 | **未验证** | 未取得屏幕访问授权，需人工打开 `Sublight.app` 查看 |
+| 关于页的视觉确认 | 本机看过 | 2026-12-01 在 debug 版里看过，发现并修正了连在一起的版权声明（见 M2 一节）。2026-12-27 在候选包 1 的发布版里看到版本号、更新开关和三个链接（见 M5 的"发布版实机"）。两次的记录都没有单独写到图标 |
+| Dock 图标、菜单的视觉确认 | **未验证** | M1 时未取得屏幕访问授权，需人工打开 `Sublight.app` 查看。M2 走查看过菜单栏，查的是该隐藏的入口 |
 | 界面文案改用品牌常量 | 完成 | 约 1000 处；`check_branding` 通过（321 处白名单，均注明理由） |
 | CI 品牌字符串检查 | 完成 | CI 通过 |
 | `NOTICE`、README、关于页免责声明（C7） | 完成 | `NOTICE`、`README.md`、`app/src/settings_view/about_page.rs` |
@@ -588,7 +589,15 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 1. 在 `main` 的新提交上跑 `release build` 和 `release check`。
 2. 在那个包上重跑验收场景，然后跑 `release accept`。只能在用户的真实环境里做的几项见下面"没有验证的"。
 3. 跑 `release draft`。这个脚本还没有对真实的 GitHub 起草过。
-4. 用户在网页上点发布，再核对标签指向清单里的提交。
+4. 用户决定怎么处理下面两项还没有做的发布前检查：先做，或者不等它们就发布。
+5. 用户在网页上点发布，再核对标签指向清单里的提交。
+
+两项检查这一轮都做不了，第 4 步的决定留到发布时由用户做，现在还没有定：
+
+- **出口的人工复核**（compliance.md 的 C4）：系统级抓包，或者在没有 TUN 代理的环境里跑一次。这台 Mac 开着 TUN 模式的代理，M5 的每次出口检查都在它后面跑，看不到代理之后的去向。抓包是人工事项。
+- **全新机器安装**（landing-plan.md M5 一节的发布前清单）：全部工作都在这一台 Mac 上做，没有第二台机器，只用空 HOME 代替过。
+
+landing-plan.md 还写着开工前要做正式商标检索、发布前要请律师确认。前者待人工办理，后者没有做过的记录。
 
 流程、版本号规则和状态图在 [release.md](release.md)。用户定的事在"待决事项"后面的"已决定（M5 发布，2026-12-26）"。
 
@@ -619,7 +628,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 | 检查更新 | 部分验证 | 发布版对真实的 GitHub 只走到"还没有发布版"这一支。发现新版本的那一支只对假服务器走过 |
 | README 和模型文档 | 已合入 | Ollama、LM Studio、DeepSeek 三个例子按官方文档写，没有实测，文档里已注明 |
 | 用本地模型跑一遍冒烟 | 不做 | 2026-12-26 决定 |
-| 全新机器安装 | **未验证** | 全部工作都在一台 Mac 上做（macOS 27.2，Apple Silicon） |
+| 全新机器安装 | **未验证** | 全部工作都在一台 Mac 上做（macOS 27.2.1，Apple Silicon） |
 | 系统级抓包、正式商标检索 | **待人工办理** | [compliance.md](compliance.md) |
 
 ### 候选包 1（2026-12-27）
@@ -638,7 +647,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - **端点。** 端点是写进 `~/.sublight/settings.toml` 的，不是在设置页里加的。运行中的应用不用重启就读到了，模型出现在模型菜单里。假端点的日志里，每个请求都没有 `Authorization` 头。
 - **直连引擎，各一个回合。** 跑命令：先出确认卡片，点 Run 后执行，退出码 0 和输出回到模型。读文件：先出授权卡片，内容回到模型。改文件：出差异卡片，接受后磁盘上的文件变了。Stop：流停住，假端点记下连接提前断开。
 - **错误卡片。** 端点地址不对时出 "Model endpoint not found"，带服务商给的原因，和 "Open settings"、"Retry" 两个按钮。点 "Open settings" 打开的是模型页。
-- **日志不记键入的字。** 发布版的日志里有 365 行 `EditorAction::UserInsert(UserInput { .. })`，没有一处出现键入的提问。这是提问输入框的证据，不是密钥栏的。
+- **日志不记键入的字。** 三次运行的日志里共有 611 行 `EditorAction::UserInsert(UserInput { .. })`（依次是 484、119、8 行），没有一处出现键入的提问。这是提问输入框的证据，不是密钥栏的。
 - **外部代理。** 引擎设成外部代理后，OpenCode 2.4.2 用它自己通告的模型 "OpenCode / Big Pickle" 答了一个纯文本回合，又用自己的工具跑了一条 `echo` 并报告了输出。那个 HOME 里没有 OpenCode 的登录。OpenCode 没有为这条命令请求权限，原因推断是空 HOME 里的默认权限配置。M4 总验收时外部代理停在服务商报错上，这次走通了。
 - **重启后续接。** 结束第一次运行后，应用、`opencode` 进程和钥匙串都没有留下。用同一个 HOME 再启动，外部代理的对话随标签页恢复，追问"开头让你记的词是什么"答对，说明代理的会话接上了。直连引擎的对话用 `/conversations` 打开，内容都在，追问得到回答。
 - **出口。** 第二次运行 420 秒，期间有一个直连回合和一个外部代理回合，结论是 PASS。OpenCode 连的两个地址列在"代理流量，不检查"里，都是 TUN 代理发的地址。第一次运行是被 SIGTERM 结束的，没有结论。
@@ -684,7 +693,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - PATH 里只留 `~/.cargo/bin`、系统目录、`brew`、`git-lfs` 和 `protoc` 也能构建，用不到 `cmake` 和 `pkg-config`。
 - 发现 README 两处缺漏，已随本节一起补上：Xcode 必须是选中的开发者目录，选中 Command Line Tools 时 `xcodebuild` 和 `metal` 都失败；克隆得到的是 `main`，要写明怎么切到发布版的标签。
 - 没有跑过：两条安装命令（`brew install`、`xcodebuild -downloadComponent MetalToolchain`，本机都已装好）、rustup 下载工具链、官方的 cargo（本机是一个分叉）、空缓存的构建、`cargo run` 本身。
-- 只在 macOS 27.2 和 Xcode 27.3 上试过，不知道最低版本。
+- 只在 macOS 27.2.1 和 Xcode 27.3 上试过，不知道最低版本。
 
 ### 校验结果
 
@@ -695,7 +704,7 @@ M4 曾定为"宿主工具"（让 OpenCode 经 MCP 用 Sublight 的终端），20
 - `cargo build --bin sublight` 通过。
 - 在 `d3d048a01` 上：`check_egress --self-test` 65 项、`check_release --self-test` 130 项、`release --self-test` 172 项通过，`check_branding` 通过（放行 321 处）。
 - CI 的两个 Linux 任务（格式与 lint、依赖许可证）在 #73、#74、#76、#78、#80、#81 各自最后一次运行里都通过，脚本自测也在里面。#75、#77、#79 叠在别的分支上开，自己没有跑 CI。`main` 在 `d61ebfce7`、`21c7d09f3`、`d3d048a01` 上的三次也都通过，第一次就包含了它们。
-- CI 的 macOS 任务在上面这些运行里都等了 15 分钟，没有等到 runner 就被取消。例外是 #81 的 PR 运行，它在合并之后才排到 runner：Clippy 和构建通过，单元测试在写这一节时（13:44 UTC）还没有跑完。
+- CI 的 macOS 任务在上面这些运行里都等了 15 分钟，没有等到 runner 就被取消。例外是 #81 的 PR 运行，它在合并之后才排到 runner：任务 12:40 UTC 开始，Clippy 和构建通过，14:12 UTC 查看时单元测试还在跑，没有结论。
 
 ### 出过的事故
 

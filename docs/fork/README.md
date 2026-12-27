@@ -64,16 +64,19 @@ git config rerere.enabled true
 
 ## 构建与运行（macOS）
 
-前置：Xcode（含 Metal Toolchain）、Rust（版本由 `rust-toolchain.toml` 固定）、`git-lfs`、`protobuf`。
+前置：Xcode（含 Metal Toolchain，只装 Command Line Tools 不够）、Rust（版本由 `rust-toolchain.toml` 固定）、`git-lfs`、`protobuf`。
 
 ```bash
 brew install git-lfs protobuf
 git lfs install --local && git lfs pull
+sudo xcode-select --switch /Applications/Xcode.app
 xcodebuild -downloadComponent MetalToolchain
 cargo run --bin sublight
 ```
 
-上游的 `./script/bootstrap` 还会安装 Docker、gcloud、sentry-cli 等分叉用不到的工具，并会用 sudo 切换 Xcode，不是必需的。
+`xcode-select` 那一步把 Xcode 设为当前的开发者目录，Xcode 装在别处时改路径。当前目录是 Command Line Tools 时，`xcodebuild` 和 `xcrun -sdk macosx metal` 都会失败。`xcode-select -p` 显示的已经是 Xcode 里的目录时，可以跳过这一步。
+
+不需要跑上游的 `./script/bootstrap`。它还会安装 Docker、gcloud、sentry-cli 等分叉用不到的工具。它在需要时也用 sudo 切换 Xcode，和上面那一步的作用相同。
 
 注意事项：
 

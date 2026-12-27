@@ -109,7 +109,7 @@ Sublight never reads, stores, or forwards OpenCode's credentials.
 
 ## Build from source
 
-You need Xcode, [Rust through rustup](https://rustup.rs/), and [Homebrew](https://brew.sh/). The Command Line Tools alone are not enough. `rust-toolchain.toml` sets the Rust version. A first debug build needs about 20 to 40 GB of disk space. The build was tested on macOS 27.2 with Xcode 27.3.
+You need Xcode, [Rust through rustup](https://rustup.rs/), and [Homebrew](https://brew.sh/). The Command Line Tools alone are not enough. `rust-toolchain.toml` sets the Rust version. A first debug build needs about 20 to 40 GB of disk space. The build was tested on macOS 27.2.1 with Xcode 27.3.
 
 ```bash
 brew install git-lfs protobuf

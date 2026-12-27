@@ -190,7 +190,7 @@
 全部通过后记下来：
 
 ```bash
-./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS 27.2，记录在 progress.md 的 M5 一节"
+./script/sublight/release accept --notes "全新安装、M3 和 M4 场景，macOS $(sw_vers -productVersion)，记录在 progress.md 的 M5 一节"
 ```
 
 `--notes` 必填，写清楚跑了什么、在哪里跑的。内容长的话写进文件，用 `--notes "$(cat <文件>)"`。
@@ -265,8 +265,9 @@
 发布只能由你在网页上点，脚本没有这个命令。
 
 1. 打开[发布页](https://github.com/YanAndFish/sublight/releases)，进入草稿。核对版本号、目标提交和三个文件。
-2. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
-3. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
+2. 发布首个版本之前，先看 [progress.md](progress.md) 的 M5 一节"到发布还差这几步"。出口的人工复核和全新机器安装还没有做，先做还是不等它们就发布，由你在这时决定。
+3. 点 **Publish release**。GitHub 这时才在目标提交上创建标签，标签名就是版本号。
+4. 运行 `git ls-remote --tags origin <版本号>`，确认标签指向清单里的提交。
 
 起草之后又运行了 `release check`，草稿就已经删掉了，不论检查的结果如何。要再验收、再起草一次。
 
