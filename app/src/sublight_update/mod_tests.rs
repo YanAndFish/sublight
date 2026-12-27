@@ -11,6 +11,7 @@ use warpui::platform::WindowStyle;
 use warpui::windowing::WindowManager;
 use warpui::{App, Element, TypedActionView, View, WindowId};
 use warpui_extras::secure_storage;
+use warpui_extras::user_preferences::UserPreferences as _;
 use warpui_extras::user_preferences::in_memory::InMemoryPreferences;
 use warpui_extras::user_preferences::toml_backed::TomlBackedUserPreferences;
 
@@ -540,6 +541,39 @@ fn an_edit_of_the_settings_file_decides_about_the_next_daily_check() {
             assert_daily_check(&updates, &mut app, &path, contents, sent);
         });
     }
+}
+
+#[test]
+fn the_switch_leaves_a_settings_file_that_the_next_launch_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let contents = "# My settings\nupdates = { check_automatically = false }\n\n\
+                    [appearance.text]\nfont_size = 20.0\n";
+    write_settings_file(&path, Some(contents));
+
+    let settings_file = path.clone();
+    App::test((), move |mut app| async move {
+        let _settings_file = FeatureFlag::SettingsFile.override_enabled(true);
+        let _updates = Updates::launch_with_settings_file(&mut app, &settings_file);
+        set_automatic(&mut app, true);
+    });
+
+    let (preferences, parse_error) = TomlBackedUserPreferences::new(path.clone());
+    assert!(parse_error.is_none(), "{parse_error:?}");
+    for (key, section, value) in [
+        ("check_automatically", "updates", "true"),
+        ("font_size", "appearance.text", "20.0"),
+    ] {
+        let read = preferences.read_value_with_hierarchy(key, Some(section));
+        assert_eq!(read.unwrap().as_deref(), Some(value), "{key}");
+    }
+
+    App::test((), move |mut app| async move {
+        let _settings_file = FeatureFlag::SettingsFile.override_enabled(true);
+        let updates = Updates::launch_with_settings_file(&mut app, &path);
+        updates.check_daily(&mut app, day(26));
+        assert_eq!(updates.in_flight(&app), Some(CheckOrigin::Daily));
+    });
 }
 
 #[test]

@@ -754,6 +754,21 @@ const SECTION_SPELLINGS: [&str; 6] = [
     "a = { b.size = 14, b.name = \"Hack\" }\n",
 ];
 
+/// Files with each spelling of the section, and with nothing, a comment, a blank line or both above
+/// each of its lines.
+fn section_files() -> impl Iterator<Item = String> {
+    ["", "# why\n", "\n", "\n# why\n"]
+        .into_iter()
+        .flat_map(|above| {
+            SECTION_SPELLINGS.map(|spelling| {
+                spelling
+                    .lines()
+                    .map(|line| format!("{above}{line}\n"))
+                    .collect()
+            })
+        })
+}
+
 /// The `size` and `name` that a fresh read of the file finds.
 fn size_and_name(file_path: &Path) -> (Option<String>, Option<String>) {
     use super::super::UserPreferences;
@@ -768,8 +783,8 @@ fn size_and_name(file_path: &Path) -> (Option<String>, Option<String>) {
 fn test_every_spelling_of_a_section_is_read() {
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("settings.toml");
-    for contents in SECTION_SPELLINGS {
-        std::fs::write(&file_path, contents).unwrap();
+    for contents in section_files() {
+        std::fs::write(&file_path, &contents).unwrap();
         assert_eq!(
             size_and_name(&file_path),
             (Some("14".to_owned()), Some("\"Hack\"".to_owned())),
@@ -784,17 +799,55 @@ fn test_a_write_keeps_the_rest_of_a_section_in_every_spelling() {
 
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("settings.toml");
-    for contents in SECTION_SPELLINGS {
-        std::fs::write(&file_path, contents).unwrap();
-        let (prefs, _) = TomlBackedUserPreferences::new(file_path.clone());
-        prefs
-            .write_value_with_hierarchy("size", "16".to_owned(), Some("a.b"), None)
-            .unwrap();
-        assert_eq!(
-            size_and_name(&file_path),
-            (Some("16".to_owned()), Some("\"Hack\"".to_owned())),
-            "{contents}"
-        );
+    for contents in section_files() {
+        // A number stays a line of the section. An object becomes a section of its own.
+        for size in ["16", "{\"width\":16}"] {
+            std::fs::write(&file_path, &contents).unwrap();
+            let (prefs, _) = TomlBackedUserPreferences::new(file_path.clone());
+            prefs
+                .write_value_with_hierarchy("size", size.to_owned(), Some("a.b"), None)
+                .unwrap();
+            assert_eq!(
+                size_and_name(&file_path),
+                (Some(size.to_owned()), Some("\"Hack\"".to_owned())),
+                "{contents}"
+            );
+            let written = std::fs::read_to_string(&file_path).unwrap();
+            assert_eq!(
+                written.matches("# why").count(),
+                contents.matches("# why").count(),
+                "{contents}\nbecame\n{written}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_what_stands_above_an_inline_table_stays_above_its_section() {
+    use super::super::UserPreferences;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("settings.toml");
+    for (above, above_section) in [
+        // A section is set apart from what comes before it.
+        ("", "\n"),
+        ("\n", "\n"),
+        ("# why\n", "# why\n"),
+        ("\n# why\n", "\n# why\n"),
+    ] {
+        for (parent, key, section) in [("x = 1\n", "a", "a"), ("[a]\n", "b", "a.b")] {
+            let contents = format!("{parent}{above}{key} = {{ size = 14 }}\n");
+            std::fs::write(&file_path, &contents).unwrap();
+            let (prefs, _) = TomlBackedUserPreferences::new(file_path.clone());
+            prefs
+                .write_value_with_hierarchy("size", "16".to_owned(), Some(section), None)
+                .unwrap();
+            let written = std::fs::read_to_string(&file_path).unwrap();
+            assert!(
+                written.starts_with(&format!("{parent}{above_section}[{section}")),
+                "{contents}\nbecame\n{written}"
+            );
+        }
     }
 }
 
@@ -804,8 +857,8 @@ fn test_a_value_is_removed_from_every_spelling_of_a_section() {
 
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("settings.toml");
-    for contents in SECTION_SPELLINGS {
-        std::fs::write(&file_path, contents).unwrap();
+    for contents in section_files() {
+        std::fs::write(&file_path, &contents).unwrap();
         let (prefs, _) = TomlBackedUserPreferences::new(file_path.clone());
         prefs
             .remove_value_with_hierarchy("size", Some("a.b"))
