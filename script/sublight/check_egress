@@ -20,8 +20,9 @@
 #
 # The app keeps API keys in the default keychain of its HOME. If there is none, the script makes
 # one, so that a model turn that needs a key can run during the check. In a fresh HOME that keychain
-# is deleted when the script ends, also after a failure or a signal, but not after `kill -9`. macOS
-# shows no dialog for it, unless another build of the app uses a key that is already there. The
+# is deleted when the script ends, also after a failure or a signal. It stays after `kill -9`, or if
+# macOS cannot start another process at that time, because the deletion needs one. macOS shows no
+# dialog for the keychain, unless another build of the app uses a key that is already there. The
 # dialog then asks for the password of the keychain, which is "check-egress". So the password
 # protects nothing: a key is as safe as the file that it is in. If the keychain cannot be made, the
 # script warns and goes on. The app cannot store a key then, but what it does at startup and idle is
@@ -43,7 +44,10 @@
 #   - Only startup and idle behaviour is covered unless you click through the app while it runs.
 #   - Anything the agent runs (tools, MCP servers) is part of its subtree and not checked.
 #   - macOS does not run set-uid programs (ps, top, sudo, login) in a sandbox, so they fail in the
-#     app's terminal and in everything else that it starts.
+#     app's terminal and in everything else that it starts. So does a program that sandboxes itself
+#     ("sandbox_apply: Operation not permitted").
+#   - The app and what it starts do not find programs in your own ~/Library, such as those that pnpm
+#     keeps in ~/Library/pnpm, even if PATH names the directory.
 #   - Traffic to an --allow-peer address is listed, not checked, whatever the app sends there.
 #   - With NO_PROXY=* an agent or endpoint that is only reachable through the proxy is not reached
 #     during the check.
@@ -63,7 +67,7 @@
 #   script makes there: it prints which file to delete. If the directory has a settings file already,
 #   the file is left as it is, and turning the daily update check off in it is up to you. Your own
 #   home directory and directories in your own ~/Library are refused, because the app cannot reach
-#   its files there.
+#   its files there. So is a path with a line break.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
 #   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
@@ -353,12 +357,14 @@ app_keychain() {
 # restart locks a keychain, and a new one also locks itself after five minutes and when the computer
 # sleeps. The app would then wait for a dialog.
 #
-# Its path must not contain "login.keychain". Wherever such a file is, macOS ties it to the key bag
-# of your account, and tries to give the key bag the password of the new keychain.
+# Its path must not contain "login.keychain", as given or with its links resolved. Wherever such a
+# file is, macOS ties it to the key bag of your account, and tries to give the key bag the password of
+# the new keychain. The search is for bytes, because in a locale such as GBK the "l" can be read as a
+# part of the character before it.
 set_up_keychain() (
   umask 077
   "${IN_APP_HOME[@]}" mkdir -p "${1%/*}" "${APP_HOME}/Library/Preferences" || exit 1
-  if (cd "${1%/*}" && pwd -P) | grep -qi 'login\.keychain'; then
+  if printf '%s %s\n' "$1" "$(cd "${1%/*}" && pwd -P)" | LC_ALL=C grep -qi 'login\.keychain'; then
     echo "error: macOS would take a keychain in ${1%/*} for your login keychain" >&2
     exit 1
   fi
@@ -502,7 +508,10 @@ while (( "$#" )); do
         echo "error: --home needs an existing directory" >&2
         exit 2
       fi
-      APP_HOME="$(cd "$2" && pwd)"
+      if ! APP_HOME="$(cd "$2" && [[ "${PWD}" != *$'\n'* ]] && pwd)"; then
+        echo "error: --home needs a directory without a line break in its path" >&2
+        exit 2
+      fi
       shift 2
       ;;
     --agent-program)
@@ -684,7 +693,7 @@ signal_and_wait() {
   (( ${#CLEANUP_PIDS[@]} > 0 )) || return 0
   kill "-${sig}" "${CLEANUP_PIDS[@]}" 2>/dev/null || true
 
-  deadline=$(( $(date +%s) + timeout ))
+  deadline=$(( SECONDS + timeout ))
   while (( ${#CLEANUP_PIDS[@]} > 0 )); do
     next=()
     while IFS= read -r pid; do
@@ -709,7 +718,7 @@ signal_and_wait() {
     if (( ${#alive[@]} > 0 )); then
       CLEANUP_PIDS=("${alive[@]}")
     fi
-    if (( ${#CLEANUP_PIDS[@]} == 0 )) || (( $(date +%s) >= deadline )); then
+    if (( ${#CLEANUP_PIDS[@]} == 0 )) || (( SECONDS >= deadline )); then
       break
     fi
     sleep "${CLEANUP_POLL_INTERVAL}"
@@ -728,20 +737,37 @@ stop_app() {
   if (( ${#CLEANUP_PIDS[@]} > 0 )); then
     signal_and_wait KILL "${CLEANUP_KILL_TIMEOUT_SECS}"
   fi
-  # Reaping the job here keeps bash from printing a "Terminated" notice for it.
-  wait "${APP_PID}" 2>/dev/null || true
 }
 
+# The signals that end a program and that it can catch. All of them have a trap, also those after
+# which bash runs the EXIT trap by itself: it does not wait for the command that is running then,
+# and that command could make the keychain after the cleanup.
+FATAL_SIGNALS=(HUP INT QUIT ILL TRAP ABRT EMT FPE BUS SEGV SYS PIPE ALRM TERM XCPU XFSZ VTALRM PROF
+  USR1 USR2)
+
+# Stops the app and deletes the key. An error in one step must not keep the next from running.
 cleanup() {
   # Without this a second signal ends the script before the app has stopped.
-  trap '' HUP INT TERM
-  stop_app || true
+  trap '' "${FATAL_SIGNALS[@]}"
+  set +eu
+  # After an `echo` that could not write, bash 3.2 still has the text, and would put it into the
+  # output of each $(...) below.
+  echo >/dev/null
+  # A signal can come between the start of the app and the line that sets APP_PID.
+  APP_PID="${APP_PID:-$!}"
+  # Some errors end the shell that they happen in, so this is a subshell.
+  (stop_app)
+  kill -KILL "${APP_PID}" 2>/dev/null
   # Only a fresh HOME is here. The app's logs in it can be kept, but not an API key.
   rm -rf "${WORK_DIR}/home/Library/Keychains"
+  # The script must not end before the app has.
+  wait "${APP_PID}" 2>/dev/null
+  trap - EXIT
 }
 APP_PID=""
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+# Not only `exit`: during the EXIT trap, that would end the script without the cleanup.
+trap 'cleanup; exit 1' "${FATAL_SIGNALS[@]}"
 
 KEYCHAIN="${APP_HOME}/Library/Keychains/check-egress.keychain-db"
 FOUND_KEYCHAIN="$(app_keychain || true)"
@@ -885,5 +911,4 @@ fi
 echo "No offline-sink lines in the app's logs"
 echo "PASS: no connections beyond loopback observed in ${DURATION}s"
 cleanup
-trap - EXIT
 rm -rf "${WORK_DIR}"
