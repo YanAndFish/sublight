@@ -695,9 +695,14 @@ def self_test():
                   "scutil, which only macOS has")
             return 1 if failures else 0
 
-        def compiled(status):
+        def built(code, *flags):
             source = Path(tmp, "app.c")
-            source.write_text(f"""
+            source.write_text(code)
+            subprocess.run(["cc", *flags, source, "-o", Path(tmp, "app")], check=True)
+            return Path(tmp, "app").read_bytes()
+
+        def compiled(status):
+            return built(f"""
                 #include <fcntl.h>
                 #include <signal.h>
                 #include <stdio.h>
@@ -712,8 +717,6 @@ def self_test():
                     creat("ready", 0600);
                     return sleep(600);
                 }}""")
-            subprocess.run(["cc", source, "-o", Path(tmp, "app")], check=True)
-            return Path(tmp, "app").read_bytes()
 
         def signed(files):
             app = sample({binary: compiled(0), **files})
@@ -757,6 +760,44 @@ def self_test():
             # check_egress turns the daily update check off in the settings that it writes there.
             expect("the HOME of the app in the egress check",
                    run_with_other_home(check_egress, holds=".sublight"), [])
+
+            # It only reads: if check_egress did not keep it away, a write would change the state of
+            # the user's own apps.
+            prying = sample({binary: built("""
+                #include <CoreFoundation/CoreFoundation.h>
+                #include <dirent.h>
+                #include <pwd.h>
+                #include <stdio.h>
+                #include <unistd.h>
+                int main(int argc, char **argv) {
+                    char path[4096];
+                    snprintf(path, sizeof path, "%s.reached", argv[0]);
+                    FILE *reached = fopen(path, "w");
+                    snprintf(path, sizeof path, "%s/Library", getpwuid(getuid())->pw_dir);
+                    if (opendir(path)) fputs("files, ", reached);
+                    if (access(path, W_OK) == 0) fputs("writable files, ", reached);
+                    if (CFPreferencesCopyKeyList(kCFPreferencesAnyApplication,
+                                                 kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+                        fputs("preferences, ", reached);
+                    fputs("nothing else", reached);
+                    return fclose(reached);
+                }""", "-framework", "CoreFoundation")})
+            with mock.patch.dict(os.environ, HOME=tmp, CFFIXED_USER_HOME=tmp):
+                problems_from(check_egress, Package(prying))
+            expect("what the app in the egress check reaches of the user's own state",
+                   Path(f"{prying / binary}.reached").read_text(), "nothing else")
+
+            # Like the real one when it does not accept the profile.
+            broken_sandbox = Path(tempfile.mkdtemp(dir=tmp), "sandbox-exec")
+            broken_sandbox.write_text("#!/bin/sh\nexit 65\n")
+            broken_sandbox.chmod(0o755)
+            path = os.pathsep.join([str(broken_sandbox.parent), os.environ["PATH"]])
+            started = sample({binary: b'#!/bin/sh\ntouch "$0.started"\n'})
+            with mock.patch.dict(os.environ, PATH=path):
+                expect_problems("an egress check without a working sandbox-exec", check_egress,
+                                Package(started), "check_egress exited with status 2")
+            expect("an egress check without a working sandbox-exec does not start the app",
+                   Path(f"{started / binary}.started").exists(), False)
 
         def disk_image(app):
             dmg = app.parent.with_suffix(".dmg")
