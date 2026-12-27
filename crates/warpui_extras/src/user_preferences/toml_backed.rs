@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use super::Error;
 
@@ -214,7 +214,10 @@ impl TomlBackedUserPreferences {
         let mut current = table;
         for segment in hierarchy.split('.') {
             if !current.contains_key(segment) || !current[segment].is_table() {
-                current[segment] = Item::Table(Table::new());
+                // An inline table becomes a section and keeps its other keys.
+                let existing = std::mem::take(&mut current[segment]);
+                let section = existing.into_table().unwrap_or_default();
+                Self::set_item(current, segment, Item::Table(section));
             }
             current = current[segment]
                 .as_table_mut()
@@ -223,12 +226,28 @@ impl TomlBackedUserPreferences {
         current
     }
 
+    /// Sets `table[key]` to `item`.
+    ///
+    /// Comments and blank lines above an entry belong to its key, which a section prints inside the
+    /// brackets of its header. So when `item` is a section, they move above that header.
+    fn set_item(table: &mut Table, key: &str, mut item: Item) {
+        if let Some(section) = item.as_table_mut()
+            && let Some(mut old_key) = table.key_mut(key)
+            && let Some(above) = old_key.leaf_decor().prefix().cloned()
+            && above.as_str().is_some_and(|above| above.contains('\n'))
+        {
+            section.decor_mut().set_prefix(above);
+            old_key.leaf_decor_mut().set_prefix("");
+        }
+        table[key] = item;
+    }
+
     /// Navigates to the table for the given hierarchy path, returning `None`
     /// if any segment along the path doesn't exist or isn't a table.
-    fn get_table<'a>(table: &'a Table, hierarchy: &str) -> Option<&'a Table> {
-        let mut current = table;
+    fn get_table<'a>(table: &'a Table, hierarchy: &str) -> Option<&'a dyn TableLike> {
+        let mut current: &dyn TableLike = table;
         for segment in hierarchy.split('.') {
-            current = current.get(segment)?.as_table()?;
+            current = current.get(segment)?.as_table_like()?;
         }
         Some(current)
     }
@@ -525,7 +544,9 @@ impl TomlBackedUserPreferences {
                     .collect();
                 Some(format!("{{{}}}", parts.join(",")))
             }
-            _ => None,
+            toml_edit::Value::Datetime(d) => {
+                Some(serde_json::to_string(&d.value().to_string()).unwrap_or_default())
+            }
         }
     }
 
@@ -605,7 +626,7 @@ impl super::UserPreferences for TomlBackedUserPreferences {
             Some(h) => Self::get_or_create_table(doc.as_table_mut(), h),
             None => doc.as_table_mut(),
         };
-        table[key] = item;
+        Self::set_item(table, key, item);
         drop(doc);
 
         self.flush()
@@ -617,7 +638,7 @@ impl super::UserPreferences for TomlBackedUserPreferences {
         hierarchy: Option<&str>,
     ) -> Result<Option<String>, Error> {
         let doc = self.document.borrow();
-        let table = match hierarchy {
+        let table: &dyn TableLike = match hierarchy {
             Some(h) => match Self::get_table(doc.as_table(), h) {
                 Some(t) => t,
                 None => return Ok(None),
@@ -637,24 +658,14 @@ impl super::UserPreferences for TomlBackedUserPreferences {
         }
 
         let mut doc = self.document.borrow_mut();
-        let table = match hierarchy {
-            Some(h) => {
-                // Navigate to the parent table; if it doesn't exist, nothing to remove.
-                let mut current = doc.as_table_mut();
-                for segment in h.split('.') {
-                    if !current.contains_key(segment) || !current[segment].is_table() {
-                        return Ok(());
-                    }
-                    current = current[segment].as_table_mut().ok_or_else(|| {
-                        Error::Unknown(anyhow::anyhow!(
-                            "expected table at segment '{segment}' in hierarchy '{h}'"
-                        ))
-                    })?;
-                }
-                current
-            }
-            None => doc.as_table_mut(),
-        };
+        let mut table: &mut dyn TableLike = doc.as_table_mut();
+        for segment in hierarchy.into_iter().flat_map(|h| h.split('.')) {
+            // Navigate to the parent table; if it doesn't exist, nothing to remove.
+            let Some(next) = table.get_mut(segment).and_then(Item::as_table_like_mut) else {
+                return Ok(());
+            };
+            table = next;
+        }
         table.remove(key);
         drop(doc);
 

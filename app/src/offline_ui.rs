@@ -100,7 +100,7 @@ const HIDDEN_BINDINGS: &[&str] = &[
     "workspace:reset_chatgpt_plan_modal_state",
     "workspace:debug_reset_aws_bedrock_login_banner_dismissed",
     "terminal:toggle_teams_modal",
-    // Updates and changelog.
+    // Upstream's updater and changelog. This build's own update check is `crate::sublight_update`.
     "workspace:check_for_updates",
     "workspace:update_and_relaunch",
     "workspace:view_changelog",

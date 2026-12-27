@@ -72,6 +72,8 @@ To install Sublight:
 
 You do this once for each release that you download. Apple describes these steps, and the one-hour limit, in [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
 
+Once a day, Sublight asks GitHub whether a newer version exists. The request goes to `api.github.com` and carries only the version you have. If there is a newer one, Sublight tells you and opens its release page when you ask. To turn this off, open **Settings > About** and switch off **Check for updates automatically**. If Sublight cannot read this choice from `settings.toml`, it does not ask either. **Check for updates** on the same page checks at any time.
+
 Sublight does not download or install updates. To update, download the newer release and replace the app. After an update, macOS may ask again whether Sublight may read your saved API keys from the keychain, because each ad-hoc signed release is a different app to macOS.
 
 ## Set up a model

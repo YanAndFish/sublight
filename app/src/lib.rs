@@ -74,6 +74,7 @@ mod search_bar;
 mod server;
 mod session_management;
 mod shell_indicator;
+mod sublight_update;
 mod suggestions;
 mod system;
 mod tab;
@@ -2671,6 +2672,7 @@ pub(crate) fn initialize_app(
     }
 
     AutoupdateState::register(ctx, server_api.clone());
+    sublight_update::register(ctx);
 
     ctx.add_singleton_model(LocalWorkflows::new);
 
@@ -3327,6 +3329,10 @@ fn launch(ctx: &mut warpui::AppContext, app_state: Option<AppState>, launch_mode
             IntervalTimer::handle(ctx).update(ctx, |timer, _| {
                 timer.mark_interval_end("WINDOWS_CREATED");
             });
+
+            if matches!(launch_mode, LaunchMode::App { .. }) {
+                sublight_update::start_daily_checks(ctx);
+            }
 
             // TODO(ben): We should skip this for LaunchMode::Test.
             #[cfg(any(target_os = "macos", target_os = "windows"))]

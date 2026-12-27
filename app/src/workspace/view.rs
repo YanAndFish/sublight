@@ -371,6 +371,7 @@ use crate::settings_view::pane_manager::SettingsPaneManager;
 use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent, flags};
 #[cfg(all(target_os = "windows", feature = "local_tty"))]
 use crate::shell_indicator::ShellIndicatorType;
+use crate::sublight_update::{UpdateCheck, UpdateSettings};
 use crate::tab::{
     COMPACT_TAB_WIDTH_THRESHOLD, ColorPickerTarget, MOVE_TO_GROUP_LABEL, NewSessionMenuItem,
     PaneNameMenuTarget, SelectedTabColor, TAB_BAR_BORDER_HEIGHT, TAB_INDICATOR_HEIGHT,
@@ -15408,7 +15409,13 @@ impl Workspace {
         }
     }
 
-    fn manual_check_for_update(&self, ctx: &mut ViewContext<Self>) {
+    fn manual_check_for_update(&mut self, ctx: &mut ViewContext<Self>) {
+        if let Some(update_check) = UpdateCheck::find(ctx) {
+            // The About page is where the answer appears.
+            self.show_settings_with_section(Some(SettingsSection::About), ctx);
+            update_check.update(ctx, |update_check, ctx| update_check.check_now(ctx));
+            return;
+        }
         AutoupdateState::handle(ctx).update(ctx, |autoupdate_state, ctx| {
             autoupdate_state.manually_check_for_update(ctx);
         });
@@ -23311,6 +23318,7 @@ impl Workspace {
         let keys_settings = KeysSettings::as_ref(app);
         let command_search_settings = CommandSearchSettings::as_ref(app);
         let ssh_settings = SshSettings::as_ref(app);
+        let update_settings = UpdateSettings::as_ref(app);
 
         let is_compact_mode =
             matches!(terminal_settings.spacing_mode.value(), SpacingMode::Compact);
@@ -23764,6 +23772,10 @@ impl Workspace {
             .value()
         {
             context.set.insert(flags::USE_AGENT_FOOTER_FLAG);
+        }
+
+        if *update_settings.check_automatically.value() {
+            context.set.insert(flags::AUTOMATIC_UPDATE_CHECKS_FLAG);
         }
 
         let engine_flag = crate::settings_view::agent_engine_context_flag(ai_settings.agent_engine);

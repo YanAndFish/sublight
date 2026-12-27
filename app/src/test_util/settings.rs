@@ -56,6 +56,7 @@ pub fn initialize_settings_for_tests_with_mode_and_headlessness(
         SharedObjectLimitBannerSettings, SshSettings, ThemeSettings, TuiVoiceSettings,
         VimBannerSettings, init_and_register_user_preferences,
     };
+    use crate::sublight_update::UpdateSettings;
     use crate::terminal::BlockListSettings;
     use crate::terminal::general_settings::GeneralSettings;
     use crate::terminal::keys_settings::KeysSettings;
@@ -133,6 +134,7 @@ pub fn initialize_settings_for_tests_with_mode_and_headlessness(
     ThemeSettings::register(app);
     TuiVoiceSettings::register(app);
     UndoCloseSettings::register(app);
+    UpdateSettings::register(app);
     VimBannerSettings::register(app);
     SharedObjectLimitBannerSettings::register(app);
     WarpDriveSettings::register(app);

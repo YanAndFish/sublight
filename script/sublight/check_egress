@@ -17,6 +17,10 @@
 # directly and show their real peer, and a connection to a loopback port that the system proxy
 # settings name fails the check: its destination cannot be seen.
 #
+# The one request the app sends on its own, asking GitHub once a day for the latest release
+# (warp_core::offline::update_check_url), is turned off for the check in the settings file of its
+# HOME. So a connection to GitHub fails the check like any other.
+#
 # Limits, so a pass is not proof:
 #   - Connections shorter than the poll interval can be missed. The script prints every descendant
 #     process it saw so short-lived network tools (curl, brew, git) can be reviewed by hand.
@@ -38,7 +42,8 @@
 #        ./script/sublight/check_egress --self-test
 #   Default binary: target/debug/sublight. Default duration: 60 seconds.
 #   --home runs the app with an existing HOME (e.g. one where `opencode auth login` was run)
-#   instead of a fresh one; that directory is never deleted.
+#   instead of a fresh one; that directory is never deleted. If it has a settings file already, the
+#   file is left as it is, and turning the daily update check off in it is up to you.
 #   --agent-program names the executables the app may run as its agent; repeatable, and the first
 #   use replaces the default.
 #   --allow-peer lists connections to this peer (the model endpoint configured in the app, which a
@@ -48,7 +53,7 @@
 #   port: 203.0.113.7, 203.0.113.0/24:443, 2001:db8::/32, [2001:db8::1]:443. A spec that covers
 #   loopback is refused: loopback peers are only recorded when they are a local proxy. So is a
 #   prefix that covers Fake-IP addresses (198.18.0.0/15): one such address stands for any host.
-#   --self-test checks the --allow-peer matcher against a table of cases and exits.
+#   --self-test checks the script's own parts against tables of cases and exits.
 
 set -euo pipefail
 
@@ -195,6 +200,94 @@ for line in sys.stdin:
     print(("allowed " if allowed(specs, line.split(" ", 1)[0]) else "denied ") + line)
 PY
 
+# Tells what the daily update check does with the settings file named by the argument: prints "sent",
+# "held" or "unknown". The app holds the check back when the file turns it off, and when the file or
+# the value cannot be read (app/src/sublight_update/mod.rs). A file that Python cannot parse is
+# "unknown", because the app may read it all the same: a date in the year 0000, or TOML 1.1 before
+# Python 3.15. With --self-test, checks its own table.
+read -r -d '' UPDATE_SWITCH_READER <<'PY' || true
+import sys
+try:
+    import tomllib
+except ImportError:  # Python before 3.11
+    tomllib = None
+
+def daily_check(contents, tomllib=tomllib):
+    try:
+        text = contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "held"
+    if tomllib is None:
+        return "unknown"
+    try:
+        settings = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return "unknown"
+    updates = settings.get("updates")
+    switch = updates.get("check_automatically", True) if isinstance(updates, dict) else True
+    return "sent" if switch is True else "held"
+
+def self_test():
+    cases = [
+        (b"", "sent"),
+        (b"[updates]\n", "sent"),
+        (b"[elsewhere]\ncheck_automatically = false\n", "sent"),
+        (b"[updates]\n# check_automatically = false\n", "sent"),
+        (b"[updates]\ncheck_automatically = true\n[notes]\ncheck_automatically = false\n", "sent"),
+        (b"[updates]\ncheck_automatically = true\n", "sent"),
+        (b"updates.check_automatically = true\n", "sent"),
+        (b"updates = { check_automatically = true }\n", "sent"),
+        (b"\xef\xbb\xbf[updates]\r\ncheck_automatically = true\r\n", "sent"),
+        (b"[updates]\ncheck_automatically = false\n", "held"),
+        (b"[updates]\n\"check_automatically\"=false # off\n", "held"),
+        (b"updates.check_automatically = false\n", "held"),
+        (b"updates = { check_automatically = false }\n", "held"),
+        (b"[updates]\ncheck_automatically = \"false\"\n", "held"),
+        (b"[updates]\ncheck_automatically = 1\n", "held"),
+        (b"[updates]\ncheck_automatically = 2026-12-26\n", "held"),
+        (b"[updates]\ncheck_automatically = true\n[appearance\n", "unknown"),
+        (b"[updates]\ncheck_automatically = false\n[appearance\n", "unknown"),
+        (b"since = 0000-01-01\n", "unknown"),
+        (b"at = 23:59:60\n", "unknown"),
+        (b"\f", "unknown"),
+    ]
+    results = [(contents, expected if tomllib else "unknown", daily_check(contents))
+               for contents, expected in cases]
+    not_utf8 = b"[updates]\ncheck_automatically = true\nname = \"\xff\"\n"
+    results += [
+        (not_utf8, "held", daily_check(not_utf8, tomllib=None)),
+        (b"(no tomllib)", "unknown", daily_check(b"", tomllib=None)),
+    ]
+    for contents, expected, result in results:
+        print(f"{'ok  ' if result == expected else 'FAIL'} daily check {result:7} {contents!r}")
+    sys.exit(any(result != expected for _, expected, result in results))
+
+if sys.argv[1:] == ["--self-test"]:
+    self_test()
+try:
+    with open(sys.argv[1], "rb") as file:
+        print(daily_check(file.read()))
+except OSError:
+    print("held")
+PY
+
+# Sets the environment that the app is started in, except for its HOME. With WARP_DATA_PROFILE a debug
+# build would read the settings of that profile instead of those written below.
+APP_ENV=(env -u WARP_DATA_PROFILE
+  -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy
+  NO_PROXY='*' no_proxy='*')
+
+app_env_self_test() {
+  local name
+  for name in WARP_DATA_PROFILE HTTPS_PROXY; do
+    if env "${name}=self-test" "${APP_ENV[@]}" printenv "${name}" >/dev/null; then
+      echo "FAIL ${name} reaches the app"
+      return 1
+    fi
+  done
+  echo "ok   app environment"
+}
+
 # Reads `scutil --proxy` output and prints the port of each enabled HTTP, HTTPS or SOCKS proxy that
 # listens on this computer. A proxy on another host needs no entry: its address is not loopback.
 local_proxy_ports() {
@@ -323,7 +416,9 @@ while (( "$#" )); do
       shift 2
       ;;
     --self-test)
+      app_env_self_test || exit 1
       proxy_parser_self_test || exit 1
+      python3 -c "${UPDATE_SWITCH_READER}" --self-test || exit 1
       exec python3 -c "${PEER_MATCHER}" --self-test
       ;;
     -h|--help)
@@ -362,6 +457,24 @@ if [[ -z "${APP_HOME}" ]]; then
   mkdir -p "${APP_HOME}"
 fi
 
+# warp_core::brand::CONFIG_DIR_NAME, and the switch in app/src/sublight_update/settings.rs.
+SETTINGS_FILE="${APP_HOME}/.sublight/settings.toml"
+if [[ ! -e "${SETTINGS_FILE}" ]]; then
+  mkdir -p "$(dirname "${SETTINGS_FILE}")"
+  printf '[updates]\ncheck_automatically = false\n' >"${SETTINGS_FILE}"
+else
+  case "$(python3 -c "${UPDATE_SWITCH_READER}" "${SETTINGS_FILE}")" in
+    held) ;;
+    sent)
+      echo "warning: ${SETTINGS_FILE} does not turn the daily update check off; if the app asks GitHub" \
+        "for the latest release, the check fails" >&2
+      ;;
+    *)
+      echo "warning: python3 could not parse ${SETTINGS_FILE}, so whether it turns the daily update" \
+        "check off is not known; if the app asks GitHub for the latest release, the check fails" >&2
+      ;;
+  esac
+fi
 
 log_inode() {
   # shellcheck disable=SC2012 # ls is the portable way to read an inode number.
@@ -492,8 +605,7 @@ APP_PID=""
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-  NO_PROXY='*' no_proxy='*' HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" \
+"${APP_ENV[@]}" HOME="${APP_HOME}" CFFIXED_USER_HOME="${APP_HOME}" \
   "${BINARY}" >"${WORK_DIR}/stdout.log" 2>"${WORK_DIR}/stderr.log" &
 APP_PID=$!
 

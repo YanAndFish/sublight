@@ -44,6 +44,13 @@ fn product_name_does_not_contain_upstream_brand() {
 #[test]
 fn links_point_into_the_repository() {
     assert_eq!(RELEASES_URL, format!("{REPOSITORY_URL}/releases"));
+    let repository = REPOSITORY_URL
+        .strip_prefix("https://github.com/")
+        .expect("the repository should be on GitHub");
+    assert_eq!(
+        LATEST_RELEASE_API_URL,
+        format!("https://api.github.com/repos/{repository}/releases/latest")
+    );
 
     let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for url in [LICENSE_URL, NOTICE_URL] {
