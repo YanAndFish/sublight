@@ -216,13 +216,30 @@ impl TomlBackedUserPreferences {
             if !current.contains_key(segment) || !current[segment].is_table() {
                 // An inline table becomes a section and keeps its other keys.
                 let existing = std::mem::take(&mut current[segment]);
-                current[segment] = Item::Table(existing.into_table().unwrap_or_default());
+                let section = existing.into_table().unwrap_or_default();
+                Self::set_item(current, segment, Item::Table(section));
             }
             current = current[segment]
                 .as_table_mut()
                 .expect("just ensured this is a table");
         }
         current
+    }
+
+    /// Sets `table[key]` to `item`.
+    ///
+    /// Comments and blank lines above an entry belong to its key, which a section prints inside the
+    /// brackets of its header. So when `item` is a section, they move above that header.
+    fn set_item(table: &mut Table, key: &str, mut item: Item) {
+        if let Some(section) = item.as_table_mut()
+            && let Some(mut old_key) = table.key_mut(key)
+            && let Some(above) = old_key.leaf_decor().prefix().cloned()
+            && above.as_str().is_some_and(|above| above.contains('\n'))
+        {
+            section.decor_mut().set_prefix(above);
+            old_key.leaf_decor_mut().set_prefix("");
+        }
+        table[key] = item;
     }
 
     /// Navigates to the table for the given hierarchy path, returning `None`
@@ -609,7 +626,7 @@ impl super::UserPreferences for TomlBackedUserPreferences {
             Some(h) => Self::get_or_create_table(doc.as_table_mut(), h),
             None => doc.as_table_mut(),
         };
-        table[key] = item;
+        Self::set_item(table, key, item);
         drop(doc);
 
         self.flush()
